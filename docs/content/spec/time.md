@@ -8,7 +8,7 @@ weight: 23
 zones. It is written in Avin; the clocks, the host's zone database and the local zone are reached
 through [Sysl bindings](/spec/sysl-bindings/), and the calendar arithmetic is Sysl's `sysl.time`.
 
-```text
+```avin
 import avin.time.{now, monotonic, date, dateTime, zone, hours, months}
 
 main()
@@ -228,7 +228,7 @@ some pairs: `date(2026, 1, 30).until(date(2026, 3, 1))` is `1mo 1d` (by way of 2
 a change of the zone's clocks the two differ. In Toronto the clocks went forward at 02:00 on
 2026-03-08:
 
-```text
+```avin
 val t = dateTime(2026, 3, 7, 9, 0).atZone(toronto)?
 t.plusDays(1)              // 2026-03-08T09:00:00-04:00[America/Toronto]: the same wall clock, 23 hours on
 t + days(1)                // 2026-03-08T10:00:00-04:00[America/Toronto]: 24 hours on
@@ -357,7 +357,7 @@ other type as its display.
 | `parseTimestamp(text) -> Result[Instant, TimeParseError]` | a date-time and an offset: `Z`, `±hh:mm` or `±hhmm` |
 | `parseZoned(text) -> Result[Zoned, TimeParseError]` | a timestamp and, optionally, a zone name in brackets |
 | `parseHttpDate(text) -> Result[Instant, TimeParseError]`, `parseHttpDate(text, now)` | an HTTP-date in any of its three forms (below) |
-| `parsePeriod(text) -> Result[Period, TimeParseError]` | `P`, then years `Y`, months `M` and days `D` in that order, at least one, each with its own `-` where negative: what `toIsoString` writes |
+| `parsePeriod(text) -> Result[Period, TimeParseError]` | `P`, then years `Y`, months `M`, weeks `W` and days `D` in that order, at least one, each with its own `-` where negative: what `toIsoString` writes, and weeks, seven days each (`P2W` is `Period(0, 14)`, written back as `P14D`) |
 | `parseDuration(text) -> Result[Duration, TimeParseError]` | an optional `-` or `+`, `P`, days `D`, then `T` and hours `H`, minutes `M` and seconds `S` in that order, at least one number: what `toIsoString` writes, and more (below) |
 
 **Every display of `Instant`, `Date`, `Time`, `DateTime` and `Zoned` reads back** to an equal value,
@@ -425,7 +425,7 @@ twelve-hour clock:
 | `f` … `ffffff` | the fraction of a second to that many digits, cut rather than rounded |
 | `z` `zz` `zzz` `zzzz` | `-04:00`, `-0400`, `EDT`, `America/Toronto`; UTC's are `+00:00`, `+0000`, `UTC`, `UTC`, and a fixed zone's abbreviation and name are its offset |
 
-```text
+```avin
 val t = dateTime(2026, 8, 28, 17, 24, 15).atZone(toronto)?
 t.format("WWWW, MMMM D, Y |at| h12:mm a")   // Friday, August 28, 2026 at 5:24 pm
 t.format("YYYY-MM-DDThh:mm:ss.fffZ")       // 2026-08-28T17:24:15.000Z

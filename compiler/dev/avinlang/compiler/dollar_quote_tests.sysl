@@ -1,0 +1,97 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// A one-line interpolated literal whose writer meant a `$"` to end it. `$"` is a double quote there, so
+// the literal goes on; the error is at the `$"` where the rest of the line reads as code after it, and
+// at the literal's opening, as for any other literal left open, where it does not.
+
+// The parser's errors for `line` in a function's body, each as its column, a space and its message.
+private errors_of(line: string) -> string
+    val src = source_of("test.avin", "main()\n" + line + "\n")
+    val rendered = unwrapped(parse(src).report.render(src))
+    var out = ""
+    var message = ""
+    for l in rendered.split("\n")
+        if l.starts_with("error: ") then message = l["error: ".len..]
+        if l.trim().starts_with("--> test.avin:2:")
+            if out != "" then out = out + "\n"
+            out = out + l.trim()["--> test.avin:2:".len..] + " " + message
+    out
+
+private raw_ended(column: int) -> string =
+    s"$column unterminated raw string literal: `$$\"` is a double quote inside it, not its end"
+
+private interpolated_ended(column: int) -> string =
+    s"$column unterminated interpolated string literal: `$$\"` is a double quote inside it, not its end"
+
+@test("a literal its writer ended at a dollar quote is one error there, with a note, and the rest of the line is code")
+dollar_quote_shown()
+    val src = source_of("test.avin", "main()\n  println(raw\"\\s*$\")\n  println(1)\n")
+    assert_eq(parse(src).report.render(src), "error: unterminated raw string literal: `$\"` is a double quote inside it,\n       not its end\n --> test.avin:2:18\n  |\n2 |   println(raw\"\\s*$\")\n  |                  ^^\n  |\n  = note: to end it with a dollar sign, double the dollar: `$$\"`\n")
+
+@test("whatever code can follow a literal follows one ended at a dollar quote")
+dollar_quote_followed()
+    for rest in ["", "  ", " // it's", ".length", " + x", " == x", " match", " then 1", " +"]
+        val found = errors_of("  raw\"a$\"" + rest)
+        assert(found.starts_with(raw_ended(8)), rest + ": " + found)
+    assert_eq(errors_of("  val x = [raw\"a$\", 2]"), raw_ended(17))
+    assert_eq(errors_of("  f(g(raw\"a$\"), {1})"), raw_ended(12))
+    assert_eq(errors_of("  val x = if y == s\"5$\" then 1 else 2"), interpolated_ended(22))
+
+@test("every interpolator, holes, escapes and doubled dollars before the dollar quote")
+dollar_quote_kinds()
+    assert_eq(errors_of("  val x = s\"cost 5$\""), interpolated_ended(19))
+    assert_eq(errors_of("  val x = f\"${1}%d$\""), interpolated_ended(19))
+    assert_eq(errors_of("  val x = sql\"a$\""), interpolated_ended(16))
+    assert_eq(errors_of("  val x = raw\"$\""), raw_ended(15))
+    assert_eq(errors_of("  val x = raw\"$$$\""), raw_ended(17))
+    assert_eq(errors_of("  val x = raw\"\\$\""), raw_ended(16))
+    assert_eq(errors_of("  val x = raw\"${g(\"}\")} $n$\""), raw_ended(27))
+    // Inside a hole of another literal.
+    assert_eq(errors_of("  val x = s\"a ${raw\"b$\"} c\""), raw_ended(22))
+
+@test("literals after the one ended at a dollar quote are read as they are, and each such one is its own error")
+dollar_quote_then_literals()
+    assert_eq(errors_of("  f(raw\"a$\", \"b\")"), raw_ended(10))
+    assert_eq(errors_of("  f(raw\"a$\", 'b', '\"')"), raw_ended(10))
+    assert_eq(errors_of("  f(raw\"a$\", s\"${\"b\"}\", \"c\", \"d\")"), raw_ended(10))
+    assert_eq(errors_of("  f(\"b\", raw\"a$\")"), raw_ended(15))
+    assert_eq(errors_of("  f(s\"say $\"hi$\"\", raw\"a$\")"), raw_ended(25))
+    assert_eq(errors_of("  f(raw\"a$\", s\"say $\"hi$\"\")"), raw_ended(10))
+    val two = errors_of("  f(raw\"a$\", s\"b$\")")
+    assert_eq(two, raw_ended(10) + "\n" + interpolated_ended(17))
+    val three = errors_of("  f(raw\"a$\", raw\"b$\", raw\"c$\")")
+    assert_eq(three, raw_ended(10) + "\n" + raw_ended(19) + "\n" + raw_ended(28))
+
+@test("a dollar quote after a quotation written with a pair of them ends the literal; one of the pair does not")
+dollar_quote_pairs()
+    assert_eq(errors_of("  val x = s\"say $\"hi$\" for 5$\""), interpolated_ended(29))
+    assert_eq(errors_of("  val x = s\"say $\"hi$\""), "11 unterminated interpolated string literal")
+    assert_eq(errors_of("  val x = raw\"say $\"hi"), "11 unterminated raw string literal")
+
+@test("where the rest of the line is no code after the dollar quote, the literal is unterminated at its opening")
+dollar_quote_in_text()
+    assert_eq(errors_of("  val x = s\"a $\" long board"), "11 unterminated interpolated string literal")
+    assert_eq(errors_of("  val x = s\"a$\"b"), "11 unterminated interpolated string literal")
+    assert_eq(errors_of("  val x = raw\"a$$"), "11 unterminated raw string literal")
+    assert_eq(errors_of("  val x = raw\"a\\\""), "11 unterminated raw string literal")
+    // The literal closes, and a string after it is what was left open.
+    assert_eq(errors_of("  f(s\"say $\"hi$\"\", \"x)"), "20 unterminated string literal")
+
+@test("a literal that closes keeps its dollar quotes, and a plain string has none")
+dollar_quote_kept()
+    for line in ["raw\"say $\"hi$\"\"", "s\"a $\", b\"", "f(s\"$\", \", \"x\")", "raw\"a$$\"", "\"a$\"", "f(\"a$\", \"b$\")", "s\"$\"\"", "s\"a $\", ${\n    1}\"", "raw\"\\\"$\"\""]
+        assert_eq(errors_of("  " + line), "")
+
+@test("a literal ended at a dollar quote is complete at the prompt, and one whose hole runs on is still being typed")
+dollar_quote_at_prompt()
+    assert(mistake_in_words("raw\"a$\""))
+    assert(mistake_in_words("s\"cost 5$\""))
+    assert(!mistake_in_words("s\"a $\", ${f("))
+
+@test("the formatter keeps a doubled dollar and a dollar quote as written, and spaces the code after the literal")
+dollar_quote_formatted()
+    val once = format_text_at("probe.avin", "val a=raw\"a$$\"+raw\"a$\"b\"+s\"$\", \"+w\"$$\"\n", FormatWidth).unwrap()
+    assert_eq(once, "val a = raw\"a$$\" + raw\"a$\"b\" + s\"$\", \" + w\"$$\"\n")

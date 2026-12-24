@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.env.current_exe
-import sysl.fs.{canonicalize, exists, hard_link, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
+import sysl.fs.{File, canonicalize, exists, hard_link, is_dir, make_dir_all, metadata, pending_name, publish_file, read_text, remove_file, write_text_atomic}
 import sysl.path.{file_name, parent, stem}
 import sysl.process.{Exited, Signalled, Status, Stdio, TimedOut, Var}
 import sysl.text.{StrBuilder, from_utf8_unchecked, parse_int, str_builder}
@@ -34,11 +34,17 @@ struct Built
      * filesystem gives no second names or locks. */
     program: string
     slot: Option[Slot]
+    /** What holds the program's directory in the cache against a sweep (`hold_entry`). */
+    entry: Option[File]
 
-    /** Gives up the name `program`, once nothing more is to be started by it. */
+    /** Gives up the name `program` and the program's directory, once nothing more is to be started. */
     release(*self)
         if self.slot is Some(held) then held.release()
         self.slot = None
+        if self.entry is Some(f)
+            var held = f
+            _ = held.close()
+        self.entry = None
 
 /** Where the executables built for the program at `program` (its root directory, or its one file)
  * are kept, with its instance cache: under `builds` (a toolchain's `builds`), a directory of the
@@ -82,7 +88,10 @@ private path_key(full: string, target: string) -> string
  * build that compiles tells `warn` the warnings of the program's own files, before it links. */
 cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> ()) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
-    // Touched before anything in it is read, so a sweep of the cache sees it in use (`cache.sysl`).
+    // Held and touched before anything in it is read, so a sweep of the cache leaves it (`cache.sysl`).
+    // One that is not there yet is made, and held, once the program has compiled. A directory beside
+    // the program, on a machine with no cache, is never swept.
+    var held: Option[File] = if tc.builds == "" then None else hold_entry(cache, program, false)
     _ = touch_entry(cache)
     val kind = if testing then "-tests" else ""
     // A program named `.` is named by the directory it is.
@@ -99,6 +108,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
             if read_record(text, key + executable_stamp(found.program)) is Some(tests)
                 _ = phase_done("cached", phase_start(), "built=0")
                 found.tests = tests
+                found.entry = held
                 return Ok(found)
         found.release()
     // A compiler the build was handed to has the compilation already (`link_handoff.sysl`).
@@ -109,6 +119,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" then warn(compiled.warnings)
     make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
+    if tc.builds != "" && held is None then held = hold_entry(cache, program, true)
     hand_off_link(compiled, key)
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
@@ -118,6 +129,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     var made = run_as_own(linked, binary)
     made.tests = compiled.tests
     made.built = true
+    made.entry = held
     publish_file(linked, binary).map_err(e -> s"avin: $binary: ${e.to_string()}")?
     write_text_atomic(record, write_record(key + stamp, compiled.tests)).map_err(e -> s"avin: $record: ${e.to_string()}")?
     Ok(made)
@@ -128,7 +140,7 @@ const RunningSuffix: string = ".running-"
 // The executable now at `file`, which the cache keeps or is about to keep as `binary`, given a name of
 // this process's own to be started by. It keeps the executable's own name, in a slot beside it.
 private run_as_own(file: string, binary: string) -> Built
-    val shared = Built(binary, buf(), false, binary, None)
+    val shared = Built(binary, buf(), false, binary, None, None)
     val slot = take_slot(binary + RunningSuffix) match
         Some(s) -> s
         None -> return shared
@@ -138,7 +150,7 @@ private run_as_own(file: string, binary: string) -> Built
     if hard_link(file, program).is_err()
         slot.release()
         return shared
-    Built(binary, buf(), false, program, Some(slot))
+    Built(binary, buf(), false, program, Some(slot), None)
 
 // What tells the executable at `file` from another build's: its size and the time it was written, which
 // renaming it keeps. Empty for no file.
@@ -433,7 +445,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
             verdict = ran.reason
             if t.should_trap is Some(text)
                 if ran.status is Signalled(_)
-                    verdict = if text == "" || ran.everything.contains(text) then "" else s"trapped without printing \"$text\": ${ran.reason}"
+                    verdict = if text == "" || ran.everything.contains(text) || spaced_once(ran.reason).contains(spaced_once(text)) then "" else s"trapped without printing \"$text\": ${ran.reason}"
         elif t.teardown != ""
             teardown_failed = true
             if t.should_trap is Some(_) then verdict = "returned, and should have trapped"
@@ -517,11 +529,18 @@ private run_part(built: Built, i: usize, part: string, limit: int) -> Ran
     var ready = false
     var returned = false
     var trapped = false
-    for line in err.lines()
+    var lines: Buf[string] = buf()
+    for line in err.lines() do lines.push(line)
+    var read = 0usize
+    while read < lines.len()
+        val line = lines[read]
+        read += 1
         if line == TestReady then ready = true
         elif line == TestReturned then returned = true
-        elif !trapped && line.starts_with(TrapPrefix)
-            reason = line[TrapPrefix.len..]
+        elif !trapped && s"$line ".starts_with(TrapPrefix)
+            val (said, after) = trap_said(lines, read - 1)
+            reason = said
+            read = after
             trapped = true
         else printed.push(line)
     Ran(output.status, ready, returned, reason, printed, output.text + err)
@@ -621,6 +640,72 @@ private wrap_detail_line(line: string, pad: string, room: usize, lines: *Buf[str
 
 /** How the runtime begins its report of a trap on standard error. */
 private const TrapPrefix: string = "avin: trap: "
+
+/** What the trap report that begins at `lines[at]` says, and the index of the first line after it:
+ * the reason as the program gave it, the lines the runtime broke it into joined again, then each
+ * place on a line of its own, as `at main.avin:3:5`. A line break the reason holds itself is kept:
+ * the runtime breaks a line only where the next word did not fit on it. */
+trap_said(lines: Buf[string], at: usize) -> (string, usize)
+    val pad = " ".repeat(TrapPrefix.len)
+    val room = ReportWidth - TrapPrefix.len
+    var last = if lines[at].len > TrapPrefix.len then lines[at][TrapPrefix.len..] else ""
+    var out = str_builder()
+    out.push(last)
+    var i = at + 1
+    while i < lines.len()
+        // An empty line belongs to the reason only where more of the reason follows it.
+        var next = i
+        while next < lines.len() && lines[next] == "" do next += 1
+        if next >= lines.len() || !lines[next].starts_with(pad) then break
+        while i < next
+            out.push("\n")
+            last = ""
+            i += 1
+        val line = lines[i][pad.len..]
+        val word = first_word(line)
+        val broken = last != "" && columns_of(last.bytes, 0, last.len) + 1 + columns_of(word.bytes, 0, word.len) > room
+        out.push(if broken then " " else "\n")
+        out.push(line)
+        last = line
+        i += 1
+    while i < lines.len() && place_said(lines[i]) is Some(place)
+        out.push("\n")
+        out.push(place)
+        i += 1
+    val said = out.finish()
+    // With an empty reason, the first line is the place.
+    (if said.starts_with("\n") then said[1..] else said, i)
+
+// The place a line of a trap's report names, `at main.avin:3:5`, or `None` for any other line.
+private place_said(line: string) -> Option[string]
+    for label in ["  at ", "  called at ", "  returning at "]
+        if line.starts_with(label) then return Some(line[2..])
+    None
+
+// The text of `line` up to its first space outside a backquoted span, which a trap's report keeps
+// whole on one line.
+private first_word(line: string) -> string
+    val bytes = line.bytes
+    var i = 0usize
+    while i < bytes.len && bytes[i] != u8(' ')
+        if bytes[i] == u8('`')
+            var close = i + 1
+            while close < bytes.len && bytes[close] != u8('`') do close += 1
+            i = if close < bytes.len then close + 1 else i + 1
+        else i += 1
+    line[0..<i]
+
+// `text` with each run of spaces and line breaks made one space: a trap's text is the one a test
+// expects however its report was broken into lines.
+private spaced_once(text: string) -> string
+    var out: Buf[u8] = buf()
+    var spaced = false
+    for b in text.bytes
+        val space = b == u8(' ') || b == u8('\n')
+        if !space then out.push(b)
+        elif !spaced then out.push(u8(' '))
+        spaced = space
+    from_utf8_unchecked(out.view())
 
 /** A file as the report of a program's tests names it, over its tests and in a trap alike: its path
  * under the program's root directory, or for a program of one file, or a file outside the directory,

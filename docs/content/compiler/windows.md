@@ -56,7 +56,7 @@ next section), and Avin's own share is the list below.
 | `scheduler.sysl`, `select.sysl`, `sockets.sysl`, `pipes.sysl`, `input.sysl` | Waits go through `sysl.io.poll`'s kqueue or epoll | The same calls over Sysl's completion-port set (Sysl's item 2) |
 | `cpu.sysl`, `lookup.sysl` | `getrusage`; the lookup's pipe | `GetProcessTimes`; the lookup's wake through the port |
 | **Standard library** | | |
-| `library/avin/fs/path.avin:101,153,393` | One root, `/`; one separator | Drive letters, UNC paths, both separators read, `\` written |
+| `library/avin/fs/path.avin:101,153,402` | One root, `/`; one separator | Drive letters, UNC paths, both separators read, `\` written |
 | `library/avin/fs/lock.avin`, `mapped.avin`, `watch.avin` | `flock`, `mmap`, kqueue and inotify | `LockFileEx`, file mappings, `ReadDirectoryChangesW` |
 | `library/avin/process/process.avin` | `posix_spawn`, an argument vector, signals end a child | One command line, quoted; exit codes only; `TerminateProcess` |
 | `library/avin/signal/signal.avin` | Eight signals by number | Console control events (below) |
@@ -75,7 +75,7 @@ other needs are item 15.
 
 - **Output is never translated.** Avin writes exactly the bytes a program writes: `println` ends a
   line with `\n` on Windows too, and the runtime puts the standard streams in binary mode. Reading
-  already takes `\r\n` as one line end (`library/avin/io/io.avin:126`).
+  already takes `\r\n` as one line end (`library/avin/io/io.avin:127`).
 - **Signals are console control events.** Ctrl-C is the interrupt signal; Ctrl-Break is quit (and
   writes the thread dump); closing the console window is hangup; logging off and shutting down are
   terminate. A program watches them through `avin.signal` as on any system. Sending interrupt to a
