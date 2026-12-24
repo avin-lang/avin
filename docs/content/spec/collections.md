@@ -915,7 +915,9 @@ refused.
 `Vector.tabulate(n, f)` calls `f` with `0..<n` in order, and `Vector.fill(n, element)` takes
 `element` by name and evaluates it once for each position, so `List.fill(3, Counter(0))` holds three
 distinct objects (an `Array`'s `fill` shares one value). A length that is not positive gives an empty
-collection.
+collection, whichever collection's `fill` or `tabulate` it is, `Array`'s, `LazyList`'s and
+`Iterator`'s too, and calls nothing: `tabulate(n, f)` has an element for each number of `0..<n`, and
+that range is empty.
 
 An array changes in place with `reverseInPlace()`, `mapInPlace(f)` (`f` of each element, in index
 order, of the element type), `fillInPlace(x)` (every element the one value `x`, as `Array.fill`
