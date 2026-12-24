@@ -21262,6 +21262,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
+- Proposed (branch `literal-beside-number`; [inference](/spec/generics/#inference),
+  [literals](/spec/collections/#literals)): **a call holds a literal, for the order arguments are
+  checked in, only where the literal's type takes part in the call's**: where it is given for a
+  parameter naming a type parameter that the call infers and that its result names, directly or
+  through a bound. `same(two("a", 7), Bad(["a"]))` with `two(s: string, n: int) -> W` was refused: any
+  call holding a number counted as open, so `Bad(["a"])` was checked first and made a `Vector`. The
+  signature is the one the call resolves to, found by checking the call with nothing reported up to
+  where its signature is known, and only where a type argument is still open; so methods, statics,
+  overloads and function values are answered alike, and the answer is kept by the call's place.
+  Choosing among overloads asks the question as before, so no choice changes. ALTERNATIVES: resolve
+  the callee from its name (would repeat the call rules, and miss methods and overloads); treat only
+  data constructors as open (`keep(1)` beside a `long` would stop taking it).
+- Proposed (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **an element of
+  a literal, or a map literal's key or value, that is or holds a collection literal is checked after
+  the others of its kind**, as an argument, a branch and an arm are: `[["a"], s]` with
+  `s: List[string]` is a `Vector[List[string]]`, as `[s, ["a"]]` was. WHY: the order of the elements
+  decided whether they had a common type. ALTERNATIVE: leave the first element to decide (the error
+  named a `Vector` the reader never wrote).
+- Proposed (branch `literal-beside-number`; [literals](/spec/collections/#literals)): **a literal
+  inside a compared value takes what the other operand has in its place**, in either order, for `==`,
+  `!=` and the orderings: `x == Bad(["a"])` with `x: V[int, List[string]]`, `far == Some(5)` with
+  `far: Option[long]`. The type is only suggested: a value that does not check against it is checked
+  by itself, and the comparison names the two types. WHY: a bare literal did, and so does one passed
+  to `assertEq`. ALTERNATIVE: demand the type (a mismatch would be reported inside the value rather
+  than as a comparison of two types, and values that compare today could be refused).
+- Proposed (branch `literal-beside-number`): **advice to write a type argument names types the reader
+  can write**: where nothing decides one, its parameter's name stands in the example and the message
+  says so, "as in `Array[T]()`, with a type in place of `T`"; a function named as a value, or a
+  superclass, has every type argument written, not one. A call of a variant whose declared result was
+  refused (`Small(value: int) -> Expr[Percent]`, a ranged type) reports nothing further: its missing
+  type argument followed from that error, and `Small` takes none to write. WHY: `Small[T](3)` and
+  `Small[int](3)` both failed when followed. ALTERNATIVE: `int` for every one (reads as the type to
+  use, and is wrong where a bound excludes it).
 - Settled on the user's delegation 2026-12-24 (branch `trap-wording`; [types](/spec/types/#string)): **a read of text that traps gives
   as its reason the sentence its `Result` form answers.** `"4x".toInt` traps with `"4x" is not a
   number`, as `BigInt`, `BigDecimal` and `Rational` of a text do (`BigInt(text, radix)` adds `in base

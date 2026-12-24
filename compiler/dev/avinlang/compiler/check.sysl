@@ -1042,6 +1042,10 @@ struct Checker
     whole_names: bool = false
     /** The call whose arguments are being checked, for the advice a refused one gives. */
     advised: Option[AdvisedCall] = None
+    /** The call asked which of its arguments decide its type, while it is (`open_values`). */
+    asked_call: Option[AskedCall] = None
+    /** The answers `open_values` was given, by the call's `span_key`. */
+    open_answers: Map[string, Buf[usize]] = map()
     /** The trait whose impl declares each method an impl of a trait gives a type, by the method's
      * symbol: it never takes the place of an unrelated trait's default body (`displaced_default`). */
     method_impl_trait: Map[usize, usize] = map()
@@ -1080,6 +1084,13 @@ struct AdvisedCall
     type_args: Buf[&Type]
     params: Buf[&Type]
     given: Buf[&Type]
+
+/** The call written at `at` with `count` arguments, asked which of them decide its type: their
+ * positions, once the signature it is checked against is known. */
+struct AskedCall
+    at: Span
+    count: usize
+    answer: Option[Buf[usize]]
 
 /** An inference variable `id` of a type argument whose parameter a type parameter bounds, and `upper`,
  * the type the call gives the bounding parameter. */
@@ -4835,7 +4846,7 @@ private superclass_of(c: *Checker, unit: usize, id: usize, parent: &Expr) -> Opt
     for t in written
         args.push(resolve_type(c, unit, t))
     if args.len() != s.decl.type_params.len()
-        if args.len() == 0 then c.note(unit, named.span, s"`$name` is generic; write its type arguments, as in `$name[int](arguments)`")
+        if args.len() == 0 then c.note(unit, named.span, s"`$name` is generic; write its type arguments, as in `$name[${sample_type_args(s.decl.type_params)}](arguments)`")
         else c.note(unit, named.span, s"`$name` takes ${count(s.decl.type_params.len(), "type argument")}, not ${args.len()}")
         return None
     Some(Class(sid, name, args))
@@ -14117,6 +14128,13 @@ private note_constructor_vars(c: *Checker, callee: string, called: bool, owner: 
                     if bounds_constructors(c, k) && !contains_index(traits, k) then traits.push(k)
             c.constructor_vars.put(v, ConstructorVar(params[i], callee, before, called, traits))
 
+/** What an example says of the type parameters it writes by name, `before` being `A, ` or `A, B, `:
+ * that they stand for types the reader chooses. Empty where it writes none. */
+private stand_ins(before: string) -> string
+    if before == "" then return ""
+    val names = before[0..<before.bytes.len - 2]
+    if names.contains(", ") then s", with types in place of `$names`" else s", with a type in place of `$names`"
+
 /** Why `found` decides no constructor for the unknown constructor parameter `wanted` is applied
  * with, where that is the trouble: a type of more parameters than the parameter has holes, which
  * says nothing of which are left open, one of fewer, or one that is no generic type at all. */
@@ -14139,12 +14157,13 @@ private constructor_mismatch(c: *Checker, wanted: &Type, found: &Type) -> Option
         poison(c, x)
     val tp = info.tp
     val subject = s"cannot infer `${tp.name}` from `${type_name(found)}`"
+    val filled = stand_ins(info.before)
     val call = if info.called then "(arguments)" else ""
     // Bounded, the conformances decide, and say why they do not.
     if info.traits.len() > 0
         val choice = bound_constructor(c, found, info.traits, arity)
         if choice.why != ""
-            val hint = if choice.example == "" then "" else s"; write it, as in `${info.callee}[${info.before}${choice.example}]$call`"
+            val hint = if choice.example == "" then "" else s"; write it, as in `${info.callee}[${info.before}${choice.example}]$call`$filled"
             return Some(s"$subject: ${choice.why}$hint")
     var args: Buf[&Type] = buf()
     var declared: Buf[TypeParam] = buf()
@@ -14161,9 +14180,9 @@ private constructor_mismatch(c: *Checker, wanted: &Type, found: &Type) -> Option
         Applied(g, xs) ->
             args = xs
             name = type_name(zonk(c, g))
-        _ -> return Some(s"$subject: ${takes_constructor(tp)}, and `${type_name(found)}` is no data type, class or trait; write it, as in `${info.callee}[${info.before}${sample_type_arg(tp)}]$call`")
+        _ -> return Some(s"$subject: ${takes_constructor(tp)}, and `${type_name(found)}` is no data type, class or trait; write it, as in `${info.callee}[${info.before}${sample_type_arg(tp)}]$call`$filled")
     if takes_constructors(declared)
-        return Some(s"$subject: `$name` has a parameter that takes a constructor, which a hole cannot leave open; write `${tp.name}`, as in `${info.callee}[${info.before}${sample_type_arg(tp)}]$call`")
+        return Some(s"$subject: `$name` has a parameter that takes a constructor, which a hole cannot leave open; write `${tp.name}`, as in `${info.callee}[${info.before}${sample_type_arg(tp)}]$call`$filled")
     if args.len() > arity
         // The example leaves open the arguments the application's own known arguments match, then
         // the first ones left, and writes out the others as `found` has them.
@@ -14188,7 +14207,7 @@ private constructor_mismatch(c: *Checker, wanted: &Type, found: &Type) -> Option
             if j > 0 then example = example + ", "
             example = example + (if open[j] then "_" else type_name(args[j]))
         example = example + "]"
-        return Some(s"$subject: `$name` takes ${arguments_word(args.len())} and `${tp.name}` ${number_word(arity)}, and nothing says which ${if arity == 1 then "is" else "are"} left open; write it, as in `${info.callee}[${info.before}$example]$call`")
+        return Some(s"$subject: `$name` takes ${arguments_word(args.len())} and `${tp.name}` ${number_word(arity)}, and nothing says which ${if arity == 1 then "is" else "are"} left open; write it, as in `${info.callee}[${info.before}$example]$call`$filled")
     if args.len() < arity
         val has = if args.len() == 0 then "no type arguments" else arguments_word(args.len())
         return Some(s"$subject: ${takes_constructor(tp)}, and `$name` takes $has")
@@ -18128,6 +18147,23 @@ private sample_type_arg(tp: TypeParam) -> string
     val n = tp.holes.len()
     if n == 0 then "int" elif n == 1 then "Option" elif n == 2 then "Either" else s"a constructor of $n arguments"
 
+/** A type argument for each of `params`, as `sample_type_arg` gives it. */
+private sample_type_args(params: Buf[TypeParam]) -> string
+    var out = ""
+    for tp in params
+        out = if out == "" then sample_type_arg(tp) else s"$out, ${sample_type_arg(tp)}"
+    out
+
+/** The type arguments a diagnostic's example writes for a generic value named without them, those
+ * from position `from` on: each settled one by its type, and any other by a sample. */
+private sample_written_args(c: *Checker, params: Buf[TypeParam], from: usize, type_args: Buf[&Type]) -> string
+    var out = ""
+    for i in from..<type_args.len()
+        val t = zonk(c, type_args[i])
+        val one = if has_unknowns(t) || holds_error(t) then sample_type_arg(params[i]) else type_name(t)
+        out = if out == "" then one else s"$out, $one"
+    out
+
 /** `n` placeholder type arguments for a diagnostic's example: `A`, `A, B`. */
 private sample_args(n: usize) -> string
     val names = ["A", "B", "C", "D", "E", "G", "H"]
@@ -19046,7 +19082,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                 val t = check_expr(c, g, Some(Bool))
                 expect_bool(c, t)
                 guard = Some(t)
-            if deferring && holds_collection_literal(b.body) && !holds_equalities_from(c, mark)
+            if deferring && open_collection(c, b.body, false) && !holds_equalities_from(c, mark)
                 var kept: Buf[usize] = buf()
                 for i in mark..<c.body.visible.len()
                     kept.push(c.body.visible[i])
@@ -21629,7 +21665,7 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
         val t = zonk(c, type_args[i])
         if *t is Var(v)
             if v >= first
-                if !failed then cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `$name` used as a value; write it, as in `$name[${sample_type_arg(type_params[i])}]`")
+                if !failed then cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `$name` used as a value; write it, as in `$name[${sample_written_args(c, type_params, known.len(), type_args)}]`")
                 c.vars[v] = Some(ErrorType)
                 failed = true
         solved.push(zonk(c, t))
@@ -24749,11 +24785,14 @@ private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, 
     for p in taken
         if *p is Var(x)
             var named = "a type argument"
-            var sample = "int"
-            for i in 0..<type_args.len()
-                if *zonk(c, type_args[i]) is Var(y) && x == y && y >= first
-                    named = s"`${s.type_params[i].name}`"
-                    sample = sample_type_arg(s.type_params[i])
+            // The example writes every type argument a call would, those before the one named too.
+            var written_params: Buf[TypeParam] = buf()
+            var written_args: Buf[&Type] = buf()
+            for i in writable
+                written_params.push(s.type_params[i])
+                written_args.push(type_args[i])
+                if *zonk(c, type_args[i]) is Var(y) && x == y && y >= first then named = s"`${s.type_params[i].name}`"
+            val sample = sample_written_args(c, written_params, 0, written_args)
             cannot_infer(c, unit, at, s"cannot infer $named for `$written` used as a value; write it, as in `$written[$sample]`")
             return TExpr(at, ErrorType, UnitConst)
     calling_lambda_of(c, at, callee, fields.len(), Function(params, result, sendable))
@@ -25624,13 +25663,17 @@ private expected_of_branches(c: *Checker, expected: Option[&Type], used: bool, a
 // literal last, so that what those before agree on settles the numbers and element types of those
 // after. A variant name several data types share goes with the literals alone, so that the type the
 // others agree on decides it. Within a rank one with a decimal literal goes first, so that among
-// literals alone it decides a `real` the integer ones take (`[2, 1.5]`), and otherwise they keep the
-// order they are written in.
+// literals alone it decides a `real` the integer ones take (`[2, 1.5]`), one that is or holds a
+// collection literal goes last, so that what the others are names the collection it builds
+// (`[Some(["a"]), held]`), and otherwise they keep the order they are written in.
 private agreement_order(c: *Checker, exprs: Buf[&Expr]) -> Buf[usize]
+    var keys: Buf[i32] = buf()
+    for e in exprs
+        keys.push(agreement_key(c, e))
     var order: Buf[usize] = buf()
-    for key in 0..<8
-        for i in 0..<exprs.len()
-            if agreement_key(c, exprs[i]) == key then order.push(i)
+    for key in 0..<16
+        for i in 0..<keys.len()
+            if keys[i] == key then order.push(i)
     order
 
 /** `order` with the lambdas among `exprs` that leave a parameter untyped moved after the rest, each
@@ -25652,20 +25695,21 @@ private untyped_lambda(e: &Expr) -> bool = e.kind match
         untyped
     _ -> false
 
-/** Where `e` goes in `agreement_order`: its rank, and within it a decimal literal first. */
-private agreement_key(c: *Checker, e: &Expr) -> i32 = shared_agreement_rank(c, e) * 2 + (if decimal_first(e) then 0 else 1)
+/** Where `e` goes in `agreement_order`: its rank, within it a decimal literal first, and then one that
+ * is or holds a collection literal last. */
+private agreement_key(c: *Checker, e: &Expr) -> i32 = shared_agreement_rank(c, e) * 4 + (if decimal_first(c, e) then 0 else 2) + (if open_collection(c, e, false) then 1 else 0)
 
-private agreement_rank(e: &Expr) -> i32 =
-    if empty_literal(e) then 3 elif number_expression(e) then 2 elif holds_literal(e) || holds_decimal(e) then 1 else 0
+private agreement_rank(c: *Checker, e: &Expr) -> i32 =
+    if empty_literal(e) then 3 elif number_expression(e) then 2 elif open_literal(c, e, false) || open_decimal(c, e, false) then 1 else 0
 
 /** `agreement_rank` with a decimal literal ranked as a value of a type of its own, a `real`, as the
  * tier of a lambda that yields it: `pick(s -> 1.5, 2)` decides `real` before the `2`. */
-private integer_agreement_rank(e: &Expr) -> i32 =
-    if empty_literal(e) then 3 elif literal_expression(e) then 2 elif holds_literal(e) then 1 else 0
+private integer_agreement_rank(c: *Checker, e: &Expr) -> i32 =
+    if empty_literal(e) then 3 elif literal_expression(e) then 2 elif open_literal(c, e, true) then 1 else 0
 
 /** `agreement_rank`, with a variant name several data types share ranked with the literals alone. */
 private shared_agreement_rank(c: *Checker, e: &Expr) -> i32
-    val rank = agreement_rank(e)
+    val rank = agreement_rank(c, e)
     if rank < 2 && shared_variant_owners(c, e).len() > 0 then 2 else rank
 
 // The type `e` is checked against among siblings that agree on `agreed`, where `agreed` says something
@@ -25680,7 +25724,7 @@ private agreement_hint(c: *Checker, e: &Expr, agreed: Option[&Type]) -> Option[&
     val so_far = useful_hint(c, agreed)?
     // A collection literal beside another collection takes it whatever its elements, as one
     // holding a number does: `if c then names else ["a"]` with `names: List[string]` is a list.
-    if !holds_literal(e) && !holds_decimal(e) && !number_expression(e) && !asks_other_collection(c, e, so_far) then return None
+    if !number_expression(e) && !open_literal(c, e, false) && !open_decimal(c, e, false) && !asks_other_collection(c, e, so_far, false) then return None
     shaped_hint(c, e, Some(literal_hint(c, so_far)))
 
 /** What a branch or arm `t`, checked where `Any` is expected, says of the type its siblings agree on:
@@ -27368,12 +27412,24 @@ private chain_reading(c: *Checker, operands: Buf[&Expr], ops: Buf[CompareOp], fa
         grouped = s"(${parts[k]} ${compare_spelling(ops[k])} ${parts[k + 1]}) ${compare_spelling(ops[failing])} ${parts[failing + 1]}"
     s"comparisons chain: this is `$links`; write `$grouped` to compare the result"
 
+/** An operand of a comparison built around a number or collection literal, `Some(["a"])` or
+ * `(1, "a")`, whose literals take what the other operand, of type `anchor`, has in their place. The
+ * type is only suggested to it: where it does not check against that, it is checked by itself, and the
+ * comparison says how the two differ. */
+private built_operand(c: *Checker, e: &Expr, anchor: Option[&Type]) -> &TExpr
+    if agreement_hint(c, e, anchor) is Some(hint)
+        if muted_check(c, e, Some(hint)) is Some(t) then return t
+    check_expr(c, e, None)
+
 private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[CompareOp]) -> &TExpr
     var early: Buf[Option[&TExpr]] = buf()
     var anchor: Option[&Type] = None
     // `a < b` alone, on a type with a method `<` taking one argument, calls it, whatever it yields.
     var first: Option[&TExpr] = None
-    if ops.len() == 1 && ordering_op(ops[0]) && !names_no_value(c, operands[0]) && !is_literal(operands[0]) && !(operands[0].kind is CharLit(_)) && !is_collection_literal(operands[0])
+    var built: Buf[bool] = buf()
+    for o in operands
+        built.push(!is_number_literal(o) && !is_collection_literal(o) && !shared_variant_use(c, o) && !names_no_value(c, o) && (open_literal(c, o, false) || open_decimal(c, o, false) || open_collection(c, o, false)))
+    if ops.len() == 1 && ordering_op(ops[0]) && !built[0] && !names_no_value(c, operands[0]) && !is_literal(operands[0]) && !(operands[0].kind is CharLit(_)) && !is_collection_literal(operands[0])
         val l = refined_operand(c, check_expr(c, operands[0], None))
         if ordering_method(c, ops[0], l.ty) then return operator_method_call(c, e.span, e.span, operands[0], l, compare_spelling(ops[0]), operands[1], None)
         first = Some(l)
@@ -27383,17 +27439,26 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
     // A real literal waits for another operand's type where one is not a literal, as in `x < 0.5`
     // with `x` a `BigDecimal`; among literals alone it is a real, and `1 < 2.5` compares reals.
     // A character literal waits too, so it is a byte beside a byte: `'0' <= b <= '9'`.
+    // So does a value built around a number or collection literal, `held == Some(["a"])`.
     var plain = false
     var not_char = false
     for o in operands
         if !is_number_literal(o) then plain = true
         if !(o.kind is CharLit(_)) then not_char = true
-    for o in operands
-        if is_literal(o) || (plain && is_real_literal(o)) || (not_char && o.kind is CharLit(_)) || is_collection_literal(o) || shared_variant_use(c, o) || names_no_value(c, o) then early.push(None)
+    for i in 0..<operands.len()
+        val o = operands[i]
+        if built[i] || is_literal(o) || (plain && is_real_literal(o)) || (not_char && o.kind is CharLit(_)) || is_collection_literal(o) || shared_variant_use(c, o) || names_no_value(c, o) then early.push(None)
         else
             val t = if early.len() == 0 && first is Some(_) then first.unwrap() else refined_operand(c, check_expr(c, o, None))
             if anchor is None && settled(t.ty) then anchor = Some(t.ty)
             early.push(Some(t))
+    // A value built around a literal goes next, and beside literals alone it decides for them:
+    // `n.getOrElse(5) == 5` with `n: Option[long]` compares two `long`s.
+    for i in 0..<operands.len()
+        if !built[i] then continue
+        val t = refined_operand(c, built_operand(c, operands[i], anchor))
+        if anchor is None && settled(t.ty) then anchor = Some(t.ty)
+        early[i] = Some(t)
     // No ordering takes a union, so a literal ordered against one keeps its own type, which the
     // diagnostic names; `==` compares a member's value with the union as it is.
     var ordering_only = true
@@ -28490,7 +28555,7 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
     var n: &TExpr = TExpr(e.span, ErrorType, UnitConst)
     // So is a branch that is or holds a collection literal, after one that holds none, so that the
     // collection the other is names the one it builds: `if c then ["a"] else names`.
-    val later = agreement_key(c, yes) > agreement_key(c, other) || (agreement_key(c, yes) == agreement_key(c, other) && holds_collection_literal(yes) && !holds_collection_literal(other))
+    val later = agreement_key(c, yes) > agreement_key(c, other)
     if agreeing && later
         n = tested_branch(c, other, tested.no, wanted, used)
         y = tested_branch(c, yes, tested.yes, hint_or(agreement_hint(c, yes, agreed_part(c, n)), wanted), used)
@@ -30766,7 +30831,7 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
         for j in 0..<args.len()
             if ok && typed[j] is None
                 val value = argument_value(args[j])
-                if !follows_parameter(c, value) || (pass == 0) != decimal_first(value) then continue
+                if !follows_parameter(c, value) || (pass == 0) != decimal_first(c, value) then continue
                 val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
                 muted_check(c, value, follower_expected(c, value, declared, &open)) match
                     Some(t) ->
@@ -32972,6 +33037,19 @@ private variant_signature(c: *Checker, v: VariantRef) -> Signature
                     kept.push(if kept_constructor(args[i], owner, i) then TypeVar(owner, i, d.decl.type_params[i].name) else args[i])
                 Data(id, name, kept)
             _ -> r
+        // A declared result that was refused, and reported there, leaves the instance the variant
+        // makes unknown, and a parameter no field names is no fault of a call.
+        None if d.decl.variants[v.index].result is Some(_) && refined_variant(d.decl, d.decl.variants[v.index]) ->
+            var unknown: Buf[&Type] = buf()
+            for _ in d.decl.type_params
+                unknown.push(ErrorType)
+            var preset: Buf[Option[&Type]] = buf()
+            for j in 0..<variant.params.len()
+                var named = false
+                for f in variant.fields
+                    if names_type_var(f, owner, j) then named = true
+                preset.push(if named then None else Some(ErrorType))
+            return Signature(variant.name, called, variant.params, owner, variant.fields, variant.field_names, variant.defaults, Data(v.data, d.name, unknown), buf(), None, false, variant_sites(c, v), preset, 0)
         None -> return Signature(variant.name, called, variant.params, owner, variant.fields, variant.field_names, variant.defaults, own_type(d, v.data), buf(), None, false, variant_sites(c, v), buf(), 0)
     var fixed: Buf[Option[&Type]] = buf()
     for j in 0..<variant.params.len()
@@ -33588,7 +33666,7 @@ private path_start(src: Source, start: usize) -> usize
 // an example writing `spelled` on the call as the program wrote it: its receiver kept, and its own
 // arguments after the brackets. A call whose text is no plain `receiver.name(arguments)` is shown as
 // `name[…](arguments)`.
-private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span, name: string, called: bool, explicit: Option[Buf[&TypeExpr]], unsettled: Buf[string], spelled: string) -> string
+private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span, name: string, called: bool, explicit: Option[Buf[&TypeExpr]], unsettled: Buf[string], constructors: bool, spelled: string) -> string
     var named = ""
     for i in 0..<unsettled.len()
         if i > 0 then named = named + (if i + 1 == unsettled.len() then " and " else ", ")
@@ -33611,7 +33689,10 @@ private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span
     val subject = if called then s"this call to `$shown`" else s"this `$shown`"
     var callee = shown
     val own = as_type || writes_name(written_callee, name)
-    if !own then return s"cannot infer $named for $subject; write the type${if unsettled.len() > 1 then "s" else ""}, as in `$shown[$spelled]${if called then "(arguments)" else ""}`"
+    // A parameter's name in the example stands for a type the reader chooses, or for a constructor.
+    val chosen = if unsettled.len() == 1 then (if constructors then "a constructor" else "a type") elif constructors then "a type or a constructor for each" else "types"
+    val filled = s", with $chosen in place of $named"
+    if !own then return s"cannot infer $named for $subject; write the type${if unsettled.len() > 1 then "s" else ""}, as in `$shown[$spelled]${if called then "(arguments)" else ""}`$filled"
     val callee_start = if at.start < name_span.start then at.start else path_start(src, name_span.start)
     val whole = from_utf8_unchecked(src.text(Span(callee_start, name_end)))
     if writes_name(whole, shown) && !whole.contains("\n") && !whole.contains(" ") then callee = whole
@@ -33625,7 +33706,7 @@ private cannot_infer_message(c: *Checker, unit: usize, at: Span, name_span: Span
             val written = from_utf8_unchecked(src.text(Span(from, at.end)))
             if written.starts_with("(") && written.ends_with(")") && !written.contains("\n") then arguments = written
     val them = if unsettled.len() > 1 then "the types" else "the type"
-    s"cannot infer $named for $subject; write $them, as in `$callee[$spelled]$arguments`"
+    s"cannot infer $named for $subject; write $them, as in `$callee[$spelled]$arguments`$filled"
 
 // Adds to the first error a call of `callee`, the `fold` of an `Option`, a `Result` or an `Either`,
 // reported for its arguments, from position `from` of the unit's report, a note saying what that
@@ -33668,6 +33749,64 @@ private iterated_by(c: *Checker, t: &Type) -> Option[&Type]
 
 private within(inner: Span, outer: Span) -> bool = outer.start <= inner.start && inner.end <= outer.end
 
+/** The positions of the arguments, bound as `binding` says, whose types take part in the type a call of
+ * `s` has: those given for a parameter naming a type parameter the call infers and its result names.
+ * `two(s: string, n: int) -> W` has none, `Bad(e: E)` of `V[A, E]` its only one. A type parameter the
+ * result does not name counts where a bound ties it to one that does: `S` in
+ * `first[S: Source[A], A](s: S) -> A`. An argument that fits no parameter counts too. */
+private deciding_arguments(c: *Checker, s: Signature, binding: Binding, explicit: Option[Buf[&TypeExpr]]) -> Buf[usize]
+    val written = explicit match
+        Some(types) -> types.len()
+        None -> 0usize
+    var inferred: Buf[bool] = buf()
+    var counts: Buf[bool] = buf()
+    var writable = 0usize
+    for i in 0..<s.type_params.len()
+        var preset = i < s.known.len()
+        if i < s.fixed.len() && s.fixed[i] is Some(_) then preset = true
+        inferred.push(!preset && writable >= written)
+        if !preset then writable = writable + 1
+        counts.push(inferred[i] && names_type_var(s.result, s.owner, i))
+    var growing = true
+    while growing
+        growing = false
+        for i in 0..<counts.len()
+            if counts[i] || !inferred[i] then continue
+            for k in 0..<counts.len()
+                if counts[k] && (bound_names(c, s, i, k) || bound_names(c, s, k, i)) then counts[i] = true
+            if counts[i] then growing = true
+    var out: Buf[usize] = buf()
+    for j in 0..<binding.targets.len()
+        binding.targets[j] match
+            None -> out.push(j)
+            Some(p) ->
+                for i in 0..<counts.len()
+                    if counts[i] && names_type_var(s.params[p], s.owner, i)
+                        out.push(j)
+                        break
+    out
+
+/** Whether a bound of type parameter `i` of `s`, upper or lower, names its type parameter `k`. */
+private bound_names(c: *Checker, s: Signature, i: usize, k: usize) -> bool
+    for b in bounds_at(c, s.owner, s.type_params, i)
+        if names_type_var(b, s.owner, k) then return true
+    if upper_at(c, s.owner, s.type_params, i) is Some(u)
+        if names_type_var(u, s.owner, k) then return true
+    lower_at(c, s.owner, s.type_params, i) match
+        Some(l) -> names_type_var(l, s.owner, k)
+        None -> false
+
+/** What `apply` answers for a call asked only which of its arguments decide its type: a call in error,
+ * its arguments unchecked. */
+private unanswered_call(args: Buf[Argument], type_params: usize) -> AppliedCall
+    var typed: Buf[&TExpr] = buf()
+    for a in args
+        typed.push(TExpr(a.span, ErrorType, UnitConst))
+    var solved: Buf[&Type] = buf()
+    for _ in 0..<type_params
+        solved.push(ErrorType)
+    AppliedCall(typed, solved, ErrorType, buf(), false)
+
 // Checks a call against a signature: binds its arguments to the parameters, solves the type
 // arguments, and checks each argument against its parameter's type. `checked` holds, for an
 // overloaded call, the arguments checked while its overload was chosen; it is empty otherwise.
@@ -33681,6 +33820,10 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     val result = s.result
     val known = s.known
     val bound = bind_arguments(c, at, s, written_args, true)
+    if c.asked_call is Some(asked)
+        if asked.answer is None && asked.at.start == at.start && asked.at.end == at.end && asked.count == written_args.len()
+            c.asked_call = Some(AskedCall(asked.at, asked.count, Some(deciding_arguments(c, s, bound, explicit))))
+            return unanswered_call(written_args, type_params.len())
     index_argument_names(c, unit, s, written_args, bound)
     // The `using` section is filled once the written arguments fit: each parameter they leave is
     // given the given in scope, passed as an argument by name already checked.
@@ -33819,6 +33962,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     // One error names every parameter this call leaves unsettled, with an example writing all the
     // type arguments after the known ones: a settled one by its type, an unsettled one by its name.
     var unsettled: Buf[string] = buf()
+    var takes_constructor_there = false
     var spelled = ""
     for j in known.len()..<type_args.len()
         if j < s.fixed.len()
@@ -33827,6 +33971,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
         var open = false
         if *t is Var(v) then open = v >= first
         if open then unsettled.push(s"`${type_params[j].name}`")
+        if open && type_params[j].holes.len() > 0 then takes_constructor_there = true
         if spelled != "" then spelled = spelled + ", "
         spelled = spelled + (if *t is Var(_) then type_params[j].name else type_name(t))
     var inference_told = false
@@ -33850,7 +33995,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
             c.vars[v] = Some(ErrorType)
             solved.push(ErrorType)
         elif mine && *t is Var(v)
-            val message = cannot_infer_message(c, unit, at, name_span, name, called, explicit, unsettled, spelled)
+            val message = cannot_infer_message(c, unit, at, name_span, name, called, explicit, unsettled, takes_constructor_there, spelled)
             if bounds_at(c, owner, type_params, i).len() == 0 && !constructor
                 // Named only where a value is read out, by the parameters and the result, it has
                 // no constraint but lower bounds, and with none it is the least type, `Nothing`.
@@ -34256,8 +34401,9 @@ private open_type_args(c: *Checker, type_args: Buf[&Type], from: usize) -> Buf[u
  * sequence literal `e`, stands where the type `t` decided so far names a collection other than the
  * one that literal makes by default (`Vector`, `Set`, `Map`). As a call's argument it is then
  * checked against `t`'s shape, as a literal holding a number is, so it builds that collection
- * whatever its elements: with `s: List[string]`, `same(s, ["a"])` and `same(s, [])` build a list. */
-private asks_other_collection(c: *Checker, e: &Expr, t: &Type) -> bool
+ * whatever its elements: with `s: List[string]`, `same(s, ["a"])` and `same(s, [])` build a list.
+ * `inside` is as `open_literal` takes it. */
+private asks_other_collection(c: *Checker, e: &Expr, t: &Type, inside: bool) -> bool
     val now = zonk(c, t)
     e.kind match
         ListLit(items) ->
@@ -34266,7 +34412,7 @@ private asks_other_collection(c: *Checker, e: &Expr, t: &Type) -> bool
                 Some(a) -> a
                 None -> return false
             for item in items
-                if asks_other_collection(c, item, element) then return true
+                if asks_other_collection(c, item, element, inside) then return true
             false
         SetLit(_) -> !core_type_named(c, now, "Set") && names_collection(now)
         MapLit(_, _) -> !core_type_named(c, now, "Map") && names_collection(now)
@@ -34274,24 +34420,21 @@ private asks_other_collection(c: *Checker, e: &Expr, t: &Type) -> bool
             Tuple(parts) ->
                 if parts.len() != items.len() then return false
                 for i in 0..<items.len()
-                    if asks_other_collection(c, items[i], parts[i]) then return true
+                    if asks_other_collection(c, items[i], parts[i], inside) then return true
                 false
             _ -> false
         // A call holding a collection literal among its arguments, `Some(["a"])` or `box(["a"])`,
         // where `t` names another collection anywhere inside it: the call's own parameters carry
         // what is expected of it on to the literal.
-        Call(_, args) ->
-            for a in args
-                if holds_collection_literal(a.value) then return names_other_collection(c, now)
-            false
+        Call(_, _) -> holds_collection_literal(e) && names_other_collection(c, now) && open_collection(c, e, inside)
         // A block yields its last value, and a nested `if` or `match` any of its branches.
-        Block(items, _) -> items.len() > 0 && asks_other_collection(c, items[items.len() - 1], now)
+        Block(items, _) -> items.len() > 0 && asks_other_collection(c, items[items.len() - 1], now, true)
         If(_, yes, no) -> no match
-            Some(n) -> asks_other_collection(c, yes, now) || asks_other_collection(c, n, now)
+            Some(n) -> asks_other_collection(c, yes, now, inside) || asks_other_collection(c, n, now, inside)
             None -> false
         Match(_, arms) ->
             for arm in arms
-                if asks_other_collection(c, arm.body, now) then return true
+                if asks_other_collection(c, arm.body, now, true) then return true
             false
         _ -> false
 
@@ -34379,6 +34522,120 @@ private holds_literal(e: &Expr) -> bool
             false
         _ -> false
 
+/** `holds_literal`, but for a literal inside a call that decides nothing of the call's type: beside
+ * another argument `Some(1)` waits for what that one decides, and `parse("7", 10)`, declared to
+ * yield a `Result[int, Error]`, has that type whatever the `10` is. `inside` says that `e` stands in
+ * a scope not entered yet, a lambda's body or an arm. */
+private open_literal(c: *Checker, e: &Expr, inside: bool) -> bool
+    if !holds_literal(e) then return false
+    e.kind match
+        Tuple(items) -> any_open_literal(c, items, inside)
+        ListLit(items) -> any_open_literal(c, items, inside)
+        SetLit(items) -> any_open_literal(c, items, inside)
+        MapLit(keys, values) -> any_open_literal(c, keys, inside) || any_open_literal(c, values, inside)
+        Call(callee, args) -> any_open_literal(c, open_values(c, e, callee, args, inside), inside)
+        _ -> true
+
+private any_open_literal(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
+    for e in items
+        if open_literal(c, e, inside) then return true
+    false
+
+/** `holds_decimal`, as `open_literal` is `holds_literal`. */
+private open_decimal(c: *Checker, e: &Expr, inside: bool) -> bool
+    if !holds_decimal(e) then return false
+    e.kind match
+        Tuple(items) -> any_open_decimal(c, items, inside)
+        ListLit(items) -> any_open_decimal(c, items, inside)
+        SetLit(items) -> any_open_decimal(c, items, inside)
+        MapLit(keys, values) -> any_open_decimal(c, keys, inside) || any_open_decimal(c, values, inside)
+        Call(callee, args) -> any_open_decimal(c, open_values(c, e, callee, args, inside), inside)
+        _ -> true
+
+private any_open_decimal(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
+    for e in items
+        if open_decimal(c, e, inside) then return true
+    false
+
+/** `holds_collection_literal`, as `open_literal` is `holds_literal`. */
+private open_collection(c: *Checker, e: &Expr, inside: bool) -> bool
+    if !holds_collection_literal(e) then return false
+    e.kind match
+        Tuple(items) -> any_open_collection(c, items, inside)
+        Call(callee, args) -> any_open_collection(c, open_values(c, e, callee, args, inside), inside)
+        Block(items, _) -> open_collection(c, items[items.len() - 1], true)
+        If(_, yes, no) -> no match
+            Some(n) -> open_collection(c, yes, inside) || open_collection(c, n, inside)
+            None -> false
+        Match(_, arms) ->
+            for arm in arms
+                if open_collection(c, arm.body, true) then return true
+            false
+        _ -> true
+
+private any_open_collection(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
+    for e in items
+        if open_collection(c, e, inside) then return true
+    false
+
+/** The arguments of the call `e` of `callee` whose types take part in the type of the call, by the
+ * signature the call is checked against (`deciding_arguments`): the call is checked with nothing
+ * reported up to where its signature is known. None of a conversion's or a function value's does. All
+ * of them do where that check fails, and where `inside` says the scope of `e` is not entered and
+ * `callee` begins with a value's name, which may be another's there. */
+private open_values(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument], inside: bool) -> Buf[&Expr]
+    var all: Buf[&Expr] = buf()
+    for a in args
+        all.push(argument_value(a))
+    if inside && !names_outside(c, callee) then return all
+    val key = span_key(unit_of(c), e.span)
+    c.open_answers.get(key) match
+        Some(positions) -> return values_at(all, positions)
+        None -> ()
+    val saved = save_vars(c)
+    val sendables = c.late_sendables.len()
+    val holes = c.pending_holes.len()
+    val capped = c.capped.len()
+    val bounded = c.bounded.len()
+    val widening = c.widening.len()
+    val threaded = c.body.threaded.len()
+    val outer = c.asked_call
+    c.asked_call = Some(AskedCall(e.span, args.len(), None))
+    c.muted = c.muted + 1
+    val before = c.muted_notes
+    val checked = check_expr(c, e, None)
+    c.muted = c.muted - 1
+    var answer: Option[Buf[usize]] = None
+    if c.asked_call is Some(asked) then answer = asked.answer
+    if answer is None && c.muted_notes == before && !holds_error(zonk(c, checked.ty)) then answer = Some(buf())
+    c.asked_call = outer
+    restore_vars(c, saved)
+    c.late_sendables.truncate(sendables)
+    c.pending_holes.truncate(holes)
+    c.capped.truncate(capped)
+    c.bounded.truncate(bounded)
+    c.widening.truncate(widening)
+    c.body.threaded.truncate(threaded)
+    answer match
+        Some(positions) ->
+            c.open_answers.put(key, positions)
+            values_at(all, positions)
+        None -> all
+
+private values_at(all: Buf[&Expr], positions: Buf[usize]) -> Buf[&Expr]
+    var out: Buf[&Expr] = buf()
+    for i in positions
+        out.push(all[i])
+    out
+
+/** Whether `callee` is a path that begins with the name of a function, a type or a module, rather than
+ * a value's. */
+private names_outside(c: *Checker, callee: &Expr) -> bool = callee.kind match
+    Name(name) -> lookup_local(c, name) is None && param_index(c, name) is None && class_member(c, name) is None
+    Member(target, _) -> names_outside(c, target)
+    TypeApply(target, _) -> names_outside(c, target)
+    _ -> false
+
 /** Whether `e` is a sequence, set or map literal, whose elements take their types from what is
  * expected of it where something is. */
 private collection_literal(e: &Expr) -> bool = e.kind match
@@ -34452,24 +34709,24 @@ private any_holds_decimal(items: Buf[&Expr]) -> bool
  * `s.toLongOption` decides a `0` beside it. A lambda that leaves its body by `return` or `?` needs its
  * result type known before its body is checked, as does a `match` function, so those are 3: checked
  * after every other argument, as is a lambda whose result is an empty collection literal. */
-private lambda_tier(value: &Expr) -> i32 = value.kind match
-    Lambda(_, body) -> if exits_lambda(body) then 3 else result_tier(body)
+private lambda_tier(c: *Checker, value: &Expr) -> i32 = value.kind match
+    Lambda(_, body) -> if exits_lambda(body) then 3 else result_tier(c, body)
     _ -> 3
 
 /** The tier of the value `e` yields, as `agreement_rank` gives it: a block's is its last item's, and
  * an `if`'s or a `match`'s the lowest of its branches', since a branch with a type of its own decides
  * the others. */
-private result_tier(e: &Expr) -> i32 = e.kind match
-    Block(items, discard) -> if discard || items.len() == 0 then 0 else result_tier(items[items.len() - 1])
+private result_tier(c: *Checker, e: &Expr) -> i32 = e.kind match
+    Block(items, discard) -> if discard || items.len() == 0 then 0 else result_tier(c, items[items.len() - 1])
     If(_, yes, no) -> no match
-        Some(n) -> min_tier(result_tier(yes), result_tier(n))
+        Some(n) -> min_tier(result_tier(c, yes), result_tier(c, n))
         None -> 0
     Match(_, arms) ->
         var tier = 3
         for a in arms
-            tier = min_tier(tier, result_tier(a.body))
+            tier = min_tier(tier, result_tier(c, a.body))
         tier
-    _ -> integer_agreement_rank(e)
+    _ -> integer_agreement_rank(c, e)
 
 private min_tier(a: i32, b: i32) -> i32 = if a < b then a else b
 
@@ -34573,9 +34830,17 @@ private check_arguments(c: *Checker, args: Buf[Argument], wanted: Buf[Option[&Ty
 // decides its type, and so does an empty collection literal, or one holding an empty one. Lambdas and
 // `match` functions are last, with a named function that has a repeated parameter, whose type as a
 // value is what the function type expected passes, and one that may take apart a tuple the others
-// decide.
-private argument_rank(c: *Checker, value: &Expr, param: Option[&Type]) -> i32 =
-    if takes_parameter_type(value) || names_variadic(c, value) || awaits_tuple(c, value, param) then 3 elif empty_literal(value) || number_expression(value) || shared_variant_owners(c, value).len() > 0 then 2 elif holds_literal(value) || holds_decimal(value) then 1 else 0
+// decide. A literal inside a call that says nothing of the call's type does not count
+// (`open_literal`), which is asked only where `param` names a type argument of `open` and so the
+// order matters.
+private argument_rank(c: *Checker, value: &Expr, param: Option[&Type], open: *Buf[usize]) -> i32
+    if takes_parameter_type(value) || names_variadic(c, value) || awaits_tuple(c, value, param) then return 3
+    if empty_literal(value) || number_expression(value) || shared_variant_owners(c, value).len() > 0 then return 2
+    if !holds_literal(value) && !holds_decimal(value) then return 0
+    val undecided = param match
+        Some(p) -> mentions_open(p, open)
+        None -> false
+    if !undecided || open_literal(c, value, false) || open_decimal(c, value, false) then 1 else 0
 
 /** Whether `value` names a function of two parameters or more given for `param`, a function of one whose
  * type nothing has decided yet: it fits only a tuple, which the other arguments may decide. */
@@ -34613,7 +34878,7 @@ private names_variadic(c: *Checker, value: &Expr) -> bool
 
 // Whether `value` goes first in its tier, as one built around a decimal literal or one of literals
 // alone with a decimal among them.
-private decimal_first(value: &Expr) -> bool = decimal_expression(value) || (!number_expression(value) && holds_decimal(value))
+private decimal_first(c: *Checker, value: &Expr) -> bool = decimal_expression(value) || (!number_expression(value) && open_decimal(c, value, false))
 
 // `check_arguments`, unifying each of `later_declared` with its `later_wanted` where the arguments
 // other than lambdas leave it unknown, before the lambdas, which may need it for their parameters.
@@ -34655,7 +34920,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                     continue
             // Within a tier, one with a decimal literal goes first, so that where the others are literals
             // too it decides a `real` the integer ones then take: `same(2, 1.5)`.
-            if argument_rank(c, value, param) != pass || !decimal_first(value) then continue
+            if argument_rank(c, value, param, open) != pass || !decimal_first(c, value) then continue
             early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
         // A collection literal of the first tier, or a value built around one, goes after the other
         // arguments of it, so that what they decide names the collection it builds: `same(["a"], s)`
@@ -34665,8 +34930,8 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 if early[i] is Some(_) then continue
                 if i < checked.len() && checked[i] is Some(_) then continue
                 val param = if i < wanted.len() then wanted[i] else None
-                if argument_rank(c, args[i].value, param) != pass then continue
-                if ((pass == 0 && holds_collection_literal(args[i].value)) || empty_literal(args[i].value)) != later then continue
+                if argument_rank(c, args[i].value, param, open) != pass then continue
+                if ((pass == 0 && open_collection(c, args[i].value, false)) || empty_literal(args[i].value)) != later then continue
                 early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
         // Then the lambdas whose results belong to this tier, each once its parameter types are known.
         var progress = true
@@ -34676,7 +34941,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 if early[i] is Some(_) then continue
                 if i < checked.len() && checked[i] is Some(_) then continue
                 val value = args[i].value
-                if lambda_tier(value) != pass then continue
+                if lambda_tier(c, value) != pass then continue
                 val param = if i < wanted.len() then wanted[i] else None
                 if param is None || !lambda_ready(c, value, param) then continue
                 early[i] = Some(call_argument(c, args[i], param, open, place_of(places, i)))
@@ -34938,7 +35203,7 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
         val t = zonk(c, type_args[i])
         if *t is Var(v)
             if v >= first
-                cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `${target.name}` used as a value; write it, as in `${target.name}[${sample_type_arg(type_params[i])}]`")
+                cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `${target.name}` used as a value; write it, as in `${target.name}[${sample_written_args(c, type_params, enclosing_type_args(target).len(), type_args)}]`")
                 c.vars[v] = Some(ErrorType)
         solved.push(zonk(c, t))
     // The type arguments, written or taken from the expected type, are held to their bounds as a
@@ -35899,8 +36164,10 @@ private value_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> st
  * reference type a later argument may still widen; so does a lambda whose result is such a value or
  * a literal, `s -> Some(1)`, and a collection literal takes the collection. */
 private expected_argument(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]) -> &Type
-    val tier = if takes_parameter_type(value) then lambda_tier(value) else 3
-    val literals = (!is_literal(value) && (holds_literal(value) || holds_decimal(value))) || tier == 1 || tier == 2 || asks_other_collection(c, value, p)
+    // With none of `p` left open there is nothing to loosen, and so nothing to ask of `value`.
+    if !mentions_open(p, open) then return loosen_for(c, p, open, true, false)
+    val tier = if takes_parameter_type(value) then lambda_tier(c, value) else 3
+    val literals = (!is_literal(value) && (open_literal(c, value, false) || open_decimal(c, value, false))) || tier == 1 || tier == 2 || asks_other_collection(c, value, p, false)
     loosen_for(c, p, open, true, literals)
 
 // Where an argument of type `b` does not fit the type argument `i`, which the arguments before it, or a
@@ -37361,7 +37628,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
             guard = Some(t)
         // A deferred arm keeps the names its pattern and guard bind, to be in scope again when it
         // is checked; an arm whose pattern refines is checked in its turn.
-        val literal_arm = holds_collection_literal(arm.body) && !holds_equalities_from(c, mark)
+        val literal_arm = deferring && !holds_equalities_from(c, mark) && open_collection(c, arm.body, false)
         if deferring && (waits_for_arms(arm.body, decimals_wait) || literal_arm)
             var kept: Buf[usize] = buf()
             for i in mark..<c.body.visible.len()
