@@ -20431,6 +20431,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `array-fill`; [arrays](/spec/collections/#array)): **`Array.fill` and
+  `fillInPlace` write in bulk, and `Array.tabulate`, `Vector.fill`, `List.fill` and `ArraySeq.fill`
+  do not.** The first two are given one value; the others call a function or evaluate a by-name
+  element for each position, in order, which a program can observe. ALTERNATIVE: finding in the
+  compiler that such an element is a constant and filling with it (an optimization to earn its own
+  measurement; `Array.fill` is there to be written instead).
 
 ## Open
 
