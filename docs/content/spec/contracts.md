@@ -10,7 +10,7 @@ promises about its result; a type says which values of its base it admits; a cla
 says what stays true of its fields. When a rule is broken the program stops at the place that broke
 it, naming the rule, rather than later, where the wrong value happens to matter.
 
-```text
+```avin
 type Percent = int within 0..100
 
 data Span(lo: int, hi: int)
@@ -87,7 +87,7 @@ reached as `self.result`.
 `old(e)` evaluates `e` **on entry**, after the preconditions hold and before the body runs, and
 keeps the value for the postconditions:
 
-```text
+```avin
 class Counter(private var n: int)
   invariant n >= 0
 
@@ -134,7 +134,7 @@ statement runs and no postcondition is checked.
 **A function returning a `Result` guarantees something about each arm.** `result` is the whole
 `Result`, and the failure arm leaves through the clauses as the success arm does:
 
-```text
+```avin
 readPercent(text: string) -> Result[Percent, string]
   ensure result match
     Ok(p) -> p.name == text.trim
@@ -283,7 +283,7 @@ superclass or trait says, whichever implementation runs.
 - **Invariants accumulate.** A subclass has its superclass's invariants and its own; an
   implementation of a trait has the trait's.
 
-```text
+```avin
 abstract class Shape
   scale(by: real) -> Shape
     require by > 0.0
@@ -478,7 +478,7 @@ out of range
   patterns are checked for coverage against `lo..hi`, so these arms are complete, and a missing
   value is named as any missing case is:
 
-  ```text
+  ```avin
   type Grade = int within 0..100
 
   letter(g: Grade) -> char = g match
@@ -650,7 +650,7 @@ main()
   distinct type with nothing to trap in between, and the range is checked where a value enters the
   narrower one:
 
-  ```text
+  ```avin
   distinct type Celsius = real
   type BodyTemp = Celsius within 30.0..45.0
 
@@ -711,7 +711,7 @@ constructor, by [`with`](/spec/declarations/#changing-fields-with), and by a der
 [`build`](#display-and-derivation). An invariant is written under the single-line form, under the
 variant it governs, or among the variants for the whole type:
 
-```text
+```avin
 data Span(lo: int, hi: int)
   invariant lo <= hi
 
@@ -738,7 +738,7 @@ impl Shape
 
 A class's invariant holds **whenever no method of the object is running on it**:
 
-```text
+```avin
 class Account(owner: string, private var balance: long, private var limit: long)
   invariant balance >= -limit, s"$owner is over the limit"
 
@@ -779,7 +779,7 @@ An actor's invariant is checked when the actor has started and **after every mes
 which is the only way its state changes. A failure is a trap in the actor and is
 [supervised](/spec/actors/#supervision) as any trap is:
 
-```text
+```avin
 actor Counter(start: int) receives CounterMsg
   var count = start
   invariant count >= 0
@@ -813,7 +813,7 @@ and a ranged type over an integer type or `char`, or over a distinct type of one
 values. Every
 discrete type conforms to the prelude trait `Discrete`:
 
-```text
+```avin
 trait Discrete
   static first() -> Self
   static last() -> Self
@@ -843,7 +843,7 @@ template gives `first`, `last`, `successor` and `predecessor` beside what it gav
 type conforms to `Discrete` without a `derives` clause, since everything it answers follows from its
 interval; its `values` is computed by index and holds no element in memory.
 
-```text
+```avin
 type Weekday = int within 1..7
 
 data Suit derives Enumerable

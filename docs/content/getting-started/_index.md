@@ -286,7 +286,7 @@ A program of one file uses packages too, with no manifest: its first lines name 
 `// avin.hocon` line, in the comment lines under it, written exactly as a manifest's `dependencies`
 block is. A `#!` line may come first, so the file runs as a command:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {

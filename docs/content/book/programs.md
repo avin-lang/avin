@@ -14,7 +14,7 @@ Which words does a text use most? This program splits a text into words, counts 
 `groupMapReduce`, and prints the commonest with a bar for each. The text is a text block in the
 program, so it prints the same every time.
 
-```text run
+```avin run
 val text = """
   The quick brown fox jumps over the lazy dog. The dog sleeps;
   the fox does not. A fox that jumps is a happy fox, and a dog
@@ -66,7 +66,7 @@ changes, and every step that can fail answers a `Result`, so `?` carries an erro
 happens. Each method of the parser handles one level of precedence, and calls the next for the
 level that binds tighter.
 
-```text run
+```avin run
 data Expr
   Num(value: long)
   Neg(operand: Expr)
@@ -185,7 +185,7 @@ her column and both diagonals. The program places one queen per row, trying each
 from the queens already placed, and backtracks when a row has no safe column. A placement is a
 vector of the queens' columns, the first row first.
 
-```text run
+```avin run
 // Whether a queen in the next row, at `col`, is safe from every queen placed.
 safe(placed: Vector[int], col: int) -> bool =
   placed.zipWithIndex.forall((c, row) -> c != col and (c - col).abs != placed.length - row)
@@ -241,7 +241,7 @@ The board is the set of its live cells, and its edges wrap around, so a glider t
 side comes back on the other. A step counts, for every cell next to a live one, how many live
 neighbours it has, and keeps the cells the rules say live.
 
-```text run
+```avin run
 data Cell(row: int, col: int)
 
 val size = 6

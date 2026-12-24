@@ -885,7 +885,7 @@ A program of one file has no manifest, and **names its dependencies in a header 
 line `// avin.hocon`, then comment lines holding exactly what a manifest's `dependencies` block
 holds:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {
