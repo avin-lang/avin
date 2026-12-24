@@ -20775,6 +20775,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   until its first harmless call. ALTERNATIVES: checking an uncalled one only for what it reaches
   whatever its types are (nothing said of a type of the same package that breaks it); checking every
   one at its bounds, called or not (a type of the program that is never used with it refuses it).
+- Proposed (branch `log-control-chars`): **`avin.log` writes no character raw that moves a terminal,
+  ends a line or reorders what is shown**, in a text line and a JSON line alike
+  ([system library](/spec/system-library/)): every control character (U+0000 to U+001F, U+007F to
+  U+009F), U+2028, U+2029, and the direction controls U+061C, U+200E, U+200F, U+202A to U+202E and
+  U+2066 to U+2069, each as `\uXXXX` or JSON's short form, and a text key or value holding one is
+  quoted. WHY: what a program logs often holds text from a request, which could otherwise move the
+  reader's terminal (U+009B), split a record in two (U+0085, U+2028) or show it in another order than
+  it was written. A JSON reader gets the same string from the escape. The cost is that right-to-left
+  text carrying explicit marks shows them as escapes. ALTERNATIVES: escaping only the C0 controls and
+  DEL, as strict JSON asks (leaves the fault); escaping every character outside ASCII (letters of
+  most languages become unreadable); escaping every invisible format character (breaks emoji and
+  scripts that need joiners); escaping in text lines only (a JSON log is read in a terminal too).
 
 ## Open
 
