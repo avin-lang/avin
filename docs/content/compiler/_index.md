@@ -650,7 +650,11 @@ binding is **not** a shim: it is a direct call from the program's own code.
   `view:`) is glued like `array:`, the glue writing its `length:`; lowering allocates the view, fills it
   and stores it in the lender's fifth word, which every bound method, field accessor and `close()` of
   the lender clears after setting the view's closed flag. A block is passed as its address and length
-  after `avin_rt_c_memory_check`, never copied. With `attach:`, the C unit defines
+  after `avin_rt_c_memory_check`, never copied. The closed flag also counts the Sysl calls reading the
+  bytes: a `ByteView` parameter of a Sysl binding is checked the same way, and the shim adds to the count
+  (`view_lend`), roots the view, and takes from it after the call; `avin_rt_c_view_close`, which every
+  use of the lender calls for the view it lent, stops the program while the count is not zero. The shim
+  makes the call through a trait's method, whose parameters Sysl holds to be borrowed. With `attach:`, the C unit defines
   `avin_c_attach_i(pointer, record)` over a static `key:` object and `avin_rt_c_attach_destroy`;
   lowering makes the record at a handle's first keep (`avin_rt_c_attach_new`, kept in the sixth word),
   gives it to C, and after each keep hands it the head of the handle's kept list
