@@ -1,3 +1,28 @@
+// HTTP/1.1, as a client and as a server, with WebSockets, cookies, forms and streamed bodies.
+//
+// To fetch one thing, call [`get`], [`post`] or [`send`]. A program that makes many requests makes
+// one [`Client`], which keeps connections open between them. Both answer a [`Response`], whatever
+// its status: an `Err` means there was no response. A [`Request`] says more than a URL: headers,
+// credentials, a body, time limits.
+//
+// [`serve`] runs a server. Its handler is a function from a [`ServerRequest`] to a [`Response`],
+// and needs no server to be tested. A handler that can fail is written with [`fromResult`], and one
+// that opens a WebSocket answers [`webSocket`].
+//
+// ```
+// import avin.io.IoError
+// import avin.net.http.{Response, get, serve}
+//
+// main() -> Result[unit, IoError]
+//   // Port 0 lets the platform choose a free one.
+//   val server =
+//     serve("127.0.0.1", 0, request -> Response.text(200, s"you asked for ${request.path}"))?
+//   get(s"http://127.0.0.1:${server.port()}/hello") match
+//     Ok(response) -> println(response.text) // prints you asked for /hello
+//     Err(e) -> println(e.message)
+//   server.shutdown()
+//   Ok(())
+// ```
 module avin.net.http
 
 // HTTP/1.1's requests and responses, which the client sends and reads and the server reads and
@@ -70,16 +95,42 @@ impl Error for HttpError
 //
 // The body is `body`, or, where `streamed` gives one, read from a reader as it is sent, `body` then
 // empty (see `withBody(reader, length)`); a request with both traps.
+//
+// Each `with…` method answers a new request:
+//
+// ```
+// val request = Request("PUT", "https://example.com/notes/1")
+//   .withQueryParam("tag", "red tea")
+//   .withBearer("secret")
+//   .withBody("{}")
+//   .withTotalTimeout(seconds(10))
+// println(request.url) // prints https://example.com/notes/1?tag=red%20tea
+// ```
 class Request(
+    // The method, such as `GET`, sent as it is written.
     val method: string,
+    // The absolute URL as text. One that is not a URL fails the request with `BadUrl` as it is
+    // sent.
     val url: string,
+    // The headers sent besides the ones the client writes, name and value, in order.
     val headers: Vector[(string, string)] = Vector.empty[(string, string)](),
+    // The body as bytes; empty for none.
     val body: Array[byte] = Array.empty[byte](),
+    // How long each read or write on the connection may wait; `None` or zero is no limit.
     val timeout: Option[Duration] = Some(seconds(60)),
+    // The TLS settings an `https` URL is fetched with.
     val tls: TlsClient = TlsClient(),
+    // How long looking the host up, connecting and the TLS handshake may take together; zero is no
+    // limit.
     val connectTimeout: Duration = seconds(30),
+    // How long the whole request may take, redirects and reading the response included; zero, the
+    // default, is no limit.
     val totalTimeout: Duration = Duration.Zero,
+    // The most bytes a compressed response may decompress to; `None` asks for no compression and
+    // takes the body as it was sent.
     val decoding: Option[long] = Some(defaultMaxBytes),
+    // The body read from a reader as it is sent, set by `withBody(reader, length)`; `None` for one
+    // held in `body`.
     val streamed: Option[RequestBody] = None,
 )
   if method.isEmpty or method.indexWhere(c -> not isTokenChar(c)) >= 0
@@ -256,11 +307,19 @@ class Request(
 // and its `body` is then empty; or it may be `upgraded`, the connection switching to another
 // protocol once its head is sent.
 class Response(
+    // The status code, such as `200`.
     val status: int,
+    // The reason phrase after the status, such as `OK`; `reasonPhrase` gives the usual one.
     val reason: string,
+    // The headers, name and value, in order; a name may be there more than once. `header` finds
+    // one.
     val headers: Vector[(string, string)],
+    // The body as bytes, empty where it is `streamed` or there is none. `text` reads it as text.
     val body: Array[byte],
+    // How a server writes the body as it goes; made by `Response.stream` and `Response.events`.
+    // `None` for a response a client received.
     val streamed: Option[StreamedBody] = None,
+    // How the connection goes on after a `101`; made by `Response.upgrade`.
     val upgraded: Option[Upgrade] = None,
 )
   // The value of the first header of `name`, compared without regard to case.
@@ -277,16 +336,23 @@ class Response(
 
 // How a streamed response's body is written: by `write`, given a writer onto the connection, in
 // `length` bytes where that is known beforehand.
+//
+// `length` is the length in bytes, sent as `Content-Length`, or `None` for a body sent in chunks.
+// `write` runs once, on the thread of the handler, after the head is sent.
 class StreamedBody(val length: Option[long], val write: (BodyWriter) -> unit)
 
 // How an upgraded connection is carried on: by `take`, given the connection once the `101` is sent;
 // or, where the server will not send it, by `abandoned`, which releases what `take` would have used.
 class Upgrade(
+    // The protocol switched to, sent as the `Upgrade` header.
     val protocol: string,
+    // Carries the connection on once the `101` is sent; the server closes it when this returns.
     val take: (Upgraded) -> unit,
+    // Runs in place of `take` where the `101` could not be sent.
     val abandoned: () -> unit = () -> (),
 )
 
+// Making the responses a handler answers: text, HTML, JSON, bytes, streams and upgrades.
 object Response
   // A response of `status` whose body `write` writes as it goes, of the type `contentType`, through
   // the `BodyWriter` it is given, in chunks, each write sent at once.
