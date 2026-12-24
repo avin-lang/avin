@@ -1,0 +1,124 @@
+// expect: exit 0
+// Who may wait for a signal, and beside what: several watches of one signal at once, threads, a future,
+// a thread pinned to the main thread, an actor's turn's future, a `select` beside a channel and a limit,
+// and a `Selector`; a cancelled wait takes nothing from the next. Signals in bursts lose no last one.
+// The signals of children and broken pipes are watched as any other, and a program started while one is
+// watched handles it as if it were not. A wait on a closed watch traps, and only looking does not.
+import avin.io.IoError
+import avin.process
+import avin.process.Command
+import avin.signal
+import avin.signal.Watch
+import avin.threads.{Atomic, Channel, Future, Selector, scope, sleep, spawn, spawnOnMain}
+import avin.time.{millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+raise(sig: int) = ok(process.signal(process.pid(), sig))
+
+@sysl("avin.rt.lightweight_parked")
+parked() -> long
+
+untilParked(n: long)
+  while parked() != n do ()
+
+waiting(sig: int, background: bool) -> () -> string
+  val w = ok(signal.watch(sig, background))
+  () ->
+    w.wait()
+    s"heard ${w.take()}"
+
+main()
+  // Several watches of one signal, each on a thread of its own, all woken by one arrival.
+  val waits = [for i in 0 ..< 8 yield waiting(signal.User1, i rem 2 == 0)]
+  val all = [for w in waits yield spawn(w)]
+  untilParked(8)
+  raise(signal.User1)
+  println(all.map(t -> t.join()).toSet)
+
+  // A future, and a thread pinned to the main thread, which hears it while the main thread waits.
+  val f = Future(waiting(signal.User2, false)())
+  untilParked(1)
+  raise(signal.User2)
+  println(f.await())
+  val pinned = spawnOnMain(waiting(signal.User2, true))
+  val sender = spawn(() ->
+    untilParked(1)
+    raise(signal.User2))
+  println(pinned.join())
+  sender.join()
+
+  // In a `select`: the limit, the channel, then the signal, which stays there until it is taken.
+  val w = ok(signal.watch(signal.User1))
+  val c = Channel[int](1)
+  for round in 0 ..< 3
+    if round == 1 then c.send(5)
+    if round == 2 then raise(signal.User1)
+    select
+      w.readable() -> println("signal", w.readable(), w.take(), w.readable(), w.take())
+      c.receive() as Some(n) -> println("channel", n)
+      after millis(if round == 0 then 20 else 30000) -> println("time")
+  select
+    w.readable() -> println("signal")
+    else println("nothing")
+
+  // A cancelled wait, and the next one on the same signal.
+  println(scope(s ->
+    val inner = ok(signal.watch(signal.User1))
+    val t = s.spawn(() ->
+      inner.wait()
+      1)
+    untilParked(1)
+    s.cancel()
+    t.result()))
+  raise(signal.User1)
+  w.wait()
+  println("after a cancelled wait")
+
+  // Bursts: whatever is taken on the way, the signal sent last is heard.
+  val seen = Atomic(0)
+  val sent = Atomic(false)
+  val taker = spawn(() ->
+    val mine = ok(signal.watch(signal.User2, background = true))
+    sent.store(true)
+    while seen.load() < 200
+      mine.wait()
+      seen.store(seen.load() + 1))
+  while not sent.load() do sleep(millis(1))
+  for i in 0 ..< 200
+    raise(signal.User2)
+    while seen.load() == i do ()
+  taker.join()
+  println(seen.load())
+  for _ in 0 ..< 1000 do raise(signal.User1)
+  println(w.wait(seconds(30)))
+
+  // The runtime's neighbours: a program this one starts, and a pipe nobody reads.
+  val child = ok(signal.watch(signal.Child))
+  println(ok(Command("/bin/sh", "-c", "exit 4").run()))
+  println(child.wait(seconds(30)))
+  val pipe = ok(signal.watch(signal.BrokenPipe))
+  raise(signal.BrokenPipe)
+  println(pipe.wait(seconds(30)))
+  val term = ok(signal.watch(signal.Terminate))
+  println(ok(Command("/bin/sh", "-c", "kill -TERM $$").run()))
+  println(term.take())
+
+  // `isWatched`: the program's own watches, not those in the background.
+  println(signal.isWatched(signal.Terminate), signal.isWatched(signal.Hangup), signal.isWatched(-1), signal.isWatched(999))
+  val quiet = ok(signal.watch(signal.Hangup, background = true))
+  println(signal.isWatched(signal.Hangup))
+  val loud = ok(signal.watch(signal.Hangup))
+  println(signal.isWatched(signal.Hangup), quiet.defaultAction())
+  _ = loud.close()
+  println(signal.isWatched(signal.Hangup))
+  raise(signal.Hangup)
+  println(quiet.take(), loud.take())
+
+  // Closed: a look answers, and a wait traps.
+  _ = quiet.close()
+  println(quiet.readable(), quiet.wait(millis(0)))
+  // A child that has ended by itself does nothing by default.
+  println(child.defaultAction())

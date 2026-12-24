@@ -1439,9 +1439,15 @@ moment
 
 - no lightweight thread is running or ready, so every one waits too, and
 - nothing outside the threads can end a wait: no timer is set (a sleep, a wait with a limit, an
-  `ask`'s limit, an actor's timer, a signal watch's `wait`), no thread waits on a socket, no thread
+  `ask`'s limit, an actor's timer), no thread waits on a socket or for a signal, no thread
   the program did not start is attached, and no callback that such a thread may call
   ([`@threaded`](/spec/sysl-bindings/#callbacks)) is held.
+
+**A signal can still come, so a program with a thread waiting for one is not deadlocked**, a server
+whose `main` waits for `Terminate` among them. **A watch made in the background is the exception**: a
+thread's wait for its signal, and that wait's time limit, are left out of the check and of the report,
+so a library that listens for a signal hides no deadlock of the program's. `main`'s own wait for a
+signal always counts, whichever watch it is for ([`avin.signal`](/spec/system-library/#avinsignal)).
 
 A thread in a blocking call (a [`blocking`](/spec/sysl-bindings/#calls-that-wait) binding, reading
 input, waiting for a command to end) is running, so a program with one is never deadlocked, and
@@ -1456,7 +1462,8 @@ which wait for work by design and are as many as the machine has processors, are
 thread waits on is one of: a lock (a mutex's), a condition, a thread to end (a join), receiving from
 a channel, sending to a full channel, a future, or a select, `waiting in a select on 2 channels`,
 which counts its arms that name a channel. A select with an `after` is a wait with a limit, whose
-timer can always end it, so it is never part of a deadlock. The report goes to standard error after what the
+timer can always end it, so it is never part of a deadlock, unless a signal in the background is among
+what it waits on. The report goes to standard error after what the
 program had printed is flushed, the exit hooks run after it, and the program ends as a trap ends it.
 
 Under each thread, a line each, comes where the program waits, `at`, the call into the library that

@@ -4912,7 +4912,8 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   stays in `avin.process` beside the process ids it takes. Alternatives: the POSIX short names
   (`TERM`), against Avin's naming; a `data Signal` (a closed set, while numbers are open, and
   `ExitStatus.Signalled` speaks `int`); a wake from the handler through the scheduler, which needs a
-  runtime handler that is async-signal-safe, for a latency no program has needed yet.
+  runtime handler that is async-signal-safe, for a latency no program has needed yet. **Replaced**
+  (branch `signal-wait`, [proposed](#proposed)): a signal wakes its waiter, with no look in between.
 
 - Settled on the user's delegation 2026-11-06 (branch `nested-literal-typing`): **A number literal nested in an argument takes the
   numbers the other arguments decide** ([generics](/spec/generics/#inference)). An argument that is
@@ -21366,6 +21367,39 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   guess passwords against. `Debug` hides them too, since the message of a failed `assertEq` is
   written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
   out, longer, and wrong to read as the constructor call it looks like.
+
+- Proposed 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal),
+  [deadlock](/spec/threads/#deadlock)): **a signal wakes its waiter through the runtime's poller, a wait
+  for one is no deadlock, and a watch made with `background = true` is left out of the check.** This
+  replaces the look every 20 milliseconds, which kept an idle program awake, and whose timer hid every
+  deadlock whoever waited. A `Watch` holds a descriptor that a signal makes readable, waited on as a
+  socket is, so it is a `Readiness` and works in a `select`. WHY the rule: the runtime cannot tell a
+  server that lives until `Terminate` from a library's thread that only listens for it; whoever makes the
+  watch can. The time limit of a wait on such a watch is left out with it, so a library can hear a signal
+  and give the program two seconds to answer without hiding anything. The main thread's own wait counts
+  whichever watch it is for, since a program whose main thread waits for a signal means to. ALTERNATIVES:
+  no wait for a signal counts, which reports a server waiting for `Terminate`; every one counts, by which
+  any library with a watch hides the program's deadlocks; only the main thread's counts, which reports a
+  server whose main thread joins the thread that waits; a background thread (`spawnBackground`) rather
+  than a watch, which would leave out its waits on channels and sockets too, and those are the program's;
+  a native thread calling back, which runs the program's code where none expects it.
+
+- Proposed 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)): **a
+  signal ignored as a watch starts stays ignored, unless `evenIfIgnored = true`.** Until now a watch took
+  it over, so Ctrl-C at a terminal ended what a script had started with `&` to be left alone.
+  `log.reopenOnSignal` passes `true`: a log is reopened on `Hangup` under `nohup` too. ALTERNATIVES: the
+  watch takes it, and `isIgnored(sig)` lets a program ask first, which most will not; `Err` from `watch`,
+  which makes a program fail for having been started in the background; for `Interrupt` and `Hangup`
+  alone, a list to remember.
+
+- Proposed 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)):
+  **`w.defaultAction()` has the signal act as on a program that does not watch it, `isWatched(sig)` says
+  whether the program itself watches it, and `w.close()` ends a watch.** A watch in the background does
+  not act while the program watches the signal, checked under one lock with the act, so a library cannot
+  end a program that has the signal in hand. ALTERNATIVES: `process.exit(128 + sig)`, which a shell does
+  not take for a signal and which runs the exit hooks, on a thread that is not the main one; restoring
+  the default and leaving the program to send the signal, two steps between which the program may begin
+  a watch, refused while any other watch is open.
 
 ## Open
 
