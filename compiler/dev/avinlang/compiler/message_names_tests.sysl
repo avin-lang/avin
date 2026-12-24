@@ -1,0 +1,180 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// Messages that name what the program holds: the function passed where one of other modes is wanted,
+// a value a match or clauses really leave out, the type argument that misses a bound, and never a
+// type that is itself in error.
+
+/** The diagnostics of `text`, or "" when it compiles, each wrapped headline joined onto one line. */
+private diagnostics_of(text: string) -> string = lower_source(repository_toolchain(), source_of("test.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> unwrapped(d)
+
+/** How many errors `rendered` holds. */
+private error_count(rendered: string) -> usize
+    var n = 0usize
+    for line in rendered.split("\n")
+        if line.starts_with("error: ") then n += 1
+    n
+
+private const Logs: string = "trait Log\n  tag() -> string\n\ndata Tagged(name: string)\n\nimpl Log for Tagged\n  tag() -> string = name\n\nclass Sink(val kept: (Log) -> unit)\n  write(log: Log) = println(log.tag())\n\nrun(body: (using Log) -> unit) = body(using Tagged(\"r\"))\n\nplain(body: (Log) -> unit) = body(Tagged(\"p\"))\n\ngreet(log: Log) = println(log.tag())\n\nlog(l: Log) = println(l.tag())\n\nnote(using log: Log) = println(log.tag())\n\nmake() -> (int, Log) -> unit = (n, log) -> println(log.tag())\n\npair(n: int, using to: Log) = println(to.tag())\n\nboth(using a: Log, b: Tagged) = println(a.tag() + b.name)\n\nnumbered(body: (int, using Log) -> unit) = body(1, using Tagged(\"n\"))\n\n"
+
+/** The one error of `body` as `main`'s, after the declarations above. */
+private one_error(body: string) -> string
+    val d = diagnostics_of(Logs + "main()\n  " + body + "\n")
+    assert(error_count(d) == 1, d)
+    d
+
+private pinned(d: string, expected: string) = assert(d.contains(expected), "expected `" + expected + "` in:\n" + d)
+
+@test("a function passed where one of other modes is wanted is named in the lambda to pass")
+passed_function_named()
+    pinned(one_error("run(greet)"), "found `(Log) -> unit`; pass `using log -> greet(log)`\n")
+    pinned(one_error("val s = Sink(greet)\n  run(s.kept)"), "found `(Log) -> unit`; pass `using log -> s.kept(log)`\n")
+    pinned(one_error("val s = Sink(greet)\n  run(s.write)"), "; pass `using log -> s.write(log)`\n")
+
+@test("a contextual function passed where a positional one is wanted is named too")
+passed_contextual_named()
+    pinned(one_error("val v: (using Log) -> unit = note\n  plain(v)"), "found `(using Log) -> unit`; pass `log -> v(using log)`\n")
+
+@test("a declared function whose section is wanted by position is shown the lambda that passes it by name")
+declared_section_by_position()
+    pinned(one_error("plain(note)"), "expected `(Log) -> unit`, but `note` takes `log` after `using`; pass `log -> note(log = log)`\n")
+    // A given in scope would fill the section, and the value would then have no parameter for it.
+    pinned(one_error("given g: Log = Tagged(\"g\")\n  plain(note)"), "; pass `log -> note(log = log)`\n")
+    pinned(one_error("val f: (int, Log) -> unit = pair"), "but `pair` takes `to` after `using`; pass `(x, log) -> pair(x, to = log)`\n")
+    pinned(one_error("val f: (Log, Tagged) -> unit = both"), "but `both` takes its last 2 parameters after `using`; pass `(log, tagged) -> both(a = log, b = tagged)`\n")
+
+@test("the lambda's parameter is named apart from the function it calls")
+parameter_named_apart()
+    pinned(one_error("run(log)"), "; pass `using log2 -> log(log2)`\n")
+
+@test("a function that is no plain name is to be named first")
+unnamed_function()
+    pinned(one_error("numbered(make())"), "; name this function first, as in `val f = …`, and pass `(x, using log) -> f(x, log)`\n")
+
+@test("the advice names the value at a declared binding, an assignment, an ascription, a collection and a result")
+named_at_every_place()
+    pinned(one_error("val f: (using Log) -> unit = greet"), "; pass `using log -> greet(log)`\n")
+    pinned(one_error("var f: (using Log) -> unit = using log -> println(log.tag())\n  f = greet"), "; pass `using log -> greet(log)`\n")
+    pinned(one_error("val f = (greet: (using Log) -> unit)"), "; pass `using log -> greet(log)`\n")
+    pinned(one_error("val f: Vector[(using Log) -> unit] = [greet]"), "; pass `using log -> greet(log)`\n")
+    pinned(one_error("val v = (n: int, log: Log) -> println(log.tag())\n  val f: (int, using Log) -> unit =\n    println(\"x\")\n    v"), "; pass `(x, using log) -> v(x, log)`\n")
+    pinned(one_error("val v = (n: int, log: Log) -> println(log.tag())\n  var f: (int, using Log) -> unit = (n, using log) -> ()\n  var g = 1\n  f, g = v, 2"), "; pass `(x, using log) -> v(x, log)`\n")
+    val yielded = diagnostics_of(Logs + "two(n: int, log: Log) = println(log.tag())\n\npick() -> (int, using Log) -> unit = two\n\nmain() = println(\"x\")\n")
+    pinned(yielded, "; pass `(x, using log) -> two(x, log)`\n")
+
+@test("a placeholder lambda for a contextual parameter is told to name it")
+placeholder_named()
+    val d = one_error("run(println(_))")
+    pinned(d, "`_` stands for the contextual `Log` of `(using Log) -> unit`: name it after `using`, as in `using log ->`, or leave it out, and the body finds the `Log` as a given")
+
+private uncovered(params: string, clauses: []string) -> string
+    var text = s"data Shape\n  Named(name: string, scale: real)\n  Mark(at: char, n: int)\n\nf($params) -> int\n"
+    for c in clauses
+        text = text + s"f($c) = 1\n"
+    diagnostics_of(text + "\nmain() = ()\n")
+
+@test("a string position literals test is left out by a string no literal names, nested or not")
+missing_strings()
+    pinned(uncovered("s: string", ["\"a\"", "\"b\""]), "such as `f(\"other\")`; add a clause for it")
+    pinned(uncovered("s: string", ["\"other\"", "\"other2\""]), "such as `f(\"other3\")`")
+    pinned(uncovered("s: Option[string]", ["Some(\"a\")", "None"]), "missing `f(Some(\"other\"))`")
+    pinned(uncovered("s: (string, bool)", ["(\"a\", _)", "(_, true)"]), "such as `f((\"other\", false))`")
+    pinned(uncovered("s: (string, string)", ["(\"a\", _)", "(_, \"b\")"]), "such as `f((\"other\", \"other\"))`")
+    pinned(uncovered("s: string, n: int", ["\"a\" | \"b\", _", "_, 0"]), "such as `f(\"other\", -1)`")
+    pinned(uncovered("xs: Vector[string]", ["[]", "[\"a\", _*]"]), "`f([\"other\"])`")
+    pinned(uncovered("xs: List[string]", ["[]", "\"a\" :: _"]), "`f(\"other\" :: _)`")
+    pinned(uncovered("s: string | int", ["\"a\"", "_: int"]), "`f(\"other\")`")
+
+@test("the clauses of the postage example name a country none of them takes")
+missing_country()
+    val d = diagnostics_of("data Tier\n  Basic\n  Gold\n\ndata Address(city: string, country: string)\n\ndata Order(name: string, tier: Tier, items: Vector[int], to: Option[Address])\n\npostage(o: Order) -> int\npostage(Order(_, _, [], _)) = 0\npostage(Order(_, _, _, None)) = 0\npostage(Order(_, Gold, _, Some(Address(_, \"UK\")))) = 0\npostage(Order(_, _, [_ < 1_000], Some(Address(_, \"UK\")))) = 250\npostage(Order(_, _, items, Some(Address(_, \"UK\" | \"IE\")))) = 400\n\nmain() = ()\n")
+    pinned(d, "missing `postage(Order(_, Basic, [0], Some(Address(_, \"other\"))))`")
+
+@test("a position no literal tests stays `_`, as one of any value left out")
+untested_positions()
+    pinned(uncovered("s: Shape", ["Mark(_, _)"]), "missing `f(Named(_, _))`")
+    pinned(uncovered("s: Shape", ["Named(\"a\", _)", "Mark(_, _)"]), "missing `f(Named(\"other\", _))`")
+
+@test("numbers and characters nested in a value are left out by one no pattern takes")
+missing_numbers()
+    pinned(uncovered("s: Shape", ["Named(_, 0.0)", "Mark('a', _)", "Mark(_, 0)"]), "missing `f(Named(_, 1.0))` and `f(Mark(' ', -1))`")
+
+@test("a real is left out by one no literal or comparison takes")
+missing_reals()
+    pinned(uncovered("x: real", ["0.0"]), "such as `f(1.0)`")
+    pinned(uncovered("x: real", ["x < 0.0", "x >= 1.0"]), "such as `f(0.0)`")
+    pinned(uncovered("x: real", ["x < 1.5", "x > 1.5"]), "such as `f(1.5)`")
+    pinned(uncovered("x: real", ["x < 5.0", "x > 6.0"]), "such as `f(5.5)`")
+    pinned(uncovered("x: real", ["-1.0 | 0.0 | 1.0"]), "such as `f(2.0)`")
+    pinned(uncovered("x: (real, bool)", ["(x < 0.0, _)", "(x >= 0.0, true)"]), "such as `f((0.0, false))`")
+
+@test("where every number is taken only `NaN` is left out, which no pattern writes, so `_` stands for it")
+only_nan_left()
+    val d = uncovered("x: real", ["x < 0.0", "x >= 0.0"])
+    pinned(d, "the clauses of `f` do not cover every argument; add a clause for the rest, such as `f(_)`")
+
+@test("a match and a lambda's pattern name the value too")
+missing_in_match()
+    val m = diagnostics_of("f(s: string) -> int = s match\n  \"a\" -> 1\n\nmain() = ()\n")
+    pinned(m, "this `match` does not cover every `string` value, such as `\"other\"`; add an arm for it, or `_` for the rest")
+    val lambda = diagnostics_of("main() = println([\"a\"].map((\"a\") -> 1))\n")
+    pinned(lambda, "this lambda's pattern does not cover every `string` value, such as `\"other\"`")
+
+/** Checks that `main` with `rest` after a function whose body fails is one error, naming no type in error. */
+private only_first(rest: string)
+    val d = diagnostics_of("data P(n: int)\n\ntwice(f: (int) -> int) -> int = f(f(1))\n\nmain()\n  val square = (n: int) -> n * n\n  val a = (x: int) -> missing(x)\n  " + rest + "\n")
+    pinned(d, "`missing` is not defined")
+    assert(error_count(d) == 1 && !d.contains("<error>"), rest + ":\n" + d)
+
+@test("an operand whose type already failed gives no second error, whatever the operator")
+failed_operand_once()
+    for rest in ["println(a + 1)", "println(1 + a)", "println(a - a)", "println(\"x\" + a)", "println(a * \"x\")", "println(a & 1)", "println(a == square)", "println(a < square)", "println(-a)", "println(not a)", "println(a and true)","val b = square >> a", "val b = a >> square", "val b = (a, 1)\n  println(b + 1)", "var b = 1\n  b += a"]
+        only_first(rest)
+
+@test("a type already failed is named by no message about a value of it")
+failed_type_unnamed()
+    for rest in ["println(a.nope)", "println(a.nope(1))", "println(twice(a))", "val o: string = a", "val p = [a, 1]\n  println(p.length)", "val q = if true then a else 1", "println(a(1))", "println(P(a))", "for z in a do println(z)", "if a then println(\"x\")", "while a do println(\"x\")", "println(a.sorted)", "println([a].sorted)", "println(a..3)", "println(a max 3)", "val (b, d) = a", "val b = a match\n    P(x) -> 1\n    _ -> 2", "var b = \"x\"\n  b = a", "println(s\"$a\")", "println(f\"$a%d\")"]
+        only_first(rest)
+
+@test("the composition of a function with an operation written with no lambda is one error")
+composed_with_blank()
+    val d = diagnostics_of("main()\n  val square = (n: int) -> n * n\n  val f = square >> _ + 1\n  println(f(3))\n")
+    pinned(d, "`_` is not a value here")
+    assert(error_count(d) == 1, d)
+
+@test("a mistake beside a failed type is still an error of its own")
+other_errors_kept()
+    val d = diagnostics_of("main()\n  val a = (x: int) -> missing(x)\n  println(a + 1)\n  println(1 + \"x\".length + true)\n")
+    pinned(d, "`missing` is not defined")
+    assert(error_count(d) == 2, d)
+
+@test("the words of a failed type are told from the same words in a program's string")
+failed_type_words()
+    assert(names_failed_type("not `(int) -> <error>` and `int`"))
+    assert(names_failed_type("not `<error>`"))
+    assert(!names_failed_type("the arm `\"<error>\"` on line 7"))
+    assert(!names_failed_type("not `int`"))
+
+@test("the type argument that misses a bound is named, not the receiver holding it")
+failing_type_argument()
+    val square_root = diagnostics_of("import avin.math.Complex\n\nmain() = println(Complex(3, 4).sqrt)\n")
+    pinned(square_root, "`sqrt` needs `T: Float`, which `int` does not meet\n")
+    val sorted = diagnostics_of("data Plain(n: int)\n\nmain()\n  println([Some(Plain(1))].sorted.length)\n  println([[Plain(1)]].sorted.length)\n")
+    pinned(sorted, "`sorted` needs `T: Ord`, which `Option[Plain]` does not meet\n")
+    pinned(sorted, "`sorted` needs `T: Ord`, which `Vector[Plain]` does not meet\n")
+
+@test("of two bounded parameters the one missed is named with its own argument")
+second_of_two_bounds()
+    val both = "class Plain(n: int)\n\nclass Pair[A, B](val a: A, val b: B)\n\nimpl[A: Ord, B: Display] Pair[A, B]\n  shown() -> string = b.toString\n\n"
+    pinned(diagnostics_of(both + "main() = println(Pair(1, Plain(2)).shown())\n"), "`shown` needs `B: Display`, which `Plain` does not meet\n")
+    pinned(diagnostics_of(both + "main() = println(Pair(Plain(2), 1).shown())\n"), "`shown` needs `A: Ord`, which `Plain` does not meet\n")
+    pinned(diagnostics_of(both + "main() = println(Pair([Plain(2)], 1).shown())\n"), "`shown` needs `A: Ord`, which `Vector[Plain]` does not meet\n")
+
+@test("an argument that is a type parameter of the code around the call is called one")
+type_parameter_argument()
+    val d = diagnostics_of("least[T](xs: Vector[T]) -> T = xs.min\n\nmain() = println(least([1]))\n")
+    pinned(d, "`min` needs `T: Ord`, which the type parameter `T` here does not meet\n")
