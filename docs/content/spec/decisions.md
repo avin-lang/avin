@@ -20527,7 +20527,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   final `/` that means directories (easily left out, with nothing to tell of it).
 - Proposed 2026-12-24 (branch `param-comments`; [doc comments](/spec/declarations/#doc-comments)):
   **a comment above a constructor parameter that begins its line is its field's**: hover and completion
-  show it for every parameter, and a page for a class's public `val` and `var` ones and a data type's
+  show it wherever they show the parameter, and a page for a class's public `val` and `var` ones and a data type's
   fields. A variant's field is listed under its variant only where it has a comment, since the
   variant's header shows them all. `--complete` counts the comment, and still asks for none where the type
   has a description: a type's comment often says what its fields are. A function's parameters stay
