@@ -115,7 +115,8 @@ iterable by conforming to `Iterable[A]` and returning an `Iterator[A]` of its ow
   collection of `Ord` elements answer the greatest or least, the first of equal ones, and trap when
   it is empty; `maxOption` and `minOption` answer `Some` of it, or `None`. The free functions `max(first, rest*)` and `min(first, rest*)` take one value or more, with a
   [repeated](/spec/declarations/#repeated-parameters) parameter, and answer the greatest or least
-  itself: `max(3, 9, 4)` is `9`, `min(x, ys*)` the least of `x` and the elements of `ys`.
+  itself: `max(3, 9, 4)` is `9`, `min(x, ys*)` the least of `x` and the elements of `ys`. All of them
+  combine the values by the element type's own `max` or `min`, so of reals the answer is NaN when any is.
   `sum` and `product` are added to `Iterable` the same way, so every collection has them, ranges
   and sets included, where its elements have `Add` or `Mul`: they answer the total or the product,
   and the identity (`T.zero`, `T.one`) when empty, so `[1, 2, 3].sum` is `6`, `(1..5).product`
@@ -1466,7 +1467,9 @@ xs.search(3, 2, 4) // Found(2)
 ```
 
 Strings order by code point (their bytes, which in UTF-8 order the same), so every capital comes
-before every small letter; reals order as IEEE 754 does. Sorting elements without `Ord` by
+before every small letter. Reals order by value, the infinities at the ends and
+[NaN after them all](/spec/equality-and-memory/#equality), so `[2.0, real.NaN, 1.0].sorted` is
+`[1, 2, NaN]`; `-0.0` and `0.0` are equal and keep their order. Sorting elements without `Ord` by
 `sorted` or `sortInPlace()` is a compile-time error naming the bound, and `sortWith` is the way to sort
 them.
 
