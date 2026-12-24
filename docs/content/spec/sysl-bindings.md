@@ -448,8 +448,8 @@ system call a buffer is usually filled by is nothing.
 
 Memory that is not on Avin's heap needs no copy. A C library lends its pixels or samples as an
 [`avin.c.ByteView`](/spec/c-bindings/#buffers), and **a binding's `ByteView` parameter hands Sysl
-those very bytes**: the Sysl function takes a `[]const u8` over them, for the time of the call
-([proposed](/spec/decisions/#proposed)). A page of pixels goes from the library that drew it to the one
+those very bytes**: the Sysl function takes a `[]const u8` over them, for the time of the call.
+A page of pixels goes from the library that drew it to the one
 that shows it with only the copy Sysl itself makes:
 
 ```avin
@@ -475,7 +475,7 @@ main()
   println(s"[${hex(ByteView())}]")
 ```
 
-```output
+```text output
 00abab00
 []
 ```
