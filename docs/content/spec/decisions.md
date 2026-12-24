@@ -20646,6 +20646,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Proposed (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
+  a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
+  itself.** `40` is the `Percent` of `Percent | string`, and an `int` in a variable, or folded from
+  literals (`20 + 20`), is refused as a union's other numbers are, to be written `Percent(n)`. Two
+  members that admit it, two predicate types included, are an error naming both; none admitting it
+  is one naming the interval. WHY: a literal's member is known where it is written, and an `int`
+  entering a member would be a check that traps where a union's injection never does. ALTERNATIVE:
+  entering any value of the root, as a parameter of the type alone does.
+- Proposed (branch `union-ranged-literal`; [declarations](/spec/declarations/)): **among overloads a
+  number literal takes a ranged or predicate type, alone or in a union, after the built-in numbers
+  and before the types that take integers or decimals**: `f(40)` beside `f(n: int)` and
+  `f(p: Percent)` calls the first, and beside `f(n: BigInt)` and `f(p: Percent)` the second.
+  ALTERNATIVES: refusing the call (one function taking a `Percent` accepts the literal); after
+  `BigInt` (a ranged `int` is nearer an integer literal).
+- Proposed (branch `union-ranged-literal`): **a declaration refused is reported once.** A variant
+  whose result is refused, a function whose signature holds a refused type, a type parameter whose
+  bound is refused and a class whose parent is refused cause no error where they are used: what they
+  seem to lack may be what was refused. ALTERNATIVE: checking each use against what is left of the
+  declaration, one mistake told many times.
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,
