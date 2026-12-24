@@ -301,8 +301,12 @@ Each error is at the place a reader would change, and says what to write:
   beside `primary` (line 4)". The second then fills no call, so a call the first fits is not also
   reported for having two.
 - *a function of other modes*: "expected `(using Log) -> unit`, found `(Log) -> unit`; pass
-  `using log -> f(log)`", and the other way "pass `log -> f(using log)`", where the lambda is all
-  the function lacks.
+  `using log -> greet(log)`" where `greet` was passed, and the other way "pass
+  `log -> greet(using log)`", where the lambda is all the function lacks. A function written as
+  anything but a name, as `make()` is, gets one first: "name this function first, as in
+  `val f = …`, and pass `using log -> f(log)`". A declared function whose section is wanted by
+  position is shown how it is passed: "expected `(Log) -> unit`, but `note` takes `log` after
+  `using`; pass `log -> note(log = log)`".
 - *positional*: "`tx` is a contextual parameter of `insert`, passed by name: `tx = …`".
 - *a type parameter*: "`codec: Codec[T]` names the type parameter `T`; a contextual parameter's
   type is fixed where its function is declared, and what `T` needs is a bound: `[T: Codec]`".
@@ -313,7 +317,8 @@ Each error is at the place a reader would change, and says what to write:
   or pass one after `using`, as in `(using …)`".
 - *a lambda's parameter for a contextual one*: "`tx` stands for the contextual `Tx` of
   `(using Tx) -> int`: write it after `using`, as in `using tx ->`, or leave it out, and the body finds
-  the `Tx` as a given".
+  the `Tx` as a given". A placeholder's `_` has no name to write there, so it is told "name it after
+  `using`, as in `using tx ->`".
 - *`using` at a declared function*: "`using` before an argument passes the contextual parameters of a
   function value; `insert` passes each of its `using` section by name: `tx = …`".
 
