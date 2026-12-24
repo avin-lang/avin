@@ -22197,6 +22197,8 @@ private member_of(c: *Checker, e: &Expr, given: &TExpr, name: string, expected: 
         // A method value of an extension the file does not see, or of a private added method, is
         // reported as a call of it is.
         if ms.len() == 0 && refuse_private_trait_method(c, e.span, ty, name) then return TExpr(e.span, ErrorType, UnitConst)
+    if part_named(ty, name) is Some(i)
+        if tuple_parts(ty) is Some(types) then return TExpr(e.span, types[i], Field(value, i))
     *ty match
         Data(id, _, args) ->
             val d = c.data[id]
@@ -23240,6 +23242,7 @@ private index_forwards(c: *Checker)
 /** Whether `.name` reads a field of a value of type `t`, one every value of a data type has. */
 private named_field(c: *Checker, t: &Type, name: string) -> bool = *t match
     Data(id, _, _) -> data_field_named(c, id, name)
+    Labeled(_, _) -> part_named(t, name) is Some(_)
     _ -> false
 
 /** Whether every value of data type `id` has a field `name`: the field of its one variant, or one
@@ -23983,7 +23986,7 @@ type_parameter_named(t: &Type) -> Option[string]
         Data(_, _, args) -> return type_parameter_among(args)
         Opaque(_, _, args, _) -> return type_parameter_among(args)
         Tuple(items) -> return type_parameter_among(items)
-        Labeled(_, tuple) -> return first_type_parameter(tuple)
+        Labeled(_, tuple) -> return type_parameter_named(tuple)
         Union(members) -> return type_parameter_among(members)
         Function(params, result, _) ->
             if type_parameter_among(params) is Some(p) then return Some(p)
@@ -28149,7 +28152,15 @@ private joined(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
     // bases on that type, and with another such type on the nearest base the two chains share.
     if narrow_base(c, current) is Some(_) || narrow_base(c, zonk(c, b)) is Some(_) then return narrow_join(c, current, zonk(c, b))
     if *current is Data(_, _, _) then return join_args(c, current, zonk(c, b))
-    if *current is Tuple(xs) then return join_parts(c, xs, zonk(c, b))
+    // Tuples whose parts' names differ agree on the tuple without them.
+    if *plain(current) is Tuple(xs)
+        val other = zonk(c, b)
+        val joined = join_parts(c, xs, plain(other))
+        if joined is Some(t)
+            if part_names(current) is Some(names)
+                if part_names(other) is Some(others)
+                    if same_names(names, others) then return Some(Labeled(names, t))
+        return joined
     if *current is Function(_, _, _) then return join_functions(c, current, zonk(c, b))
     val start = current
     var climbing = true
@@ -28366,7 +28377,9 @@ private upcast(c: *Checker, from: &Type, to: &Type) -> &Type
         if *wanted is Class(j, _, _)
             if j != k && refused_parent(c, k) then return wanted
     val up = viewed(c, x, to)
-    if !same_type(x, zonk(c, up)) && !through_lowers(c, x, zonk(c, up)) then c.views.push(TypeView(x, up))
+    // Forgetting the names of a tuple's parts is no change of its value.
+    val seen = unlabeled(zonk(c, up))
+    if !same_type(unlabeled(x), seen) && !through_lowers(c, x, zonk(c, up)) then c.views.push(TypeView(unlabeled(x), seen))
     up
 
 // Whether `up` differs from `x` only where a type parameter's lower bound is seen as the parameter,
@@ -28391,8 +28404,11 @@ private through_lowers(c: *Checker, x: &Type, up: &Type) -> bool
         Opaque(k, _, ys, _) -> *x match
             Opaque(j, _, xs, _) -> k == j && all_through_lowers(c, xs, ys)
             _ -> false
-        Tuple(ys) -> *x match
+        Tuple(ys) -> *plain(x) match
             Tuple(xs) -> all_through_lowers(c, xs, ys)
+            _ -> false
+        Labeled(ns, _) -> *x match
+            Labeled(names, t) -> same_names(ns, names) && through_lowers(c, t, plain(up))
             _ -> false
         _ -> false
 
@@ -29117,7 +29133,7 @@ private iterable_at(f: Conformances, x: &Type, k: usize) -> bool = *x match
             if bound_ancestor(f, b, k) is Some(_) then return true
         false
     _ ->
-        if is_builtin(x) || *x is Tuple(_)
+        if is_builtin(x) || is_tuple(x)
             for b in f.builtins
                 if builtin_covers(b.ty, x) && tuple_parts_hold(f, b.owner, b.params, x)
                     if ancestor_type(f.classes, f.data, b.trait_type, k) is Some(_) then return true
@@ -29697,7 +29713,7 @@ private from_sources(c: *Checker, t: &Type, k: usize) -> Buf[&Type]
             for up in bound_ancestors(f, b, k)
                 out.push(up)
         return out
-    if is_builtin_or_opaque(t) || *t is Tuple(_)
+    if is_builtin_or_opaque(t) || is_tuple(t)
         for b in c.builtins
             if builtin_covers(b.ty, t) && tuple_parts_hold(f, b.owner, b.params, t)
                 if ancestor_type(c.classes, c.data, stated_trait(b, t), k) is Some(up) then out.push(up)
@@ -30692,6 +30708,7 @@ private type_params_decidable(s: Signature, written: usize) -> bool
 private mentions_param(t: &Type, owner: usize, index: usize) -> bool = *t match
     TypeVar(o, i, _) -> o == owner && i == index
     Applied(head, args) -> mentions_param(head, owner, index) || any_mentions_param(args, owner, index)
+    Labeled(_, tuple) -> mentions_param(tuple, owner, index)
     Tuple(items) -> any_mentions_param(items, owner, index)
     Union(members) -> any_mentions_param(members, owner, index)
     Function(params, result, _) -> any_mentions_param(params, owner, index) || mentions_param(result, owner, index)
@@ -32795,7 +32812,7 @@ private receiver_type_args(c: *Checker, receiver_type: &Type, m: usize) -> Buf[&
         return width
     // One of an impl for every tuple of an arity takes the receiver's parts as its parameters.
     if is_tuple_owner(c.symbols[m].type_owner)
-        if *t is Tuple(parts) then return parts
+        if *plain(t) is Tuple(parts) then return parts
     // A type parameter has the methods of its bounds, as an instance of them, and so does an
     // application of a constructor parameter, at its arguments.
     if bounded_receiver(t)
@@ -34029,6 +34046,7 @@ private gives_var(c: *Checker, t: &Type, v: usize, covariant: bool) -> bool = *t
         if w < c.vars.len()
             if c.vars[w] is Some(s) then return gives_var(c, s, v, covariant)
         false
+    Labeled(_, tuple) -> gives_var(c, tuple, v, covariant)
     Tuple(items) -> any_gives_var(c, items, v, covariant)
     Function(params, result, _) -> any_gives_var(c, params, v, !covariant) || gives_var(c, result, v, covariant)
     ByName(inner) -> gives_var(c, inner, v, covariant)
@@ -34280,7 +34298,8 @@ private asks_other_collection(c: *Checker, e: &Expr, t: &Type) -> bool
             false
         SetLit(_) -> !core_type_named(c, now, "Set") && names_collection(now)
         MapLit(_, _) -> !core_type_named(c, now, "Map") && names_collection(now)
-        Tuple(items) -> *now match
+        Labeled(_, tuple) -> asks_other_collection(c, tuple, plain(now))
+        Tuple(items) -> *plain(now) match
             Tuple(parts) ->
                 if parts.len() != items.len() then return false
                 for i in 0..<items.len()
@@ -35537,6 +35556,7 @@ private question_shape(c: *Checker, t: &Type) -> bool = *t match
 private give_up_unknowns(c: *Checker, t: &Type)
     *t match
         Var(_) -> unify(c, t, ErrorType)
+        Labeled(_, tuple) -> give_up_unknowns(c, tuple)
         Tuple(items) -> for item in items do give_up_unknowns(c, item)
         Function(params, result, _) ->
             for p in params do give_up_unknowns(c, p)
@@ -35586,7 +35606,7 @@ private shown_param_name(name: string) -> string
         None -> rest
 
 /** The elements of `t` where it is a tuple, and none otherwise. */
-private tuple_elements(t: &Type) -> Buf[&Type] = *t match
+private tuple_elements(t: &Type) -> Buf[&Type] = *plain(t) match
     Tuple(items) -> items
     _ -> buf()
 
@@ -36311,6 +36331,7 @@ private with_sites_named(c: *Checker, t: &Type, column: bool) -> &Type = *t matc
             Some(n) -> if column then s"on line $n, column ${shown_column(c.lines_shown, src.name, at.line, at.col)}" else s"on line $n"
             None -> "in an earlier input"
         TypeVar(o, i, s"$name of `${site_variant_name(c, k)}` $place")
+    Labeled(names, tuple) -> Labeled(names, with_sites_named(c, tuple, column))
     Tuple(items) -> Tuple(all_sites_named(c, column, items))
     Function(params, result, sendable) -> Function(all_sites_named(c, column, params), with_sites_named(c, result, column), sendable)
     ByName(inner) -> ByName(with_sites_named(c, inner, column))
@@ -36569,6 +36590,7 @@ private open_index(open: *Buf[usize], v: usize) -> Option[usize]
 /** Whether `t`, a parameter's type as the call instantiates it, names a type argument in `open`. */
 private mentions_open(t: &Type, open: *Buf[usize]) -> bool = *t match
     Var(i) -> open_index(open, i) is Some(_)
+    Labeled(_, tuple) -> mentions_open(tuple, open)
     Tuple(items) -> any_open(items, open)
     Function(params, result, _) -> any_open(params, open) || mentions_open(result, open)
     ByName(inner) -> mentions_open(inner, open)
@@ -38021,6 +38043,7 @@ private extractor_takes(c: *Checker, path: string, t: &Type) -> bool
 
 private has_type_params(t: &Type) -> bool = *t match
     TypeVar(_, _, _) -> true
+    Labeled(_, tuple) -> has_type_params(tuple)
     Tuple(items) -> any_type_params(items)
     Function(params, result, _) -> any_type_params(params) || has_type_params(result)
     Data(_, _, args) -> any_type_params(args)
@@ -38065,7 +38088,7 @@ private may_match(c: *Checker, from: &Type, to: &Type) -> bool
     if *x is Function(_, _, _) && *y is Class(j, _, _) then return is_open(c, j)
     if *y is Function(_, _, _) && *x is Class(k, _, _) then return is_open(c, k)
     // A trait's value may be a built-in value or a tuple that implements it.
-    if is_trait_type(c, x) && (is_builtin_or_opaque(y) || *y is Tuple(_)) then return conforms_to_bound(c, y, x)
+    if is_trait_type(c, x) && (is_builtin_or_opaque(y) || is_tuple(y)) then return conforms_to_bound(c, y, x)
     *x match
         Class(k, _, _) -> *y match
             Class(j, _, _) ->
@@ -38491,6 +38514,7 @@ private type_var_name(c: *Checker, owner: usize, index: usize, ty: &Type, site: 
 /** The name `t` gives type parameter `index` of `owner`, where it names it. */
 private type_var_named(t: &Type, owner: usize, index: usize) -> Option[string] = *t match
     TypeVar(o, i, name) -> if o == owner && i == index then Some(name) else None
+    Labeled(_, tuple) -> type_var_named(tuple, owner, index)
     Tuple(items) -> type_var_named_in(items, owner, index)
     Function(params, result, _) ->
         if type_var_named_in(params, owner, index) is Some(n) then return Some(n)
@@ -38544,6 +38568,9 @@ private solve_pair(c: *Checker, s: *Solving, a: &Type, b: &Type)
     *x match
         Tuple(xs) -> *y match
             Tuple(ys) -> solve_pairs(c, s, xs, ys)
+            _ -> s.contradiction = true
+        Labeled(xs, t) -> *y match
+            Labeled(ys, u) -> if same_names(xs, ys) then solve_pair(c, s, t, u) else s.contradiction = true
             _ -> s.contradiction = true
         Function(xs, r, m) -> *y match
             Function(ys, q, n) ->
@@ -38613,6 +38640,7 @@ apply_equalities(t: &Type, eqs: Buf[Equality], depth: usize) -> &Type
                 if q.owner == o && q.index == i
                     return if depth == 0 then t else apply_equalities(q.ty, eqs, depth - 1)
             t
+        Labeled(names, tuple) -> Labeled(names, apply_equalities(tuple, eqs, depth))
         Tuple(items) -> Tuple(apply_all_equalities(items, eqs, depth))
         Function(params, result, sendable) -> Function(apply_all_equalities(params, eqs, depth), apply_equalities(result, eqs, depth), sendable)
         ByName(inner) -> ByName(apply_equalities(inner, eqs, depth))
@@ -38743,6 +38771,7 @@ private escaped_type(c: *Checker, t: &Type) -> Option[(usize, &Type)]
             if !is_pattern_owner(o) then return None
             val k = o - pattern_owner(0)
             if k < c.sites.len() && !site_in_scope(c, k) then Some((k, TypeVar(o, i, name))) else None
+        Labeled(_, tuple) -> escaped_type(c, tuple)
         Tuple(items) -> escaped_in(c, items)
         Function(params, result, _) ->
             if escaped_in(c, params) is Some(found) then return Some(found)
@@ -39112,6 +39141,9 @@ private unify_as_written(c: *Checker, a: &Type, b: &Type) -> bool
         Tuple(xs) -> *y match
             Tuple(ys) -> unify_all(c, xs, ys)
             _ -> false
+        Labeled(xs, t) -> *y match
+            Labeled(ys, u) -> same_names(xs, ys) && unify(c, t, u)
+            _ -> false
         Function(xs, r, m) -> *y match
             Function(ys, q, n) -> m == n && unify_all(c, xs, ys) && unify(c, r, q)
             _ -> false
@@ -39192,6 +39224,7 @@ private settle_unknowns(c: *Checker, mark: usize)
  * type, a covariant argument, a tuple part, a function's result), 2 somewhere else as well. */
 private occurrence(c: *Checker, t: &Type, v: usize, covariant: bool) -> i32 = *zonk(c, t) match
     Var(i) -> if i != v then 0 elif covariant then 1 else 2
+    Labeled(_, tuple) -> occurrence(c, tuple, v, covariant)
     Tuple(items) -> occurrences(c, items, v, covariant)
     Function(params, result, _) ->
         val ps = occurrences(c, params, v, false)
