@@ -26,7 +26,7 @@ words(line: string) -> Vector[string]
   var out = Vector.empty[string]()
   var word = ""
   for c in line.chars
-    if c.isLetter then word = word + c.toLower.toString()
+    if c.isLetter then word = word + c.toLower.toString
     elif word.nonEmpty
       out = out :+ word
       word = ""
@@ -56,7 +56,7 @@ Sorting by the tuple `(-n, w)` puts larger counts first, and breaks ties alphabe
 tuples compare part by part.
 
 To take it further: leave out words shorter than three letters, or read the text from a file with
-[`avin.fs`](/spec/system-library/#avin-fs) and `fs.readText(path)`, which answers a `Result`.
+[`avin.fs`](/spec/system-library/#avinfs) and `fs.readText(path)`, which answers a `Result`.
 
 ## A calculator
 
@@ -144,7 +144,7 @@ eval(Bin(op, l, r)) =
 
 // The expression with every operation in parentheses, to show how it was read.
 show(e: Expr) -> string
-show(Num(n)) = n.toString()
+show(Num(n)) = n.toString
 show(Neg(x)) = s"-${show(x)}"
 show(Bin(op, l, r)) = s"(${show(l)} $op ${show(r)})"
 

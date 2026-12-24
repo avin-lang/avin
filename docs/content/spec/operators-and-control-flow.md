@@ -35,15 +35,15 @@ and `big < n` read as they would on integers ([types](/spec/types/#integers-meet
 [methods](#methods-named-by-symbols) of those names.
 
 `Add` and `Mul` also name their identities, as [static members](/spec/declarations/#static-members) of
-the implementing type: `static zero() -> Self`, which `add` leaves a value unchanged by, and
-`static one() -> Self`, which `multiply` does. Every implementation gives them: the integers' are `0`
-and `1` at each width but `i1`, which holds 0 and -1 and has no `1`: `i1.one()` is a compile error, and
-`one()` reached at `i1` through a generic traps; `real`'s `0.0` and `1.0`, and `string`'s `zero` is the empty string. Generic
+the implementing type: `static zero -> Self`, which `add` leaves a value unchanged by, and
+`static one -> Self`, which `multiply` does. Every implementation gives them: the integers' are `0`
+and `1` at each width but `i1`, which holds 0 and -1 and has no `1`: `i1.one` is a compile error, and
+`one` reached at `i1` through a generic traps; `real`'s `0.0` and `1.0`, and `string`'s `zero` is the empty string. Generic
 code reaches them through the bound:
 
 ```text
 total[T: Add](items: Vector[T]) -> T
-  var sum = T.zero()
+  var sum = T.zero
   for x in items
     sum = sum + x
   sum
@@ -52,7 +52,7 @@ data Point(x: int, y: int)
 
 impl Add for Point
   add(other: Point) -> Point = Point(x + other.x, y + other.y)
-  static zero() -> Point = Point(0, 0)
+  static zero -> Point = Point(0, 0)
 ```
 
 | Family | Operators |
@@ -147,8 +147,9 @@ method named by a symbol binds by [its first character](#methods-named-by-symbol
 is `a max (b + 1)`, `a max b max c` is `(a max b) max c`, and `xs contains x and ok` is
 `(xs contains x) and ok`. There is no postfix form: `xs size` is an error, written `xs.size`.
 
-An infix call stays on one line. A line that ends with the method's name continues it: the argument
-is the indented block on the lines that follow.
+An infix call stays on one line: the method's name stands on the line its receiver ends on, which
+is the line of the `)` for a receiver whose parentheses span several. A line that ends with the
+method's name continues it: the argument is the indented block on the lines that follow.
 
 ```text
 val widest = current max
@@ -765,12 +766,44 @@ parenthesized: `(a, b) = (b, a)`.
 
 A place is a `var` local or a `var` field, written `obj.field`, `self.field`, or by its bare name
 inside its class: `self.lo, self.hi = hi, lo`, or a module-level `var`, by its bare name or another
-module's through that module's name: `low, store.high = high, low`. The object a field belongs to is evaluated first, left
-to right across the places, before anything else; then the right side is made, then every place is
-stored.
+module's through that module's name: `low, store.high = high, low`. An element is a place too, any
+that `x(i) = v` stores into, of an array, a buffer, a mutable map or a type with an `update` method
+of its own, with as many indices as it takes: `a(i), a(j) = a(j), a(i)` swaps two elements, and
+`self.heap(i), m(r, c), n = n, 0, m(r, c)` mixes them with other places.
+
+First each place's object is evaluated, and then an element's indices, left to right across the
+places, each once; then the right side is made; then every place is stored, left to right. So
+`i, a(i) = 1, 5` stores 5 at the `i` the statement started with, and `a(0), a(0) = 1, 2` leaves 2.
 
 The compound forms read every place first, then make the right side, then combine and store:
-`a, b += b, a` adds each to the other using the values the statement started with.
+`a, b += b, a` adds each to the other using the values the statement started with. An element is read
+as `x(i)` and stored as `x(i) = v`.
+
+A trap in an object, an index, the right side or a compound form's reading and combining leaves every
+place as it was. An index out of bounds in a plain `=` is found only as its element is stored, and
+leaves the places before it stored.
+
+```avin run
+main()
+  val a = Array(5, 3, 8, 1)
+  for i in 1..<a.length
+    var j = i
+    while j > 0 and a(j) < a(j - 1)
+      a(j), a(j - 1) = a(j - 1), a(j)
+      j -= 1
+  println(a)
+  var i = 0
+  i, a(i) = 3, 9
+  println(s"$i $a")
+  a(0), a(i) += a(i), a(0)
+  println(a)
+```
+
+```text output
+[1, 3, 5, 8]
+3 [9, 3, 5, 8]
+[17, 3, 5, 17]
+```
 
 A multiple assignment is a statement, not an expression: it has no `:=` form, and it fills a whole
 line, so it is not the body of a one-line `if` or `while`.
@@ -1251,7 +1284,7 @@ A `defer` inside a deferred statement belongs to that statement's block and runs
 function's body), as a one-line branch (`if c then defer f()`), or in a class body, it is refused. Its
 statement's value is discarded, so `defer f.close()` on a `close` that answers a `Result` gives the
 `Result` up; a program that wants the `Err` closes on its success path first, which a resource's
-`close` allows, since [closing twice](/spec/system-library/#avin-io) does nothing.
+`close` allows, since [closing twice](/spec/system-library/#avinio) does nothing.
 
 **A deferred statement takes a call out of tail position.** A self-call while one is waiting to run,
 the value of a `return` included, is a real call, and `@tailrec` refuses it.

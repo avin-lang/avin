@@ -701,6 +701,18 @@ main()
   val none: Option[string] = Option.None
 ```
 
+Importing a type does not import its variants, so a bare name may mean something else where the
+variant was meant: the core library's trait `Ord`, or a class, a function or another type's variant.
+Where a value or a pattern of a type with a variant of that name stands, the error says what the
+name is there and the ways of writing the variant that work in that file:
+
+```text
+import maths.MathClass // has a variant Ord
+
+ordinary(c: MathClass) = c != Ord
+error: `Ord` here is a trait, but `MathClass` has a variant of that name: write `MathClass.Ord`, or import the variant, `import maths.Ord`, which hides the trait in this file
+```
+
 A variant of a generic type may say which instance it makes, `IntLit(value: int) -> Expr[int]`, and
 take type parameters of its own; a `match` arm on it then knows that instance. These are
 [refined variants](/spec/refined-variants/).
@@ -947,9 +959,11 @@ val f = () -> c.head
   `iterator()`, `toBuffer()`, `charIterator()`); what reaches a resource outside the program (a
   file, a socket, a child process, a lock, a future, a signal); a constructor or factory
   (`Vector.empty[int]()`, `newBuilder()`); a name that also has an overload with parameters
-  (`stripMargin()` beside `stripMargin('#')`); and the methods of the traits every type implements
-  and derives produce, `toString()`, `hash()`, `zero()`, `one()`, `negate()` and `shape()`. Reading
-  in another base has a name of its own, so the conversions keep theirs bare: `s.parseInt(16)`.
+  (`stripMargin()` beside `stripMargin('#')`). Reading in another base has a name of its own, so the
+  conversions keep theirs bare: `s.parseInt(16)`. The members of the traits every type implements and
+  derives produce follow the same rule and have no parameter list: `x.toString`, `x.hash`, `x.negate`,
+  `T.zero`, `T.one`, `T.shape` and `T.whenMissing`. An impl declares them so, `toString -> string`, and
+  one written `toString() -> string` is an error naming that.
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
@@ -1299,27 +1313,27 @@ p.pos = None
 ```text
 trait Add
   add(other: Self) -> Self
-  static zero() -> Self
+  static zero -> Self
 
 impl Add for Point
   add(other: Point) -> Point = Point(x + other.x, y + other.y)
-  static zero() -> Point = Point(0, 0)
+  static zero -> Point = Point(0, 0)
 
-total[T: Add](a: T, b: T) -> T = T.zero() + a + b
+total[T: Add](a: T, b: T) -> T = T.zero + a + b
 
-val origin = Point.zero()
+val origin = Point.zero
 ```
 
 A trait may declare **`static` members**, which belong to the implementing type rather than to a
 value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
 
-- **A static member is called on a type**: a type's name (`int.zero()`, `Point.zero()`,
-  `Pair[int, string].zero()`) or a type parameter whose bounds have it (`T.zero()` with `T: Add`).
+- **A static member is called on a type**: a type's name (`int.zero`, `Point.zero`,
+  `Pair[int, string].zero`) or a type parameter whose bounds have it (`T.zero` with `T: Add`).
   Through a bound each instance calls its type argument's own directly, an open class's included,
   since no object is involved. Calling one on a value is an error, and so is calling a value's method
   on a type. A local, a parameter, a member or a module value of the name hides the type; a built-in
   type's name [names no value](/spec/operators-and-control-flow/#match), so its type is never hidden. A
-  companion object does not: `BigInt.zero()` calls the type's static member beside
+  companion object does not: `BigInt.zero` calls the type's static member beside
   `object BigInt`'s `apply`, unless the companion declares a member of that name itself, which
   `Name.member` then means.
 - **The name of a data type whose variant of its own name has no fields is also a value**, so
@@ -1328,7 +1342,7 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   of the name, `Lone.unit()`, the name is the type's and calls the static member; a value's method
   of that name is then called on a value.
 - **In a trait a static member may have a default body**, which is compiled separately for each
-  conforming type that gives none of its own, with `Self` that type: `static whenMissing() ->
+  conforming type that gives none of its own, with `Self` that type: `static whenMissing ->
   Option[Self] = None`. A static member is each type's own, so its default is no shared code, as a
   method's default is, but one copy per type, as a [derive template](/spec/derivation/)'s body is.
   `Self` in its signature is the implementing type, as in a method's. A static default body may call
@@ -1359,8 +1373,10 @@ value: `Add`'s `zero` and `Mul`'s `one` are the identities of their operators.
   the trait's type would have no type to give the member.
 - **A trait has no static members of its own**, except those of an impl stating its own conformance
   to a trait ([impl](#impl)): `Set[int].newBuilder()`.
-- **A static member named without a call is a function value** of its parameters, as a method of a
-  value is: `xs.map(string.fromUtf8Lossy)`, `val zero = Point.zero`. Where the member is overloaded,
+- **A static member with a parameter list, named without a call, is a function value** of its
+  parameters, as a method of a value is: `xs.map(string.fromUtf8Lossy)`, `val decode =
+  string.fromUtf8Lossy`. One without a parameter list is called by being named, so `Point.zero` is
+  the value and `() -> Point.zero` the function. Where the member is overloaded,
   the function type expected says which, and without one the value is an error. Through a type
   parameter's bound it is the same: `xs.map(T.parse)` in `f[T: Parse]`, each instance making it of
   its type argument's member: the type's own body, or the trait's default compiled for that type
@@ -1543,6 +1559,14 @@ main()
   to, as a class's does; a `data`
   type's method implementing a trait's method is declared in an impl of that trait. An impl of a
   trait with no body states a conformance the type's methods already satisfy.
+- **A method an impl of one trait declares never replaces another trait's default body**, unless its
+  trait requires that one. Where `Tell` gives `describe` a default and `impl Describe for int`
+  declares a `describe`, `impl Tell for int` is an error, whether it leaves `describe` out or writes
+  it: a type has one method of a name and parameter types. A method the type itself declares does
+  replace the default. The same holds of a default a class inherits: where `Base` takes `Tell`'s
+  `describe` and `Sub` extends `Base`, `impl Describe for Sub` declaring a `describe` is an error, and
+  a `Sub` that is to describe itself declares `override describe` in its body. An impl for every
+  integer width keeps its methods apart from one width's, so there the trait's default serves.
 - **A `data` value of a type that conforms to a trait is a value of the trait's type.** Its calls
   through the trait dispatch as a class instance's do, a variant without fields included; a call on
   the data type itself is direct.
@@ -2600,6 +2624,25 @@ Anything else is refused where the name is written:
 `unitSquare` is declared in a `@tests` file, so only `avin test` builds it: a `@test` function, a test hook or another `@tests` file may name it, and nothing else
 ```
 
+An `import` of what a `@tests` file declares is not a use of it. Any file may write one, so its tests
+reach another module's helpers by their bare names, and each use is then judged where it stands:
+
+```text
+import shapes.unitSquare
+
+@test
+theUnitSquareIsSquare()
+  assertEq(unitSquare().perimeter(), 4)   // a test may name it
+
+main()
+  println(unitSquare().perimeter())       // refused here, not at the import
+```
+
+A use need not be written out: ordinary code that calls a method an impl in the `@tests` file adds, or
+whose call is filled with a [given](/spec/contextual-parameters/) the file declares, is refused at that
+call. An `export` is a use, since it presents the name to other modules as the program's own: an
+ordinary file may not export what a `@tests` file declares, and another `@tests` file may.
+
 An impl in a `@tests` file is for a type or of a trait that file declares: an impl of anything else
 would make a type behave one way while the tests run and another in the program that ships. And a
 program does not start in a `@tests` file: `main` is declared in an ordinary one.
@@ -2723,7 +2766,13 @@ passed by name, a method value), and it traps at that read rather than read what
 
   The order is the program's, across modules as within one: modules may import one another in a
   cycle, and only a cycle of values is an error. A call through a trait or an `open` class depends on
-  every implementation it may reach, and an operator on every method it may call. An object that
+  every implementation it may reach, and an operator on every method it may call. Which those are
+  follows the types, as for [what a thread's body reaches](threads.md): the types conforming to the
+  method's trait, an impl for a built-in type or a tuple among them, and, in a generic function called
+  at known type arguments, those types' own. A method of another trait that has the same name is not
+  one, so a class whose `add` reads `known` has no part in the `add` that
+  `val known = "a b c".words.toSet` calls. Making a value of a type that is a function counts as
+  making a lambda that calls its `apply`. An object that
   extends a class depends on what its superclass's arguments and constructor read. Making an
   object with a `lazy val` field depends on nothing its initializer reads, since only a read of
   the field runs it; a read does, wherever it is. So two objects whose lazy fields read each other
