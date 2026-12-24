@@ -1,0 +1,97 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// What the emitted text tells the optimizer about memory: which area each access is in, that a
+// reference in a local slot is kept in the frame as a copy, and that the path checking a moved
+// array's owner is rare and calls nothing.
+
+/** The LLVM text of the function `name` of the program `text`. */
+private areas_text(text: string, name: string) -> string
+    val program = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+        Ok(p) -> p
+        Err(d) -> panic(d)
+    val head = "@\"<program>." + name + "\"("
+    var out = ""
+    var inside = false
+    for line in emit_llvm(program).split("\n")
+        if line.starts_with("define ") && line.contains(head) then inside = true
+        if inside
+            out = out + line + "\n"
+            if line == "}" then return out
+    panic("no function " + name)
+
+/** How many lines of `text` contain both `a` and `b`. */
+private lines_with(text: string, a: string, b: string) -> int
+    var n = 0
+    for line in text.split("\n")
+        if line.contains(a) && line.contains(b) then n = n + 1
+    n
+
+private const Store: string = "set(xs: Array[int], i: int, x: int) = xs(i) = x\n\nmain()\n    set(Array.fill(3, 1), 0, 2)\n"
+
+@test("an element's bounds check branches to a rare block, and only its traps are called there")
+bounds_check_is_rare()
+    val ir = areas_text(Store, "set")
+    assert_eq(lines_with(ir, "br i1 ", ", !prof !0"), 1)
+    assert_eq(lines_with(ir, " call ", ""), lines_with(ir, "call void @avin_rt_trap(", ""))
+
+@test("every call a failed check makes never returns: the block ends after it")
+trap_calls_end_their_blocks()
+    val ir = areas_text("f(a: int, b: int, xs: Array[int], s: string) -> int = (a + b) / b + xs(a) + s.slice(a, b).byteLength\n\nmain()\n    println(f(1, 2, Array.fill(3, 1), \"abc\"))\n", "f")
+    var after_trap = false
+    var traps = 0
+    for line in ir.split("\n")
+        if after_trap then assert_eq(line, "  unreachable")
+        after_trap = line.contains("@avin_rt_trap(") || line.contains("@avin_rt_caller_trap(")
+        if after_trap then traps = traps + 1
+    // The addition, the division by zero, its overflow and the index, at the least.
+    assert(traps >= 4, ir)
+
+@test("an array's length and its elements are areas of their own")
+length_and_elements_are_apart()
+    val ir = areas_text(Store, "set")
+    assert_eq(lines_with(ir, "load atomic i64", "!tbaa !5"), 1)
+    assert_eq(lines_with(ir, "store atomic i32", "!tbaa !7"), 1)
+
+@test("a field is in the fields' area, and an array's owner word, read past its start, with them")
+fields_are_an_area()
+    val ir = areas_text("class C(var n: int, var name: string)\n\nbump(c: C)\n    c.n += 1\n    c.name = \"x\"\n\nmain()\n    val c = C(1, \"a\")\n    bump(c)\n    println(c.name)\n", "bump")
+    assert_eq(lines_with(ir, "load atomic i32", "!tbaa !9"), 1)
+    assert_eq(lines_with(ir, "store atomic i32", "!tbaa !9"), 1)
+    assert_eq(lines_with(ir, "store atomic ptr", "!tbaa !9"), 1)
+    assert_eq(lines_with(areas_text(Store, "set"), "load atomic i64", "!tbaa !9"), 1)
+
+@test("each word of an element of several words is in the elements' area")
+union_elements_are_elements()
+    val ir = areas_text("set(xs: Array[int | string], i: int, x: int | string) = xs(i) = x\n\nmain()\n    set(Array.fill[int | string](3, 1), 0, \"s\")\n", "set")
+    assert_eq(lines_with(ir, "store atomic", "!tbaa !7"), 3)
+    assert_eq(lines_with(ir, "store atomic", "!tbaa !9"), 0)
+
+@test("a wide integer's words are each in their field's or element's area")
+wide_words_have_areas()
+    val ir = areas_text("set(xs: Array[i128], i: int, x: i128) = xs(i) = x\n\nmain()\n    set(Array.fill[i128](3, 1), 0, 2)\n", "set")
+    assert_eq(lines_with(ir, "store atomic i64", "!tbaa !7"), 2)
+
+@test("a local reference live across a collection has its own slot, and the frame a copy of each store")
+local_reference_is_copied_to_the_frame()
+    val ir = areas_text("grow(n: int) -> string\n    var s = \"a\"\n    for i in 0..<n do s = s + s\n    s\n\nmain()\n    println(grow(3))\n", "grow")
+    val slots = lines_with(ir, "  %s", " = alloca ptr")
+    assert(slots > 0, ir)
+    assert_eq(lines_with(ir, "  %s", " = getelementptr"), 0)
+    // Every store of the local is made to its slot and to the frame.
+    assert(lines_with(ir, "store ptr ", ", ptr %root") >= lines_with(ir, "store ptr %v", ", ptr %s"), ir)
+    assert_eq(lines_with(ir, " = load ptr, ptr %root", ""), 0)
+
+@test("a local reference a function inside is given the address of lives in the frame itself")
+given_reference_lives_in_the_frame()
+    val ir = areas_text("last(n: int) -> string\n    var s = \"a\"\n    step(i: int) -> unit = if i > 0\n        s = s + s\n        step(i - 1)\n        step(i - 2)\n    step(n)\n    s\n\nmain()\n    println(last(3))\n", "last")
+    assert(lines_with(ir, "  %s", " = getelementptr inbounds { ptr, i64, [") > 0, ir)
+
+@test("every access of the program's own objects says its area")
+every_object_access_has_an_area()
+    // An access that left its area out would be taken to touch every length, which each check after
+    // it would then read again.
+    val ir = areas_text("two(xs: Array[int], i: int)\n    xs(i) = 1\n    xs(i) = 2\n\nmain()\n    two(Array.fill(3, 1), 0)\n", "two")
+    assert_eq(lines_with(ir, " atomic ", " unordered"), lines_with(ir, " atomic ", "!tbaa "))
