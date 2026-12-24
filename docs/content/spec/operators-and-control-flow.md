@@ -1065,9 +1065,13 @@ arm matches only in part as a value of it left out (`` this `match` does not cov
 ``). Past four cases it names the first three and counts the rest
 (`` missing `Mon`, `Tue`, `Wed` and 2 more ``). On any other type (a number, a character, a string,
 a sequence, a tuple) it names one value: `` this `match` does not cover every `int` value, such as
-`-1`; add an arm for it, or `_` for the rest ``. A value is named only
-where no arm can match it whatever its extractors answer; where only extractors stand between the
-arms and every value, the message says so instead:
+`-1`; add an arm for it, or `_` for the rest ``. Wherever an arm tests a number, a character or a
+string, inside a larger value too, the value named holds one that is left out there: `0` or the
+number nearest it, `"other"` for a string (or `"other2"`, where an arm names that one), as in
+`Some(("other", -1))`. A `_` in it stands for a place where any value is left out; a `real` whose
+arms take every number is also shown as `_`, since only `NaN` is left and no pattern writes it. A
+value is named only where no arm can match it whatever its extractors answer; where only extractors
+stand between the arms and every value, the message says so instead:
 `` this `match` does not cover every `int` value, since an extractor may answer that it does not
 match; add an arm for the rest, such as `_` ``.
 
