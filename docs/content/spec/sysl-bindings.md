@@ -226,6 +226,7 @@ Data crosses the boundary in a fixed set of shapes:
 | `i8`, `i16`, `int`, `long`, `byte`, `real`, `char`, `bool`, `unit` | By value; Sysl's `u8` is `byte`. An integer result, and an integer a result holds, takes [any Sysl integer](#integer-results); an integer parameter goes into [any](#integer-parameters), and so does a callback's integer answer [too](#callbacks). A `real` goes into and comes out of [any Sysl floating-point type](#real-numbers), `f32` among them |
 | `string` | Copied into a Sysl `string` in each direction |
 | `Array[byte]` | Copied into a Sysl `[]u8` and, as a binding's own parameter, [copied back](#filled-arrays) after the call; out of a Sysl `[]u8`, `[]const u8` or `Buf[u8]`, by itself or held in an `Option`, a `Result` or a collection |
+| `avin.c.ByteView` | [Lent for the call](#bytes-lent-for-a-call) as a Sysl `[]const u8` over the same bytes, not copied. Only a binding's own parameter |
 | `Array[T]`, `Vector[T]` of any other boundary type | **Copied**, element by element: into a Sysl slice, and out of a Sysl `[]T` or `Buf[T]` into a new array or vector. An array of numbers, booleans or characters as a binding's own parameter is [copied back](#filled-arrays); any other array goes in as a `[]const T` |
 | `Option[T]`, `Result[T, E]` of boundary types | Converted variant by variant by the generated shim |
 | `data` declared with `@sysl("…")` mirroring a Sysl struct or enum of boundary types | Converted field by field, out of a value of the Sysl type or a [counted reference to one](#a-reference-is-a-value-copied) alike |
@@ -442,6 +443,85 @@ does not own carries no owner, and nothing stops the Sysl function from keeping 
 a buffer, another thread. Once the call returns, the collector may free the array under that slice.
 A copy keeps the rule below whole, and costs one pass over the array each way, which beside the
 system call a buffer is usually filled by is nothing.
+
+### Bytes lent for a call
+
+Memory that is not on Avin's heap needs no copy. A C library lends its pixels or samples as an
+[`avin.c.ByteView`](/spec/c-bindings/#buffers), and **a binding's `ByteView` parameter hands Sysl
+those very bytes**: the Sysl function takes a `[]const u8` over them, for the time of the call
+([proposed](/spec/decisions/#proposed)). A page of pixels goes from the library that drew it to the one
+that shows it with only the copy Sysl itself makes:
+
+```avin
+@sysl("ui.images.image_from")
+imageFrom(pixels: ByteView, width: int, height: int) -> Image
+
+show(page: Surface) -> Option[Image] =
+  Some(imageFrom(page.pixels()?, page.width, page.height))
+```
+
+A `MutByteView` and a `ByteBlock` are `ByteView`s, and are lent the same way:
+
+```avin run
+import avin.c.{ByteBlock, ByteView}
+
+@sysl("sysl.encoding.hex.hex_string")
+hex(bytes: ByteView) -> string
+
+main()
+  val block = ByteBlock(4)
+  block.fill(1, 3, byte(171))
+  println(hex(block))
+  println(s"[${hex(ByteView())}]")
+```
+
+```output
+00abab00
+[]
+```
+
+- **The bytes stay for the call.** The view is kept as a root of the thread's stack, and it keeps the
+  handle that lent it, so a collection during the call, in a [callback](#callbacks) or on another thread
+  while a [`blocking`](#calls-that-wait) call waits, frees neither.
+- **The lender may not be used while Sysl reads.** A use of it, by any bound method or its `close()`,
+  may free or replace the memory, so one made during the call, which only a callback can make, stops the
+  program before C is called:
+
+  ```text
+  avin: trap: `Frame` was used while Sysl was reading the view it lent
+    at main.avin:20:7
+  ```
+
+  A function C lent a view, returning while a Sysl call on another thread still reads it, stops the
+  program too.
+  The view itself may be read, written if it is a `MutByteView`, and lent again: Sysl sees what is
+  written, since the bytes are the same. After the call the view is as open as it was.
+- **A view is checked where the binding is called**, as at any use: one its lender closed, and one that
+  belongs to another thread, stop the program with the view's own reasons, before Sysl runs.
+- **Sysl may not keep the bytes, and Sysl's compiler checks it.** The shim calls the function as code
+  that only borrows the slice, so a function that keeps it, in module storage, a structure, a closure or
+  its answer, is refused where it is bound:
+
+  ```text
+  error: the Sysl binding `keep` does not match `avintest.lent.keep`: Sysl keeps its parameter 2 past the call, and a `ByteView` is lent only until the call returns: pass a copy for Sysl to keep, as a `Vector[byte]`
+  ```
+
+  The check follows Sysl code. A C function that Sysl hands the bytes to is held to what its Sysl
+  declaration says it keeps, and an address Sysl turned into a number is not followed.
+- **Sysl only reads.** A function that takes a `[]u8` is refused; bytes Sysl fills are an
+  [array's](#filled-arrays).
+- **An empty view is an empty slice**, `ByteView()` among them. A view has no slices of its own:
+  `slice` answers a new array, which crosses as an array does.
+
+A view crosses nowhere else. A parameter declared `MutByteView` or `ByteBlock` is written `ByteView`,
+which takes both; an `Option` of one is an empty view where there are no bytes. Bytes in a collection, a
+tuple or a mirror's field, a binding's result, and what a callback is given and answers are an
+`Array[byte]`, copied, and the message says so:
+
+```text
+error: `Option[ByteView]` cannot cross to Sysl: a `ByteView` is lent to Sysl by itself; where there are no bytes, pass an empty one, `ByteView()`
+error: `ByteView` cannot cross out of Sysl: bytes Sysl answers are copied, into an `Array[byte]`
+```
 
 ```text
 error: `Vector[List[int]]` cannot cross to Sysl; a binding's parameters and result are integers of 8, 16, 32 or 64 bits, `byte`, `real`, `char`, `bool`, `unit`, `string`, data types declared with `@sysl` to mirror a Sysl enum or struct, and `Array`, `Vector`, `Option`, `Result` and tuples of these
@@ -988,6 +1068,8 @@ may then free any object no frame still holds:
 - **Every argument is converted before the call**, so the call reads Sysl copies, never an Avin
   object. Since a collection [crosses as a copy](#collections-are-copies), no argument is a
   pointer into the Avin heap.
+- **A [view's bytes](#bytes-lent-for-a-call) are not on the heap**: the call reads them where they are,
+  and the view stays held by the calling thread's stack throughout.
 - **A handle's method takes its own share** of the handle's Sysl value before it waits, so the value
   outlives the call even if the handle is collected, and its finalizer run, meanwhile. A handle
   passed as a parameter is held the same way: its share is taken before the call, and the copy or

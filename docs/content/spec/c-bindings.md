@@ -1521,7 +1521,8 @@ any `length`.
 `ByteBlock()`, makes a block of no bytes, passed to C as null. A block is a `MutByteView` that nothing
 closes, since nothing lent it; it belongs to the code that made it and moves between threads as a handle
 does, so another thread's use stops the program (`` `ByteBlock` belongs to another thread``). Only a
-block is passed to C: a view is memory C lent, never passed back. It is never in an `Option` and never
+block is passed to C: a view is memory C lent, never passed back. Either is
+[lent to a Sysl function](/spec/sysl-bindings/#bytes-lent-for-a-call) for a call. It is never in an `Option` and never
 `inout`, and the C unit checks that the pointer it is passed to points at bytes one byte wide.
 
 ### Memory C keeps and frees
