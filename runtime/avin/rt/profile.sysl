@@ -1,0 +1,400 @@
+module avin.rt
+
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+import sysl.slices.as_ptr
+import sysl.sync.*
+import sysl.text.str_builder
+import sysl.threads.SleepLock
+
+// The profile of a program built with `--profile`. Compiled code calls `profile_enter` as each of the
+// program's own functions begins and `profile_leave` as it returns; the functions of the standard
+// library call neither, so what they spend is their caller's. `main` hands over the table of functions
+// first (`profile_begin`), and the report is written when the program ends, whichever way it ends but
+// a stack overflow. In a program built without `--profile` compiled code calls none of this, no context
+// has a profile, and the runtime's own hooks each find a null pointer.
+//
+// Each thread keeps a stack of the calls it is inside. Every entry point here first closes the slice of
+// time since the last one, and the bytes allocated in it, and charges both to the function on top. A
+// thread's clock counts only the time it is not parked, so a call's total time is the difference of
+// two readings of it. The sums are kept per carrier, which one thread at a time runs on, so counting
+// takes no lock; the report adds the carriers up.
+//
+// A function called again while it is running counts its total once, for the outermost call. A call in
+// tail position takes its caller's place on the machine's stack, so the caller never returns: it is
+// marked `handed` just before, its total running on until the call it made returns, and a function
+// that comes round again in a chain of such calls takes up the entry it has, so the chain needs no
+// more room than it has functions.
+
+private extern "calloc" profile_calloc(n: usize, size: usize) -> *u8
+private extern "realloc" profile_realloc(p: *u8, size: usize) -> *u8
+private extern "free" profile_free(p: *u8) -> unit
+private extern "avin_rt_profile_clock" profile_clock() -> u64
+private extern "avin_rt_profile_write" profile_write(p: *const u8, n: usize) -> unit
+private extern "avin_rt_profile_watch" watch_interrupt() -> unit
+
+/** What one function has cost on one carrier. */
+struct ProfileSum
+    calls: u64
+    /** Nanoseconds and bytes spent in the function itself. */
+    own: u64
+    bytes: u64
+    /** Nanoseconds from its outermost calls to their returns. */
+    total: u64
+
+/** One carrier's sums, by function. They outlive the carrier. */
+struct ProfileSums
+    next: *ProfileSums
+    rows: *ProfileSum
+
+/** One call a thread is inside. */
+struct ProfileCall
+    row: u32
+    /** Whether the call has made a call in tail position, with which it ends. */
+    handed: bool
+    /** Whether no other call of the function was running when it began. */
+    outermost: bool
+    began: u64
+
+/** One thread's calls, and its clock. */
+struct Profile
+    next: *Profile
+    prev: *Profile
+    calls: *ProfileCall
+    depth: usize
+    room: usize
+    /** How many of the calls are of each function. */
+    running: *u32
+    /** The time the thread has run, and the reading of the machine's clock it runs from. */
+    clock: u64
+    last: u64
+    parked: bool
+    allocated: usize
+
+/** Leave the times out of the report. */
+const ProfileNoTimes: u32 = 1
+/** Report every function called, however many. */
+const ProfileAll: u32 = 2
+/** How many functions the report shows otherwise. */
+const ProfileRows: usize = 20
+/** The widest line of the report. */
+const ProfileWidth: usize = 72
+
+private var profile_functions: **TrapSite = null
+private var profile_count: usize = 0
+private var profile_flags: u32 = 0
+private var profile_began: u64 = 0
+private var profile_lock: SleepLock = SleepLock.new()
+private var profiles: *Profile = null
+private var profile_sums: *ProfileSums = null
+
+/** Begins the profile of a program of `count` functions, each named and placed by the site at its
+ * place in `functions`. Called once, before any code of the program runs. */
+@export("avin_rt_profile_begin")
+profile_begin(ctx: *Context, functions: **TrapSite, count: long, flags: int)
+    profile_functions = functions
+    profile_count = usize(count)
+    profile_flags = u32(flags)
+    if profile_flags & ProfileNoTimes == 0 then profile_began = profile_clock()
+    watch_interrupt()
+
+private profile_now() -> u64 = if profile_flags & ProfileNoTimes != 0 then 0 else profile_clock()
+
+// The profile of the thread of `ctx`, made at its first call.
+private profile_of(ctx: *Context) -> *Profile
+    if ctx.profile != null then return ctx.profile
+    val p: *Profile = ptr_cast(profile_calloc(1, sizeof(Profile)))
+    p.running = ptr_cast(profile_calloc(profile_count + 1, sizeof(u32)))
+    p.last = profile_now()
+    p.allocated = ctx.allocated
+    profile_lock.lock()
+    p.next = profiles
+    if profiles != null then profiles.prev = p
+    profiles = p
+    profile_lock.unlock()
+    ctx.profile = p
+    p
+
+// The sums of the carrier `ctx` is running on.
+private sums_of(ctx: *Context) -> *ProfileSum
+    val k = ctx.carrier
+    if k.profile != null then return k.profile
+    val s: *ProfileSums = ptr_cast(profile_calloc(1, sizeof(ProfileSums)))
+    s.rows = ptr_cast(profile_calloc(profile_count + 1, sizeof(ProfileSum)))
+    profile_lock.lock()
+    s.next = profile_sums
+    profile_sums = s
+    profile_lock.unlock()
+    k.profile = s.rows
+    s.rows
+
+// Charges what the thread has spent since its last event to the function on top.
+private close_slice(ctx: *Context, p: *Profile, sums: *ProfileSum)
+    val now = profile_now()
+    val spent = if p.parked || now < p.last then 0u64 else now - p.last
+    p.clock += spent
+    p.last = now
+    if p.depth > 0
+        val row = usize(p.calls[p.depth - 1].row)
+        sums[row].own += spent
+        sums[row].bytes += u64(ctx.allocated - p.allocated)
+    p.allocated = ctx.allocated
+
+// Takes the newest call off.
+private end_call(p: *Profile, sums: *ProfileSum)
+    p.depth -= 1
+    val row = usize(p.calls[p.depth].row)
+    p.running[row] -= 1
+    if p.calls[p.depth].outermost then sums[row].total += p.clock - p.calls[p.depth].began
+
+/** A call of function `row` begins on the calling thread. */
+@export("avin_rt_profile_enter")
+profile_enter(ctx: *Context, row: long)
+    val p = profile_of(ctx)
+    val sums = sums_of(ctx)
+    close_slice(ctx, p, sums)
+    val n = usize(row)
+    sums[n].calls += 1
+    var i = p.depth
+    while i > 0 && p.calls[i - 1].handed
+        i -= 1
+        if usize(p.calls[i].row) == n
+            // The function comes round again in a chain of tail calls: its entry moves to the top.
+            val found = p.calls[i]
+            while i + 1 < p.depth
+                p.calls[i] = p.calls[i + 1]
+                i += 1
+            p.calls[i] = ProfileCall(found.row, false, found.outermost, found.began)
+            return
+    if p.depth == p.room
+        // The report may be reading the calls from another thread.
+        profile_lock.lock()
+        val room = if p.room == 0 then 64 else p.room * 2
+        p.calls = ptr_cast(profile_realloc(ptr_cast(p.calls), room * sizeof(ProfileCall)))
+        p.room = room
+        profile_lock.unlock()
+    p.calls[p.depth] = ProfileCall(u32(n), false, p.running[n] == 0, p.clock)
+    p.running[n] += 1
+    p.depth += 1
+
+/** The newest call of the calling thread returns, and with it each call that ended by making it. */
+@export("avin_rt_profile_leave")
+profile_leave(ctx: *Context)
+    val p = ctx.profile
+    if p == null || p.depth == 0 then return
+    val sums = sums_of(ctx)
+    close_slice(ctx, p, sums)
+    end_call(p, sums)
+    while p.depth > 0 && p.calls[p.depth - 1].handed
+        end_call(p, sums)
+
+/** The newest call of the calling thread ends with the call it is about to make. */
+@export("avin_rt_profile_hand")
+profile_hand(ctx: *Context)
+    val p = ctx.profile
+    if p != null && p.depth > 0 then p.calls[p.depth - 1].handed = true
+
+/** Function `row`, running, calls itself in tail position, which is a jump to its start. */
+@export("avin_rt_profile_again")
+profile_again(ctx: *Context, row: long)
+    val sums = sums_of(ctx)
+    sums[usize(row)].calls += 1
+
+/** How many calls the thread of `ctx` is inside, which `profile_unwind` returns to. */
+profile_depth(ctx: *Context) -> usize = if ctx.profile == null then 0 else ctx.profile.depth
+
+/** Ends the calls of the thread of `ctx` past the first `depth`, whose frames a trap or a cancellation
+ * has dropped. */
+profile_unwind(ctx: *Context, depth: usize)
+    val p = ctx.profile
+    if p == null then return
+    profile_resume(ctx)
+    val sums = sums_of(ctx)
+    close_slice(ctx, p, sums)
+    while p.depth > depth
+        end_call(p, sums)
+
+/** The thread of `ctx` stops running, to wait or to let another run: its clock stops. */
+profile_pause(ctx: *Context)
+    val p = ctx.profile
+    if p == null || p.parked || ctx.carrier == null then return
+    close_slice(ctx, p, sums_of(ctx))
+    p.parked = true
+
+/** The thread of `ctx` runs again. */
+profile_resume(ctx: *Context)
+    val p = ctx.profile
+    if p == null || !p.parked then return
+    p.last = profile_now()
+    p.parked = false
+
+/** The thread of `ctx` ends: its calls end, and its profile is given back. */
+profile_end(ctx: *Context)
+    val p = ctx.profile
+    if p == null then return
+    if ctx.carrier != null then profile_unwind(ctx, 0)
+    profile_lock.lock()
+    if p.prev != null then p.prev.next = p.next else profiles = p.next
+    if p.next != null then p.next.prev = p.prev
+    profile_lock.unlock()
+    ctx.profile = null
+    profile_free(ptr_cast(p.calls))
+    profile_free(ptr_cast(p.running))
+    profile_free(ptr_cast(p))
+
+/** Writes the report to standard error, once. Other threads may still be running: each one's calls
+ * count as they stand. */
+profile_report()
+    if profile_functions == null then return
+    profile_lock.lock()
+    val text = profile_text()
+    profile_functions = null
+    profile_lock.unlock()
+    profile_write(as_ptr(text.bytes), text.bytes.len)
+
+/** The interrupt signal has come, and ends the program once the report is written. */
+@export("avin_rt_profile_interrupted")
+profile_interrupted() = profile_report()
+
+// The report, with `profile_lock` held.
+private profile_text() -> string
+    var sums: Buf[ProfileSum] = buf()
+    for _ in 0..<profile_count do sums.push(ProfileSum(0, 0, 0, 0))
+    var s = profile_sums
+    while s != null
+        for i in 0..<profile_count
+            sums[i] = ProfileSum(sums[i].calls + s.rows[i].calls, sums[i].own + s.rows[i].own, sums[i].bytes + s.rows[i].bytes, sums[i].total + s.rows[i].total)
+        s = s.next
+    // The calls still running count up to now.
+    val now = profile_now()
+    var p = profiles
+    while p != null
+        val spent = if p.parked || now < p.last then 0u64 else now - p.last
+        for i in 0..<p.depth
+            val c = p.calls[i]
+            if c.outermost then sums[usize(c.row)].total += p.clock + spent - c.began
+        if p.depth > 0 then sums[usize(p.calls[p.depth - 1].row)].own += spent
+        p = p.next
+    var rows: Buf[ProfileLine] = buf()
+    for i in 0..<profile_count
+        if sums[i].calls == 0 then continue
+        val site = profile_functions[i]
+        rows.push(ProfileLine(text_string(site.reason), text_string(site.file), site.line, site.col, sums[i]))
+    val elapsed = if now < profile_began then 0u64 else now - profile_began
+    profile_table(rows, profile_flags & ProfileNoTimes == 0, profile_flags & ProfileAll != 0, elapsed)
+
+/** One function in the report. */
+struct ProfileLine
+    name: string
+    file: string
+    line: usize
+    col: usize
+    sum: ProfileSum
+
+// Whether `a` is above `b`: by the time in the function itself, or with no times by calls; then by
+// calls, by bytes, and by place, so that functions level in all else are always in one order.
+private profile_above(a: ProfileLine, b: ProfileLine, times: bool) -> bool
+    if times && a.sum.own != b.sum.own then return a.sum.own > b.sum.own
+    if a.sum.calls != b.sum.calls then return a.sum.calls > b.sum.calls
+    if a.sum.bytes != b.sum.bytes then return a.sum.bytes > b.sum.bytes
+    if a.file != b.file then return a.file < b.file
+    if a.line != b.line then return a.line < b.line
+    if a.col != b.col then return a.col < b.col
+    a.name < b.name
+
+/** The report's text: a line saying what was profiled, the column names, and a line for each function
+ * of `rows`, the 20 at the top of the order without `all`. No line is wider than `ProfileWidth`. */
+profile_table(rows: Buf[ProfileLine], times: bool, all: bool, elapsed: u64) -> string
+    var order: Buf[usize] = buf()
+    for i in 0..<rows.len()
+        order.push(i)
+        var j = i
+        while j > 0 && profile_above(rows[order[j]], rows[order[j - 1]], times)
+            val t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+    var out = str_builder()
+    val n = rows.len()
+    out.push(s"avin: profile: $n " + (if n == 1 then "function" else "functions") + " called")
+    if times then out.push(", " + profile_time(elapsed))
+    out.push("\n")
+    if n == 0 then return out.finish()
+    val shown = if all || n <= ProfileRows then n else ProfileRows
+    var widest = 5usize
+    for k in 0..<shown
+        val c = grouped(rows[order[k]].sum.calls)
+        if c.bytes.len > widest then widest = c.bytes.len
+    val head = pad_left("calls", widest) + (if times then "    self   total" else "") + "  memory  function"
+    out.push(head + "\n")
+    val left = head.bytes.len - 8
+    for k in 0..<shown
+        val r = rows[order[k]]
+        out.push(pad_left(grouped(r.sum.calls), widest))
+        if times then out.push(pad_left(profile_time(r.sum.own), 8) + pad_left(profile_time(r.sum.total), 8))
+        out.push(pad_left(profile_size(r.sum.bytes), 8) + "  " + profile_name(r, ProfileWidth - left) + "\n")
+    if shown < n then out.push(s"and ${n - shown} more: --profile=all shows every function\n")
+    out.finish()
+
+// The function's name and place in `room` columns: a name too long is cut, and then the file's.
+private profile_name(r: ProfileLine, room: usize) -> string
+    val at = ":" + r.line.to_string()
+    val file = cut_text(r.file, room - at.bytes.len - 16)
+    cut_text(r.name, room - at.bytes.len - columns_in(file) - 1) + " " + file + at
+
+private columns_in(text: string) -> usize
+    var n = 0usize
+    for b in text.bytes
+        if b & 0xC0 != 0x80 then n += 1
+    n
+
+// `text` in at most `room` columns, `..` standing for what is left out of its end.
+private cut_text(text: string, room: usize) -> string
+    if columns_in(text) <= room then return text
+    var n = 0usize
+    for i in 0..<text.bytes.len
+        if text.bytes[i] & 0xC0 != 0x80
+            if n == room - 2 then return text[0..<i] + ".."
+            n += 1
+    text
+
+private pad_left(text: string, width: usize) -> string
+    var out = str_builder()
+    for _ in text.bytes.len..<width do out.push(" ")
+    out.push(text)
+    out.finish()
+
+// A count with its thousands apart: `1,664,079`.
+private grouped(n: u64) -> string
+    val digits = n.to_string()
+    var out = str_builder()
+    for i in 0..<digits.bytes.len
+        if i > 0 && (digits.bytes.len - i) % 3 == 0 then out.push(",")
+        out.push(digits[i..<i + 1])
+    out.finish()
+
+/** A time in six columns or fewer, in the unit that shows three digits of it. */
+profile_time(ns: u64) -> string
+    if ns < 1000 then return ns.to_string() + "ns"
+    if ns < 999500 then return three_digits(ns, 1000) + "us"
+    if ns < 999500000 then return three_digits(ns, 1000000) + "ms"
+    three_digits(ns, 1000000000) + "s"
+
+/** A number of bytes in six columns or fewer: `0`, `640B`, `1.56MB`. */
+profile_size(n: u64) -> string
+    if n == 0 then return "0"
+    if n < 1000 then return n.to_string() + "B"
+    if n < 999500 then return three_digits(n, 1000) + "kB"
+    if n < 999500000 then return three_digits(n, 1000000) + "MB"
+    if n < 999500000000 then return three_digits(n, 1000000000) + "GB"
+    three_digits(n, 1000000000000) + "TB"
+
+// `n / unit` rounded to three digits, or to a whole number where that has more.
+private three_digits(n: u64, unit: u64) -> string
+    val hundredths = (n + unit / 200) / (unit / 100)
+    if hundredths < 1000 then return (hundredths / 100).to_string() + "." + two(hundredths % 100)
+    val tenths = (n + unit / 20) / (unit / 10)
+    if tenths < 1000 then return (tenths / 10).to_string() + "." + (tenths % 10).to_string()
+    ((n + unit / 2) / unit).to_string()
+
+private two(n: u64) -> string = if n < 10 then "0" + n.to_string() else n.to_string()
