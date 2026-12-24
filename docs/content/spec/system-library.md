@@ -399,14 +399,14 @@ pipes while it runs, a request written and its reply read, as an editor talks to
 import avin.process.Command
 
 main() -> int
-  val doubler = Command("/bin/sh", "-c", "while read n; do echo $((n * 2)); done").pipeInput().pipeOutput().start().ok.get
+  val doubler = Command("/bin/sh", "-c", "while read n; do echo $((n * 2)); done").pipeInput().pipeOutput().start().get
   val requests = doubler.stdin()
   val replies = doubler.stdout()
   for n in [1, 20, 300]
     _ = requests.writeText(s"$n\n")
-    println(s"$n doubled is ${replies.readLine().ok.get.get}")
+    println(s"$n doubled is ${replies.readLine().get.get}")
   _ = requests.close()
-  println(s"after its input ended: ${replies.readLine().ok.get}, ${doubler.waitFor().ok.get}")
+  println(s"after its input ended: ${replies.readLine().get}, ${doubler.waitFor().get}")
   0
 ```
 
@@ -1195,7 +1195,7 @@ main()
     pieces.send(Ok(Vector.empty[byte]())))
   val reader = ChannelReader(pieces)
   loop
-    val piece = reader.read(64).ok.get
+    val piece = reader.read(64).get
     if piece.length == 0 then break
     println(string.fromUtf8Lossy(piece))
 ```
@@ -1814,22 +1814,22 @@ import avin.fs
 import avin.threads.{Channel, Mutex, scope, spawn}
 
 main()
-  val dir = fs.createTempDir("files").ok.get
-  val log = Mutex(fs.append(dir + "/app.log").ok.get)
+  val dir = fs.createTempDir("files").get
+  val log = Mutex(fs.append(dir + "/app.log").get)
   scope(s ->
     for t in 0..<4
       s.spawn(() ->
         _ = log.with(f -> f.writeText(s"thread $t\n").isOk)
         ()))
   _ = log.with(f -> f.flush().isOk)
-  println(fs.readText(dir + "/app.log").ok.get.split("\n").filter(l -> not l.isEmpty).length)
+  println(fs.readText(dir + "/app.log").get.split("\n").filter(l -> not l.isEmpty).length)
   val files = Channel[fs.File]()
   val writer = spawn(() ->
     val f = files.receive().get
     f.writeText("received\n").isOk and f.close().isOk)
-  files.send(fs.create(dir + "/sent.txt").ok.get)
+  files.send(fs.create(dir + "/sent.txt").get)
   println(writer.join())
-  print(fs.readText(dir + "/sent.txt").ok.get)
+  print(fs.readText(dir + "/sent.txt").get)
   _ = fs.removeDirAll(dir)
 ```
 
@@ -1873,9 +1873,9 @@ renew(dir: string) -> Result[string, IoError]
       Ok("renewed")
 
 main()
-  val dir = fs.createTempDir("shared").ok.get
+  val dir = fs.createTempDir("shared").get
   println(renew(dir))
-  val held = fs.lock(dir + "/renew.lock").ok.get
+  val held = fs.lock(dir + "/renew.lock").get
   println(renew(dir))
   println(withTimeout(seconds(1), _ -> fs.lock(dir + "/renew.lock")).isEmpty)
   println(held.close())
@@ -3180,8 +3180,8 @@ data TaskPatch(
 
 main()
   println(cbor.toTree(TaskPatch(None, Some(None))))
-  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(None, Some(None)))).ok.get)
-  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(Some(Some("tea")), None))).ok.get)
+  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(None, Some(None)))).get)
+  println(cbor.decode[TaskPatch](cbor.encode(TaskPatch(Some(Some("tea")), None))).get)
 ```
 
 ```text output
@@ -4451,8 +4451,8 @@ import avin.time.seconds
 
 main()
   val fast = TcpOptions(noDelay = true, keepAlive = Some(KeepAlive(idle = seconds(30))))
-  val l = TcpListener.bind("127.0.0.1", 0, ListenOptions(reusePort = true, connections = fast)).ok.get
-  val c = TcpStream.connect("127.0.0.1", l.port(), options = fast).ok.get
+  val l = TcpListener.bind("127.0.0.1", 0, ListenOptions(reusePort = true, connections = fast)).get
+  val c = TcpStream.connect("127.0.0.1", l.port(), options = fast).get
   println(c.noDelay(), c.keepAlive().map(k -> k.map(a -> a.idle)))
   _ = c.close()
   _ = l.close()
@@ -4996,7 +4996,7 @@ import avin.net.TcpServer
 main()
   val server = TcpServer.start("0.0.0.0", 7000, (s, _) ->
     while s.readLine() is Ok(Some(line))
-      s.writeText(line + "\n")).ok.get
+      s.writeText(line + "\n")).get
   server.join()
 ```
 
@@ -5066,7 +5066,7 @@ answer(r: ServerRequest) -> Response = r.path match
   _ -> plainError(404)
 
 main()
-  http.serve("0.0.0.0", 8080, answer).ok.get.join()
+  http.serve("0.0.0.0", 8080, answer).get.join()
 ```
 
 The system library holds the server and the vocabulary every HTTP program shares: requests,
@@ -5291,7 +5291,7 @@ me(r: ServerRequest) -> Response = r.value[User]() match
 
 main()
   val secured = auth(me)
-  http.serve("0.0.0.0", 8080, r -> if r.path == "/api/me" then secured(r) else me(r)).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> if r.path == "/api/me" then secured(r) else me(r)).get.join()
 ```
 
 `GET /api/me` with an `Authorization` header is answered `hello` and the token; `/me`, outside
@@ -5521,7 +5521,7 @@ class Breaking(): Reader
 
 main()
   val server = http.serve("127.0.0.1", 0, _ -> Response.stream(200, "text/plain", w ->
-    if io.copy(Breaking(), w) is Err(e) then w.abort(e.message))).ok.get
+    if io.copy(Breaking(), w) is Err(e) then w.abort(e.message))).get
   Client().get(s"http://127.0.0.1:${server.port()}/") match
     Ok(r) -> println(s"${r.status} ${r.text}")
     Err(e) -> println(e.message)
@@ -5803,9 +5803,9 @@ main()
     if r.header("Upgrade") == Some("shout/1") then
       Response.upgrade("shout/1", u -> shout(u.stream)).withHeader("X-Volume", "11")
     else Response.text(426, "only shout/1 is spoken here")
-  ).ok.get
+  ).get
   val client = Client()
-  val proxy = http.serve("127.0.0.1", 0, r -> forward(client, s"http://127.0.0.1:${origin.port()}", r)).ok.get
+  val proxy = http.serve("127.0.0.1", 0, r -> forward(client, s"http://127.0.0.1:${origin.port()}", r)).get
   for protocol in ["whisper", "shout/1"]
     val asked = Request("GET", s"http://127.0.0.1:${proxy.port()}/").withHeader("Upgrade", protocol)
     http.upgrade(asked) match
@@ -5869,7 +5869,7 @@ echo(ws: WebSocket)
       Err(_) -> return
 
 main()
-  http.serve("0.0.0.0", 8080, r -> webSocket(r, echo)).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> webSocket(r, echo)).get.join()
 ```
 
 `webSocket(request, session, protocols = [], maxMessageBytes = 1048576, closeTimeout = seconds(5),
@@ -5953,7 +5953,7 @@ chat(ws: WebSocket, room: Room)
 
 main()
   val room = Room()
-  http.serve("0.0.0.0", 8080, r -> webSocket(r, ws -> chat(ws, room))).ok.get.join()
+  http.serve("0.0.0.0", 8080, r -> webSocket(r, ws -> chat(ws, room))).get.join()
 ```
 
 A send answers `Ok` once its message is queued while the WebSocket is open; one the WebSocket closes
@@ -6218,12 +6218,12 @@ import avin.net.http
 import avin.net.http.{Client, Request, Response}
 
 main()
-  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, "hello, world")).ok.get
+  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, "hello, world")).get
   val base = s"http://127.0.0.1:${server.port()}"
   val client = Client()
   for _ in 1..3
-    println(client.get(s"$base/").ok.get.text)
-  val length = client.stream(Request("GET", s"$base/"), r -> r.body.readAll().ok.get.length).ok.get
+    println(client.get(s"$base/").get.text)
+  val length = client.stream(Request("GET", s"$base/"), r -> r.body.readAll().get.length).get
   println(s"$length bytes, streamed")
   println(client.stats())
   client.close()
@@ -6313,7 +6313,7 @@ import avin.net.http.{Client, Request, Response}
 import avin.threads.{Channel, spawn}
 
 main()
-  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, s"${r.header("Transfer-Encoding")} ${r.text}")).ok.get
+  val server = http.serve("127.0.0.1", 0, r -> Response.text(200, s"${r.header("Transfer-Encoding")} ${r.text}")).get
   val client = Client()
   val pieces = Channel[Result[Vector[byte], IoError]](1)
   _ = spawn(() ->
@@ -6424,9 +6424,9 @@ passOn(uplink: Uplink, down: Channel[Piece], w: BodyWriter)
 
 main()
   val client = Client()
-  val upstream = http.serve("127.0.0.1", 0, r -> Response.text(200, r.text.toUpper)).ok.get
+  val upstream = http.serve("127.0.0.1", 0, r -> Response.text(200, r.text.toUpper)).get
   val base = s"http://127.0.0.1:${upstream.port()}"
-  val front = http.serve("127.0.0.1", 0, r -> forward(client, base, r), streamsBody = _ -> true).ok.get
+  val front = http.serve("127.0.0.1", 0, r -> forward(client, base, r), streamsBody = _ -> true).get
   println(http.post(s"http://127.0.0.1:${front.port()}/", "passed through", "text/plain").map(r -> r.text))
   front.shutdown()
   upstream.shutdown()
@@ -6457,12 +6457,12 @@ import avin.net.http.{Client, CookieJar, Request, Response}
 main()
   val server = http.serve("127.0.0.1", 0, r -> r.target match
     "/login" -> Response.empty(302).withHeader("Location", "/home").withHeader("Set-Cookie", "sid=abc; Path=/; HttpOnly")
-    _ -> Response.text(200, s"cookie: ${r.header("Cookie").getOrElse("none")}")).ok.get
+    _ -> Response.text(200, s"cookie: ${r.header("Cookie").getOrElse("none")}")).get
   val base = s"http://127.0.0.1:${server.port()}"
   val jar = CookieJar()
   val client = Client(cookies = Some(jar))
-  println(client.get(s"$base/login").ok.get.text)
-  println(client.send(Request("GET", s"$base/").withBearer("t0ken")).ok.get.text)
+  println(client.get(s"$base/login").get.text)
+  println(client.send(Request("GET", s"$base/").withBearer("t0ken")).get.text)
   println(jar.header("http://127.0.0.1/"))
   println(jar.all().map(c -> s"${c.name} ${c.domain} ${c.path} hostOnly=${c.hostOnly} httpOnly=${c.httpOnly}"))
   server.stop()

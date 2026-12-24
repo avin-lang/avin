@@ -20775,6 +20775,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `avin.cbor` and `avin.msgpack` keep their own few lines of big-endian code: a MessagePack timestamp
   took twice as long through a reader or a writer of its own, and small integers written through a
   `BinaryWriter` up to twice as long as through their `Buffer`.
+- Settled on the user's delegation 2026-12-22 (branch `result-get`): **`Result` has `get`, answering
+  the value of an `Ok` and trapping on an `Err` with the error in the trap**, `get of Err: <error>`,
+  at the caller's place, as `Option.get` does ([errors](/spec/errors/#option-and-result)). WHY: a
+  test or a script wrote `.ok.get`, which dropped the error and said only "get of None", or carried
+  a helper of its own. No reason for leaving it out was on record. ALTERNATIVES: `expect(message)`
+  (a sentence to invent at each call, where the error already says what went wrong); leaving it to
+  `getOrElse(fail(…))`, which cannot name the error. Review with the user: it makes trapping on a
+  failure as short as `?` is.
+- Proposed (branch `result-get`): **`Result.get` puts no bound on the error type; an error with no
+  `Display` is shown by its type's name**, as `println` shows it. WHY: every `Result` has the
+  method, and generic code over any `E` may call it; the name still says what kind of failure it
+  was. ALTERNATIVES: `get` only where `E: Display`, as a `main` that answers a `Result` asks (the
+  method would be missing from some results, and a generic caller would need the bound); the error's
+  `Debug` form where there is no `Display` (a form nobody chose to show).
+- Proposed 2026-12-22, not built (branch `result-get`): **the mirror for tests, `getErr`, answering
+  the error of an `Err` and trapping on an `Ok` with `getErr of Ok: <value>`.** WHY: a test of a
+  refusal writes `.err.get`, which on an unexpected success says "get of None" and not what was
+  answered. ALTERNATIVES: leave it to `assertEq(r, Err(…))`, which shows both sides but needs the
+  whole error written out, `Eq` and `Debug`.
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,
