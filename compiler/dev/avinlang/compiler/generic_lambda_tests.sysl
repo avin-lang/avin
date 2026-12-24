@@ -1,0 +1,89 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// How generic lambdas, `[T] -> (x: T) -> x`, and generic function types, `[T] -> (T) -> T`, are read,
+// told apart from lists and vectors, refused and formatted.
+
+// The tree of `text`'s functions, or its diagnostics.
+private lambda_tree(text: string) -> string
+    val src = source_of("test.avin", text)
+    val parsed = parse(src)
+    if parsed.report.has_errors() then return unwrapped(parsed.report.render(src))
+    var out = ""
+    for item in parsed.file.items
+        if item is FunctionItem(f) then out = out + show_function(f)
+    out
+
+private body_reads(body: string, shown: string) = assert_eq(lambda_tree(s"t() = $body\n"), s"(def t() $shown)")
+
+private type_reads(ty: string) = assert_eq(lambda_tree(s"t(f: $ty) = 1\n"), s"(def t(f: $ty) 1)")
+
+private refused(text: string, message: string) = assert(lambda_tree(text).contains(message), lambda_tree(text))
+
+private keeps_format(text: string) = assert_eq(format_text("test.avin", text).unwrap(), text)
+
+@test("a type parameter list and `->` before a lambda make a generic lambda")
+generic_lambda_forms()
+    body_reads("[T] -> (x: T) -> x", "(generic [T] (fn (x: T) x))")
+    body_reads("[T: Ord & Show] -> (x: T, y: T) -> x < y", "(generic [T: Ord & Show] (fn (x: T y: T) (x < y)))")
+    body_reads("[A] -> x -> x", "(generic [A] (fn (x) x))")
+    body_reads("[T] -> () -> 1", "(generic [T] (fn () 1))")
+    body_reads("f([T] -> (x: T) -> x, 1)", "(call f (generic [T] (fn (x: T) x)) 1)")
+    body_reads("[[T] -> (x: T) -> x]", "[(generic [T] (fn (x: T) x))]")
+
+@test("a generic lambda may yield one, and take a constructor parameter")
+generic_lambda_nested()
+    body_reads("(n: int) -> [T] -> (x: T) -> x", "(fn (n: int) (generic [T] (fn (x: T) x)))")
+    body_reads("[A] -> (a: A) -> [B] -> (b: B) -> a", "(generic [A] (fn (a: A) (generic [B] (fn (b: B) a))))")
+    assert(lambda_tree("t() = [F[_]: Functor, A] -> (x: F[A]) -> x\n").starts_with("(def t() (generic [F[_]: Functor, A] (fn (x: F[A]) x))"))
+
+@test("a list, an index and type arguments are read as before")
+lists_stay_lists()
+    body_reads("[x]", "[x]")
+    body_reads("[x, y]", "[x y]")
+    assert(!lambda_tree("t() = f[int]\n").contains("generic"))
+    assert(!lambda_tree("t() = f[int](1)\n").contains("generic"))
+
+@test("the `->` of a match arm is never taken into a generic lambda")
+arms_stay_arms()
+    val pattern = lambda_tree("t(x: Vector[int]) = x match\n  [y] -> y\n  _ -> 0\n")
+    assert(!pattern.contains("generic") && !pattern.contains("error"), pattern)
+    val guard = lambda_tree("t(x: Vector[int], y: int) = x match\n  z if z == [y] -> y\n  _ -> 0\n")
+    assert(!guard.contains("generic") && !guard.contains("error"), guard)
+    val empty = lambda_tree("t(x: Vector[int]) = x match\n  z if z == [] -> 1\n  _ -> 0\n")
+    assert(!empty.contains("generic") && !empty.contains("error"), empty)
+    val body = lambda_tree("t(x: int) = x match\n  z if z == 1 -> [T] -> (y: T) -> y\n  _ -> g\n")
+    assert(body.contains("(generic [T] (fn (y: T) y))"), body)
+
+@test("a type parameter list and `->` before a function type make a generic function type")
+generic_types()
+    type_reads("[T] -> (T) -> T")
+    type_reads("[T: Ord, U >: T] -> (T, -> U) -> [V] -> (V) -> (T, U)")
+    type_reads("(int) -> [T] -> (T) -> T")
+    type_reads("([T] -> (T) -> T) | int")
+    type_reads("Map[string, [T] -> (T) -> T]")
+
+@test("`[]T` is still a vector")
+vectors_stay_vectors() = assert_eq(lambda_tree("t(f: []int) = 1\n"), "(def t(f: Vector[int]) 1)")
+
+@test("a generic lambda or type that is not complete is refused by what is missing")
+generic_lambda_refusals()
+    refused("t() = [T] -> 1\n", "a lambda follows a generic lambda's type parameters")
+    refused("t() = [] -> (x: int) -> x\n", "expected at least one type parameter")
+    refused("t() = [+T] -> (x: T) -> x\n", "variance is written on the parameters of a data type, a class or a trait, not of a generic lambda")
+    refused("t() = [A] -> [B] -> (x: A) -> x\n", "one list holds every type parameter")
+    refused("t(f: [T] -> T) = 1\n", "a function type follows a generic function type's type parameters")
+    refused("t(f: [T] -> T -> T) = 1\n", "are written in parentheses")
+    refused("t(f: [T]) = 1\n", "`->` and a function type after its type parameters")
+    refused("t(f: [-T] -> (T) -> int) = 1\n", "not of a generic function type")
+    refused("t(f: @sendable [T] -> (T) -> T) = 1\n", "a generic function type cannot be `@sendable`")
+    refused("t(f: [T] -> @sendable (T) -> T) = 1\n", "a generic function type cannot be `@sendable`")
+
+@test("fmt: generic lambdas and generic function types keep their form")
+generic_lambda_format()
+    keeps_format("val same: [T] -> (T) -> T = [T] -> (x: T) -> x\n")
+    keeps_format("val f = [T: Ord & Show, F[_]: Functor] -> (x: T, y: T) -> if x < y then y else x\n")
+    keeps_format("val f = [T] -> (x: T) ->\n  val y = x\n  y\n")
+    keeps_format("both(f: [T] -> (T) -> T) -> (int, string) = (f[int](1), f(\"one\"))\n")

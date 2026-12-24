@@ -627,7 +627,9 @@ private prefix(t: Spanned[Token], p: *Parser) -> &Expr
                     val operand = expression(p, PrefixBinding)
                     return Expr(t.span.to(operand.span), Unary(op, operand))
                 None -> ()
-            if text == "[" then return collection(p, t.span, false)
+            if text == "["
+                if generic_lambda_ahead(p) then return generic_lambda(p, t)
+                return collection(p, t.span, false)
             if text == "{" then return collection(p, t.span, true)
             if text == "(" then return parenthesized(p, t.span)
             // Inside brackets the lexer opens a block for a lambda written as clauses under a line
@@ -1622,6 +1624,45 @@ private lambda_params_ahead(p: *Parser) -> bool
         if token.value == Dedent || token.value == Newline then return false
         i += 1
     false
+
+/** Whether the `[` just consumed begins the type parameters of a generic lambda: the `]` that closes it
+ * is followed by `->`, which follows no list. The arrow that ends a match guard is not one, so
+ * `x if x == [y] -> …` compares with a list. */
+private generic_lambda_ahead(p: *Parser) -> bool
+    var depth = 1
+    var i = 0usize
+    loop
+        val token = p.toks.peek_at(i) match
+            Some(t) -> t
+            None -> return false
+        if token.value == Dedent || token.value == Newline || token.value == Indent then return false
+        val word = p.spelling(token)
+        if word == "[" || word == "(" || word == "{" then depth += 1
+        elif word == "]" || word == ")" || word == "}"
+            depth -= 1
+            if depth == 0 then return p.ahead(i + 1) == "->" && p.lambda_boundary != Some(p.toks.position + i + 1)
+        i += 1
+    false
+
+/** A generic lambda, `[T: Ord] -> (x: T) -> x`, whose `[`, `open`, has been consumed. What follows the
+ * list is a lambda in any of its forms, one of clauses or of `match` arms included. */
+private generic_lambda(p: *Parser, open: Spanned[Token]) -> &Expr
+    val type_params = type_param_list(p)
+    refuse_variance(p, type_params, "a generic lambda")
+    p.expect("->")
+    val start = p.toks.here()
+    val lambda = expression(p, 0)
+    val span = open.span.to(lambda.span)
+    lambda.kind match
+        Lambda(_, _) -> Expr(span, GenericLambda(type_params, lambda))
+        MatchFunction(_) -> Expr(span, GenericLambda(type_params, lambda))
+        Invalid -> lambda
+        GenericLambda(_, _) ->
+            p.report.add(error(start, "one list holds every type parameter of a generic lambda, as in `[A, B] -> (a: A, b: B) -> a`"))
+            Expr(span, Invalid)
+        _ ->
+            p.report.add(error(lambda.span, "a lambda follows a generic lambda's type parameters, as in `[T] -> (x: T) -> x`"))
+            Expr(span, Invalid)
 
 private parse_lambda(p: *Parser, at: Span) -> &Expr
     var params: Buf[LambdaParam] = buf()
