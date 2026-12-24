@@ -20825,12 +20825,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   would still ask); have the program mark the parameter (a second way to say what the fields say).
   Review with the user: adding a field that needs the trait of a parameter now narrows where the type
   has it, seen at the uses.
-- Proposed 2026-12-23 (branch `phantom-display`): **a type that derives a trait and also implements it
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **a type that derives a trait and also implements it
   for one instance of itself keeps every parameter bounded.** WHY: the two are written together only
   because the instance's argument lacks the trait; without the bound both would hold of it, and a
   program that compiles would be refused. ALTERNATIVE: report the overlap and have the program drop
   one.
-- Proposed 2026-12-23 (branch `phantom-display`): **the fields are asked for the derived trait, also under
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **the fields are asked for the derived trait, also under
   a template whose hook asks another trait of them, and where a field lacks it at any arguments each
   parameter a field names stays bounded.** WHY: the hook's bound is known only from the template's
   body, checked after every conformance is known. So `data Labelled[A: FromText](value: A) derives
@@ -21540,29 +21540,6 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
   out, longer, and wrong to read as the constructor call it looks like.
 
-- Proposed 2026-12-24 (branch `view-to-sysl`; [bytes lent for a
-  call](/spec/sysl-bindings/#bytes-lent-for-a-call)): **an `avin.c.ByteView` is a Sysl binding's own
-  parameter, and arrives as a `[]const u8` over the same bytes.** WHY: showing a page a C library drew
-  copied it into an array, which was all an array was for. The bytes are not on Avin's heap, so the rule
-  that Avin's heap never enters Sysl is kept.
-  - **A use of the lender during the call stops the program.** Only a callback can make one, and it could
-    free the bytes Sysl is reading. ALTERNATIVES: closing the view and leaving Sysl the slice (reads
-    freed memory); putting the use off until the call returns (a `close()` that has not closed, and a
-    method whose answer is wanted now cannot wait); copying whenever the binding also takes a callback
-    (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
-  - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
-    whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
-    It is not complete: what is stored through a shared, trait or callback-lent handle is not seen, nor
-    is what C code Sysl calls keeps without its declaration saying so.
-    ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
-    parameter saying it is borrowed (says what the type says already).
-  - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are
-    refused there, since a Sysl `[]u8` over C's memory would write past the view's own checks of who may
-    write (an embedded resource's block is read-only). ALTERNATIVE: a `MutByteView` parameter as a
-    `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
-  - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
-    mirrors' fields and collections are refused too: each may outlive the call.
-
 - Settled on the user's delegation 2026-12-24 (branch `net-secrets`; [`Url`](/spec/system-library/#url)): **a `Url` displays,
   and shows in `debug`, with `***` for its user information; `href` is the whole URL, which
   `Url.parse` reads back.** `unicodeText`, text for a person, hides it as well, and the traps of
@@ -21625,7 +21602,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
   what a call answers (misses a call short of its last argument list). Review with the user: whether a
   call that answers a function should be exempt, for functions called for their effect.
-- Proposed 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
+- Settled on the user's delegation 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
   structure as an LLVM parameter, and `-O0` keeps clang's own choice of instruction selector.** On
   64-bit ARM, clang at `-O0` uses one selector and falls back to another for a function the first
   cannot translate, and on macOS the two place a structure's narrow fields differently where it is
@@ -21642,7 +21619,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   a clang that knows it, and would have to join the key of the cached unit objects, which does not
   hold clang's flags. It is the way out if a structure ever becomes a parameter.
 
-- Proposed 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal),
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal),
   [deadlock](/spec/threads/#deadlock)): **a signal wakes its waiter through the runtime's poller, a wait
   for one is no deadlock, and a watch made with `background = true` is left out of the check.** This
   replaces the look every 20 milliseconds, which kept an idle program awake, and whose timer hid every
@@ -21658,7 +21635,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   than a watch, which would leave out its waits on channels and sockets too, and those are the program's;
   a native thread calling back, which runs the program's code where none expects it.
 
-- Proposed 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)): **a
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)): **a
   signal ignored as a watch starts stays ignored, unless `evenIfIgnored = true`.** Until now a watch took
   it over, so Ctrl-C at a terminal ended what a script had started with `&` to be left alone.
   `log.reopenOnSignal` passes `true`: a log is reopened on `Hangup` under `nohup` too. ALTERNATIVES: the
@@ -21666,7 +21643,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   which makes a program fail for having been started in the background; for `Interrupt` and `Hangup`
   alone, a list to remember.
 
-- Proposed 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)):
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)):
   **`w.defaultAction()` has the signal act as on a program that does not watch it, `isWatched(sig)` says
   whether the program itself watches it, and `w.close()` ends a watch.** A watch in the background does
   not act while the program watches the signal, checked under one lock with the act, so a library cannot
@@ -21675,7 +21652,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the default and leaving the program to send the signal, two steps between which the program may begin
   a watch, refused while any other watch is open.
 
-- Proposed 2026-12-24 (branch `main-waker`; [Threads](/spec/threads/#pinned-to-the-main-thread)): **a
+- Settled on the user's delegation 2026-12-24 (branch `main-waker`; [Threads](/spec/threads/#pinned-to-the-main-thread)): **a
   loop that owns the main thread is told when a pinned thread is ready, by a function it gives
   `setMainWaker(wake)`, takes away with `clearMainWaker()`, and pairs with the question
   `mainThreadsReady()`.** WHY: a window at rest sleeps in the window system's wait, which nothing of
@@ -21705,7 +21682,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   takes none); a call for every thread (an event each, for one frame); a form that sets the waker
   around a body, `withMainWaker(wake, body)` (a loop that a binding runs is as well served by the
   pair, and it may be written over the pair). Review with the user: the names.
-- Proposed 2026-12-24 (branch `view-to-sysl`; [bytes lent for a
+- Settled on the user's delegation 2026-12-24 (branch `view-to-sysl`; [bytes lent for a
   call](/spec/sysl-bindings/#bytes-lent-for-a-call)): **an `avin.c.ByteView` is a Sysl binding's own
   parameter, and arrives as a `[]const u8` over the same bytes.** WHY: showing a page a C library drew
   copied it into an array, which was all an array was for. The bytes are not on Avin's heap, so the rule
