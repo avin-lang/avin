@@ -4805,14 +4805,16 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
                     finish_into(l, Unreachable, next)
                     return
             runtime_call(l, "avin_rt_string_concat", [MRef, MRef], MRef, [string_constant(l, prefix), text])
-        None -> string_constant(l, prefix + clause.text)
+        None -> string_constant(l, prefix + s"`${clause.text}`")
+    if clause.shown.len() > 0 then show_compared(l, reason, clause.shown)
     val site = trap_site(l, "", clause.condition.span)
     var types: Buf[MirType] = buf()
     var values: Buf[Operand] = buf()
     types.push(MPtr)
     types.push(MRef)
     values.push(TrapSiteAddress(site))
-    values.push(reason)
+    // Null says the reason is the one `show_compared` had the runtime build.
+    values.push(if clause.shown.len() > 0 then NullAddress else reason)
     var entry = "avin_rt_caller_trap_message"
     if !l.library
         entry = if guarantee then "avin_rt_guarantee_trap" else "avin_rt_requirement_trap"
@@ -4820,6 +4822,36 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
         values.push(load(l, if guarantee then l.contract_exit else l.contract_caller).unwrap_or(NullAddress))
     l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
     finish_into(l, Unreachable, next)
+
+// On a failed clause's path, begins its trap for `reason`, a constant, and has the runtime add each
+// value the clause compared to it. The function hands over numbers alone and never holds the text,
+// so a clause costs a function that keeps no reference no frame.
+private show_compared(l: *Lowering, reason: Operand, shown: Buf[TShown])
+    failure_call(l, "avin_rt_begin_failure", MRef, reason, None)
+    val done = new_block(l)
+    for step in shown
+        step match
+            ShowValue(text, value) ->
+                val (entry, ty) = *value.ty match
+                    Real -> ("avin_rt_show_real", MReal)
+                    Char -> ("avin_rt_show_char", MInt(32))
+                    Bool -> ("avin_rt_show_bool", MBool)
+                    _ -> ("avin_rt_show_int", MInt(64))
+                failure_call(l, entry, MRef, string_constant(l, text), Some((ty, lower_expr(l, value).unwrap())))
+            ShowWhile(link) ->
+                val more = new_block(l)
+                finish_into(l, Branch(lower_expr(l, link).unwrap(), more, done), more)
+    finish_into(l, Jump(done), done)
+
+private failure_call(l: *Lowering, entry: string, first: MirType, text: Operand, value: Option[(MirType, Operand)])
+    var types: Buf[MirType] = buf()
+    var values: Buf[Operand] = buf()
+    types.push(first)
+    values.push(text)
+    if value is Some(v)
+        types.push(v.0)
+        values.push(v.1)
+    l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
 
 /** Returns a result of several words: the first as the return's value, each later one by its
  * `ReturnWord`, which come last in the block. */
@@ -9947,7 +9979,7 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, index, args, None)
         None ->
             val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
-            val shown = if function then "<function>" else type_name(library_iterator(l, t).unwrap_or(t))
+            val shown = if function then "<function>" else type_name(in_key_order(l.program, library_iterator(l, t).unwrap_or(t)))
             var args: Buf[Operand] = buf()
             args.push(string_constant(l, shown))
             for i in 1..<operands.len()
@@ -9955,6 +9987,36 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, library_function(l, "renderTypeName"), args, None)
     finish(l, Return(None))
     MirFunction(s"avin.record.$name.${stable_type_key(l.program, t)}",mir_signature(params, None), l.values, l.slots, l.blocks)
+
+/** `t` with the members of every union in it in the order of their keys. `int | string` and
+ * `string | int` are one type, with one rendering, so its name may not follow whichever spelling the
+ * program or an earlier build of it lowered first. */
+private in_key_order(program: TProgram, t: &Type) -> &Type = *t match
+    Tuple(items) -> Tuple(all_in_key_order(program, items))
+    Function(params, result, sendable) -> Function(all_in_key_order(program, params), in_key_order(program, result), sendable)
+    ByName(inner) -> ByName(in_key_order(program, inner))
+    Contextual(inner) -> Contextual(in_key_order(program, inner))
+    Data(id, name, args) -> Data(id, name, all_in_key_order(program, args))
+    Class(id, name, args) -> Class(id, name, all_in_key_order(program, args))
+    Opaque(id, name, args, repr) -> Opaque(id, name, all_in_key_order(program, args), repr)
+    Union(members) ->
+        var keys: Buf[string] = buf()
+        var ordered: Buf[&Type] = buf()
+        for m in members
+            val k = stable_type_key(program, m)
+            var at = keys.len()
+            while at > 0 && k < keys[at - 1]
+                at -= 1
+            keys.insert(at, k)
+            ordered.insert(at, in_key_order(program, m))
+        Union(ordered)
+    _ -> t
+
+private all_in_key_order(program: TProgram, items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for t in items
+        out.push(in_key_order(program, t))
+    out
 
 // The core `Iterator` type an iterator class of the standard library is of, `Iterator[int]` for the
 // class a vector's `iterator()` makes; `None` for a program's own class and for any other type.

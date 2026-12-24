@@ -83,9 +83,16 @@ edit makes again only what the edit can change ([incremental builds](/compiler/#
 `AVIN_INCREMENTAL=off` turns it off). `avin clean` removes the program's cache and `avin clean --all`
 every program's; either is always safe.
 
+What the compiler warns of in the program's own files goes to standard error before the program
+starts, and every `avin run`, `avin test` and `avin build` says it again until the source is mended,
+a run that finds the program already built included.
+
 The cache looks after its own size: builds keep it within 5G, removing what was used longest ago
-first, and clear away what interrupted builds and older versions of Avin left. `AVIN_CACHE_LIMIT`
-sets another limit (`20G`, `500M`, or `off` for none). `avin cache info` shows what it holds, `avin
+first, and clear away what interrupted builds, older versions of Avin and programs that are no longer
+there left. It may hold up to twice that while all of it was used within the hour, and less when the
+disk is short of space. `AVIN_CACHE_LIMIT`
+sets another limit (`20G`, `500M`, or `off` for none). `avin cache info` shows what it holds, the
+largest programs first, `avin
 cache trim` trims it now, and `avin cache clean` empties it (`--older-than 7d` for only what has not
 been used for a week, `--packages` for the fetched packages too).
 
@@ -221,7 +228,8 @@ running 2 tests
 clamp.avin
   ok    clamps below the low bound  2ms
   FAIL  leavesInRange               1ms
-        assertion failed: four is left as it is at clamp.avin:10:3
+        assertion failed: four is left as it is
+        at clamp.avin:10:3
         > clamping 4
 
 1 passed, 1 failed — 4ms
@@ -229,10 +237,10 @@ clamp.avin
 
 Tests are grouped by the file they are written in, in the order they are declared. A failing test
 shows why it failed, wrapped at spaces to fit 76 columns with no quoted value or backquoted span
-broken, then everything it printed, each line after `>` as it was printed; a passing test's output
-is not shown. The place of a failure names its file as the heading does, by its path from the
-program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status is 1 when any test failed. A second argument keeps only the tests whose
-name or file contains it. A program built for its tests need not have `main`, and `avin run` and
+broken, with the place on a line of its own, then everything it printed, each line after `>` as it
+was printed; a passing test's output is not shown. The place names its file as the heading does, by
+its path from the program's root: `at seek/dates.avin:20:3` under `seek/dates.avin`. The exit status
+is 1 when any test failed. A second argument keeps only the tests whose name or file contains it. A program built for its tests need not have `main`, and `avin run` and
 `avin build` never run its tests.
 
 A test may answer with a `Result[unit, E]` instead, failing on an `Err`, and `@test` may say more
@@ -282,7 +290,7 @@ A program of one file uses packages too, with no manifest: its first lines name 
 `// avin.hocon` line, in the comment lines under it, written exactly as a manifest's `dependencies`
 block is. A `#!` line may come first, so the file runs as a command:
 
-```text
+```avin
 #!/usr/bin/env avin
 // avin.hocon
 // dependencies {
@@ -317,7 +325,7 @@ shown the same way, a function as `<function>`, and an instance already being sh
 `…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
-```text
+```avin
 avin> 1 + 2
 res0: int = 3
 avin> val greeting = "hello"
@@ -339,7 +347,7 @@ inputs after it. A declaration of types is a module of its own, and so is a func
 uses no `var` or other local of the session's code, so the classes and functions entered after it
 can call or read it, and keep the one they were declared after when it is entered again:
 
-```text
+```avin
 avin> twice(n: int) = n * 2
 twice(n: int) -> int
 avin> class Doubler
@@ -356,7 +364,7 @@ A function entered with the name of the newest functions before it and other par
 more overload of them, as it would be in a file; with the same parameter types it replaces the one it
 matches. An overloaded name is a value only where a function type is expected, as in a file:
 
-```text
+```avin
 avin> show(n: int) -> string = s"int $n"
 show(n: int) -> string
 avin> show(s: string) -> string = s
@@ -377,6 +385,28 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
+The compiler's warnings about an input are written as `avin check` writes them, before what the input
+shows, or beside its errors where it has some too:
+
+```text
+avin> val item = "tea"
+item: string = "tea"
+avin> {item: 4}.size
+warning: the key `item` is the string "item", not the value of `item`
+ --> <input>:1:2
+  |
+1 | {item: 4}.size
+  |  ^^^^
+  |
+  = note: write `"item"` for the string, or `(item)` for the value
+
+res0: int = 1
+```
+
+An input is warned of once, when it is entered, and the inputs after it do not bring its warnings
+back. A value nothing uses is no fault at the prompt, and the warnings of the program's own modules
+are left to `avin check`.
+
 An input that opens a block (an `if`, a `for`, a function's body, a value's body indented under
 `val q =`, a type's declaration with its members) goes on over the lines after it until an empty
 line, whatever the block's first line declares; so does one with a bracket left open or ending with
@@ -391,7 +421,7 @@ file or a pipe, the session prints no prompts.
 
 | Command | |
 | --- | --- |
-| `:type <expression>` | the expression's type, without running it |
+| `:type <expression>` | the expression's type, without running it or warning of anything in it |
 | `:imports` | the session's imports |
 | `:load <file>` | each import and top-level declaration of the file, entered in turn; a `main` in it becomes a function the session can call |
 | `:reset` | forget every input |
@@ -420,7 +450,8 @@ twice(n: int) -> int
 res1: int = 80
 ```
 
-What an input that works shows goes to standard output. What one that fails says (its diagnostics, a
+What an input that works shows goes to standard output, and its warnings, which are no failure, to
+standard error. What one that fails says (its diagnostics, a
 trap, a refusal) goes to standard error, the session leaves that input out as it does at a terminal,
 and carries on with the lines after it. At the end of the input, or at `:quit`, the session ends with
 status 0 when every input worked and 1 when any failed, so a script can tell a clean run from one
@@ -432,14 +463,14 @@ that was not.
 show, for a page that shows a session: before each input the prompt (`avin> `, and `    | ` before
 each further line of an input over several lines), then the input exactly as read, then its answer.
 An empty line and a comment line are shown after the prompt like any other, and a comment line is no
-input. Everything goes to standard output, an error in place under its input, and the status is still
+input. Everything goes to standard output, an error or a warning in place under its input, and the status is still
 1 when any input failed. At a terminal `--echo` does nothing more.
 
 ```sh
 printf 'val x = 40\nx + 2\ntwice(n: int) -> int\n  n * 2\n\ntwice(x)\nundefinedName\n' | avin repl --echo
 ```
 
-```text
+```avin
 avin> val x = 40
 x: int = 40
 avin> x + 2
@@ -469,10 +500,15 @@ Each block level is two spaces in, and a line is broken only past the width, 100
 the package says otherwise, its indentation counted and a comment after its code not. The bracket
 broken is the outermost on the line: a call's arguments, a parameter list, a tuple or a collection
 literal, one item to a line, a step in, a comma after the last item and the closing bracket on a
-line of its own; an item still too long is broken the same way in turn. A string is never broken
+line of its own; an item still too long is broken the same way in turn. The only argument of a call
+never stands alone between its brackets: it starts right after the opening one, the closing one
+follows its end, and the break is inside it, after a lambda's `->`, before an `else` or an operator,
+or in a list of its own. A string is never broken
 inside, and a line that cannot be made to fit, a long name or string, is left as it is. A list
 written one item per line, its opening bracket ending a line and its closing one starting one,
-stays that way though it would fit, and a list written on one line that fits stays on it.
+stays that way though it would fit, and a list written on one line that fits stays on it. A comma
+after the last item is left out where the closing bracket follows it on the same line, except in a
+tuple of one item, `(x,)`, which the comma makes.
 
 The width is the package's to choose, in its `avin.hocon`, and `--width` chooses it for one run:
 

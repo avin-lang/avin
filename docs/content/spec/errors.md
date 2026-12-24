@@ -20,42 +20,42 @@ trap's report.
 program with `message` at the place it is called, and has type `Nothing`, so it stands where a value
 of any type is expected:
 
-```text
-val n: int = if ok then 1 else fail("no") // avin: trap: no at main.avin:2:36
+```avin
+val n: int = if ok then 1 else fail("no") // traps with `no`, at main.avin:2:36
 ```
 
 What a function needs of its arguments is a [`require` clause](/spec/contracts/) at the head of its
 body, and what it promises an `ensure` clause. A broken one is the caller's bug or the function's,
 so it traps: `requirement failed` or `guarantee failed`, then the clause's message, which is built
-only when the clause fails, or the condition as written. A failed precondition is reported at the
-clause and at the call that broke it, a failed postcondition at the clause and at the way out it was
-broken on. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
+only when the clause fails, or the condition as written, with the values it compared. A failed
+precondition is reported at the clause and at the call that broke it, a failed postcondition at the
+clause and at the way out it was broken on. `assert` (see [tests](/spec/declarations/#tests)) states what the program itself
 guarantees as it goes; a contract states what a caller owes and what it is owed.
 
 **`todo()`** and **`todo(message)`** stand for code not yet written. They have type `Nothing`, as
 `fail` has, so a branch of any type may be one; reached, they trap with `not implemented`, or
 `not implemented: ` and the message.
 
-```text
+```avin
 half(n: int) -> int
   require n rem 2 == 0, s"$n is even"
   n / 2
 
-half(3) // avin: trap: requirement failed: 3 is even at main.avin:2:11, called at main.avin:5:1
+half(3) // `requirement failed: 3 is even`, at main.avin:2:11, called at main.avin:5:1
 
 area(s: Shape) -> real = s match
   Circle(r) -> r * r * 3.14159
-  Polygon(_) -> todo("polygons") // avin: trap: not implemented: polygons at main.avin:9:17
+  Polygon(_) -> todo("polygons") // `not implemented: polygons`, at main.avin:9:17
 ```
 
 **The location is in the program's own code.** A trap reached inside the core library, whether the
 library asked for it, as `m(k)` on a missing key does, or a check failed there, such as an overflow,
 reports the place where the program last called into the library, with the library's reason:
 
-```text
+```avin
 main()
   val b = Buffer[int]()
-  b.remove(0) // avin: trap: index out of range at main.avin:3:3
+  b.remove(0) // traps with `index out of range`, at main.avin:3:3
 ```
 
 That holds however deep in the library the trap is, and whether the program called the library
@@ -69,13 +69,37 @@ its own, where no Avin code can run.
 It holds on the main thread, whose stack is the operating system's to size, and on every thread
 `spawn` starts, whose stack is 8 MiB unless `spawn` is asked for another size.
 
+## A trap's report
+
+The report goes to standard error: `avin: trap: ` and the reason, then the place on a line of its
+own. A trap in an actor names the actor, and a broken [contract](/spec/contracts/#a-violation) names
+a second place:
+
+```text
+avin: trap: integer overflow
+  at gcd.avin:12:9
+
+avin: trap in Counter#3: stopping Worker#7, which is not one of this actor's
+                         children: an actor that should end on request is sent
+                         a message saying so
+  at counter.avin:9:10
+
+avin: trap: requirement failed: `n >= 0`; `n` was -3
+  at main.avin:2:11
+  called at main.avin:9:3
+```
+
+A reason wider than 76 columns is wrapped at spaces, as a compile-time message is, each later line
+under the reason's first character and no backquoted span broken. A line break in the reason itself
+is kept. A place is never broken, whatever its width.
+
 ## The ? operator
 
 `expr?` unwraps `Ok(v)` or `Some(v)` to `v`. On `Err(e)` or `None` it returns from the enclosing
 function immediately. On a `Result`, the error is converted through `From` when the caller's error
 type differs:
 
-```text
+```avin
 data ConfigError
   Unreadable(cause: IoError)
   Malformed(cause: ParseError)
@@ -109,7 +133,7 @@ function yielding errors of `F`:
   union `F`, or a union whose members are all members of `F`; where `F` is a union, the one member
   implementing `From[E]` converts it; where `E` is a union and `F` is not, each member converts on
   its own. So `load(path) -> Result[Config, IoError | ParseError]` may `?` a `Result[_, IoError]` and a
-  `Result[_, ParseError]`. The full rule is in [union types](/spec/unions/#errors-and).
+  `Result[_, ParseError]`. The full rule is in [union types](/spec/unions/#errors-and-).
 - **A type parameter converts through its bounds**: in
   `load[F: From[IoError] & From[ParseError]](path: string) -> Result[Doc, F]`, both errors convert,
   and each instance calls its type argument's `from`.
@@ -146,7 +170,7 @@ not, with nobody to read it. A value is thrown away where it is:
 - a branch of an `if` without `else`, or of an `if` or `match` written as a statement;
 - the body of a loop.
 
-```text
+```avin
 save(text: string)
   fs.writeText("out.txt", text) // error: a `Result` is discarded here
 ```
@@ -160,7 +184,7 @@ A failure is handled with `?`, a `match`, or one of `Result`'s methods (`getOrEl
 **`_ = e` drops a value on purpose**: it evaluates `e` and keeps nothing, which says to a reader that
 the failure was considered and does not matter, as with a socket closed after its answer was read:
 
-```text
+```avin
 _ = fs.remove(scratch)
 if closed then _ = conn.close() else _ = conn.held()
 ```
@@ -174,7 +198,7 @@ own and follows the rule. Values of every other type are dropped freely: a state
 
 An error meant for a person to read is an `Error`, a core trait in the prelude:
 
-```text
+```avin
 trait Error: Display
   message -> string
   cause -> Option[Error] = None
@@ -197,7 +221,7 @@ trait Error: Display
   cause of its own, so it shows once.
 - **A type of the program's own becomes one** by giving it a message:
 
-```text
+```avin
 data ParseError(line: int, text: string)
 
 impl Error for ParseError
@@ -209,7 +233,7 @@ impl Error for ParseError
 message is `text` and whose cause is `e`. The text is passed [by name](/spec/by-name/), so it is
 built only for an `Err`. Contexts nest, the outermost first when shown:
 
-```text
+```avin
 loadConfig(path: string) -> Result[Config, ContextError]
   val text = fs.readText(path).context(s"loading $path")?
   parseConfig(text).context("reading the settings")
@@ -229,7 +253,7 @@ answering `Result[T, Error]` can `?` every error type, each passed on unchanged,
 
 Both are `data` types of the core library, written in Avin:
 
-```text
+```avin
 data Option[+T]
   Some(value: T)
   None
@@ -317,7 +341,7 @@ instance of any `Option` or `Result` with the other arguments: a module's `val n
 `Either` holds a value of one of two types. It is a `data` type of the core library, written in Avin,
 covariant in both sides:
 
-```text
+```avin
 data Either[+L, +R]
   Left(value: L)
   Right(value: R)

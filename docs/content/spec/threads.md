@@ -193,7 +193,7 @@ otherwise, started as threads become ready. What a program can rely on:
   once hold no worker between them and all wake in about one sleep. Threads whose times run out
   together are made ready soonest first, two due at the same moment in the order they began to wait.
   A timed wait that its event ends first answers once, as woken, and its timer goes with it.
-  A thread waiting on a [connection](/spec/system-library/#avin-net), to accept, connect, read or
+  A thread waiting on a [connection](/spec/system-library/#avinnet), to accept, connect, read or
   write, parks the same way on the runtime's poller, one kernel readiness set for the whole program,
   and is made ready when the socket is; a connection's timeout parks it on a timer as well, and
   whichever comes first ends the wait. So
@@ -230,7 +230,7 @@ main thread** waits without blocking it: `spawnOnMain(body)` starts `body` on a 
 that runs on the main thread only, on a scheduler of the main thread's own, and parks as any
 lightweight thread does. So a handler that has to wait for something hands the waiting to one:
 
-```text
+```avin
 import avin.threads.{Future, spawnOnMain}
 import dev.avinlang.ui.state
 
@@ -267,7 +267,8 @@ spawnOnMain(() ->
   calls `spawnOnMain` stops the program:
 
   ```text
-  avin: trap: a thread pinned to the main thread is started on the main thread, and `spawnOnMain` was called on another
+  avin: trap: a thread pinned to the main thread is started on the main
+              thread, and `spawnOnMain` was called on another
   ```
 
   `runMainThreads()` called anywhere but the main thread's own code, a pinned thread included, runs
@@ -282,8 +283,11 @@ spawnOnMain(() ->
 
   ```text
   avin: trap: deadlock: all threads are waiting
-    main: waiting for a thread to end at window.avin:11:11
-    thread 1, pinned to the main thread: waiting to receive from a channel at window.avin:9:29, started at window.avin:9:11
+    main: waiting for a thread to end
+      at window.avin:11:11
+    thread 1, pinned to the main thread: waiting to receive from a channel
+      at window.avin:9:29
+      started at window.avin:9:11
   ```
 
 ## What is shared
@@ -426,20 +430,33 @@ So what is passed for a `@sendable` parameter, directly or through every functio
 read and write no module-level `var`, and may read no module-level `val`, `lazy val` or `object`
 whose type is not sendable. Avin compiles the whole program, so every function a body can reach is
 known: the one a call names, every implementation a call through a trait method or an operator may
-reach, every closure made on the way, an extractor a pattern calls, and the initializer of every
+reach, every closure made on the way, an extractor a pattern calls, a contract's clauses, and the initializer of every
 `lazy val`, module-level or a field, that it reads, since its first read runs the initializer on
 whichever thread makes it. Which implementations a call may reach follows the types its receiver may
 have: a data type's own, a class's and its subclasses', those of the types conforming to a trait or
 to a type parameter's bounds, and, in a generic function called at known type arguments, those of
 the types it is called at. So `Map[int, string]` in a body never reaches a program's own `hash`, and
-`[Money(1), Money(2)].sum` reaches `Money`'s `+`. A module-level `val` of an
-`Atomic`, a `Mutex`, a `Channel` or immutable data is the way to share state between threads; a
-`lazy val` of a sendable type is initialized once whichever threads read it. A local `lazy val` a
-body captures brings its initializer along, so what that initializer captures and reaches is held to
-these rules too. The error names the
-module-level item and the functions it is reached through:
+`[Money(1), Money(2)].sum` reaches `Money`'s `+`. What a body prints reaches the `Display` of the
+types it prints: `println("n is", n)` of an `int` reaches no type's of the program, while one of an
+`Any` may reach every type's. Every function of the program's own files is held to this, called or
+not. One with type parameters that starts a thread is held to it at each type the program calls it
+at, directly or through other functions, and the error says which call leads there:
 
-```text
+```avin
+fold[M: Monoid & Sendable](xs: Vector[M]) -> M = spawn(() -> xs.combineAll).join()
+```
+
+`fold([Sum(1), Sum(2)])` is legal though another type's `combine` changes a module-level `var`, and
+`fold` called at that type, or at a type holding it, is an error. Where nothing in the program calls
+such a function, it is held to the rule at every type its bounds allow. A library's code is held to
+it only where the program may run it, so an import alone refuses nothing, and an error in a library's
+code says which place of the program leads there. A module-level `val` of an `Atomic`, a `Mutex`, a
+`Channel` or immutable data is the way to share state between threads; a `lazy val` of a
+sendable type is initialized once whichever threads read it. A local `lazy val` a body captures
+brings its initializer along, so what that initializer captures and reaches is held to these rules
+too. The error names the module-level item and the functions it is reached through:
+
+```avin
 var hits = 0
 
 record() = hits += 1
@@ -855,7 +872,7 @@ What a program can rely on:
   run is never sent. A `readable()` arm reads nothing and a `writable()` arm writes nothing,
   whether it runs or not.
 - **Streams.** A `readable()` arm's stream is any `Readiness` (`avin.threads`), which every
-  [connection](/spec/system-library/#avin-net), a `ByteStream`, is: TCP, Unix and TLS. It is ready
+  [connection](/spec/system-library/#avinnet), a `ByteStream`, is: TCP, Unix and TLS. It is ready
   where the stream's `readable()` answers `true` when the arm is tried: bytes already buffered, those
   a `readLine` read beyond its line or plaintext TLS has decrypted and not yet handed over, or bytes
   arrived on the socket, and also the other end having finished sending or reset the connection, or
@@ -1401,9 +1418,14 @@ what each waits on and where, and where it was started:
 
 ```
 avin: trap: deadlock: all threads are waiting
-  main: waiting for a thread to end at locks.avin:23:11
-  thread 1: waiting for a lock at locks.avin:16:7, started at locks.avin:12:15
-  thread 2: waiting for a lock at locks.avin:21:7, started at locks.avin:17:16
+  main: waiting for a thread to end
+    at locks.avin:23:11
+  thread 1: waiting for a lock
+    at locks.avin:16:7
+    started at locks.avin:12:15
+  thread 2: waiting for a lock
+    at locks.avin:21:7
+    started at locks.avin:17:16
 ```
 
 The program is deadlocked when `main` waits without a limit (for a lock, a condition, a join, a
@@ -1432,9 +1454,9 @@ which counts its arms that name a channel. A select with an `after` is a wait wi
 timer can always end it, so it is never part of a deadlock. The report goes to standard error after what the
 program had printed is flushed, the exit hooks run after it, and the program ends as a trap ends it.
 
-After what a thread waits on comes where the program waits, the call into the library that has not
-returned, and, but for `main`, where the program started the thread. A wait inside a library function
-is placed at the program's call of that function.
+Under each thread, a line each, comes where the program waits, `at`, the call into the library that
+has not returned, and, but for `main`, `started at`, where the program started the thread. A wait
+inside a library function is placed at the program's call of that function.
 
 A channel only an actor could fill is a common cause, and an actor waiting for mail has no thread to
 list, so the report ends with the live [actors](/spec/actors/) that are idle, by the names their
@@ -1464,8 +1486,10 @@ avin: thread dump
 Each thread is `running` (`running, in a blocking call` while it is in one), `ready` for a worker,
 `ending`, or waiting, with what it waits on as in the deadlock report, `sleeping`, `waiting on a
 socket`, or, for a pool's worker with no work, `idle, waiting for work`; a wait with a limit says so,
-and every wait says how long it has lasted, in milliseconds. Idle workers are listed here. A dump
+and every wait says how long it has lasted, in milliseconds. A line longer than 76 columns, here or
+in the deadlock report, wraps as a [trap's reason](/spec/errors/#a-traps-report) does, under its
+first character. Idle workers are listed here. A dump
 names no functions: a thread's frames do not record which function they belong to.
 
-A program that [watches](/spec/system-library/#avin-signal) the quit signal hears of it instead, and no
+A program that [watches](/spec/system-library/#avinsignal) the quit signal hears of it instead, and no
 dump is written while the watch lasts. A program started with the signal ignored keeps it ignored.

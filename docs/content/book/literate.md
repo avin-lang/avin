@@ -35,7 +35,7 @@ at a time. Integer division rounds toward zero, so half of nine is four:
 
 The program in that document is exactly its indented lines, with the four columns taken off:
 
-```text run
+```avin run
 half(n: int) -> int = n / 2
 
 main()
