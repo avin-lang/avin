@@ -21557,6 +21557,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   what has no such site and leaves the generated functions out; naming the shared sites by the trait
   and the offset in it, which would keep the members' texts too but changes the names and needs an
   owner chosen among the declarations sharing a member, whose set depends on the program.
+- Proposed (branch `discarded-function`; [errors](/spec/errors/#a-function-thrown-away-is-warned-of)):
+  **a function value thrown away is warned of**, in each place a dropped `Result` is an error, and also
+  in a deferred statement and a delayed argument yielding `unit`. The warning names the function, says
+  to call it (written out only where it takes nothing, otherwise naming what it takes) and gives
+  `_ = add` to drop it on purpose. Each branch and arm giving a lambda's value is judged where it is
+  written. What a call answers is held to the rule too, `maker()` as `add`. A value that only holds a
+  function (an `Option`, a tuple, a union) and one of a type parameter are dropped freely. WHY:
+  `button("Add one", () -> add)` compiled without a word and its button did nothing, a mistake nearly
+  every newcomer makes. ALTERNATIVES: an error, as for a `Result` (nothing is lost but a call that was
+  not made, the program's meaning is plain, and a function that both acts and answers a function, as a
+  subscription answering how to end it does, would need `_ =` before it compiled); a warning for every
+  unused value (`buffer.append(x)` and every method answering its receiver would need `_ =`, and the
+  one warning that matters would be lost among them); refusing `() -> add` where a `() -> unit` is
+  wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
+  what a call answers (misses a call short of its last argument list). Review with the user: whether a
+  call that answers a function should be exempt, for functions called for their effect.
 
 ## Open
 

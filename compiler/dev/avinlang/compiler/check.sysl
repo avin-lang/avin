@@ -979,6 +979,10 @@ struct Checker
     /** The plain literals warned of as missing their `s`, by `"<unit>:<offset>"`, so a literal
      * checked more than once is warned of once. */
     stray_warned: Map[string, bool] = map()
+    /** The function values found thrown away, warned of once every body is checked, and the place of
+     * each in `lost_functions` by `"<unit>:<start>:<end>"`. */
+    lost_functions: Buf[LostFunction] = buf()
+    lost_function_at: Map[string, usize] = map()
     /** The decimal literals refused by `refused_real`, by `"<unit>:<offset>"`. */
     refused_reals: Map[string, bool] = map()
     /** The bounds reported missing on a type parameter, by `"<definition> <owner> <index> <trait>"`, so
@@ -1874,6 +1878,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         None -> if !testing then c.note(main_unit, Span(0, 0), "a program needs a `main` function")
     report_derived(&c)
     val tests = check_tests(&c)
+    warn_lost_functions(&c)
     val completions = finish_completion(&c)
     val references = finish_index(&c)
     val overrides = finish_ties(&c)
@@ -19356,7 +19361,9 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
                 c.note(symbol.unit, yield_site(body), s"${described(c, symbol)} yields ${apart_not(c, typed.ty, declared)}${sendable_hint(c, declared, typed.ty, body)}${misnamed_hint(c, body, Some(declared))}")
             // A body of a function that yields unit drops its value, as a statement does: a lambda
             // passed where a `(T) -> unit` is wanted, most of all.
-            if *declared is Unit then report_discarded(c, yielding(body), typed)
+            if *declared is Unit
+                report_discarded(c, yielding(body), typed)
+                judge_yielded_function(c, body, typed)
         None ->
             if symbol.name != "lambda" then warn_else_less(c, symbol.unit, yield_site(body), yielded(typed), s"`${symbol.name}` yields `unit`; add an `else` or declare the result type")
             c.symbols[id].result = Some(typed.ty)
@@ -20632,11 +20639,14 @@ private boxes_to(c: *Checker, t: &Type, want: &Type) -> bool
 private check_form(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -> &TExpr
     if completing_expr(c, e) then return TExpr(e.span, ErrorType, UnitConst)
     val reported = c.reported_count
+    if used then keep_function(c, e)
     val t = check_kind(c, e, expected, used)
     if c.index is Some(_) then index_expr(c, e, t)
     // A statement with an error of its own is reported for that alone: mending it often changes what
     // the statement yields.
-    if !used && !yields_a_part(e) && c.reported_count == reported then report_discarded(c, e, t)
+    if !used && !yields_a_part(e) && c.reported_count == reported
+        report_discarded(c, e, t)
+        judge_lost_function(c, e, t)
     t
 
 /** The part of `e` that gives its value: the last item of a block that yields one, or `e` itself. */
@@ -20683,6 +20693,115 @@ private report_discarded(c: *Checker, e: &Expr, t: &TExpr)
                     s"a `Thread` whose body answers a `$answer` is discarded here; `join` it, and handle what it answers"
                 _ -> return
     c.note(unit_of(c), e.span, s"$hint, or write `_ = …` to drop it on purpose")
+
+/** A function value thrown away at `at` in file `unit`, and what its warning says. An argument may be
+ * checked on trial, muted, against each function a call may mean, and the one trial kept is not checked
+ * again: `muted` marks what only a trial found, which a check that reports overrules. `lost` is false
+ * once a later check of the same expression used its value. */
+struct LostFunction
+    unit: usize
+    at: Span
+    message: string
+    muted: bool
+    lost: bool
+
+private lost_function_key(unit: usize, at: Span) -> string = s"$unit:${at.start}:${at.end}"
+
+// Notes `t`, the value of `e`, as thrown away where it is a function: nearly always a call whose
+// parentheses were forgotten, as in `button("Add", () -> add)`. Unlike a `Result`, one is noted in a
+// deferred statement too, since `defer close` closes nothing.
+private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
+    if c.body.quiet_discards > 0 || c.suggesting || c.derived_context is Some(_) then return
+    val ty = zonk(c, t.ty)
+    if holds_error(ty) then return
+    *ty match
+        Function(params, result, _) ->
+            val unit = unit_of(c)
+            val key = lost_function_key(unit, e.span)
+            val found = LostFunction(unit, e.span, lost_function_message(c, e, params, result), c.muted > 0, true)
+            c.lost_function_at.get(key) match
+                Some(i) -> if c.muted == 0 || c.lost_functions[i].muted then c.lost_functions[i] = found
+                None ->
+                    c.lost_function_at.put(key, c.lost_functions.len())
+                    c.lost_functions.push(found)
+        _ -> ()
+
+// As `judge_lost_function`, for the body `e` of a function that yields `unit`: each branch of an `if`
+// and each arm of a `match` that gives the body's value is judged where it is written.
+private judge_yielded_function(c: *Checker, e: &Expr, t: &TExpr)
+    e.kind match
+        Block(items, false) ->
+            if t.kind is Block(typed)
+                if items.len() > 0 && typed.len() == items.len()
+                    judge_yielded_function(c, items[items.len() - 1], typed[typed.len() - 1])
+                    return
+        If(_, yes, Some(no)) ->
+            if t.kind is If(_, y, Some(n))
+                judge_yielded_function(c, yes, y)
+                judge_yielded_function(c, no, n)
+                return
+        Match(_, arms) ->
+            if t.kind is Match(_, typed)
+                if arms.len() == typed.len()
+                    for i in 0..<arms.len() do judge_yielded_function(c, arms[i].body, typed[i].body)
+                    return
+        _ -> ()
+    judge_lost_function(c, yielding(e), t)
+
+// Forgets that the function `e` yields was thrown away, where this check uses its value and is no
+// less sure than the one that found it.
+private keep_function(c: *Checker, e: &Expr)
+    if c.lost_functions.len() == 0 then return
+    if c.lost_function_at.get(lost_function_key(unit_of(c), e.span)) is Some(i)
+        if c.muted == 0 || c.lost_functions[i].muted then c.lost_functions[i].lost = false
+
+// Warns of the function values thrown away. What only a trial found is left out of a program with
+// errors: the call it was tried for may be the one refused.
+private warn_lost_functions(c: *Checker)
+    for f in c.lost_functions
+        if f.lost && !(f.muted && c.reported_count > 0) then c.units[f.unit].report.add(warning(f.at, f.message))
+
+// What is said of `e`, a function of `params` yielding `result` that is thrown away: that it is not
+// called, how to call it, and how to drop it on purpose. A call is written out only where it needs no
+// argument; otherwise what it takes is named.
+private lost_function_message(c: *Checker, e: &Expr, params: Buf[&Type], result: &Type) -> string
+    if e.kind is Lambda(ps, _)
+        if !placeholder_lambda(ps)
+            val instead = if ps.len() == 0 then "write its body alone, or" else "pass it where a function is wanted, or write"
+            return s"this lambda is not called, so its body never runs; $instead `_ = …` to drop it on purpose"
+    val written = name_in_source(c, e.span)
+    val shown = if written == "" || written.contains("\n") || written.len > 40 then None else Some(written)
+    var takes = ""
+    if params.len() > 0
+        var open = false
+        for p in params
+            if has_unknowns(zonk(c, p)) then open = true
+        var types = ""
+        for i in 0..<params.len()
+            types = types + (if i == 0 then "" else ", ") + type_name(zonk(c, params[i]))
+        takes = if params.len() == 1 then (if open then " with its argument" else s" with the `$types` it takes") elif open then s" with its ${params.len()} arguments" else s" with the ${params.len()} arguments it takes, `($types)`"
+    // A `Result` the call answers may not be dropped either.
+    val handled = checked_answer(c, zonk(c, result)) match
+        Some(name) -> s" and handle the `$name` it answers"
+        None -> ""
+    val text = shown match
+        Some(t) -> t
+        None -> return s"the function this yields is not called, so it does nothing; call it$takes$handled, or write `_ = …` to drop it on purpose"
+    val what = e.kind match
+        Name(_) -> s"`$text` is named here but not called"
+        Member(_, _) -> s"`$text` is named here but not called"
+        TypeApply(_, _) -> s"`$text` is named here but not called"
+        Call(_, _) -> s"the function `$text` answers is not called"
+        _ -> s"`$text` is a function that is not called"
+    val callee = e.kind match
+        Name(_) -> text
+        Member(_, _) -> text
+        TypeApply(_, _) -> text
+        Call(_, _) -> text
+        TupleIndex(_, _) -> text
+        _ -> s"($text)"
+    val call = if params.len() == 0 then s"write `$callee()` to call it$handled" else s"write `$callee(…)`$takes$handled"
+    s"$what, so it does nothing; $call, or `_ = $text` to drop it on purpose"
 
 /** The module of threads, channels and futures. */
 private const ThreadsModule: string = "avin.threads"
