@@ -119,7 +119,8 @@ each argument without a default: `fetch(${1:thing}, ${2:times})`.
 
 The line being typed rarely parses, so the server completes in a copy of the document: the word at
 the cursor is replaced by a stand-in name, and where that still does not parse, the rest of the line
-is replaced by the brackets that close it, then the lines after the cursor's declaration are blanked.
+is replaced by the brackets that close it, then the lines after the cursor's declaration are blanked;
+last, a pattern with no body yet is given an empty one.
 The first copy that parses is checked with the program, and what the checker found at the stand-in
 is the answer. Nothing else is kept: the document's diagnostics, hover and references stay those of
 its last change. In a literate document only the program is completed; the prose, comments and
