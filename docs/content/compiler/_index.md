@@ -1105,7 +1105,11 @@ body for the type (`derive_through_template`), declared in the template's file s
 names resolve as the template's do, and carrying a `DeriveSite` that names the type, its unit and
 the entry. The impl's type parameters are the type's, by position, each bounded by the trait and
 renamed to a name no source can spell, so the template's `T`, `Writer` or any other name it uses
-means what its author meant whatever the type calls its parameters. The type gains its shape, as
+means what its author meant whatever the type calls its parameters. Once every conformance is known,
+and before any type argument is held to a bound, the bounds the fields do not need are dropped
+(`settle_derived_bounds`): every such impl starts with none, and gains the ones its fields fall short
+without, until no impl gains any, which is the least set and settles types that hold each other. The
+type gains its shape, as
 private module values of its module. A template is checked once over its `T`; in each impl made
 from it, every call of a member of `Shaped` on `T` is replaced by code written for the type's
 variants and fields (`shaped_call`), checked in the type's file, and what goes wrong in the impl is

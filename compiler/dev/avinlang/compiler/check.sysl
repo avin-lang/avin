@@ -1665,6 +1665,11 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         check_data_parameterless_overloads(&c, id)
     // Type arguments written in declarations are held to their bounds once every conformance is known.
     c.conformances_known = true
+    // A type left without its automatic `Display` or `Debug` has lost it before any argument is held.
+    settle_derived_bounds(&c)
+    for dv in c.derivations
+        if !dv.automatic then check_derivation(&c, dv)
+    settle_automatic_derivations(&c)
     check_instance_overlaps(&c)
     for p in c.pending
         val outer_generic = c.generic
@@ -1687,9 +1692,6 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     check_handle_type_params(&c)
     check_boundary_declarations(&c)
     check_actor_params(&c)
-    for dv in c.derivations
-        if !dv.automatic then check_derivation(&c, dv)
-    settle_automatic_derivations(&c)
     check_required_conformances(&c)
     for u in 0..<c.units.len()
         declare_globals(&c, u)
@@ -10553,11 +10555,12 @@ private implied_own(c: *Checker, id: usize, bound: &Type) -> Buf[usize]
     val owner = data_owner(id)
     val n = d.decl.type_params.len()
     var out: Buf[usize] = buf()
-    // The type's own first parameter, bounded by the trait in its derived impl: a type that has it.
-    // A type with no parameters of its own implies nothing by its instance, and its hidden
-    // parameters have the trait by their bounds alone.
-    val witness: &Type = if n > 0 then TypeVar(owner, 0, d.decl.type_params[0].name) else ErrorType
-    val implying = n > 0 && conforms_to_bound(c, witness, bound)
+    // The type's own parameters the derived impl bounds by the trait: an instance that has it has it
+    // of its arguments there, and says nothing of the others. A type with no parameters of its own
+    // implies nothing by its instance, and its hidden parameters have the trait by their bounds alone.
+    var implying: Buf[bool] = buf()
+    for p in 0..<n
+        implying.push(conforms_to_bound(c, TypeVar(owner, p, d.decl.type_params[p].name), bound))
     var widest = n
     for v in d.variants
         if v.params.len() > widest then widest = v.params.len()
@@ -10573,13 +10576,11 @@ private implied_own(c: *Checker, id: usize, bound: &Type) -> Buf[usize]
                 Some(r) -> r
                 None -> continue
             if !names_type_var(r, owner, j) then continue
-            if !implying
-                holds = false
-                continue
             var implied = false
             if *r is Data(_, _, args)
-                for a in args
-                    if names_type_var(a, owner, j) && implies_trait(c, a, owner, j, bound, witness) then implied = true
+                for p in 0..<args.len()
+                    if p >= n || !implying[p] || !names_type_var(args[p], owner, j) then continue
+                    if implies_trait(c, args[p], owner, j, bound, TypeVar(owner, p, d.decl.type_params[p].name)) then implied = true
             if !implied then holds = false
         if holds then out.push(j)
     out
@@ -12824,7 +12825,7 @@ private check_derivation(c: *Checker, dv: Derivation) -> bool
         for v in d.variants
             for i in 0..<v.fields.len()
                 names.push(if d.variants.len() == 1 then v.field_names[i] else s"${v.name}.${v.field_names[i]}")
-                types.push(v.fields[i])
+        types = derived_field_types(c, data_id, 0)
     else
         val id = c.class_types.get(key) match
             Some(id) -> id
@@ -12835,9 +12836,8 @@ private check_derivation(c: *Checker, dv: Derivation) -> bool
             if made_for(block.decl, dv)
                 scope = Some(GenericScope(class_owner(id), block.decl.type_params))
         for f in c.classes[id].fields
-            if f.param && f.owner == id && f.ty is Some(t)
-                names.push(f.name)
-                types.push(t)
+            if f.param && f.owner == id && f.ty is Some(_) then names.push(f.name)
+        types = derived_field_types(c, None, id)
     val outer_generic = c.generic
     c.generic = scope
     // The own parameters of refined variants the trait holds of, here and in the impl made for it.
@@ -12851,26 +12851,12 @@ private check_derivation(c: *Checker, dv: Derivation) -> bool
     // A parameter of the type that a refined variant hides holds whatever type each value was made
     // with, not the instance's: the trait holds of it only by its declared bounds.
     if data_id is Some(id)
-        val d = c.data[id]
-        for vi in 0..<d.variants.len()
-            if failed then break
-            val v = d.variants[vi]
-            for j in hidden_positions(d, id, vi)
-                if failed then break
-                if hidden_has(c, id, vi, j, bound) then continue
-                // A parameter of the type passes the field check by the impl's bound, which is the
-                // instance's; a variant's own one fails it where the field needs the trait of it.
-                var field = ""
-                for i in 0..<v.fields.len()
-                    if field != "" || !names_type_var(v.fields[i], data_owner(id), j) then continue
-                    if j < d.decl.type_params.len() || !conforms_to_bound(c, v.fields[i], bound) then field = v.field_names[i]
-                if field == "" then continue
-                failed = true
-                if dv.automatic
-                    c.underived.push(Underived(id, dv.trait_name, s"${v.name}.$field", s"hidden ${v.params[j].name}"))
-                    break
-                c.note(dv.unit, dv.span, s"`${dv.type_name}` cannot derive `${dv.trait_name}`: its variant `${v.name}` hides `${v.params[j].name}` in its field `$field`, which a value may hold at any type; bound the parameter, as in `[${v.params[j].name}: ${dv.trait_name}]`")
-                break
+        if hidden_shortfall(c, id, bound) is Some(short)
+            failed = true
+            val v = c.data[id].variants[short.variant]
+            val name = v.params[short.param].name
+            if dv.automatic then c.underived.push(Underived(id, dv.trait_name, s"${v.name}.${short.field}", s"hidden $name"))
+            else c.note(dv.unit, dv.span, s"`${dv.type_name}` cannot derive `${dv.trait_name}`: its variant `${v.name}` hides `$name` in its field `${short.field}`, which a value may hold at any type; bound the parameter, as in `[$name: ${dv.trait_name}]`")
     val hidden_failed = failed
     for i in 0..<types.len()
         if hidden_failed then break
@@ -12898,6 +12884,200 @@ private check_derivation(c: *Checker, dv: Derivation) -> bool
                     made.push(id)
     if dv.automatic
         if data_id is Some(id) then withdraw_derivation(c, id, k, made)
+    true
+
+/** The types of the fields a derivation reads: each variant's of data type `data`, in order, or the
+ * constructor parameters of class `class_id` where there is none. */
+private derived_field_types(c: *Checker, data: Option[usize], class_id: usize) -> Buf[&Type]
+    var types: Buf[&Type] = buf()
+    data match
+        Some(id) ->
+            for v in c.data[id].variants
+                for t in v.fields
+                    types.push(t)
+        None ->
+            for f in c.classes[class_id].fields
+                if f.param && f.owner == class_id && f.ty is Some(t) then types.push(t)
+    types
+
+/** A field of a refined variant that needs a derived trait of a parameter the variant hides, which
+ * the parameter's declared bounds do not give: the variant's and the parameter's positions, and the
+ * field's name. */
+private struct HiddenShortfall
+    variant: usize
+    param: usize
+    field: string
+
+// The first field of data type `id` that needs `bound` of a parameter its variant hides, seen with the
+// bounds of the derived impl `c.generic` is the scope of.
+private hidden_shortfall(c: *Checker, id: usize, bound: &Type) -> Option[HiddenShortfall]
+    val d = c.data[id]
+    for vi in 0..<d.variants.len()
+        val v = d.variants[vi]
+        for j in hidden_positions(d, id, vi)
+            if hidden_has(c, id, vi, j, bound) then continue
+            for i in 0..<v.fields.len()
+                if !names_type_var(v.fields[i], data_owner(id), j) then continue
+                if !conforms_at_hidden(c, v.fields[i], bound, j) then return Some(HiddenShortfall(vi, j, v.field_names[i]))
+    None
+
+// Whether `t` conforms to `bound` with nothing known of the parameter at position `j`. The derived
+// impl's bound on a parameter of the type is the instance's, and says nothing of the type a value
+// holds where a variant hides the parameter.
+private conforms_at_hidden(c: *Checker, t: &Type, bound: &Type, j: usize) -> bool
+    val scope = c.generic match
+        Some(s) -> s
+        None -> return conforms_to_bound(c, t, bound)
+    if j >= scope.params.len() then return conforms_to_bound(c, t, bound)
+    val key = bound_key(scope.owner, j, scope.params[j])
+    val held = c.bounds.get(key).unwrap_or(buf())
+    c.bounds.put(key, buf())
+    val conforms = conforms_to_bound(c, t, bound)
+    c.bounds.put(key, held)
+    conforms
+
+/** The bounds of an impl a template made for a generic type, while which of them its fields need is
+ * worked out: `derived` is its place in `Checker.derived`, `bounds` what each of the type's parameters
+ * has where it is bounded, and `on` whether it is. */
+private struct FieldBounds
+    derived: usize
+    owner: usize
+    trait_type: &Type
+    trait_id: usize
+    data: Option[usize]
+    own_type: &Type
+    types: Buf[&Type]
+    bounds: Buf[Buf[&Type]]
+    on: Buf[bool]
+
+// Leaves each impl a template made for a generic type with the bounds its fields need and no others:
+// a parameter is bounded by the trait only where some field has the trait only if the parameter has
+// it. What a field needs is read from the conformances, those of other derived impls among them, so
+// the answer is the least set of bounds under which every field conforms: every impl starts with
+// none, and one whose fields fall short gains those it needs, until none does. A type that holds
+// itself, or another type holding it, asks nothing of a parameter by that alone.
+//
+// A type some field of which has the trait at no bounds is reported or left without the trait after
+// this (`check_derivation`), or derives a trait whose template asks another trait of the fields: there
+// each parameter a field names is bounded. A type that also implements the trait for one instance of
+// itself keeps every bound, so that the two hold of different types. `Eq` and `Hash` hold of every
+// type, so a bound by either asks nothing.
+private settle_derived_bounds(c: *Checker)
+    var items: Buf[FieldBounds] = buf()
+    for x in 0..<c.derived.len()
+        if field_bounds(c, x) is Some(b) then items.push(b)
+    for b in items
+        bound_by_fields(c, b)
+    var changed = true
+    while changed
+        changed = false
+        for i in 0..<items.len()
+            if fields_conform(c, items[i]) then continue
+            val before = items[i].on
+            items[i].on = needed_bounds(c, items[i])
+            for j in 0..<before.len()
+                if before[j] != items[i].on[j] then changed = true
+
+// The impl at place `x` among those templates made, where it is for a generic type and its bounds
+// follow from the fields, with no parameter bounded.
+private field_bounds(c: *Checker, x: usize) -> Option[FieldBounds]
+    val block = c.impls[c.derived[x].impl_index]
+    val params = block.decl.type_params
+    if params.len() == 0 then return None
+    val t = block.trait_type?
+    val k = *t match
+        Class(k, _, _) -> k
+        _ -> return None
+    if is_core_trait(c, k, "Eq") || is_core_trait(c, k, "Hash") then return None
+    val data = *block.target match
+        Data(id, _, _) -> Some(id)
+        Class(_, _, _) -> None
+        _ -> return None
+    val class_id = *block.target match
+        Class(id, _, _) -> id
+        _ -> 0
+    for y in c.instances
+        val owner = *y.ty match
+            Data(id, _, _) -> data_owner(id)
+            Class(id, _, _) -> class_owner(id)
+            _ -> continue
+        if owner == block.owner && ancestor_type(c.classes, c.data, y.trait_type, k) is Some(_) then return None
+    var bounds: Buf[Buf[&Type]] = buf()
+    var on: Buf[bool] = buf()
+    for i in 0..<params.len()
+        bounds.push(c.bounds.get(bound_key(block.owner, i, params[i])).unwrap_or(buf()))
+        on.push(false)
+    Some(FieldBounds(x, block.owner, t, k, data, block.target, derived_field_types(c, data, class_id), bounds, on))
+
+// Gives the impl of `b` the bounds `b.on` says, wherever they are read: as its parameters' bounds in
+// its methods, and as the conditions its conformance holds under.
+private bound_by_fields(c: *Checker, b: FieldBounds)
+    val at = c.derived[b.derived].impl_index
+    val params = c.impls[at].decl.type_params
+    var conditions: Buf[Buf[&Type]] = buf()
+    for i in 0..<params.len()
+        var held: Buf[&Type] = buf()
+        if b.on[i] then held = b.bounds[i]
+        c.bounds.put(bound_key(b.owner, i, params[i]), held)
+        conditions.push(held)
+    c.impls[at].conditions = conditions
+    for i in 0..<c.conditional.len()
+        val x = c.conditional[i]
+        if x.owner != b.owner || x.trait_id != b.trait_id || x.params.len() == 0 then continue
+        if x.params[0].site == params[0].site then c.conditional[i] = ConditionalConformance(x.owner, x.trait_id, conditions, x.unit, x.params)
+
+// The bounds the fields of `b` need, now that they fall short with those it has, given to its impl:
+// every one, less each the fields conform without.
+private needed_bounds(c: *Checker, b: FieldBounds) -> Buf[bool]
+    var with = b
+    var on: Buf[bool] = buf()
+    for _ in b.on do on.push(true)
+    with.on = on
+    bound_by_fields(c, with)
+    val enough = fields_conform(c, with)
+    for j in 0..<on.len()
+        on[j] = false
+        with.on = on
+        bound_by_fields(c, with)
+        if enough
+            if fields_conform(c, with) then continue
+        else
+            var named = false
+            for t in b.types
+                if names_type_var(t, b.owner, j) then named = true
+            if !named then continue
+        on[j] = true
+    with.on = on
+    bound_by_fields(c, with)
+    on
+
+// Whether every field of `b`'s type has the trait with the bounds its impl has now, and the type each
+// trait that one requires.
+private fields_conform(c: *Checker, b: FieldBounds) -> bool
+    val outer_generic = c.generic
+    c.generic = Some(GenericScope(b.owner, c.impls[c.derived[b.derived].impl_index].decl.type_params))
+    val conform = fields_conform_in_scope(c, b)
+    c.own_bounded = None
+    c.generic = outer_generic
+    conform
+
+private fields_conform_in_scope(c: *Checker, b: FieldBounds) -> bool
+    if b.data is Some(id)
+        // As `check_derivation` holds them: only the core library's traits are derived for the own
+        // parameters of refined variants.
+        if refined_data(c.data[id].decl) && c.classes[b.trait_id].module_name == CoreModule
+            c.own_bounded = Some(OwnBounds(b.owner, implied_own(c, id, b.trait_type), b.trait_type))
+        if hidden_shortfall(c, id, b.trait_type) is Some(_) then return false
+    for t in b.types
+        if !conforms_to_bound(c, t, b.trait_type) then return false
+    val args = *b.own_type match
+        Data(_, _, xs) -> xs
+        Class(_, _, xs) -> xs
+        _ -> return true
+    for x in c.conditional
+        if x.owner != b.owner || x.trait_id == b.trait_id then continue
+        if !requires_stated(c, b.trait_type, own_class_type(c.classes[x.trait_id], x.trait_id)) then continue
+        if unmet_condition(conformances(c), x.owner, x.conditions, args) is Some(_) then return false
     true
 
 /** A data type's `Display` or `Debug` that a field of it does not implement: the field's name, as a
