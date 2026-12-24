@@ -18985,6 +18985,9 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
     var ty: &Type = Nothing
     var agreed = true
     var refined_clauses: Buf[RefinedArm] = buf()
+    // Two bodies that agree on no type, reported once every clause is checked where a pattern
+    // refines, as arms are.
+    var clause_clash: Option[ArmClash] = None
     // With no result declared, a body that is or holds a collection literal is checked after the
     // others, against the type they agree on, as such an arm of a `match` is: beside a clause
     // yielding a `List[string]`, `["c"]` is one.
@@ -19041,14 +19044,16 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                     // checked against under the equalities.
                     body = held_to_expected(c, body, symbol.result, mark)
                 None ->
-                    if holds_equalities_from(c, mark)
-                        refined_clauses.push(RefinedArm(typed.len(), first_clause_variant(c, patterns), body.ty, active_equalities(c)))
+                    val refined_here = holds_equalities_from(c, mark)
+                    refined_clauses.push(RefinedArm(typed.len(), if refined_here then first_clause_variant(c, patterns) else "", body.ty, active_equalities(c)))
                     if agreed
                         join(c, ty, body.ty) match
                             Some(t) -> ty = t
                             None ->
                                 val written = s"this clause yields ${type_name_quoted(body.ty)}, but the clauses before it yield ${type_name_quoted(ty)}${no_single_join(c, ty, body.ty)}"
-                                if !either_in_error(c, ty, body.ty) && !refined_in_error(refined_clauses) then c.note(unit, b.body.span, disagreement(c, refined_clauses, typed.len(), body.ty, ty, s"clauses of `${decl.name}`", "clause").unwrap_or(written))
+                                if either_in_error(c, ty, body.ty) || refined_in_error(refined_clauses) then ()
+                                elif c.body.equalities.len() > 0 then clause_clash = Some(ArmClash(b.body.span, typed.len(), refined_clauses.len(), body.ty, ty, written))
+                                else c.note(unit, b.body.span, written)
                                 agreed = false
             bodies.push(TGuarded(guard, body))
         c.body.visible.truncate(mark)
@@ -19061,6 +19066,8 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                     agreed = false
                     bodies[j] = TGuarded(bodies[j].guard, held)
         typed.push(TClause(patterns, bodies))
+    if clause_clash is Some(clash)
+        c.note(unit, clash.span, disagreement(c, refined_clauses, clash, params, s"clauses of `${decl.name}`", "clause", waiting.len() == 0, true).unwrap_or(clash.written))
     // The deferred bodies, those with something in their literal first and an empty one last, each
     // with the names its clause's patterns and guard bound in scope again.
     for empty in [false, true]
@@ -34616,7 +34623,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
                             val agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
                             if !agrees
-                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), value) + value_hint(c, value, p, t.ty))
+                                c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), value, true) + value_hint(c, value, p, t.ty))
                         early[i] = Some(t)
                     continue
             // Within a tier, one with a decimal literal goes first, so that where the others are literals
@@ -34677,7 +34684,7 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 t = as_decided(c, t, p)
                 if other_layout_inside(c, p, t.ty)
                     val hint = if widened_clash(c, p, t.ty) is Some(clash) then clash_hint(c, p, t.ty, clash, "", "") else ""
-                    c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), args[i].value) + hint)
+                    c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), args[i].value, true) + hint)
         typed.push(t)
     typed
 
@@ -35750,7 +35757,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
                 val given = delayed_argument(c, arg, p, inner)
                 if c.units[unit].report.len() == before && *given.ty is ByName(yields)
                     if !(*yields is Nothing) && !same_type(zonk(c, yields), zonk(c, inner)) && !constrain(c, raw, yields, open, true)
-                        c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place, arg.value) + misnamed_hint(c, arg.value, Some(raw)))
+                        c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place, arg.value, has_unknowns(raw)) + misnamed_hint(c, arg.value, Some(raw)))
                 return given
             val delayed = delayed_argument(c, arg, ByName(loose), loose)
             if *delayed.ty is ByName(yields)
@@ -35766,7 +35773,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
                     undecided.push(v)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
                     val hint = if *raw is Var(v) then type_argument_union_hint(c, v, yields, &undecided, place) else widened_union_hint(c, raw, yields, &undecided)
-                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place, arg.value) + hint + misnamed_hint(c, arg.value, Some(raw)))
+                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place, arg.value, has_unknowns(raw)) + hint + misnamed_hint(c, arg.value, Some(raw)))
             return delayed
     // Holding the argument to its parameter may decide a type argument for good, and what a refusal
     // advises is about those the arguments before it left open.
@@ -35798,7 +35805,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             val element = fresh_var(c)
             if *element is Var(v) then c.unknowns.push(Unknown(v, unit, arg.value.span, "", true))
             val taken = TExpr(value.span, option_of(c, element), NoneAs(value))
-            if !constrain(c, p, taken.ty, open, true) then c.note(unit, arg.value.span, mismatch_for(c, zonk(c, p), value.ty, place, arg.value))
+            if !constrain(c, p, taken.ty, open, true) then c.note(unit, arg.value.span, mismatch_for(c, zonk(c, p), value.ty, place, arg.value, true))
             return taken
         if !(*value.ty is Nothing) && !constrain(c, p, value.ty, open, true)
             // A literal a decided number type cannot take is reported as it is where that type is
@@ -35809,7 +35816,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             if *p is Var(v)
                 if !read_as_number then hint = type_argument_union_hint(c, v, value.ty, &undecided, place)
             else hint = widened_union_hint(c, p, value.ty, &undecided)
-            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place, arg.value) + hint + value_hint(c, arg.value, p, value.ty))
+            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place, arg.value, has_unknowns(p)) + hint + value_hint(c, arg.value, p, value.ty))
         elif c.advised is Some(call)
             var seen = call
             seen.params.push(p)
@@ -35867,7 +35874,9 @@ private type_argument_union_hint(c: *Checker, i: usize, b: &Type, undecided: *Bu
     if open_index(undecided, i) is None then return ""
     val x = zonk(c, Var(i))
     val y = zonk(c, b)
-    if !union_member_type(x) || !union_member_type(y) || shared_traits(c, x, y).len() >= 2 then return ""
+    if !union_member_type(x) || !union_member_type(y) then return ""
+    val apart_by = unrelated_hint_text(c, "they", x, y)
+    if apart_by != "" then return apart_by
     var both: Buf[&Type] = buf()
     both.push(y)
     both.push(x)
@@ -35932,8 +35941,7 @@ private yields_argument(c: *Checker, i: usize) -> bool
 private rebuilt_receiver(c: *Checker, i: usize, held: &Type, union: &Type) -> Option[string]
     if !contains_id(c.widening, i) then return None
     val receiver = zonk(c, c.advised?.receiver?)
-    val name = if core_type_named(c, receiver, "Result") then "r" elif core_type_named(c, receiver, "Option") then "o" elif core_type_named(c, receiver, "Either") then "e" elif is_core_map(c, receiver) then "m" else "xs"
-    rebuilt(c, name, receiver, held, union)
+    rebuilt(c, example_name(c, receiver), receiver, held, union)
 
 /** The call that rebuilds `subject`, a value of type `t`, to hold `union` where it holds `held`; None
  * where `t` is no type of the core library that has one. */
@@ -35942,16 +35950,27 @@ private rebuilt(c: *Checker, subject: string, t: &Type, held: &Type, union: &Typ
         Data(_, _, args) -> args
         Class(_, _, args) -> args
         _ -> return None
-    val u = type_name(union)
-    val last = args.len() > 0 && same_type(zonk(c, args[args.len() - 1]), held)
-    val first = args.len() > 0 && same_type(zonk(c, args[0]), held)
-    if core_type_named(c, t, "Result") then return if last then Some(s"$subject.mapErr[$u](e -> e)") elif first then Some(s"$subject.map[$u](x -> x)") else None
-    if core_type_named(c, t, "Either") then return if last then Some(s"$subject.map[$u](x -> x)") elif first then Some(s"$subject.swap.map[$u](x -> x).swap") else None
-    if !last then return None
-    if core_type_named(c, t, "Option") then return Some(s"$subject.map[$u](x -> x)")
-    if is_core_map(c, t) then return Some(s"$subject.mapValues[$u](x -> x)")
+    var i = args.len()
+    while i > 0
+        i -= 1
+        if (i == 0 || i + 1 == args.len()) && same_type(zonk(c, args[i]), held) then return rebuilt_at(c, subject, t, i, s"[${type_name(union)}]")
+    None
+
+/** The call that rebuilds `subject`, a value of type `t`, to hold another type as its type argument `i`,
+ * with `written`, the type argument in brackets or nothing, after the method's name. */
+private rebuilt_at(c: *Checker, subject: string, t: &Type, i: usize, written: string) -> Option[string]
+    val count = type_parts(t).len()
+    if core_type_named(c, t, "Result") then return Some(if i == 1 then s"$subject.mapErr$written(e -> e)" else s"$subject.map$written(x -> x)")
+    if core_type_named(c, t, "Either") then return Some(if i == 1 then s"$subject.map$written(x -> x)" else s"$subject.swap.map$written(x -> x).swap")
+    if i + 1 != count then return None
+    if core_type_named(c, t, "Option") then return Some(s"$subject.map$written(x -> x)")
+    if is_core_map(c, t) then return Some(s"$subject.mapValues$written(x -> x)")
     val iterable = core_class(c, "Iterable")?
-    if args.len() == 1 && ancestor_type(c.classes, c.data, t, iterable) is Some(_) then Some(s"$subject.map[$u](x -> x)") else None
+    if count == 1 && ancestor_type(c.classes, c.data, t, iterable) is Some(_) then Some(s"$subject.map$written(x -> x)") else None
+
+/** What a message's example calls a value of type `t` it has no text of. */
+private example_name(c: *Checker, t: &Type) -> string =
+    if core_type_named(c, t, "Result") then "r" elif core_type_named(c, t, "Option") then "o" elif core_type_named(c, t, "Either") then "e" elif is_core_map(c, t) then "m" else "xs"
 
 /** Whether `t` is a map of the core library's: a `Map`, or a type conforming to it. */
 private is_core_map(c: *Checker, t: &Type) -> bool = core_class(c, "Map") match
@@ -35975,7 +35994,9 @@ private widened_union_hint(c: *Checker, p: &Type, actual: &Type, undecided: *Buf
 // whatever holds a value of either type has to be rebuilt.
 private clash_hint(c: *Checker, p: &Type, actual: &Type, clash: WidenedClash, before: string, after: string) -> string
     val (held, given) = (clash.held, clash.given)
-    if !union_member_type(held) || !union_member_type(given) || shared_traits(c, held, given).len() >= 2 then return ""
+    if !union_member_type(held) || !union_member_type(given) then return ""
+    val apart_by = unrelated_hint_text(c, s"`${type_name(held)}` and `${type_name(given)}`", held, given)
+    if apart_by != "" then return apart_by
     var both: Buf[&Type] = buf()
     both.push(given)
     both.push(held)
@@ -36109,24 +36130,15 @@ private widened_clash_among(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> Opti
         if clash is Some(_) then return clash
     None
 
-/** "expected T, found U" of `value`, and why two classes that share several traits do not join to one. */
-private mismatch(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = mismatch_for(c, wanted, found, "", value)
+/** "expected T, found U" of `value`, or what it is that takes no such type arguments. */
+private mismatch(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = mismatch_for(c, wanted, found, "", value, false)
 
 /** `mismatch`, saying after the wanted type what it is wanted for: `place`, as `argument_place`
- * words it, is " for `height`, the second argument of `area`", or empty. */
-private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr) -> string
+ * words it, is " for `height`, the second argument of `area`", or empty. `open` is as
+ * `mismatch_hint` has it. */
+private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr, open: bool) -> string
     if constructor_mismatch(c, zonk(c, wanted), zonk(c, found)) is Some(why) then return why
-    val text = expected_found_for(c, wanted, found, place, value)
-    // The advice for a collection of a narrower type says what to write; a common type would not help.
-    if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(_) then return text
-    if scalar_union_inside(c, zonk(c, wanted), zonk(c, found)) is Some(_) then return text
-    val traits = shared_traits(c, wanted, zonk(c, found))
-    if traits.len() < 2 then return text
-    var names = ""
-    for i in 0..<traits.len()
-        if i > 0 then names = names + (if i + 1 == traits.len() then " and " else ", ")
-        names = names + type_name(traits[i])
-    s"$text; they have no common superclass and share the unrelated traits $names, so write the type wanted"
+    expected_found_for(c, wanted, found, place, value, open)
 
 /** The ranged or predicate type `wanted`, an instance of the same generic type as `found`, takes as a
  * type argument where `found` has its root there: a single value is narrowed, never a collection. */
@@ -36172,12 +36184,41 @@ private scalar_union_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[
         if *u is Union(_) && !is_reference(u) && !same_type(u, zonk(c, b[i])) && fits(c, zonk(c, b[i]), u) then return Some(u)
     None
 
-/** "expected `wanted`, found `found`" of `value`, the two named apart where they read the same. */
-private expected_found(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = expected_found_for(c, wanted, found, "", value)
+/** The call that makes the value at `at`, a `found`, the `wanted` that takes a union with a scalar
+ * member where `found` has a type converting to it: `xs.map(x -> x)`, the union written as the type
+ * argument where `open`. None where no one call of the core library's does, or where an error is
+ * reported inside the value: what that one says to write is what gives it another type. */
+private rebuilding_call(c: *Checker, wanted: &Type, found: &Type, at: Span, open: bool) -> Option[string]
+    for d in c.units[unit_of(c)].report.items
+        if at.start <= d.span.start && d.span.end <= at.end then return None
+    val a = type_parts(wanted)
+    val b = type_parts(found)
+    var unions: Buf[usize] = buf()
+    var parts: Buf[&Type] = buf()
+    for i in 0..<a.len()
+        val u = zonk(c, a[i])
+        val had = zonk(c, b[i])
+        val changes = *u is Union(_) && !is_reference(u) && !same_type(u, had) && fits(c, had, u)
+        if changes then unions.push(i)
+        parts.push(if changes then u else had)
+    val made: &Type = *found match
+        Data(id, name, _) -> Data(id, name, parts)
+        Class(id, name, _) -> Class(id, name, parts)
+        _ -> return None
+    if !fits(c, made, wanted) then return None
+    var form = receiver_text(c, at, example_name(c, found))
+    for i in unions
+        // The type expected reaches the last call alone, which for the left of an `Either` is `swap`.
+        val inferred = !open && unions.len() == 1 && !(i == 0 && core_type_named(c, found, "Either"))
+        form = rebuilt_at(c, form, found, i, if !inferred then s"[${type_name(parts[i])}]" else "")?
+    Some(form)
 
-private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr) -> string
+/** "expected `wanted`, found `found`" of `value`, the two named apart where they read the same. */
+private expected_found(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = expected_found_for(c, wanted, found, "", value, false)
+
+private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr, open: bool) -> string
     val (w, f) = names_apart(c, wanted, found)
-    val text = s"expected $w$place, found $f${sendable_hint(c, wanted, found, value)}"
+    val text = s"expected $w$place, found $f${mismatch_hint(c, wanted, found, value, open)}"
     if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a collection is not narrowed; write `v.map(n -> $name(n))`"
     if boxed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a value of a value type becomes `$name` only by boxing, one value at a time, never inside a container; write `v.map(x -> (x: $name))`"
     text
@@ -36370,13 +36411,20 @@ private parameter_name_for(t: &Type, taken: Buf[string]) -> string
 
 /** What to write where `value`, of type `found`, does not fit the function type or the union `wanted`,
  * after a `;`, or nothing. */
-private sendable_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string
+private sendable_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = mismatch_hint(c, wanted, found, value, false)
+
+/** `sendable_hint`, `open` where the place does not decide the type a call written there yields: it is a
+ * call's argument, whose parameter's type the call infers or an overload is chosen by. */
+private mismatch_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr, open: bool) -> string
     val w = zonk(c, wanted)
     val f = zonk(c, found)
     val adapted = section_adapter(c, w, f, yielded_part(value))
     if adapted != "" then return adapted
     if scalar_union_inside(c, w, f) is Some(u)
-        return s"; `${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt, as by `r.mapErr[${type_name(u)}](e -> e)` or `xs.map[${type_name(u)}](x -> x)`, whose lambda injects"
+        val why = s"`${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
+        return rebuilding_call(c, w, f, yield_site(value), open) match
+            Some(form) -> s"; write `$form`: $why"
+            None -> s"; $why"
     val plain: &Type = *w match
         Function(ps, r, true) -> Function(ps, r, false)
         _ -> return ""
@@ -36387,13 +36435,46 @@ private sendable_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr) ->
  * unrelated traits and no single most specific one: ", which share `Swims` and `Flies` but …", or
  * nothing. */
 private no_single_join(c: *Checker, a: &Type, b: &Type) -> string
-    val traits = shared_traits(c, zonk(c, a), zonk(c, b))
-    if traits.len() < 2 then return union_hint_text(c, a, b)
+    val traits = unrelated_traits(c, a, b)
+    if traits.len() == 0 then return union_hint_text(c, a, b)
     var names = ""
     for i in 0..<traits.len()
         if i > 0 then names = names + (if i + 1 == traits.len() then " and " else ", ")
         names = names + type_name_quoted(traits[i])
     s", which share $names but no single most specific type; write the type you want"
+
+/** The traits that keep `a` and `b` from one common type, where they share several unrelated ones: those
+ * of them a declaration here can write as a type and that say something of the two. A trait that is
+ * only a bound, one private to another module, and those the core library gives nearly every type are
+ * left out. */
+private unrelated_traits(c: *Checker, a: &Type, b: &Type) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    val traits = shared_traits(c, zonk(c, a), zonk(c, b))
+    if traits.len() < 2 then return out
+    for t in traits
+        if *t is Class(k, _, _)
+            val symbol = c.classes[k]
+            val general = symbol.module_name == CoreModule && general_trait(symbol.name)
+            val seen = in_module(c, symbol.module_name) || exported(c, qualified(symbol.module_name, symbol.name))
+            if !general && seen && !mentions_self(c, k, 0) then out.push(t)
+    out
+
+/** Whether the core library's trait `name` says nothing of what two types that share it are, since
+ * nearly every type has it. */
+private general_trait(name: string) -> bool =
+    name == "Display" || name == "Debug" || name == "Hash" || name == "Sendable"
+
+/** Why `a` and `b`, which a type argument would have to hold both of, have no common type, where they
+ * share several unrelated traits: `subject` says who they are, "they" after their types are named. */
+private unrelated_hint_text(c: *Checker, subject: string, a: &Type, b: &Type) -> string
+    val traits = unrelated_traits(c, a, b)
+    if traits.len() == 0 then return ""
+    if traits.len() == 1 then return s"; $subject have no common superclass and share the trait ${type_name(traits[0])}, so write the type wanted"
+    var names = ""
+    for i in 0..<traits.len()
+        if i > 0 then names = names + (if i + 1 == traits.len() then " and " else ", ")
+        names = names + type_name(traits[i])
+    s"; $subject have no common superclass and share the unrelated traits $names, so write the type wanted"
 
 /** Where two values agree on no type, the union to declare where both are wanted, since inference
  * never forms one; nothing where they could not be one. */
@@ -37018,8 +37099,9 @@ private waits_for_arms(e: &Expr, decimals_wait: bool) -> bool =
 // Each arm's pattern names are scoped to that arm, and may shadow names outside it. The arms'
 // values must agree when the match's value is used, and together the unguarded arms must cover
 // every value of the subject's type.
-/** An arm or clause whose patterns refine: its place, the refined variant its pattern names first,
- * the type its body yields as written, and the equalities that held in it. */
+/** An arm or a clause's body as the ones after it are compared with it: its place, the refined variant
+ * its pattern names first, empty where its patterns refine nothing, the type it yields as written, and
+ * the equalities that held in it. */
 struct RefinedArm
     index: usize
     variant: string
@@ -37033,6 +37115,17 @@ private refined_in_error(arms: Buf[RefinedArm]) -> bool
         for q in a.equalities
             if holds_error(q.ty) then return true
     false
+
+/** An arm or a clause's body that agrees on no type with the ones before it: its body's place, its
+ * own, how many of the arms were checked by then, itself included, its type and theirs, and what is
+ * said where no equality explains it. */
+struct ArmClash
+    span: Span
+    index: usize
+    checked: usize
+    ty: &Type
+    before: &Type
+    written: string
 
 /** The first refined variant a clause's patterns name, for a message. */
 private first_clause_variant(c: *Checker, patterns: Buf[&TPattern]) -> string
@@ -37053,16 +37146,130 @@ private first_variant(c: *Checker, p: &TPattern) -> string = p.kind match
     _ -> ""
 
 // Where arms that yield different types as written yield one under an arm's equalities, the
-// message says so, and that the result is to be declared: the arm at `index` yields `ty`, the arms
-// before it `before`.
-private disagreement(c: *Checker, arms: Buf[RefinedArm], index: usize, ty: &Type, before: &Type, which: string, one: string) -> Option[string]
-    for a in arms
-        val other = if a.index == index then before else ty
-        val mine = if a.index == index then ty else a.ty
+// message says so, and that the result is to be declared. That type is one built of the type
+// parameters of `matched`, the types the patterns take apart: `T` where one arm yields an `int` and
+// has `T` as `int`, and the next a `bool` and has it as `bool`. Where every arm yields it, `whole`
+// saying `arms` has them all, and the result is the function's, `declares`, it is the declaration to
+// write.
+private disagreement(c: *Checker, arms: Buf[RefinedArm], clash: ArmClash, matched: Buf[&Type], which: string, one: string, whole: bool, declares: bool) -> Option[string]
+    var params: Buf[&Type] = buf()
+    for t in matched
+        collect_type_params(zonk(c, t), &params)
+    if whole
+        if refined_result(c, arms, arms.len(), params) is Some(t)
+            if inside_only(c, arms, t, which, one) is Some(said) then return Some(if declares then s"$said, `-> ${type_name(t)}`" else said)
+    if refined_result(c, arms, clash.checked, params) is Some(t)
+        if inside_only(c, arms, t, which, one) is Some(said) then return Some(said)
+    for i in 0..<clash.checked
+        val a = arms[i]
+        val other = if a.index == clash.index then clash.before else clash.ty
+        val mine = if a.index == clash.index then clash.ty else a.ty
         if a.variant == "" || *zonk(c, other) is Nothing then continue
         if same_type(zonk(c, apply_equalities(zonk(c, mine), a.equalities, a.equalities.len() + 1)), zonk(c, apply_equalities(zonk(c, other), a.equalities, a.equalities.len() + 1)))
-            return Some(s"the $which agree on no type: `${a.variant}`'s yields ${type_article_quoted(zonk(c, mine))}, which is `${type_name(zonk(c, other))}` only inside that $one; declare the result type")
+            return Some(inside_only_text(c, a.variant, mine, other, which, one))
     None
+
+private inside_only_text(c: *Checker, variant: string, mine: &Type, there: &Type, which: string, one: string) -> string =
+    s"the $which agree on no type: `$variant`'s yields ${type_article_quoted(zonk(c, mine))}, which is `${type_name(zonk(c, there))}` only inside that $one; declare the result type"
+
+/** That arms yielding `t` under their equalities agree on no type, said of the first refining one that
+ * yields another as written. */
+private inside_only(c: *Checker, arms: Buf[RefinedArm], t: &Type, which: string, one: string) -> Option[string]
+    for a in arms
+        if a.variant != "" && !(*zonk(c, a.ty) is Nothing) && !same_type(zonk(c, a.ty), t) then return Some(inside_only_text(c, a.variant, a.ty, t, which, one))
+    None
+
+/** The type each of the first `count` of `arms` yields under its own equalities, built of `params`
+ * where their types as written differ: None where there is none, or an arm is in error. */
+private refined_result(c: *Checker, arms: Buf[RefinedArm], count: usize, params: Buf[&Type]) -> Option[&Type]
+    if params.len() == 0 then return None
+    var types: Buf[&Type] = buf()
+    var held: Buf[Buf[Equality]] = buf()
+    for i in 0..<count
+        val t = zonk(c, arms[i].ty)
+        if holds_error(t) || has_unknowns(t) then return None
+        types.push(t)
+        held.push(arms[i].equalities)
+    refined_common(c, types, held, params)
+
+/** The type `types[k]` is under the equalities `held[k]`, for every `k`: the one they all are as
+ * written, a parameter of `params`, or an instance of one generic type whose arguments are found so. */
+private refined_common(c: *Checker, types: Buf[&Type], held: Buf[Buf[Equality]], params: Buf[&Type]) -> Option[&Type]
+    var first: Option[&Type] = None
+    var same = true
+    for t in types
+        if *t is Nothing then continue
+        first match
+            None -> first = Some(t)
+            Some(f) -> if !same_type(f, t) then same = false
+    val shape = first?
+    if same then return Some(shape)
+    for p in params
+        var every = true
+        for k in 0..<types.len()
+            val eqs = held[k]
+            if !(*types[k] is Nothing) && !same_type(zonk(c, apply_equalities(p, eqs, eqs.len() + 1)), zonk(c, apply_equalities(types[k], eqs, eqs.len() + 1))) then every = false
+        if every then return Some(p)
+    val size = type_parts(shape).len()
+    var columns: Buf[Buf[&Type]] = buf()
+    for t in types
+        if *t is Nothing
+            columns.push(buf())
+            continue
+        if !same_generic(shape, t) || type_parts(t).len() != size then return None
+        columns.push(type_parts(t))
+    var parts: Buf[&Type] = buf()
+    for i in 0..<size
+        var column: Buf[&Type] = buf()
+        for k in 0..<types.len()
+            column.push(if *types[k] is Nothing then Nothing else columns[k][i])
+        parts.push(refined_common(c, column, held, params)?)
+    *shape match
+        Data(id, name, _) -> Some(Data(id, name, parts))
+        Class(id, name, _) -> Some(Class(id, name, parts))
+        Tuple(_) -> Some(Tuple(parts))
+        _ -> None
+
+/** The type arguments of a data type or a class, or a tuple's parts. */
+private type_parts(t: &Type) -> Buf[&Type] = *t match
+    Data(_, _, args) -> args
+    Class(_, _, args) -> args
+    Tuple(items) -> items
+    _ -> buf()
+
+/** Whether `a` and `b` are instances of one data type or one class, or both tuples. */
+private same_generic(a: &Type, b: &Type) -> bool
+    if *a is Data(x, _, _) && *b is Data(y, _, _) then return x == y
+    if *a is Class(x, _, _) && *b is Class(y, _, _) then return x == y
+    *a is Tuple(_) && *b is Tuple(_)
+
+/** Adds to `out` each type parameter `t` names that a declaration can write: not one a pattern makes. */
+private collect_type_params(t: &Type, out: *Buf[&Type])
+    *t match
+        TypeVar(o, _, _) ->
+            if is_pattern_owner(o) then return
+            for seen in *out
+                if same_type(seen, t) then return
+            out.push(t)
+        Function(params, result, _) ->
+            for p in params
+                collect_type_params(p, out)
+            collect_type_params(result, out)
+        ByName(inner) -> collect_type_params(inner, out)
+        _ ->
+            for part in type_parts(t)
+                collect_type_params(part, out)
+
+/** Whether `at` is the place of the value of the function being checked, whose result is not
+ * declared: what is written there is what the function yields. */
+private yields_undeclared(c: *Checker, at: Span) -> bool
+    val symbol = c.symbols[c.current]
+    if symbol.result is Some(_) || symbol.name == "lambda" then return false
+    symbol.decl.body match
+        Some(body) ->
+            val place = yield_site(body)
+            place.start == at.start && place.end == at.end
+        None -> false
 
 private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expected: Option[&Type], used: bool) -> &TExpr
     val unit = unit_of(c)
@@ -37094,6 +37301,10 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
     var deferred: Buf[usize] = buf()
     var scopes: Buf[Buf[usize]] = buf()
     var refined_arms: Buf[RefinedArm] = buf()
+    var refines = false
+    // Two arms that agree on no type, reported once all are checked where a pattern refines, since
+    // what to declare is the type every arm yields.
+    var arm_clash: Option[ArmClash] = None
     for arm in arms
         val mark = c.body.visible.len()
         val outer_start = c.body.block_start
@@ -37136,8 +37347,8 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
         c.body.visible.truncate(mark)
         c.body.block_start = outer_start
         if used then body = escape_checked(c, body, "this arm's result")
-        if refined_here
-            refined_arms.push(RefinedArm(typed.len(), first_variant(c, pattern), body.ty, inside))
+        if used then refined_arms.push(RefinedArm(typed.len(), if refined_here then first_variant(c, pattern) else "", body.ty, inside))
+        if refined_here then refines = true
         if !(*body.ty is Nothing) then never = false
         if used && agreed
             // An arm that is an `Option[Nothing]` converts to the other arms' option, and the arms
@@ -37162,9 +37373,15 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     Some(t) -> ty = t
                     None ->
                         val written = s"this arm yields ${type_name_quoted(body.ty)}, but the arms before it yield ${type_name_quoted(ty)}${said_or(misnamed_hint(c, arm.body, wanted), no_single_join(c, ty, body.ty))}"
-                        if !either_in_error(c, ty, body.ty) && !refined_in_error(refined_arms) then c.note(unit, yield_site(arm.body), disagreement(c, refined_arms, typed.len(), body.ty, ty, "arms of this `match`", "arm").unwrap_or(written))
+                        if either_in_error(c, ty, body.ty) || refined_in_error(refined_arms) then ()
+                        elif refines || c.body.equalities.len() > 0 then arm_clash = Some(ArmClash(yield_site(arm.body), typed.len(), refined_arms.len(), body.ty, ty, written))
+                        else c.note(unit, yield_site(arm.body), written)
                         agreed = false
         typed.push(TArm(pattern, guard, body))
+    if arm_clash is Some(clash)
+        var matched: Buf[&Type] = buf()
+        matched.push(s.ty)
+        c.note(unit, clash.span, disagreement(c, refined_arms, clash, matched, "arms of this `match`", "arm", deferred.len() == 0, yields_undeclared(c, e.span)).unwrap_or(clash.written))
     // An arm of literals alone with a decimal among them goes first, so it decides a `real` the
     // integer ones take.
     // Then the arms holding a collection literal with something in it, and an empty literal last,

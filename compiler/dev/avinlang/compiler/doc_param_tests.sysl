@@ -1,0 +1,123 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+
+// The comment above a constructor parameter, which documents the field it declares: on the field's
+// entry of the page, and counted by `avin doc --check --complete`.
+
+private struct Ran
+    status: int
+    said: string
+    noted: string
+
+private avin_doc(args: []const string) -> Ran
+    var said = ""
+    var noted = ""
+    val status = run_cli(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n")
+    Ran(status, said, noted)
+
+// The page of a program of one file.
+private page_of(text: string) -> string
+    val dir = make_temp_dir("avin-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/a.avin", text).unwrap()
+    val ran = avin_doc(["avin", "doc", dir + "/a.avin", "-o", dir + "/out", "--std-url", "https://avin.example/std"])
+    assert(ran.status == 0, ran.noted)
+    read_text(dir + "/out/index.html").unwrap()
+
+// What the entry `anchor` of `page` says of itself, or "none" where the page has no such entry.
+private described(page: string, anchor: string) -> string
+    val start = page.index_of(s"id=\"$anchor\"") match
+        Some(at) -> at
+        None -> return "none"
+    val rest = page[start + 4..]
+    val own = rest[0..<rest.index_of(" id=\"").unwrap_or(rest.bytes.len)]
+    val from = own.index_of("<p>") match
+        Some(at) -> at + 3
+        None -> return ""
+    own[from..<own.index_of("</p>").unwrap()]
+
+// What `avin doc --check --complete` tells of a program of one file, each problem without its place.
+private missing(text: string) -> string
+    val dir = make_temp_dir("avin-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/a.avin", text).unwrap()
+    val ran = avin_doc(["avin", "doc", dir + "/a.avin", "--check", "--complete"])
+    var out = ""
+    for line in ran.noted.split("\n")
+        if line.contains("has no description")
+            val at = line.index_of("`").unwrap()
+            val rest = line[at + 1..]
+            out = out + (if out == "" then "" else " ") + rest[0..<rest.index_of("`").unwrap()]
+    assert_eq(ran.status, if out == "" then 0 else 1)
+    out
+
+@test("doc: the comment above a class's `val` or `var` parameter is the field's description, wherever it stands in the list")
+doc_param_fields()
+    val page = page_of("// A point.\nclass Point(\n    // The first.\n    val x: int,\n    val bare: int, // After it.\n    // A middle one,\n    // of two lines.\n    var y: int = 1,\n    // Apart.\n\n    val z: int = 0,\n    // With a key.\n    @Key(\"k\") val k: int = 0,\n    // Its annotation is on a line of its own.\n    @Key(\"m\")\n    val m: int = 0,\n    // The last.\n    val w: int = 0\n)\n\n// Names one.\ndata Key(name: string)\n\nimpl Annotation for Key\n")
+    assert_eq(described(page, "Point"), "A point.")
+    assert_eq(described(page, "Point.x"), "The first.")
+    assert_eq(described(page, "Point.bare"), "")
+    assert_eq(described(page, "Point.y"), "A middle one,\nof two lines.")
+    assert_eq(described(page, "Point.z"), "")
+    assert_eq(described(page, "Point.k"), "With a key.")
+    assert_eq(described(page, "Point.m"), "Its annotation is on a line of its own.")
+    assert_eq(described(page, "Point.w"), "The last.")
+
+@test("doc: a private, a plain and a `using` parameter are on no page, whatever is above them, and a function's parameters neither")
+doc_param_hidden()
+    val page = page_of("// A.\nclass A(\n    // Hidden one.\n    private val a: int,\n    // Plain one.\n    b: int,\n    // Given one.\n    using c: Tx,\n)\n\n// T.\ndata Tx(n: int)\n\n// F.\nf(\n    // Parameter one.\n    n: int,\n    m: int,\n) -> int = n + m\n")
+    for name in ["A.a", "A.b", "A.c", "f.n"]
+        assert_eq(described(page, name), "none")
+    for said in ["Hidden one", "Plain one", "Given one", "Parameter one"]
+        assert(!page.contains(said), said)
+
+@test("doc: parameters on the declaration's own line have no comment of their own, and the class's is not theirs")
+doc_param_one_line()
+    val page = page_of("// A line.\nclass Line(val a: int, val b: int)\n\n// A box.\nclass Box[T](\n    // What it holds.\n    val held: T, val other: T)\n\n// A pair.\ndata Pair(a: int, b: int)\n")
+    assert_eq(described(page, "Line"), "A line.")
+    assert_eq(described(page, "Line.a"), "")
+    assert_eq(described(page, "Line.b"), "")
+    assert_eq(described(page, "Box.held"), "What it holds.")
+    assert_eq(described(page, "Box.other"), "")
+    assert_eq(described(page, "Pair.a"), "")
+
+@test("doc: a data type's field, and a variant's that has a comment, are listed with it")
+doc_param_data()
+    val page = page_of("// A record.\ndata Rec(\n    // Its name.\n    name: string,\n    size: int,\n)\n\n// A shape.\ndata Shape\n  // Round.\n  Circle(\n      // From the centre; see [Shape].\n      radius: real,\n      at: int,\n  )\n  // One alone.\n  Dot\n\n// One case of another name.\ndata One\n  // The case.\n  Only(\n      // The number.\n      n: int,\n  )\n")
+    assert_eq(described(page, "Rec.name"), "Its name.")
+    assert_eq(described(page, "Rec.size"), "")
+    assert_eq(described(page, "Shape.Circle"), "Round.")
+    assert(described(page, "Shape.Circle.radius").contains("From the centre; see <a href="), described(page, "Shape.Circle.radius"))
+    assert_eq(described(page, "Shape.Circle.at"), "none")
+    assert_eq(described(page, "Shape.Dot"), "One alone.")
+    assert_eq(described(page, "One.n"), "The number.")
+
+@test("doc: a field's own comment is shown before that of the trait's member it supplies")
+doc_param_inherited()
+    val page = page_of("// A trait.\ntrait Ranked\n  // By rank.\n  rank -> int\n\n// A card.\nclass Card(\n    // The card's.\n    val rank: int\n): Ranked\n\n// A seat.\nclass Seat(val rank: int): Ranked\n")
+    assert_eq(described(page, "Card.rank"), "The card's.")
+    assert_eq(described(page, "Seat.rank"), "By rank.")
+
+@test("doc: --complete takes a field's own comment, asks for none where the type has one, and never for a record's case")
+doc_param_complete()
+    // A type with no description leaves its fields to say what they are, each by its own comment.
+    assert_eq(missing("class P(\n    // X.\n    val x: int,\n    val y: int,\n    private val z: int,\n)\n"), "P P.y")
+    assert_eq(missing("data P(\n    // X.\n    x: int,\n    y: int,\n)\n"), "P P.y")
+    assert_eq(missing("// P.\nclass P(\n    // X.\n    val x: int,\n    val y: int,\n)\n"), "")
+    assert_eq(missing("// P.\ndata P(\n    // X.\n    x: int,\n    y: int,\n)\n"), "")
+    // A variant is asked for a description, and its fields for none.
+    assert_eq(missing("// S.\ndata S\n  A(\n      // X.\n      x: int,\n      y: int,\n  )\n  // B.\n  B(n: int)\n"), "S.A")
+
+@test("doc: --check tells of a link that leads nowhere in the comment above a parameter, at its place")
+doc_param_problems()
+    val dir = make_temp_dir("avin-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/a.avin", "// P.\nclass P(\n    // X.\n    // See [`gone`].\n    val x: int,\n)\n\n// S.\ndata S\n  // A.\n  A(\n      // See [`lost`].\n      n: int,\n  )\n  // B.\n  B\n").unwrap()
+    val ran = avin_doc(["avin", "doc", dir + "/a.avin", "--check"])
+    assert_eq(ran.status, 1)
+    assert(ran.noted.contains("a.avin:4:"), ran.noted)
+    assert(ran.noted.contains("`gone`"), ran.noted)
+    assert(ran.noted.contains("a.avin:12:"), ran.noted)
+    assert(ran.noted.contains("`lost`"), ran.noted)
