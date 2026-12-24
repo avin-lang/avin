@@ -153,6 +153,8 @@ private struct Fmt
     hangs: bool
     /** Whether a line that no break inside it makes fit may have a sole argument on a line of its own. */
     alone: bool
+    /** Whether a list the source broke one item per line is the one to break in a line too wide. */
+    written: bool
 
 /** A source file formatted, or why it is not: its diagnostics where it does not parse. */
 format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true, FormatWidth)
@@ -533,7 +535,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
-    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true)
+    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true, true)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
         f.idle_comma.push(false)
@@ -1075,7 +1077,11 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
             fmt_render_list(f, a, o, b, indent, nested, true, out)
             return
         var laid: Buf[string] = buf()
-        var broken = fmt_render_argument(f, a, o, b, indent, false, &laid, lead)
+        // Which break makes the lines fit is chosen from the tokens alone: a list broken in the layout
+        // chosen would otherwise count for another one when that is read back.
+        var g = f
+        g.written = false
+        var broken = fmt_render_argument(g, a, o, b, indent, false, &laid, lead)
         val settled = broken && (!f.alone || fmt_lines_fit(f, laid, lead))
         val brackets = fmt_sole_brackets(f, a, b)
         if !settled && fmt_render_alone(f, a, b, brackets, indent, nested, true, out, lead) then return
@@ -1083,14 +1089,13 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
             // An argument that is a chain to break at its dots stands alone with its first call.
             var chains: Buf[usize] = buf()
             for k in brackets.view()
-                val g = fmt_argument_of(f, k)
-                if g.arrow == 0 && fmt_chain_cuts(f, g.value, g.end, a, indent + lead).len() > 0 then chains.push(k)
+                val held = fmt_argument_of(f, k)
+                if held.arrow == 0 && fmt_chain_cuts(f, held.value, held.end, a, indent + lead).len() > 0 then chains.push(k)
             if fmt_render_alone(f, a, b, chains, indent, nested, false, out, lead) then return
             if fmt_render_alone(f, a, b, brackets, indent, nested, false, out, lead) then return
         if !broken
             // The body of a lambda whose call a chain goes on from is moved down only here, where every
             // other layout leaves a line too wide.
-            var g = f
             g.hangs = true
             broken = fmt_render_argument(g, a, o, b, indent, false, &laid, lead)
         if broken
@@ -1228,7 +1233,10 @@ private fmt_chain(f: Fmt, start: usize, b: usize, a: usize, used: usize) -> FmtC
     if used + fmt_width(fmt_flat(f, a, cuts[0])) > f.width then return none
     // A short sole argument holds a list of its own, which is no argument list of the chain's.
     val opens = fmt_breakable(f, last) && (!fmt_holds_one(f, last) || fmt_width(fmt_flat(f, last + 1, f.partner[last])) > FormatPackedItem)
-    if cuts[cuts.len() - 1] < last && opens && used + fmt_width(fmt_flat(f, a, fmt_first_break(f, last))) <= f.width then return FmtChain(buf(), last)
+    // The choice is one for every layout tried, so it is made as if a line may end at a `->`.
+    var g = f
+    g.opens = true
+    if cuts[cuts.len() - 1] < last && opens && used + fmt_width(fmt_flat(f, a, fmt_first_break(g, last))) <= f.width then return FmtChain(buf(), last)
     FmtChain(cuts, 0)
 
 private fmt_type_name(text: string) -> bool = text.bytes.len > 0 && u8('A') <= text.bytes[0] <= u8('Z')
@@ -1300,7 +1308,7 @@ private fmt_written_broken(f: Fmt, o: usize) -> bool
     c > o + 1 && f.toks[o + 1].line > f.toks[o].line && f.toks[c].line > f.toks[c - 1].line
 
 // The brackets to break in tokens `from` to `to` of a line that starts at token `a`, `used` columns
-// in: the first list the source broke, or else the widest brackets something may be broken in, of
+// in: the first list the source broke, where `f.written`, or else the widest brackets something may be broken in, of
 // those outside every other. Only brackets the line up to them fits before are chosen for their
 // width: breaking those that open past the limit would leave the long line long and the list split.
 // Of a chain that opens its last call's, those (see `fmt_chain`).
@@ -1317,7 +1325,7 @@ private fmt_pick(f: Fmt, from: usize, to: usize, a: usize, used: usize) -> Optio
         if is_opener(f.toks[k].text) && f.partner[k] < to
             val c = f.partner[k]
             if fmt_breakable(f, k)
-                if written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
+                if f.written && written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
                 val inside = fmt_width(fmt_flat(f, k, c + 1))
                 // A sole argument's first line runs to the first break inside it.
                 val fits = used + fmt_width(fmt_flat(f, a, fmt_first_break(f, k))) <= f.width
