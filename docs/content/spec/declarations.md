@@ -2300,9 +2300,11 @@ data Shape
 
 - **It is Markdown**, with GitHub's extensions. Each line loses its `//` and one space after it;
   what is left keeps its indentation, so a code block indented in the comment stays one.
-- **A block with no language, or marked `avin`, is Avin code**, coloured as Avin; `avin doc --check`
-  fails on one that parses neither as declarations nor as the statements of a function's body. A
-  block of anything else names its language (`text`, `sh`).
+- **A block that is indented, or fenced with no language or `avin`, is Avin code**, coloured as Avin
+  wherever the comment is shown; `avin doc --check` fails on a fenced one that parses neither as
+  declarations nor as the statements of a function's body, and does not parse an indented one, which
+  may show a part, such as the arms of a `match`. A block of anything else is fenced and names its
+  language (`text`, `sh`).
 - **A link to a declaration** is written with its path as the destination, `[the map](Vector.map)`,
   or as `[Name]` or `` [`Name`] `` alone. The path is found from the declaration the comment
   documents: a member of its type, then a declaration of its module, then a full path such as

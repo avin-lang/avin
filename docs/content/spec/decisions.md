@@ -20460,6 +20460,43 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2026-12-22 (branch `ch14-modules`): **`avin doc` tells of a problem in a doc comment at the
   line and column of the link, or of the code that does not parse**, in the file the comment is in,
   rather than at the declaration below it. A link written twice is told of twice.
+- Proposed 2026-12-23 (branch `library-reference`; [`avin doc`](/getting-started/#api-documentation)):
+  **the standard library's reference is published at `/library/` on this site**, written by `avin doc
+  --std --markdown` whenever the site is built, and kept out of the repository.
+  - **`--markdown` writes the pages for a juicer site with its `juicerapi` theme**; the HTML pages stay
+    the default. Each file is named as its address is, `avin-random.md` for `avin.random`, and each
+    declaration keeps the anchor it has in the HTML pages. A signature is written as HTML inside the
+    Markdown, since a Markdown code block holds no link, and a member is not a heading, since the core
+    library's page would list 2,500 of them beside itself. The box that finds a declaration by name is
+    the pages' own, juicer's search finding pages. ALTERNATIVES: publish the HTML pages as they are (a
+    second look, with no way back into the site); a member as a heading.
+  - **The workflow builds the compiler from the checkout** on a macOS machine and keeps it until
+    `compiler/` changes. ALTERNATIVE: the released compiler (quicker the first time, but it may not
+    read the library beside it, which is written for the next release).
+- Proposed 2026-12-23 (branch `library-reference`): **a member with no doc comment of its own shows
+  that of the member it implements or overrides**, the nearest that has one, followed by that member's
+  name and a link to it, in the pages and in hover. ALTERNATIVE: leave it bare (every `compare` and
+  `toString` would need its trait's words copied).
+- Proposed 2026-12-23 (branch `library-reference`): **`avin doc --check --complete` fails on a public
+  declaration with no description and on a module with no introduction.** An inherited description
+  counts, and an `impl` and an `export` need none. ALTERNATIVE: part of `--check` (a program that
+  documents only what needs it could no longer use the check for its links).
+- Proposed 2026-12-23 (branch `library-reference`): **`avin doc` and hover show the default of a
+  class's parameter and of a variant's field**, as written, as they do a function's; and `avin doc`
+  leaves out an impl of a private trait or for a private type, which no other module can name.
+- Proposed 2026-12-24 (branch `library-reference`; [doc comments](/spec/declarations/#doc-comments)):
+  **an indented block of a doc comment is Avin code**, coloured as a fenced one with no language is, in
+  the HTML pages, the Markdown pages and hover. Unlike a fenced one it is not parsed by `--check`,
+  since many show only the arms of a `match` or a part of a call. Text that is not Avin is fenced as
+  `text`. The Markdown pages, hover and completion hold the block as a fenced one of `avin`.
+  ALTERNATIVE: colour only fenced blocks (every indented example in the standard library would have to
+  be written again).
+- Proposed 2026-12-24 (branch `library-reference`): **`--std-url https://avinlang.dev/library` links to
+  the pages of this site**, `/library/avin-fs/`; any other address is that of HTML pages, `avin.fs.html`,
+  as before. The one address is known to the compiler. ALTERNATIVES: an option that says which of the
+  two forms the pages have (the site's address alone would still give links that lead nowhere); the
+  site's form for every address (whoever publishes the HTML pages could no longer be linked to); a
+  final `/` that means directories (easily left out, with nothing to tell of it).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
