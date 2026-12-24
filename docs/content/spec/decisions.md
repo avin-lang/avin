@@ -21540,6 +21540,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   written with it. `uri` and `encode` give the whole. ALTERNATIVE: every field with the secret starred
   out, longer, and wrong to read as the constructor call it looks like.
 
+- Proposed 2026-12-24 (branch `view-to-sysl`; [bytes lent for a
+  call](/spec/sysl-bindings/#bytes-lent-for-a-call)): **an `avin.c.ByteView` is a Sysl binding's own
+  parameter, and arrives as a `[]const u8` over the same bytes.** WHY: showing a page a C library drew
+  copied it into an array, which was all an array was for. The bytes are not on Avin's heap, so the rule
+  that Avin's heap never enters Sysl is kept.
+  - **A use of the lender during the call stops the program.** Only a callback can make one, and it could
+    free the bytes Sysl is reading. ALTERNATIVES: closing the view and leaving Sysl the slice (reads
+    freed memory); putting the use off until the call returns (a `close()` that has not closed, and a
+    method whose answer is wanted now cannot wait); copying whenever the binding also takes a callback
+    (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
+  - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
+    whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
+    It is not complete: what is stored through a shared, trait or callback-lent handle is not seen, nor
+    is what C code Sysl calls keeps without its declaration saying so.
+    ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
+    parameter saying it is borrowed (says what the type says already).
+  - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are
+    refused there, since a Sysl `[]u8` over C's memory would write past the view's own checks of who may
+    write (an embedded resource's block is read-only). ALTERNATIVE: a `MutByteView` parameter as a
+    `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
+  - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
+    mirrors' fields and collections are refused too: each may outlive the call.
+
 - Settled on the user's delegation 2026-12-24 (branch `net-secrets`; [`Url`](/spec/system-library/#url)): **a `Url` displays,
   and shows in `debug`, with `***` for its user information; `href` is the whole URL, which
   `Url.parse` reads back.** `unicodeText`, text for a person, hides it as well, and the traps of
