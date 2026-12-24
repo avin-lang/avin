@@ -446,6 +446,30 @@ and a build without it carries no debug information at all.
   `-O2` keep the information valid: clang's verifier, which drops debug information it finds
   invalid with a warning, accepts every unit.
 
+## Profiles
+
+`avin run --profile` and `avin build --profile` build a program that counts and times the calls of its
+own functions ([profiling](/getting-started/profiling/); `profile.sysl` in the compiler and in the
+runtime). A program built without it holds no call of any of this.
+
+- **Lowering puts the calls in.** Once every instance is lowered, and before anything inlines or
+  removes a call, each function with a row calls `avin_rt_profile_enter` with its row as it begins and
+  `avin_rt_profile_leave` before it returns, so the counts are those of the calls as written, at both
+  optimization levels. Neither entry collects. A function that loops on itself in tail position counts
+  each pass with `avin_rt_profile_again`.
+- **A tail call stays one where the callee has a row.** The caller calls `avin_rt_profile_hand` before
+  it and nothing after it; its entry is marked, and ends when the callee's does. A function met again
+  in a chain of such calls takes up its own entry, so an endless chain needs no more entries than it
+  has functions. A tail call of a function value, through a method table or of the library may reach a
+  function that says nothing, so the caller leaves after it and it is an ordinary call.
+- **Rows are trap sites**: a function's name as the reason, and its place. `main` gives the runtime the
+  table before the module-level values are made.
+- **Each thread keeps the calls it is inside and a clock that stops while it waits.** The sums are kept
+  for each carrier, which one thread at a time runs on, so counting takes no lock. A contained trap or
+  a cancellation, which drops frames, ends the calls in them.
+- **A profiled build does not use the instance cache**, since rows are numbered across the whole
+  program; `avin run` keeps its executable beside the plain one.
+
 ## Sysl bindings and the shim cache
 
 A [binding](/spec/sysl-bindings/) is checked as a top-level function without a body: its
