@@ -148,7 +148,8 @@ compiler's version and its executable's modification time, the kind of build and
 the runtime's sources, the standard library's and the program's. A run whose key matches the record
 starts the cached executable without compiling anything. `avin run` runs it with the program's
 arguments and the terminal's own output, and exits with its status, or 128 and the signal's number
-for a program a trap stopped.
+for a program a trap stopped. The record keeps the warnings of the program's own files too, as they
+were written when it was compiled, and a run that finds the executable there writes them again.
 
 **A test is checked at its annotation.** The checker collects every top-level function marked
 `@test`, in declaration order, and holds it to taking no parameters, having no type parameters and
