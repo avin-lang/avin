@@ -382,7 +382,8 @@ are written before the parameter's type and removed before the header check:
 
 `length(data)` before an integer parameter says it is the length of the array parameter `data`, and
 it is filled in from the array rather than written by the caller. It is written first, before the
-parameter's type and before `inout`.
+parameter's type and before `inout`. `frees(data)` before a function pointer says C
+[frees the memory of `data`](#memory-c-keeps-and-frees) with it, and it is no Avin parameter either.
 
 A binding whose Avin result is `unit` discards the C result, whatever it is. Every other C result is
 converted.
@@ -1523,6 +1524,49 @@ does, so another thread's use stops the program (`` `ByteBlock` belongs to anoth
 block is passed to C: a view is memory C lent, never passed back. It is never in an `Option` and never
 `inout`, and the C unit checks that the pointer it is passed to points at bytes one byte wide.
 
+### Memory C keeps and frees
+
+Many C functions take memory together with a function that frees it, and call that when they are done,
+perhaps long after the handle they were called on is gone. **A function pointer marked `frees(data)` is
+the one C frees the memory of the parameter `data` with**
+([proposed](/spec/decisions/#proposed)):
+
+```avin
+@c(
+    "cairo_status_t cairo_surface_set_mime_data(cairo_surface_t *self, const char *mime_type, const unsigned char *data, length(data) unsigned long length, frees(data) void (*destroy)(userdata void *closure), userdata void *closure)"
+)
+private setMimeRaw(mimeType: string, data: Array[byte]) -> Result[unit, Status]
+```
+
+- **C is given a copy of its own**, off the collected heap, so the array may change or be collected as
+  soon as the call returns. `data` is an array of `byte`, `int`, `long` or `real` with its
+  `length(data)`, a `string`, copied with its NUL, or an `Option` of either. What C writes into the copy
+  is not seen. A `ByteBlock`, which is never copied, is refused, as is an array of a mirror.
+- **The function and the `userdata` are no Avin parameters.** The function is made by the compiler, of
+  C's type, and frees the copy through the one of its own parameters marked `userdata`: the binding's
+  `userdata` of that name, as above, or `data` itself, where C passes that. So a function with no
+  closure is bound too, and one passed more than it needs:
+
+  ```c
+  frees(data) void (*destroy)(userdata void *data)
+  frees(data) void (*release)(userdata void *info, const void *data, size_t size)
+  ```
+
+  One that answers an integer, a pointer or another scalar answers zero.
+- **C may call it whenever it likes, on any thread**: before the call returns, while the collector runs,
+  or as another object goes. It runs no Avin code and touches nothing of the program's. A copy freed
+  during the call lasts until what C answered has been read.
+- **Where the call fails, the copy is freed once, whether C called the function or not.** C libraries
+  differ, and the binding need not say which its library does. A call has failed where the binding
+  answers `Err` for its status or its `errno`, or `None` for its handle. No other result says so: a
+  status bound as a plain `int` leaves the copy to C whatever it is, and a copy C neither took nor freed
+  is then lost, so such a status is bound as a `Result`.
+- **`None` passes null** for the memory, the function and the `userdata`, which is how Cairo removes
+  what was set. Empty data is not null: C is passed an address, and frees it.
+
+`frees(data)` is written first, before the function's type. A callback in the same prototype has a
+`userdata` of its own.
+
 ### The rules of views and blocks
 
 A view's length and its indices are `int`s, as an array's are. Where the binding's `length:` is
@@ -1696,7 +1740,7 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
 | An array of strings, handles, `bool`, or integers narrower than `int`; an `Array[int]` or `Array[long]` to unsigned elements | A binding per element, or a buffer |
 | An array whose length no parameter carries, or one passed `inout` | Mark the length `length(data)` |
 | An indexed field accessor with no `bound:` | Name the C expression that bounds the index |
-| `keeps:` naming an array parameter, whose C copy lives for the call ([proposed](/spec/decisions/#proposed)) | A `ByteBlock`, which is never copied |
+| `keeps:` naming an array parameter, whose C copy lives for the call ([proposed](/spec/decisions/#proposed)) | A `ByteBlock`, which is never copied, or a copy [C frees](#memory-c-keeps-and-frees) where it takes a function to free it with |
 | `kept:` on a class some binding makes without keeping one handle of the named class | Keep it in every binding that makes the class |
 
 ## Soundness
@@ -1713,7 +1757,8 @@ every mirror's layout on the target built for. What it takes on trust is what no
 result is owned or `borrowed`, that a function `keeps` or `consumes` a pointer, that a buffer's
 `length` or `bound:` is right, that C calls a function only from the thread a missing `@threaded`
 implies, that `forget` stops the callbacks, that `attach:`'s `destroy` is called only once C has
-finished with what it keeps, that a holder's `release` does not use a kept object held as the Avin
+finished with what it keeps, that C calls a function marked `frees(data)` once at most, when it has
+finished with `data`, and never after a call that failed has returned, that a holder's `release` does not use a kept object held as the Avin
 object (a handle with no `retain` that no `kept:` names, a `ByteBlock`), which the collector may free
 first, that a value a handle `holds:` is its own to use in its release (a descriptor `dup`ed for it,
 not one another object closes), that what a closed `kept:` handle freed with it is not touched, and that C

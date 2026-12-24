@@ -536,7 +536,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.trap_files.push(if i < files.len() then files[i] else file_name(name).unwrap_or(name))
     // Record 0 is for the objects no value of the program's types is: the boxes of captured
     // variables. A closure's record is its function type's.
-    l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0))
+    l.records.push(TypeRecord("a captured variable", buf(), None, None, None, None, false, buf(), 0, 0))
     l.record_types.push(Unit)
     l.object_records.push(true)
     // A module-level value made at compile time has no storage: every read of it is the constant.
@@ -2402,7 +2402,7 @@ private record_made(l: *Lowering, t: &Type) -> usize
     if l.record_index.get(key) is Some(r) then return r
     val index = l.records.len()
     val name = stable_type_key(l.program, t)
-    l.records.push(TypeRecord(name, buf(), None, None, None, None, false, buf(), 0))
+    l.records.push(TypeRecord(name, buf(), None, None, None, None, false, buf(), 0, index))
     l.record_types.push(t)
     l.object_records.push(false)
     l.record_index.put(key, index)
@@ -2424,8 +2424,81 @@ private record_made(l: *Lowering, t: &Type) -> usize
         Opaque(id, _, _, _) -> narrows_alias(l, id)
         _ -> false
     val part_view = if *t is Class(_, _, _) || *t is Data(_, _, _) || narrow then ancestors.len() elif object then 1 else 0
-    l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t) || reaches_no_handle(l, t), parts, part_view)
+    val compared = compared_as(l, t)
+    val equal_as = if same_type(compared, t) then index else record_of(l, compared)
+    l.records[index] = TypeRecord(name, ancestors, None, None, None, None, keeps_owners(l, t) || reaches_no_handle(l, t), parts, part_view, equal_as)
     index
+
+/** The type whose equality and hash a value of type `t` has where its type is known only at run time:
+ * `t` with each ranged or predicate type in it, itself, a tuple's part or a covariant type argument,
+ * taken as its root, as a type test sees `t`. So an `Option[Percent]` and an `Option[int]` holding equal
+ * values are equal as two `Any`s, as they are compared directly. An impl of `Eq` holds of every instance
+ * of a type alike, so both have one `equals`. */
+private compared_as(l: *Lowering, t: &Type) -> &Type
+    if !names_narrow(l, t) then return t
+    *t match
+        Opaque(_, _, _, _) -> if is_narrow(l, t) then narrow_root_of(l, t) else t
+        Tuple(items) ->
+            var parts: Buf[&Type] = buf()
+            for item in items do parts.push(compared_as(l, item))
+            Tuple(parts)
+        Data(d, name, args) -> compared_alike(l, t, Data(d, name, compared_args(l, l.program.data[d].decl.type_params, args)))
+        Class(k, name, args) -> compared_alike(l, t, Class(k, name, compared_args(l, l.program.classes[k].decl.type_params, args)))
+        _ -> t
+
+private compared_args(l: *Lowering, params: Buf[TypeParam], args: Buf[&Type]) -> Buf[&Type]
+    if params.len() != args.len() then return args
+    var out: Buf[&Type] = buf()
+    for i in 0..<args.len()
+        out.push(if params[i].variance is Covariant then compared_as(l, args[i]) else args[i])
+    out
+
+// `rooted`, `t` with its ranged types taken as their roots, where objects of both are laid out alike;
+// otherwise `t`. A field of a union of a type parameter is not: `T | long` at `T` = `Percent` numbers its
+// members apart from `int | long`, and `T | int` is a union at one and an `int` at the other.
+private compared_alike(l: *Lowering, t: &Type, rooted: &Type) -> &Type
+    var seen: Buf[string] = buf()
+    if laid_alike(l, t, rooted, &seen) then rooted else t
+
+/** Whether values of `a` and of `b`, one type but for ranged types in `a` that are their roots in `b`,
+ * are laid out alike, their fields' types included. `seen` holds the types being decided, which a
+ * recursive type reaches again. */
+private laid_alike(l: *Lowering, a: &Type, b: &Type, seen: *Buf[string]) -> bool
+    if same_type(a, b) then return true
+    if *a is Union(_) || *b is Union(_) then return false
+    if *a is Tuple(xs)
+        if *b is Tuple(ys) then return all_laid_alike(l, xs, ys, seen)
+        return false
+    if !(*a is Data(_, _, _) || *a is Class(_, _, _)) then return true
+    val key = type_key(a)
+    for s in *seen
+        if s == key then return true
+    seen.push(key)
+    if *a is Data(id, _, xs)
+        if *b is Data(_, _, ys)
+            val d = l.program.data[id]
+            for v in 0..<d.variants.len()
+                val mine = variant_fields_at(d, id, v, xs).unwrap_or(buf())
+                val theirs = variant_fields_at(d, id, v, ys).unwrap_or(buf())
+                if !all_laid_alike(l, mine, theirs, seen) then return false
+            return true
+    if *a is Class(id, _, xs)
+        if *b is Class(_, _, ys)
+            for f in l.program.classes[id].fields
+                val ty = f.ty.unwrap_or(ErrorType)
+                if !laid_alike(l, substitute(ty, class_owner(id), xs), substitute(ty, class_owner(id), ys), seen) then return false
+            var above: Buf[&Type] = buf()
+            var below: Buf[&Type] = buf()
+            class_ancestors(l, a, &above)
+            class_ancestors(l, b, &below)
+            return all_laid_alike(l, above, below, seen)
+    false
+
+private all_laid_alike(l: *Lowering, xs: Buf[&Type], ys: Buf[&Type], seen: *Buf[string]) -> bool
+    if xs.len() != ys.len() then return false
+    for i in 0..<xs.len()
+        if !laid_alike(l, xs[i], ys[i], seen) then return false
+    true
 
 /** The record of `t` as the type of some object: one whose equality and rendering entries a value
  * of unknown type may call. */
@@ -2748,8 +2821,11 @@ private value_box_made(l: *Lowering, t: &Type) -> usize
 
 // A value as an `Any`. One the program already keeps as a reference to an object is that object;
 // a built-in value is put in a new box, and unit is its one constant box. An option kept as a
-// pointer becomes the object it stands for.
-private box_value(l: *Lowering, t: &Type, value: Option[Operand]) -> Option[Operand]
+// pointer becomes the object it stands for. A ranged or predicate value is a value of its root, so it
+// is boxed as one: an `Any`'s equality, hash and type tests then see the root wherever the value came
+// from.
+private box_value(l: *Lowering, given: &Type, value: Option[Operand]) -> Option[Operand]
+    val t = narrow_root_of(l, given)
     if *t is Unit then return Some(ConstObject(value_box(l, t)))
     val v = value?
     if is_scalar_union(t) then return Some(cell_as_any(l, t, v))
@@ -2844,6 +2920,9 @@ private inject_cell(l: *Lowering, from: &Type, to: &Type, value: Option[Operand]
     if same_type(from, to) then return value
     if is_scalar_union(from) then return Some(recell(l, from, to, value?))
     if member_tag(to, from) is Some(tag) then return Some(make_cell(l, to, tag_constant(tag), Some(scalar_bits(l, from, value)), None))
+    // A ranged or predicate value is a value of each type down its chain of bases, so of the member that
+    // is one of them.
+    if narrow_base_of(l, from) is Some(base) then return inject_cell(l, base, to, value)
     val object = box_value(l, from, value)?
     Some(make_cell(l, to, tag_constant(0), None, Some(object)))
 
@@ -2932,7 +3011,8 @@ private any_as_cell(l: *Lowering, t: &Type, object: Operand) -> Operand
 private cell_member(l: *Lowering, t: &Type, m: &Type, cell: Operand) -> Option[Operand]
     if same_type(t, m) then return Some(cell)
     if is_scalar_union(m) then return Some(narrow_cell(l, t, m, cell))
-    if member_tag(t, m) is Some(_) then return scalar_of_bits(l, m, load_field(l, cell, cell_bits()))
+    // A ranged or predicate member is laid out as each type down its chain of bases.
+    if is_scalar_member(m) && !is_boxed_member(m) then return scalar_of_bits(l, m, load_field(l, cell, cell_bits()))
     // A type a scalar member is also seen as, such as `Any` or a trait it implements, holds the
     // value boxed.
     for s in union_scalars(t)
@@ -3013,7 +3093,20 @@ private const DescriptorRecord: usize = 64
 // Whether the object `object` has type `t` at run time. A string's descriptor names no record; a
 // type nothing else can be is tested by its record alone, an open class or a trait also by the
 // record's ancestors, and a tuple with such a part also part by part, by the parts' records.
+//
+// An object holds a ranged or predicate value as its root's, so a test for such a type asks for the
+// root and then whether the type admits the value.
 private type_test(l: *Lowering, object: Operand, t: &Type) -> Operand
+    if narrow_test_of(l, t) is Some(test)
+        val root = narrow_root_of(l, t)
+        val slot = machine_slot(l, MBool)
+        store(l, slot, Some(ConstBool(false)))
+        val held = new_block(l)
+        val done = new_block(l)
+        finish_into(l, Branch(type_test(l, object, root), held, done), held)
+        store(l, slot, Some(admitted(l, test, unbox(l, root, object).unwrap())))
+        finish_into(l, Jump(done), done)
+        return load(l, slot).unwrap()
     val record = record_at(l, object)
     val index = record_of(l, t)
     val target = RecordAddress(index)
@@ -3021,6 +3114,39 @@ private type_test(l: *Lowering, object: Operand, t: &Type) -> Operand
     note_tested(l, index)
     val found = runtime_call(l, "avin_rt_conforms", [MPtr, MPtr], MInt(32), [record, target])
     compare(l, CmpNe, found, ConstInt(32, 0))
+
+/** Whether the ranged or predicate type with the test `test` admits `value`, a value of its root. */
+private admitted(l: *Lowering, test: usize, value: Operand) -> Operand = call_instance(l, instance(l, test, buf()), one(value), Some(MBool)).unwrap()
+
+/** The function answering whether `t`, where it is a ranged or predicate type, admits a value of its
+ * root. */
+private narrow_test_of(l: *Lowering, t: &Type) -> Option[usize] = *t match
+    Opaque(id, _, _, _) -> if id < l.program.narrow_tests.len() then l.program.narrow_tests[id] else None
+    _ -> None
+
+// Whether testing a value of static type `from` for the ranged or predicate type `to` asks whether `to`
+// admits it: generic code may compare a number, or a union with a member the type narrows, with a type
+// parameter that is `to` in this instance. An object is asked by `type_test`.
+private asks_admission(l: *Lowering, from: &Type, to: &Type) -> bool
+    if !is_narrow(l, to) || always_is(l, from, to) then return false
+    val root = narrow_root_of(l, to)
+    if !is_scalar_union(from) then return always_is(l, from, root)
+    var holds = false
+    for m in members_of(from)
+        if always_is(l, m, to) then return false
+        if always_is(l, m, root) then holds = true
+    holds
+
+/** Continues where `value`, of static type `from`, is one the type `to` admits (`asks_admission`), and
+ * otherwise goes to `fail`; the value, as `to` is laid out. */
+private admission(l: *Lowering, from: &Type, to: &Type, value: Operand, fail: usize) -> Operand
+    val root = narrow_root_of(l, to)
+    var held = value
+    if is_scalar_union(from)
+        cell_test(l, from, root, value, fail)
+        held = cell_member(l, from, root, value).unwrap()
+    continue_if(l, admitted(l, narrow_test_of(l, to).unwrap(), held), fail)
+    held
 
 /** The address of the type record of the object `object`, read from its descriptor. */
 private record_at(l: *Lowering, object: Operand) -> Operand
@@ -3123,7 +3249,7 @@ private add_variant_ancestors(l: *Lowering)
                 listed[target] = true
                 grew = true
         for a in ancestors do listed[a] = false
-        if grew then l.records[r] = TypeRecord(l.records[r].name, ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view)
+        if grew then l.records[r] = TypeRecord(l.records[r].name, ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
 
 /** Whether a value of type `from` is one of `to`, as `always_is` or a view through `view_as` shows. */
 private seen_as(l: *Lowering, from: KnownType, target: KnownType) -> bool
@@ -3139,7 +3265,8 @@ private seen_as(l: *Lowering, from: KnownType, target: KnownType) -> bool
  * option kept as a pointer is the `Some`'s value or null. */
 private unbox(l: *Lowering, t: &Type, object: Operand) -> Option[Operand]
     if pointer_option(l, t) then return Some(option_pointer(l, t, object))
-    val c = concrete(l, t)
+    // A ranged or predicate value is in its root's box.
+    val c = narrow_root_of(l, concrete(l, t))
     if is_scalar_union(c) then return Some(any_as_cell(l, c, object))
     machine(l, t) match
         Some(MRef) -> if *c is Opaque(_, _, _, _) then Some(load_field(l, object, FieldSlot(0, MRef))) else Some(object)
@@ -3252,6 +3379,19 @@ private any_names_narrow(l: *Lowering, items: Buf[&Type]) -> bool
 
 /** Whether alias `id`, which an `Opaque` type names, is a ranged or predicate type. */
 private narrows_alias(l: *Lowering, id: usize) -> bool = id < l.program.narrow_entries.len() && l.program.narrow_entries[id] is Some(_)
+
+/** Whether `t` is a ranged or predicate type. */
+private is_narrow(l: *Lowering, t: &Type) -> bool = narrow_base_of(l, t) is Some(_)
+
+/** The base of `t` where it is a ranged or predicate type. */
+private narrow_base_of(l: *Lowering, t: &Type) -> Option[&Type] = *t match
+    Opaque(id, _, _, base) -> if narrows_alias(l, id) then Some(base) else None
+    _ -> None
+
+/** The root of `t`: the first type down its chain of bases that is no ranged or predicate type. */
+private narrow_root_of(l: *Lowering, t: &Type) -> &Type = narrow_base_of(l, t) match
+    Some(base) -> narrow_root_of(l, base)
+    None -> t
 
 /** Whether `t` is on the chain of bases of `from`, `from` itself included. */
 private on_narrow_chain(l: *Lowering, from: &Type, t: &Type) -> bool
@@ -3657,38 +3797,14 @@ private union_rendering(l: *Lowering, function: usize, t: &Type, operands: Buf[O
     l.current = arms.join
     Some(None)
 
-// Whether an object whose type is `up` as an instance of the class or trait `head` can never be a
-// value of the static type `receiver`: some type argument the parameter does not take the other way
-// is a number, a `char`, a `bool` or `unit` on one side and a different type on the other. A value of
-// such a type has no subtype but `Nothing` and is never boxed inside a container, so a `Vector[Any]`
-// or a `Vector[Shape]` is never a `Vector[int]`, and the reverse. A ranged or predicate type is the
-// exception: where the parameter is covariant, a `Vector[Percent]` is a `Vector[int]`.
-private never_reaches(l: *Lowering, head: usize, up: &Type, receiver: &Type) -> bool
-    val xs = *up match
-        Class(_, _, a) -> a
-        _ -> return false
-    val ys = *receiver match
-        Class(_, _, a) -> a
-        _ -> return false
-    val params = l.program.classes[head].decl.type_params
-    if xs.len() != ys.len() || xs.len() != params.len() then return false
-    for i in 0..<xs.len()
-        if params[i].variance is Contravariant then continue
-        if same_type(xs[i], ys[i]) || *xs[i] is Nothing || *ys[i] is Nothing then continue
-        if params[i].variance is Covariant && narrow_widened(l, xs[i], ys[i]) is Some(_) then continue
-        if is_plain_value(xs[i]) || is_plain_value(ys[i]) then return true
-    false
-
-/** Whether `t` is a number, a `char`, a `bool` or `unit`: a built-in type held as its value. */
-private is_plain_value(t: &Type) -> bool = (is_builtin(t) && !(*t is Str)) || *t is Opaque(_, _, _, _)
-
 // What the finished program shows of each call through a method table on a receiver of known static
-// type. Every object such a call can reach has a descriptor of a type that conforms to the receiver's
-// class or trait, with type arguments it can be seen through (`never_reaches`): where all of those that hold a method at the call's
-// position hold the same one, that method is the one every receiver runs. A descriptor of a type that
-// is no class or data type, a boxed value's, cannot be placed, so it counts as holding a method of
-// its own. The guards are the descriptors of the types a value of the receiver's exact static type
-// may have, each with its method.
+// type. Every object such a call can reach has a descriptor of a type that is the receiver's static
+// type, its type arguments included, as variance allows (`always_is`): the same test that decides which
+// tables the call's position is filled in (`slot_used`), so an object of any other type has no method
+// there to call. Where all of those hold the same method at the call's position, that method is the one
+// every receiver runs. A descriptor of a type that is no class or data type, a boxed value's, cannot be
+// placed, so it counts as holding a method of its own. The guards are the placed descriptors, each with
+// its method.
 private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
     val f = lowering_conformances(l)
     var out: Buf[DispatchSite] = buf()
@@ -3742,18 +3858,17 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
                     val g = l.descriptors[d].methods[call.position].unwrap()
                     val t = types[d].ty
                     if *t is Class(_, _, _) || *t is Data(_, _, _)
-                        if l.memo.ancestor(f, types[d], head) is Some(up) then made.push(HeldMethod(d, g, Some(up)))
-                    else made.push(HeldMethod(d, g, None))
+                        if l.memo.ancestor(f, types[d], head) is Some(_) then made.push(HeldMethod(d, g, true))
+                    else made.push(HeldMethod(d, g, false))
                 held_groups.put(group_key, made)
                 made
         for held in group
             val g = held.function
-            if held.up is Some(up)
-                if never_reaches(l, head, up, call.receiver) then continue
+            if held.placed && !always_is_known(l, types[held.descriptor], receiver) then continue
             single match
                 Some(s) -> if s != g then many = true
                 None -> single = Some(g)
-            if held.up is Some(_) && always_is_known(l, types[held.descriptor], receiver) then guards.push(DispatchGuard(held.descriptor, g))
+            if held.placed then guards.push(DispatchGuard(held.descriptor, g))
             // A call reaching more than one method through more guards than a guarded call tests
             // stays a call through the table, whatever else the descriptors hold.
             if many && guards.len() > MaxGuards then break
@@ -3772,12 +3887,12 @@ private struct NamedDescriptor
 
 private descriptor_before(a: NamedDescriptor, b: NamedDescriptor) -> bool = a.name < b.name
 
-/** A descriptor holding `function` at a position, with its type as an instance of a call's class or
- * trait, `up`, or `None` for a boxed value's, which cannot be placed. */
+/** A descriptor holding `function` at a position: of a type conforming to a call's class or trait,
+ * where `placed`, or a boxed value's, which cannot be placed. */
 private struct HeldMethod
     descriptor: usize
     function: usize
-    up: Option[&Type]
+    placed: bool
 
 /** What `dispatch_sites` found of the calls at one position on a receiver of type `receiver`. */
 private struct DispatchAnswer
@@ -5229,6 +5344,8 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         record_slots[i] = slot
     // Each array parameter's pointer and length, the length an `int`, by the prototype's index.
     val arrays = c_arrays_in(l, symbol, p, blocking)
+    // The copies the binding gives C with the functions that free them.
+    val given = c_given_in(l, symbol, p, arrays, at)
     // The C memory each mirror passed in was converted into, freed after the call.
     var structs: Buf[CHeld] = buf()
     var avin_types: Buf[&Type] = buf()
@@ -5296,6 +5413,22 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
                     passed.push(memory)
                 None -> passed.push(SlotAddress(slot.slot))
             continue
+        // The function that frees what C is given, null where C is given nothing, and the `userdata`
+        // that carries the memory to it.
+        if q.frees != ""
+            val freer = fresh(l, MPtr)
+            var takes: Buf[CScalar] = buf()
+            takes.push(CAddress)
+            var memory: Buf[Operand] = buf()
+            memory.push(given.of[c_param_index(p, q.frees)].unwrap())
+            l.insts.push(Call(Some(freer), CFunction(c_freer_glue(n, k), takes, Some(CAddress)), memory))
+            scalars.push(CAddress)
+            passed.push(Value(freer))
+            continue
+        if q.userdata && c_freed_of_userdata(p, k) is Some(j)
+            scalars.push(CAddress)
+            passed.push(given.of[j].unwrap())
+            continue
         // A `userdata` is the address of the record of the function it carries, and a function
         // pointer the trampoline C calls it through.
         if q.userdata
@@ -5352,6 +5485,11 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             passed.push(c_converted(l, pointer, h.class_index, q.text))
             continue
         val form = c_text_form(t, l.program.data, l.program.classes)
+        if given.of[k] is Some(memory)
+            scalars.push(CAddress)
+            args.push(memory)
+            passed.push(memory)
+            continue
         if form is TextString(optional)
             val copy = c_string_in(l, symbol, t, x, optional, i - skipped, at)
             copies.push(copy)
@@ -5416,6 +5554,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             values.push(v)
         store(l, slot, Some(variant_object(l, result_type, "Ok", c_assemble(l, c_errno_ok(result_type, l.program.data).unwrap(), values))))
         finish_into(l, Jump(join), no)
+        c_give_refused(l, given, ConstInt(32, 1))
         // An array C answered before failing is freed unread, as is a string `free:` names.
         c_free_array_outs(l, outs, n)
         c_free_text_outs(l, symbol, calls, outs, n)
@@ -5424,6 +5563,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         val error = if c_errno_type(e, l.program.data) then c_errno_answer(l, code, e) else c_answer(l, code, CSigned(32), e, at)
         store(l, slot, Some(variant_object(l, result_type, "Err", Some(error))))
         finish_into(l, Jump(join), join)
+        c_give_end(l, given)
         c_release_copies(l, copies)
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
@@ -5458,6 +5598,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             None -> c_answer(l, x, CSigned(64), e, at)
         store(l, slot, Some(variant_object(l, answered, "Err", Some(error))))
         finish_into(l, Jump(join), join)
+        c_give_end(l, given)
         c_release_copies(l, copies)
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
@@ -5484,6 +5625,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         val ok_type = c_status_ok(answered)
         store(l, slot, Some(variant_object(l, answered, "Ok", c_assemble(l, ok_type, read.values))))
         finish_into(l, Jump(join), no)
+        c_give_refused(l, given, ConstInt(32, 1))
         // An array C answered before failing is freed unread, as is a string `free:` names.
         c_free_array_outs(l, outs, n)
         c_free_text_outs(l, symbol, calls, outs, n)
@@ -5492,6 +5634,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             None -> c_answer(l, Value(answer), s, e, at)
         store(l, slot, Some(variant_object(l, answered, "Err", Some(code))))
         finish_into(l, Jump(join), join)
+        c_give_end(l, given)
         c_release_copies(l, copies)
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
@@ -5524,6 +5667,9 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_call(l, Call(Some(answer), CFunction(callee, scalars, Some(CAddress)), passed), blocking, arrays, objects)
         val handle = c_handle_out(l, symbol, calls, Value(answer), answered, h, s"`${p.symbol}` answered", at)
         first = Some(handle.value)
+        // A call that answered no handle failed.
+        if h.optional && given.refused is Some(_)
+            c_give_refused(l, given, convert_op(l, ZeroExtend, MInt(32), compare(l, CmpEq, Value(answer), NullAddress)))
         made = Some(handle.object)
         made_optional = h.optional
     elif c_struct_of(answered, l.program.data) is Some(d)
@@ -5552,6 +5698,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_call(l, Call(Some(answer), CFunction(callee, scalars, Some(s)), passed), blocking, arrays, objects)
         first = Some(c_answer(l, Value(answer), s, answered, at))
     val read = c_read_outs(l, symbol, calls, outs, outs_read, at)
+    c_give_end(l, given)
     c_release_copies(l, copies)
     c_release_structs(l, symbol, structs, arrays)
     if made is None
@@ -5585,6 +5732,9 @@ private struct CArrayIn
     converted: Option[usize]
     /** Whether it is a `ByteBlock`, whose bytes C is passed where they are, and never a copy. */
     block: bool
+    /** Whether C is given the copy, with the function that frees it: it is never copied back, nor
+     * freed by the call but through `c_give_end`. */
+    given: bool
 
 /** The arrays a binding passes, by the prototype's index of each. */
 private struct CArraysIn
@@ -5646,17 +5796,70 @@ private c_arrays_in(l: *Lowering, symbol: FunctionSymbol, p: CPrototype, blockin
             limit = convert_op(l, SignExtend, MInt(64), length)
         if c_struct_of(form.element, l.program.data) is Some(d)
             val memory = c_struct_array_in(l, symbol, d, a, length, symbol.decl.name_span)
-            of.push(Some(CArrayIn(a, memory, length, limit, c_struct_size(l, d), false, Some(d), false)))
+            of.push(Some(CArrayIn(a, memory, length, limit, c_struct_size(l, d), false, Some(d), false, false)))
             continue
         var pointer = a
-        if blocking then pointer = runtime_call(l, "avin_rt_c_array_copy", [MRef, MInt(64)], MPtr, [a, ConstInt(64, long(size))])
+        val gives = c_freer_param(p, q.name) is Some(_)
+        if gives then pointer = runtime_call(l, "avin_rt_c_give_array", [MRef, MInt(64)], MPtr, [a, ConstInt(64, long(size))])
+        elif blocking then pointer = runtime_call(l, "avin_rt_c_array_copy", [MRef, MInt(64)], MPtr, [a, ConstInt(64, long(size))])
         elif form.optional then pointer = runtime_call(l, "avin_rt_c_array_elements", [MRef], MPtr, [a])
         else
             val elements = fresh(l, MPtr)
             l.insts.push(Offset(elements, a, ArrayHeader))
             pointer = Value(elements)
-        of.push(Some(CArrayIn(a, pointer, length, limit, size, write, None, false)))
+        of.push(Some(CArrayIn(a, pointer, length, limit, size, write, None, false, gives)))
     CArraysIn(of)
+
+/** The memory a binding gives C with the functions that free it: by the prototype's index of each such
+ * parameter, the copy C is passed, null for `None`; and, where there is one, the slot holding 1 once
+ * the call has failed. */
+private struct CGiven
+    of: Buf[Option[Operand]]
+    refused: Option[Place]
+
+// The copies the binding `symbol` gives C: each array's, which `arrays` made, and each string's.
+private c_given_in(l: *Lowering, symbol: FunctionSymbol, p: CPrototype, arrays: CArraysIn, at: Span) -> CGiven
+    var of: Buf[Option[Operand]] = buf()
+    var refused: Option[Place] = None
+    val skipped = symbol.params.len() - symbol.decl.params.len()
+    var in_at = 0usize
+    for k in 0..<p.params.len()
+        val q = p.params[k]
+        val i = in_at
+        if c_is_avin_param(q) then in_at += 1
+        if c_freer_param(p, q.name) is None
+            of.push(None)
+            continue
+        if refused is None
+            val slot = machine_slot(l, MInt(32))
+            store(l, slot, Some(ConstInt(32, 0)))
+            refused = slot
+        if arrays.of[k] is Some(a)
+            of.push(Some(a.pointer))
+            continue
+        val t = representation(concrete(l, symbol.params[i]))
+        val optional = c_text_form(t, l.program.data, l.program.classes) match
+            TextString(optional) -> optional
+            _ -> false
+        val copy = c_string_in(l, symbol, t, Value(l.param_values[i].unwrap()), optional, i - skipped, at)
+        of.push(Some(runtime_call(l, "avin_rt_c_give_text", [MPtr], MPtr, [copy])))
+    CGiven(of, refused)
+
+// Notes whether the call failed, `failed` not zero, so that C has not what it was given.
+private c_give_refused(l: *Lowering, given: CGiven, failed: Operand)
+    if given.refused is Some(_) then store(l, given.refused, Some(failed))
+
+// Ends the call's own hold on what it gave C, once what C answered has been read.
+private c_give_end(l: *Lowering, given: CGiven)
+    for x in given.of
+        if x is Some(memory)
+            var types: Buf[MirType] = buf()
+            types.push(MPtr)
+            types.push(MInt(32))
+            var args: Buf[Operand] = buf()
+            args.push(memory)
+            args.push(load(l, given.refused).unwrap())
+            l.insts.push(Call(None, Runtime("avin_rt_c_give_end", l.signatures.plain(types, None)), args))
 
 // The block `x` passed to C: checked to belong to the code running, then its address and its length,
 // an `int` and a `long`, no `int` being too short for it.
@@ -5671,7 +5874,7 @@ private c_block_in(l: *Lowering, x: Operand, at: Span) -> CArrayIn
     val pointer = load_field(l, x, FieldSlot(0, MPtr))
     val limit = load_field(l, x, FieldSlot(CMemoryLength, MInt(64)))
     val length = resize(l, limit, 64, 32, true)
-    CArrayIn(x, pointer, length, limit, 1, true, None, true)
+    CArrayIn(x, pointer, length, limit, 1, true, None, true, false)
 
 // The index of the prototype's parameter named `name`.
 private c_param_index(p: CPrototype, name: string) -> usize
@@ -5692,7 +5895,7 @@ private c_call(l: *Lowering, call: Inst, blocking: bool, arrays: CArraysIn, obje
     l.insts.push(Call(None, Runtime("avin_rt_leave_safe", l.signatures.plain(buf(), None)), buf()))
     for x in arrays.of
         if x is Some(a)
-            if a.converted is Some(_) || a.block then continue
+            if a.converted is Some(_) || a.block || a.given then continue
             var types: Buf[MirType] = buf()
             types.push(MRef)
             types.push(MPtr)
@@ -9435,6 +9638,9 @@ private member_test(l: *Lowering, from: &Type, to: &Type, value: Option[Operand]
         return
     val target = erase_reference_unions(to)
     if always_is(l, from, target) then return
+    if asks_admission(l, from, target)
+        if value is Some(v) then _ = admission(l, from, target, v, fail)
+        return
     if is_scalar_union(from)
         if value is Some(cell) then cell_test(l, from, target, cell, fail)
         return
@@ -9549,6 +9755,8 @@ private test_pattern(l: *Lowering, p: &TPattern, value: Option[Operand], fail: u
                 // still has each such object tested.
                 if *from is Tuple(_)
                     if value is Some(v) then union_part_tests(l, v, written_concrete(l, target), fail)
+            elif asks_admission(l, from, to)
+                if value is Some(v) then bound = Some(admission(l, from, to, v, fail))
             elif is_scalar_union(from)
                 // A union with a scalar member: its tag says which member it holds.
                 if value is Some(v)
@@ -9718,6 +9926,7 @@ private const RecordEqualsEntry: usize = 8
 private const RecordHashEntry: usize = 16
 private const RecordDisplayEntry: usize = 24
 private const RecordDebugEntry: usize = 32
+private const RecordEqualAsEntry: usize = 64
 
 /** Whether `t` is a built-in type whose operators are machine operations. */
 private is_machine_scalar(t: &Type) -> bool = *t match
@@ -10049,9 +10258,10 @@ private add_equality_entries(l: *Lowering) -> bool
         if *t is Class(k, _, _)
             if l.program.classes[k].decl.modifier == "trait" || l.program.classes[k].decl.modifier == "abstract" then owned = false
         if owned
-            val equals = generated(l, RecordEquals, t)
-            val hash = generated(l, RecordHash, t)
-            l.records[r] = TypeRecord(record.name, l.records[r].ancestors, Some(equals), Some(hash), l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view)
+            val compared = compared_as(l, t)
+            val equals = generated(l, RecordEquals, compared)
+            val hash = generated(l, RecordHash, compared)
+            l.records[r] = TypeRecord(record.name, l.records[r].ancestors, Some(equals), Some(hash), l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
             added = true
         r += 1
     added
@@ -10077,7 +10287,7 @@ private add_rendering_entries(l: *Lowering) -> bool
             if displays && display is None then display = Some(generated(l, RecordDisplay, t))
             if debugs && debug is None then debug = Some(generated(l, RecordDebug, t))
             if !same_entry(display, record.display) || !same_entry(debug, record.debug)
-                l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, display, debug, record.apart, l.records[r].parts, l.records[r].part_view)
+                l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, display, debug, record.apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
                 added = true
         r += 1
     added
@@ -10516,7 +10726,7 @@ private object_record(l: *Lowering, object: Operand) -> Operand
     l.insts.push(Load(record, Value(address)))
     Value(record)
 
-/** The record's entry at `offset`, a function's address. */
+/** The record's entry at `offset`, a function's address or another record's. */
 private record_entry(l: *Lowering, record: Operand, offset: usize) -> Operand
     val address = fresh(l, MPtr)
     l.insts.push(Offset(address, record, offset))
@@ -10526,11 +10736,16 @@ private record_entry(l: *Lowering, record: Operand, offset: usize) -> Operand
 
 // Two values of unknown type are equal when they have one type, by that type's own equality: two
 // strings by their bytes, any other type through its record's `equals` entry. Two values of different
-// types are equal only as collections of one shape with equal contents: sequences, maps or sets.
+// types are equal only where the two are one type but for a ranged type in them, taken as its root
+// (`compared_as`), or as collections of one shape with equal contents: sequences, maps or sets.
 private any_equals(l: *Lowering, a: Operand, b: Operand)
     val unequal = new_block(l)
+    val apart = new_block(l)
+    val alike = new_block(l)
     val record = object_record(l, a)
-    continue_if(l, compare(l, CmpEq, record, object_record(l, b)), unequal)
+    val other = object_record(l, b)
+    finish_into(l, Branch(compare(l, CmpEq, record, other), alike, apart), apart)
+    finish_into(l, Branch(compare(l, CmpEq, record_entry(l, record, RecordEqualAsEntry), record_entry(l, other, RecordEqualAsEntry)), alike, unequal), alike)
     val matched = l.current
     l.current = unequal
     val by_elements = call_instance(l, library_function(l, "anyCollectionEquals"), two(a, b), Some(MBool)).unwrap()

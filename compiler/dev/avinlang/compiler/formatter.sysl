@@ -38,10 +38,12 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // of calls too wide for its line breaks at its dots, one call per line, before any call's arguments
 // are opened, unless opening its last call's is enough (see `fmt_chain`). A
 // line holding a comment inside its brackets, or a block opened inside them, keeps its line breaks
-// and is only re-indented. Brackets holding one short item are never broken: the item would sit
-// alone on its line. The break in a call's only argument is inside it (see `fmt_render_argument`); it
-// stands between its brackets on a line of its own only where no such break makes the lines fit, or
-// where a chain after a lambda's call would hang off the lambda's body (see `fmt_render_alone`).
+// and is only re-indented; but a parameter list whose comments stand above its parameters or after them
+// is laid out as one the source wrote one item per line, with each comment where it stood. Brackets
+// holding one short item are never broken: the item would sit alone on its line. The break in a
+// call's only argument is inside it (see `fmt_render_argument`); it stands between its brackets on a
+// line of its own only where no such break makes the lines fit, or where a chain after a lambda's call
+// would hang off the lambda's body (see `fmt_render_alone`).
 //
 // **A one-line form too wide for its line goes in block form first.** A statement `if t then x`, with
 // its `elif … then …` and `else …` branches, `while t do x`, `for x in xs do y`, either with an
@@ -154,6 +156,12 @@ private struct Fmt
     alone: bool
     /** Whether a list the source broke one item per line is the one to break in a line too wide. */
     written: bool
+    /** For each token, whether comments stand between it and the token before it where a parameter
+     * list has a place for them: before a parameter, after one's comma, or before the closing bracket. */
+    remarks: Buf[bool]
+    /** For an opening bracket, whether it opens a parameter list with such comments, which is laid out
+     * one parameter per line with each comment where it stood. */
+    commented: Buf[bool]
 
 /** A source file formatted, or why it is not: its diagnostics where it does not parse. */
 format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true, FormatWidth)
@@ -534,7 +542,8 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
-    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true, true)
+    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true, true, buf(), buf())
+    fmt_find_remarks(&f)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
         f.idle_comma.push(false)
@@ -543,6 +552,44 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         if c > o + 1 && f.toks[c - 1].text == "," then f.idle_comma[c - 1] = true
     Ok(f)
 end fmt_scan
+
+// Finds the comments that stand where a parameter list has a place for them.
+private fmt_find_remarks(f: *Fmt)
+    var open: Buf[usize] = buf()
+    for k in 0..<f.toks.len()
+        f.remarks.push(false)
+        f.commented.push(false)
+        if open.len() > 0 && fmt_comment_before(*f, k)
+            val o = open[open.len() - 1]
+            val placed = k == o + 1 || k == f.partner[o] || f.toks[k - 1].text == ","
+            if placed && fmt_parameter_list(f.toks, f.partner, o)
+                f.remarks[k] = true
+                f.commented[o] = true
+        if is_opener(f.toks[k].text) then open.push(k)
+        elif is_closer(f.toks[k].text) then open.pop()
+
+// Whether a comment stands between token `k` and the token before it.
+private fmt_comment_before(f: Fmt, k: usize) -> bool
+    if k == 0 then return false
+    for l in f.toks[k - 1].line..<f.toks[k].line
+        if f.lines[l].comment != "" then return true
+    false
+
+// Whether the brackets opened at `o` hold parameters, `name: T`, where a block opened inside the
+// brackets of a call may hold a `:` of its own: a parameter's comes before any `->`, `=` or keyword
+// but those a parameter may start with.
+private fmt_parameter_list(toks: Buf[FmtToken], partner: Buf[usize], o: usize) -> bool
+    if toks[o].text == "{" then return false
+    var k = o + 1
+    while k < partner[o]
+        val t = toks[k].text
+        if t == ":" then return true
+        if t == "->" || t == "=" then return false
+        // `end: int` is a parameter whose name is a keyword elsewhere.
+        if is_keyword(t) && toks[k + 1].text != ":" && t != "val" && t != "var" && t != "private" && t != "using" && t != "lazy" then return false
+        if is_opener(t) then k = partner[k]
+        k += 1
+    false
 
 // Runs the lexer's layout over the lines, as the lexer does, and gives each line its new
 // indentation: a head line its block's, a line inside brackets its head line's and a step for each
@@ -1266,6 +1313,7 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
             if is_opener(f.toks[to].text) then to = f.partner[to]
             to += 1
         if to > e
+            fmt_render_remarks(f, e, indent + step, out)
             fmt_render(f, e, to, indent + step, true, 0, out)
             items += 1
         comma_last = to < c
@@ -1277,7 +1325,75 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
     // parentheses holding one item, where the comma would be refused.
     if items > 0 && !comma_last && (f.toks[o].text != "(" || items > 1)
         out[out.len() - 1] = out[out.len() - 1] + ","
+    fmt_render_remarks(f, c, indent + step, out)
     fmt_render(f, c, b, indent, nested, 0, out)
+
+// The comments between token `k`, a parameter's first or the list's closing bracket, and the token
+// before it: one on that token's line goes on after it, and those on lines of their own are written at
+// `indent`, with the blank lines among them.
+private fmt_render_remarks(f: Fmt, k: usize, indent: usize, out: *Buf[string])
+    if !f.remarks[k] then return
+    val from = f.toks[k - 1].line
+    val to = f.toks[k].line
+    if f.lines[from].comment != "" then out[out.len() - 1] = fmt_with_comment(out[out.len() - 1], f.lines[from].comment)
+    var own = false
+    for l in from + 1..<to
+        if f.lines[l].comment != "" then own = true
+    if !own then return
+    for l in from + 1..<to
+        out.push(if f.lines[l].comment == "" then "" else fmt_spaces(indent) + f.lines[l].comment)
+
+/** Whether every comment inside the statement of the head line `l` stands where a parameter list has a
+ * place for it. */
+private fmt_comments_placed(f: Fmt, l: usize) -> bool
+    for k in f.lines[l].first + 1..<f.lines[l].end
+        if !f.remarks[k] && fmt_comment_before(f, k) then return false
+    true
+
+/** Indents the lines of the head line `l`'s statement, down to `last`, which its comments keep as they
+ * are, as a statement laid out afresh is: a parameter list's lines stand `FormatDefinitionIndent`
+ * columns in and those of any other brackets `FormatCallIndent`. */
+private fmt_indent_kept(f: *Fmt, l: usize, last: usize)
+    // The columns the lines in each open bracket stand in from the statement's first.
+    var insets: Buf[usize] = buf()
+    insets.push(0)
+    var parameters: Buf[bool] = buf()
+    parameters.push(false)
+    var waiting: Buf[usize] = buf()
+    for i in l..last
+        val ln = f.lines[i]
+        if ln.count == 0
+            waiting.push(i)
+            continue
+        if i > l
+            val open = insets.len() - 1
+            val at = f.lines[l].indent + insets[open - ln.closers]
+            f.lines[i].indent = at
+            // A comment after a parameter list's last parameter stands with the parameters.
+            for c in waiting
+                f.lines[c].indent = if parameters[open] then f.lines[l].indent + insets[open] else at
+        waiting.clear()
+        for k in ln.first..<ln.first + ln.count
+            if is_opener(f.toks[k].text)
+                val listed = fmt_parameter_list(f.toks, f.partner, k)
+                insets.push(insets[insets.len() - 1] + (if listed then FormatDefinitionIndent else FormatCallIndent))
+                parameters.push(listed)
+            elif is_closer(f.toks[k].text)
+                insets.pop()
+                parameters.pop()
+
+/** Whether `rendered`, the statement on lines `from` to `last` laid out afresh, holds every comment
+ * inside it, each at the end of a line and in the order they were written. */
+private fmt_holds_comments(f: Fmt, from: usize, last: usize, rendered: Buf[string]) -> bool
+    var at = 0usize
+    for l in from..<last
+        val comment = f.lines[l].comment
+        if comment == "" then continue
+        while at < rendered.len() && !rendered[at].ends_with(comment)
+            at += 1
+        if at == rendered.len() then return false
+        at += 1
+    true
 
 // The first list in tokens `a` to `b` the source wrote one item per line, outside every other but the
 // parentheses of a sole argument, whose own line breaks count for nothing (see `fmt_holds_one`).
@@ -1293,9 +1409,11 @@ private fmt_broken_list(f: Fmt, a: usize, b: usize) -> Option[usize]
         k += 1
     None
 
-// Whether the source ends a line at the bracket `o` and starts one at its closing bracket.
+// Whether the source ends a line at the bracket `o` and starts one at its closing bracket, or the
+// bracket opens a parameter list with comments, which no one line holds.
 private fmt_written_broken(f: Fmt, o: usize) -> bool
     val c = f.partner[o]
+    if f.commented[o] then return true
     c > o + 1 && f.toks[o + 1].line > f.toks[o].line && f.toks[c].line > f.toks[c - 1].line
 
 // The brackets to break in tokens `from` to `to` of a line that starts at token `a`, `used` columns
@@ -1316,7 +1434,7 @@ private fmt_pick(f: Fmt, from: usize, to: usize, a: usize, used: usize) -> Optio
         if is_opener(f.toks[k].text) && f.partner[k] < to
             val c = f.partner[k]
             if fmt_breakable(f, k)
-                if f.written && written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
+                if (f.written || f.commented[k]) && written is None && !fmt_holds_one(f, k) && fmt_written_broken(f, k) then written = Some(k)
                 val inside = fmt_width(fmt_flat(f, k, c + 1))
                 // A sole argument's first line runs to the first break inside it.
                 val fits = used + fmt_width(fmt_flat(f, a, fmt_first_break(f, k))) <= f.width
@@ -1579,8 +1697,9 @@ private fmt_reach(f: Fmt, a: usize, b: usize) -> usize
 /** Whether the brackets `o` to `c` hold one short item: no comma and no brackets inside them, and no
  * wider than `FormatPackedItem`. Such brackets are never broken, however the source wrote them: the
  * item would sit alone on its line and the line it leaves would be hardly shorter. A comma left out
- * before the closing bracket on its line counts for nothing. */
+ * before the closing bracket on its line counts for nothing. A parameter with a comment keeps its line. */
 private fmt_lone_short_item(f: Fmt, o: usize, c: usize) -> bool
+    if f.commented[o] then return false
     val end = if f.idle_comma[c - 1] && f.toks[c - 1].line == f.toks[c].line then c - 1 else c
     for k in o + 1..<end
         val t = f.toks[k].text
@@ -2064,15 +2183,14 @@ private fmt_value_in(f: Fmt, a: usize, b: usize) -> usize
         k += 1
     0
 
-// The last line of the head line `l`'s statement when it may be laid out afresh: no prose and no
-// comment inside it but at its end, and every bracket closed within it.
+// The last line of the head line `l`'s statement when it may be laid out afresh, but for its comments
+// (see `fmt_comments_placed`): no prose inside it, and every bracket closed within it.
 private fmt_reflowable(f: Fmt, l: usize) -> Option[usize]
     val ln = f.lines[l]
     if ln.keeps then return None
     val last = f.toks[ln.end - 1].line
     for i in l..last
         if f.lines[i].prose then return None
-        if i < last && f.lines[i].comment != "" then return None
     var depth = 0usize
     for k in ln.first..<ln.end
         // A text block keeps its lines as they are, so the statement holding one keeps its own.
@@ -2305,14 +2423,15 @@ private fmt_reads_back(lines: Buf[string], indent: usize, width: usize) -> bool
     if !opened then return true
     var text = str_builder()
     for line in lines.view()
-        text.push(line[indent..])
+        // A blank line among the comments of a parameter list has no indentation.
+        if line != "" then text.push(line[indent..])
         text.push("\n")
     val src = source_of("statement", text.finish())
     fmt_scan(src, src, 0, width) match
         Err(_) -> false
         Ok(g) ->
             for i in 0..<lines.len()
-                if fmt_width(lines[i]) != fmt_width(lines[i].trim_start()) + indent + g.lines[i + 1].indent then return false
+                if lines[i] != "" && fmt_width(lines[i]) != fmt_width(lines[i].trim_start()) + indent + g.lines[i + 1].indent then return false
             true
 
 private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow: bool, width: usize) -> Result[string, string]
@@ -2367,11 +2486,16 @@ private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow:
                 rendered.clear()
                 fmt_render_head(f, l, clause, &rendered)
                 f.opens = true
-            for i in 0..<rendered.len()
-                val text = if i + 1 == rendered.len() then fmt_with_comment(pad + rendered[i], f.lines[last].comment) else pad + rendered[i]
-                out.code(text, if i == 0 then item else 0u8)
-            l = last + 1
-            continue
+            if fmt_comments_placed(f, l) && fmt_holds_comments(f, l, last, rendered)
+                for i in 0..<rendered.len()
+                    val text = if i + 1 == rendered.len() then fmt_with_comment(pad + rendered[i], f.lines[last].comment) else pad + rendered[i]
+                    if rendered[i] == "" then out.blank()
+                    elif rendered[i].trim_start().starts_with("//") then out.comment(text)
+                    else out.code(text, if i == 0 then item else 0u8)
+                l = last + 1
+                continue
+            // A comment the layout has no place for keeps the statement's lines.
+            fmt_indent_kept(&f, l, last)
         out.code(fmt_with_comment(pad + fmt_spaces(ln.indent) + fmt_flat(f, ln.first, ln.first + ln.count), ln.comment), item)
         l += 1
     Ok(out.finish())

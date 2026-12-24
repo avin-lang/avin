@@ -2304,6 +2304,24 @@ data Shape
   Rect(width: real, height: real)
 ````
 
+- **A comment above a constructor parameter documents the field it declares**, in a class's list, a
+  data type's and a variant's:
+
+  ```avin
+  // A point on the plane.
+  class Point(
+      // How far across.
+      val x: int,
+      // How far up.
+      val y: int,
+  )
+  ```
+
+  The parameter begins its own line; one written after another on a line, or on the declaration's
+  line, has no comment of its own, and a comment after a parameter on its line documents nothing. The
+  pages show the comments of a class's public `val` and `var` parameters, of a data type's fields
+  and of a variant's fields that have one. A private or plain parameter, a `using` one and a
+  function's are on no page; hover shows the comment above each.
 - **It is Markdown**, with GitHub's extensions. Each line loses its `//` and one space after it;
   what is left keeps its indentation, so a code block indented in the comment stays one.
 - **A block that is indented, or fenced with no language or `avin`, is Avin code**, coloured as Avin
