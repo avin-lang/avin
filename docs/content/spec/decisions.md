@@ -6812,6 +6812,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   each number, as a period writes it (a period's parts may differ in sign); rounding finer digits
   (loses time silently); a comma before the fraction and a fraction of an hour or a minute (`PT1,5H`),
   which ISO allows and `parseTime` does not read.
+- Proposed 2026-12-22 (branch `zoned-time`): **`d.atStartOfDay(z)` answers the instant the clocks go
+  forward where they skip midnight**, not midnight pushed on by the gap's length: Toronto's
+  1919-03-31 began at 00:30, its clocks having gone from 23:30 to 00:30, where the push gives 01:00.
+  The two agree wherever the gap begins at midnight. *Why*: the chapter's promise is the first
+  instant of the day, and an instant half an hour into it is not that. *Alternatives*: the push,
+  one rule for every skipped reading.
+- Proposed 2026-12-22 (branch `zoned-time`): **a `Zoned`'s `startOf…` and `endOfMonth` settle their
+  reading as a period does**, extending the rule above for `startOfDay` to its siblings, so
+  `startOfHour` in the second pass of a repeated hour stays in the second pass. *Costs*: on a day
+  whose midnight is repeated, `startOfDay` of a later reading is the second midnight, and where a gap
+  begins before the truncated reading, the pushed answer can fall after the reading it started from
+  (Toronto, 1919-03-31T00:45, whose `startOfHour` and `startOfDay` are 01:00). *Alternatives*:
+  `startOfDay` as `date.atStartOfDay(zone)`, never after its reading. Review with the user whether
+  `startOfDay` should be that.
+- Proposed 2026-12-22 (branch `zoned-time`): **a reading outside the instants' range traps naming
+  it** (`the reading +302026-01-31T09:00:00 is outside Instant.Min to Instant.Max`), as a date outside
+  the dates does; a duration past the range traps as an integer overflow, as on an `Instant`.
+  `ZoneTimeError` is for a reading the clocks skip or repeat. *Alternatives*: a third variant,
+  `OutOfRange`, which every caller would then have to handle for readings 290,000 years away.
 
 - Settled on the user's delegation 2026-11-11 (built on branch `tls-refusal`): **why a certificate was refused**. `TlsError.Certificate`
   gains a second field, `why: TlsRefusal`, and `TlsError.refusal() -> Option[TlsRefusal]` answers it

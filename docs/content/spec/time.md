@@ -9,9 +9,9 @@ zones. It is written in Avin; the clocks, the host's zone database and the local
 through [Sysl bindings](/spec/sysl-bindings/), and the calendar arithmetic is Sysl's `sysl.time`.
 
 ```text
-import avin.time.{now, monotonic, date, dateTime, zone, hours, months}
+import avin.time.{ZoneError, ZoneTimeError, now, monotonic, date, dateTime, zone, hours, months}
 
-main()
+main() -> Result[unit, ZoneError | ZoneTimeError]
   val start = monotonic()
   val toronto = zone("America/Toronto")?
   val meeting = dateTime(2026, 3, 7, 9, 0).atZone(toronto)?
@@ -19,6 +19,7 @@ main()
   println(meeting + hours(24)) // 2026-03-08T10:00:00-04:00[America/Toronto]
   println(date(2026, 1, 31) + months(1)) // 2026-02-28
   println(s"stamped ${now()}, took ${monotonic() - start}")
+  Ok(())
 ```
 
 ## Eight types
@@ -232,13 +233,16 @@ a change of the zone's clocks the two differ. In Toronto the clocks went forward
 val t = dateTime(2026, 3, 7, 9, 0).atZone(toronto)?
 t.plusDays(1)              // 2026-03-08T09:00:00-04:00[America/Toronto]: the same wall clock, 23 hours on
 t + days(1)                // 2026-03-08T10:00:00-04:00[America/Toronto]: 24 hours on
-(t + days(1)) - t.plusDays(1)   // 1h
+(t + days(1)) - t.plusDays(1)   // 3600s
 ```
 
 A period's answer is the wall reading moved by the calendar and resolved in the zone again. A reading
 landing in the hour the clocks **skip** is pushed forward past the gap by the gap's length (02:30 on
 2026-03-08 becomes 03:30). One landing in the hour the clocks **repeat** keeps the offset it had
-where that is one of the two, and otherwise takes the earlier.
+where that is one of the two, and otherwise takes the earlier. The `with…`, `startOf…` and `endOfMonth`
+methods of a `Zoned` settle their reading by the same rule. So `startOfDay` on a day whose midnight is
+repeated answers the midnight at the offset the reading had, and `date.atStartOfDay(zone)` is always
+the day's first instant.
 
 ## Zones
 
@@ -257,8 +261,9 @@ ASCII letters, digits and `/ _ + -` — which is decided before anything is read
 name the zone: `no zone is named 'Mars/Olympus_Mons'`.
 
 The database is the host's (the directory `TZDIR` names, otherwise `/usr/share/zoneinfo`), kept
-current by the operating system; Avin ships none. Offsets are whole minutes. A reading past the last
-transition the host's table lists takes the table's last offset.
+current by the operating system; Avin ships none. Offsets are whole minutes. An instant past the last
+change the host's table lists follows the rule the zone's file ends with, so Toronto is in daylight
+saving in July 9999, and takes the table's last offset where the file has no such rule.
 
 | Method of `Zone` | Meaning |
 | --- | --- |
@@ -281,7 +286,7 @@ its name.
 | `zt.atZone(z)` on a `Zoned` | the same instant read in `z` |
 | `dt.atZone(z) -> Result[Zoned, ZoneTimeError]` on a `DateTime` | the reading where `z` shows it once; where it shows it twice or never, `Err` |
 | `dt.atZoneEarlier(z)`, `dt.atZoneLater(z)` | always one: in a repeated hour the earlier or the later instant; in a skipped hour both push the reading forward past the gap by its length |
-| `d.atStartOfDay(z)` on a `Date` | the first instant of the day in `z`, a skipped midnight pushed past its gap |
+| `d.atStartOfDay(z)` on a `Date` | the first instant of the day in `z`: midnight, the earlier where it is repeated, and where the clocks skip it, the instant they go forward (Toronto's 1919-03-31 began at 00:30) |
 
 **A wall reading a zone skips or repeats is handed back, not guessed at.** `ZoneTimeError` is
 `Skipped(reading, zone, before, after)` and `Repeated(reading, zone, earlier, later)`, and its message

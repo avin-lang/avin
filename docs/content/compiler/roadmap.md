@@ -86,13 +86,13 @@ gap to report, not to route around.
    or `WallTime` (`git grep` them), and the `Duration` overloads of `await` and `waitFor`.
 2. **The calendar** (done). `Date`, `Time`, `DateTime`, `Weekday`: makers and their traps, fields,
    `with…`, `startOf…`, `endOfMonth`, `onOrAfter`/`onOrBefore`, `isoWeek`, `daysUntil`,
-   `DateTime ± Duration`, the ISO 8601 display. `Zoned`'s `with…` and `startOf…` come with step 3.
-3. **Zones.** `Zone` over the host's database, `utc`, `localZone()`, `fixedZone`, `ZoneError`,
-   `Resolution`, `Zoned` with `atZone`/`atZoneEarlier`/`atZoneLater`, `ZoneTimeError`, its equality
-   and order, `Zoned ± Duration`, abbreviation and daylight saving.
+   `DateTime ± Duration`, the ISO 8601 display.
+3. **Zones** (done). `Zone` over the host's database, `utc`, `localZone()`, `fixedZone`, `ZoneError`,
+   `Resolution`, `Zoned` with `atZone`/`atZoneEarlier`/`atZoneLater`, `atStartOfDay`,
+   `ZoneTimeError`, its equality and order, `Zoned ± Duration`, `Zoned ± Period`, its `plus…`,
+   `with…` and `startOf…`, abbreviation and daylight saving.
 4. **Periods** (done). `Period`, `months`/`years`, `plus…`, `Date`/`DateTime ± Period` with the
-   month-end clamp, `until`/`monthsUntil`. `Zoned ± Period` and `Zoned`'s `plus…`, which need the
-   gap and overlap rules, come with step 3.
+   month-end clamp, `until`/`monthsUntil`.
 5. **Text in** (done). `parseDate`, `parseTime`, `parseDateTime`, `parseTimestamp`, `parseZoned`,
    `parsePeriod`, `TimeParseError`; `format(pattern)`.
 
