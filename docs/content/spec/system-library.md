@@ -3015,6 +3015,106 @@ main()
 A `Uuid` implements `FromParam` in [`avin.net.http`](#http), so `paramAs[Uuid]` and
 `queryAs[Uuid]` read one from a route or query parameter, an invalid one answering `400`.
 
+## `avin.binary`
+
+Numbers and stretches of bytes read out of binary data and written into it: a font's tables, an
+image's header, a record of a protocol. `binary.read` gives a `BinaryReader` over the bytes to a block
+and answers what the block made of them, or the error of the first read the data was too short for:
+
+```avin run
+import avin.binary
+import avin.binary.{BinaryError, BinaryReader, BinaryWriter}
+
+data Table(tag: string, offset: long, length: long)
+
+readTable(r: BinaryReader) -> Table = Table(r.text(4), r.u32(), r.u32())
+
+readTables(bytes: Array[byte]) -> Result[Vector[Table], BinaryError] = binary.read(bytes) r ->
+  if r.u16() != 0xF0E1 then r.reject("not a directory of tables")
+  Vector.fill(r.u16(), readTable(r))
+
+main()
+  val w = BinaryWriter()
+  w.u16(0xF0E1)
+  w.u16(2)
+  for (tag, offset, length) in [("head", 28, 54), ("glyf", 84, 9000)]
+    w.text(tag)
+    w.u32(offset)
+    w.u32(length)
+  val bytes = w.toArray()
+  println(readTables(bytes))
+  println(readTables(bytes.slice(0, 20)))
+  readTables("some text".utf8) match
+    Ok(tables) -> println(tables)
+    Err(e) -> println(s"cannot read it: $e")
+```
+
+```text output
+Ok([Table(head, 28, 54), Table(glyf, 84, 9000)])
+Err(4 bytes wanted, 0 left at byte 20)
+cannot read it: not a directory of tables at byte 2
+```
+
+**A read the data is too short for answers zero and fails the reader.** So does an offset or a length
+outside the data, whatever its size or sign, and so does `reject(message)`, for data that is wrong in
+some other way. A failed reader is at its end: `remaining` is 0, `hasRemaining` is false, and every
+later read of it answers zero, `bytes` and the tables of numbers an empty array, `text` an empty string.
+Nothing traps, and code that reads hundreds of fields checks none of them, since `read` answers the
+first failure in place of the block's value. A zero is a number the data could have held in any case, so
+code that takes any data takes a failed reader too.
+
+The block runs to its end after a failure. A loop over a count the data gave is as long as the count
+says, and one that goes on `while r.hasRemaining` ends at once. `r.has(count, width)` says whether so
+many items are there before a program makes room for them. `r.check()?` in a function answering a
+`Result` stops there.
+
+**A `BinaryError`** has the `message` and the `offset` of the failure, which counts from the start of
+the array, in a section too. It shows as `4 bytes wanted, 0 left at byte 20`.
+
+| `BinaryReader` | Meaning |
+| --- | --- |
+| `BinaryReader(source, from = 0, until = source.length, order = BigEndian)` | A reader over the array, or a range of it, for use without a block: `check()` tells of its failure. The bytes are **not copied**. A range outside the array traps, as it is the program's own. |
+| `u8()`, `i8()`, `u16()`, `i16()`, `u24()`, `i24()`, `i32() -> int` | The next number of so many bits, `u` unsigned and `i` signed. |
+| `u32()`, `i64() -> long` | An unsigned 32-bit number is a `long`, as no `int` holds the greater half of them. |
+| `u64() -> long` | An unsigned 64-bit number. One past the greatest `long`, 2^63 - 1, fails the reader; `i64()` answers the same 64 bits whatever they are. |
+| `f32()`, `f64() -> real` | IEEE 754 binary32, held exactly, and binary64. |
+| `fixed()`, `f2dot14() -> real` | Signed fixed-point numbers, held exactly: 16 bits before the point and 16 after, and 2 before and 14 after. |
+| `u16At(at)`, and `At` on each of the others | The number at an offset, the position staying where it is. |
+| `bytes(count)`, `bytesAt(at, count) -> Array[byte]` | So many bytes, copied. |
+| `text(count) -> string` | So many bytes as UTF-8, what is not UTF-8 read as U+FFFD. |
+| `u16s(count)`, `i16s(count) -> Array[int]`, `u32s(count) -> Array[long]` | A table of numbers. Its length is checked before room is made for it. |
+| `position`, `length`, `remaining`, `hasRemaining` | Where the reader is, how many bytes it reads, and what is left. |
+| `seek(to)`, `skip(count)`, `align(width)` | Moves to an offset, on by a count (back by a negative one), and on to the next multiple of `width`. The end is a place to move to. |
+| `section(at, count)`, `section(at) -> BinaryReader` | A reader of a table: so many bytes from an offset, or all from there on. |
+| `nextSection(count) -> BinaryReader` | The same of the next bytes, which the reader moves past. |
+| `has(count, width = 1) -> bool` | Whether so many bytes, or items of `width` bytes, are left. It fails nothing. |
+| `reject(message)`, `error -> Option[BinaryError]`, `check() -> Result[unit, BinaryError]` | Fails the reader; its first failure; and that as a `Result`. |
+| `byteOrder`, `setByteOrder(order)` | The order numbers are read in, `BigEndian` or `LittleEndian`, for data that says itself which it is in. |
+
+Every offset, length and count may be an integer of any width, so `r.section(table.offset,
+table.length)` takes two `long`s as they were read.
+
+**A section** counts its offsets from its own first byte, reads nothing outside itself, and copies no
+bytes. It starts in its reader's byte order. Its failures are its reader's, and that one's other
+sections': `check` on any of them answers the first failure of them all, while those that did not fail
+read on. A section that does not fit fails the reader it was asked of, and is empty.
+
+`binary.read(bytes, LittleEndian)` and a block reads in the other order.
+
+**`BinaryWriter(order = BigEndian)`** writes into memory, and `toArray()` gives the bytes. Each method
+of a reader that reads a number, `bytes` and `text` has the one that writes it: `u16(v)`, `fixed(x)`,
+`bytes(data, from, count)`. **A number that does not fit its field traps**, `u16(70000)` with `70000
+does not fit u16`: what a program writes is its own, unlike what it reads. `f32`, `fixed` and `f2dot14`
+round to the nearest number they hold.
+
+| `BinaryWriter` | Meaning |
+| --- | --- |
+| `u32(v)`, `u64(v)`, `i64(v)` | Take an `int` or a `long`; the narrower ones take an `int`. |
+| `length` | How many bytes have been written, the offset of the next one. |
+| `u16At(at, v)`, and `At` on every other integer | Writes over bytes already written, for a length or an offset known later. An offset outside them traps. |
+| `zeros(count)`, `align(width)` | Zeros, so many or up to the next multiple of `width`. |
+| `clear()` | Takes back everything written, to use the writer again. |
+
 ## `avin.cbor`
 
 CBOR (RFC 8949), written in Avin: a value tree, a reader and a writer that work a piece at a time

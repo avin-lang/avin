@@ -20751,6 +20751,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `workspace-commands`): **a command given no path answers as it does given `.`**, a
   directory with nothing in it being refused in the same words named or not. ALTERNATIVE: none
   weighed; the two differed by accident.
+- Proposed (branch `byte-reader`; [`avin.binary`](/spec/system-library/#avinbinary)): **binary data is
+  read through a reader that a read past the end fails, answering zero**, and `binary.read(bytes)` with
+  a block, or `check()`, answers the first failure. Choices: (1) No read answers a `Result` or an
+  `Option`, so a record is read as `Table(r.text(4), r.u32(), r.u32())` and a function that reads one
+  answers a plain value. A zero needs no new care, since the data could have held it, and a failed
+  reader has nothing remaining, so a loop on what remains ends. ALTERNATIVES: an `Option` or a `Result`
+  from each read with `?`, which puts a `?` on every field and an `Option` on every function that
+  reads one, and says nothing of where; a trap, which no program can answer for a file it was given; a
+  block left at the failure itself, which the language has no way to do.
+  (2) The error keeps its parts and its message is made when it is asked for, so a read allocates
+  nothing on any path, which made one `u16()` 1.6 times as fast (3.3 to 2.1 ns). A million take 1.8
+  ns each against 0.7 ns indexed by hand. (3) `u64()` fails for a value past the greatest `long`,
+  as Avin has no unsigned integers, and `i64()` gives the bits. ALTERNATIVE: `u64()` answering a
+  negative number, which a program would take for an offset. (4) The byte order belongs to the reader,
+  big-endian unless it is told, and may be changed, for data that begins by saying its order.
+  ALTERNATIVE: `u16le()` beside `u16()`, which doubles the methods and cannot be chosen by the data.
+  (5) Offsets and counts are of any integer type, so that a `u32()` is passed on without a conversion
+  that could trap. (6) A section shares its reader's failure and not its position. (7) The writer
+  traps for a number its field cannot hold. ALTERNATIVE: keeping the low bits, a wrong file and no
+  word of it. (8) `fixed` and `f2dot14` are there because nearly every font table has one, and the
+  writer's have a rounding and a range to get right.
+  `avin.cbor` and `avin.msgpack` keep their own few lines of big-endian code: a MessagePack timestamp
+  took twice as long through a reader or a writer of its own, and small integers written through a
+  `BinaryWriter` up to twice as long as through their `Buffer`.
 - Settled on the user's delegation 2026-12-22 (built on branch `fmt-tuple-comma`): **`avin fmt`
   lays out a tuple whose item must break at an operator as it does a call's arguments**, one item
   per line and the closing bracket on its own line, and so any list that begins an argument; before,
