@@ -605,6 +605,15 @@ binding is **not** a shim: it is a direct call from the program's own code.
   then `avin_rt_c_callback_leave`. In a program with a trampoline, every call of a C library
   function is planned as one during which the collector may run, its live values rooted, since C
   may call back.
+- **Memory given to C.** For a function pointer marked `frees(data)`, `avin_rt_c_give_array` or
+  `avin_rt_c_give_text` (`runtime/avin/rt/cgiven.sysl`) copies the memory after a sixteen-byte header
+  holding its state: the call is running, C freed it in the call, or it is C's. The binding passes the
+  copy, the address the glue's `avin_c_freer_<symbol>_<param>` answers, null for a null copy, and the
+  copy again for the `userdata`. That address is of a glue function of C's own type, which calls
+  `avin_rt_c_give_destroy` with the parameter marked `userdata`. Once what C answered has been read,
+  `avin_rt_c_give_end` frees the copy where C freed it in the call or the call failed, and leaves it to
+  C otherwise. One compare-and-set on the state decides between the call's end and C's freeing it on
+  another thread.
 - **Buffers.** `ByteView`, `MutByteView` and `ByteBlock` (`library/avin/c`) are laid out by lowering
   as the runtime's `CMemory` (`runtime/avin/rt/cmemory.sysl`): address, owner, length, closed flag,
   the closed and foreign reasons and the lender, the last three traced. Their methods are `c_view_*`
@@ -778,16 +787,18 @@ open classes, impl-added methods and trait defaults keep their meaning:
   descriptor's table holds. A value's descriptor is known when it was allocated in the function, read
   back from a local slot whose every store is an object of that one descriptor (a slot whose address
   is passed on is never followed), or returned by a function whose every `return` yields an object of
-  one descriptor. Function results are solved together, from "undetermined" down through "one
+  one descriptor. A call through a table counts as a call of one function here when it can run only
+  one: its receivers all hold the same method (the next rule), or its receiver is of one known
+  descriptor. Function results are solved together, from "undetermined" down through "one
   descriptor" to "unknown", until nothing changes. So `val s: Shape = Rect(2, 3); s.area()` is direct,
   and so are `hasNext` and `next` on the iterator a sequence's `iterator()` makes: `for` keeps its
   settled meaning, a traversal through `iterator()`, and its calls become direct and inlinable.
-- **One implementation.** A call is direct when every descriptor in the program of a type conforming
-  to the receiver's class or trait, at any type arguments it can be seen through, holds one and the
-  same method at the call's position. An instance whose type argument is a number, `char`, `bool` or
-  `unit` where the receiver's is a different type, or the reverse, is left out: such a type has no
-  subtype but `Nothing` and is never boxed inside a container, so the `Vector[Any]` a call of
-  `println` makes never reaches a call on a `Vector[int]`. A trait with one implementing class, or an open class no subclass overrides, needs no
+- **One implementation.** A call is direct when every descriptor in the program of a type that
+  conforms to the receiver's static type, its type arguments included, holds one and the same method at
+  the call's position. An instance at other type arguments is left out unless variance lets it be seen
+  as the receiver's: the `Vector[Any]` a call of `println` makes never reaches a call on a
+  `Vector[int]` or a `Vector[string]`, and a `Vector[Dog]` reaches one on a `Vector[Animal]`. It is the
+  test that decides which method tables have an entry for the call at all. A trait with one implementing class, or an open class no subclass overrides, needs no
   table load. A boxed value's descriptor belongs to no class or data type, so it always counts as a
   method of its own.
 - **Guarded.** Otherwise, when the descriptors of the types the receiver's exact static type admits
@@ -1629,6 +1640,15 @@ the library (the caller site above).
 `freeze(a)` (`array_freeze`) is the array itself, so a `Vector` keeps its elements unboxed with no
 copy and stays covariant. `clearElements` (`array_clear`, `avin_rt_array_clear`) zeroes a range, so
 a buffer's vacated capacity keeps nothing alive.
+
+`Array.fill` and `fillInPlace` store the first eight elements one at a time and set the rest with
+`spreadElement` (`array_spread`, `avin_rt_array_spread`), which copies one element's bytes over a run
+after it: a run of bytes is set as one, and wider elements are copied in blocks that double up to
+4096 bytes. An array just made is zero bytes throughout, wherever its memory came from,
+so there an element of zero bytes is not written again; the test is of the bytes, so -0.0 is written.
+A run is at most 1048576 elements, and a thread may stop for a collection between two of them. A
+store into the heap needs nothing told to the collector, which marks only while every thread is
+stopped, so a reference is spread as any other word is.
 
 **Sequence literals** (`sequence_literal` in `check.sysl`) are checked against the expected type. A
 `List` is built as `::` chains (`list_literal`). Otherwise the collection is the expected type where

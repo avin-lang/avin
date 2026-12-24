@@ -1,12 +1,31 @@
 module avin
 
-// An immutable indexed sequence, and the default one: `[1, 2, 3]` is a `Vector[int]`. Its elements
-// are in a tree of arrays of 32, with a prefix and a suffix at each level beside a balanced middle
-// (the shapes are in vector_tree.avin). Reading an element takes one array per level, and a vector
-// of up to 2^31 elements has at most 6. Adding at either end writes into the array at that end, so
-// `:+` and `+:` take amortized constant time; `updated` copies one path from the top to a leaf; and
-// slicing makes new arrays only at the edges, sharing the rest, so it takes time proportional to the
-// depth. Versions of a vector share every array they have in common.
+// An immutable indexed sequence, and the one to use unless another suits better: `[1, 2, 3]` is a
+// `Vector[int]`, and `[]int` is another way to write the type.
+//
+// ```
+// val xs = [1, 2, 3]
+// val ys = xs :+ 4
+// println(ys)               // prints [1, 2, 3, 4]
+// println(xs.updated(0, 9)) // prints [9, 2, 3]
+// println(xs)               // prints [1, 2, 3]
+// ```
+//
+// It is good at everything a sequence does: indexing, adding at either end, replacing one element
+// and slicing are all quick. A changed vector shares almost everything with the one it came from,
+// so keeping both costs little.
+//
+// | Operation | Cost |
+// |---|---|
+// | `xs(i)`, `head`, `last`, `updated(i, x)` | at most 6 steps, whatever the length |
+// | `xs :+ x`, `x +: xs` | constant on average |
+// | `take`, `drop`, `slice`, `splitAt`, `tail`, `init` | at most a few steps at each of 6 levels |
+// | `xs ++ ys` | the length of the shorter |
+// | `length`, `isEmpty` | constant |
+// | `map`, `filter`, a traversal | the length |
+//
+// An `ArraySeq` is a little quicker to index and has no quick updates; a `Buffer` or an `Array`
+// changes in place. Build a long vector with `Vector.newBuilder` or `tabulate`.
 abstract class Vector[+T]: Seq[T]
   override toVector -> Vector[T] = self
 
@@ -16,20 +35,10 @@ abstract class Vector[+T]: Seq[T]
 // any other: a method taking an element takes it as a type parameter bounded below by `T`, as
 // `:+[W >: T](element: W) -> Vector[W]` does, so a `Vector[Dog]` seen as a `Vector[Animal]` and
 // given a cat answers a `Vector[Animal]`.
+
+// A vector's own versions of the methods every sequence has. Each answers a vector, and slicing
+// shares the arrays of the original.
 impl[T] Vector[T]
-  // Steps through the elements a leaf at a time.
-  override iterator() -> Iterator[T]
-    val n = length
-    if n == 0 then return VectorIterator(self, emptyArray(), 0)
-    VectorIterator(self, vectorLeaf(self, 0), n)
-
-  // Steps through the elements from the last to the first, a leaf at a time.
-  override reverseIterator() -> Iterator[T]
-    val n = length
-    if n == 0 then return VectorReverseIterator(self, emptyArray(), -1)
-    val leaf = vectorLeaf(self, n - 1)
-    VectorReverseIterator(self, leaf, n - leaf.length)
-
   // The elements from `from` up to `until`, which traps when the indices are not in order within
   // the vector.
   slice(from: int, until: int) -> Vector[T]
@@ -258,6 +267,12 @@ impl[T: Debug] Debug for Vector[T]
 impl[T] Buildable[T] for Vector[T]
   static newBuilder() -> VectorBuilder[T] = Vector.newBuilder[T]()
 
+// Makes vectors.
+//
+// ```
+// println(Vector.tabulate(4, i -> i * i))   // prints [0, 1, 4, 9]
+// println(Vector.iterate(1, 5, n -> n * 2)) // prints [1, 2, 4, 8, 16]
+// ```
 object Vector
   // A vector with no elements.
   empty[T]() -> Vector[T] = Vector0()
@@ -310,8 +325,8 @@ object Vector
   // A builder of a vector: the elements it is given, in order.
   newBuilder[T]() -> VectorBuilder[T] = VectorBuilder(VectorAssembler[T](), false)
 
-// Builds a vector from the elements given to it, filling leaves of 32 as they come and making the
-// tree above them once, at `result()`.
+// Builds a vector from the elements given to it, each in constant time on average.
+// `Vector.newBuilder[T]()` makes one.
 class VectorBuilder[T] private (
     private var assembler: VectorAssembler[T],
     private var spent: bool,
@@ -330,52 +345,73 @@ class VectorBuilder[T] private (
     assembler = VectorAssembler[T]()
     spent = false
 
-// Steps through a vector's elements, reading each leaf's elements in turn and finding the next leaf
-// only when one is used up. `start` is the index of the leaf's first element.
+// What `iterator()` of a vector answers: it steps through the elements from the first.
+//
+// It reads each leaf's elements in turn. The next leaf is found when the last element of one is taken,
+// so `pos` is within the leaf until the vector is used up, and the one comparison of `hasNext` is also
+// the check `next` needs. `end` is the length of the leaf, kept beside it so that neither check reads
+// the leaf, and `seen` the number of elements in the leaves up to and including this one.
 class VectorIterator[T] private (
-    private val vector: Vector[T],
+    private val vector: VectorTree[T],
     private var leaf: FrozenArray[T],
     private val total: int,
 ): Iterator[T]
   private var pos = 0
-  private var start = 0
+  private var end = leaf.length
+  private var seen = end
 
-  override hasNext() -> bool = start + pos < total
+  override hasNext() -> bool = pos < end
 
-  // The step to the next leaf is a method of its own, so the rest is small enough to be inlined
-  // where the iterator is used.
+  // The methods are each small enough to be inlined where the iterator is used, which then needs no
+  // object, so the step to the next leaf is a method of its own.
+
+  // The next element, moving past it; traps when none is left.
   override next() -> T
-    if pos >= leaf.length then nextLeaf()
-    val value = leaf(pos)
-    pos += 1
+    val at = pos
+    if at >= end then fail("next on an exhausted iterator")
+    val value = leaf(at)
+    pos = at +% 1
+    if at +% 1 >= end then steppedLeaf(value) else value
+
+  // `value`, once the iterator has moved from the end of its leaf to the start of the next.
+  private steppedLeaf(value: T) -> T
+    val start = seen
+    if start < total
+      val elements = treeLeaf(vector, start)
+      leaf = elements
+      end = elements.length
+      seen = start + end
+      pos = 0
     value
 
-  private nextLeaf()
-    start += leaf.length
-    if start >= total then fail("next on an exhausted iterator")
-    leaf = vectorLeaf(vector, start)
-    pos = 0
-
-// Steps through a vector's elements from the last, a leaf at a time. `start` is the index of the
-// leaf's first element, and `pos` the position in the leaf of the next element.
+// What `reverseIterator()` of a vector answers: it steps through the elements from the last.
+//
+// It goes a leaf at a time. `start` is the index of the leaf's first element, and `pos` the position in
+// the leaf of the next element, which is within the leaf until the vector is used up.
 class VectorReverseIterator[T] private (
-    private val vector: Vector[T],
+    private val vector: VectorTree[T],
     private var leaf: FrozenArray[T],
     private var start: int,
 ): Iterator[T]
   private var pos = leaf.length - 1
 
-  override hasNext() -> bool = start + pos >= 0
+  override hasNext() -> bool = pos >= 0
 
   override next() -> T
-    if pos < 0
-      if start <= 0 then fail("next on an exhausted iterator")
-      leaf = vectorLeaf(vector, start - 1)
-      start -= leaf.length
-      pos = leaf.length - 1
-    val value = leaf(pos)
-    pos -= 1
+    val at = pos
+    if at < 0 then fail("next on an exhausted iterator")
+    val value = leaf(at)
+    pos = at -% 1
+    if at == 0 then previousLeaf()
     value
+
+  private previousLeaf()
+    val end = start
+    if end > 0
+      val elements = treeLeaf(vector, end - 1)
+      leaf = elements
+      start = end - elements.length
+      pos = elements.length - 1
 
 // The elements of `v` from `lo` up to `hi`, which lie in order within it.
 private sliced[T](v: Vector[T], lo: int, hi: int) -> Vector[T]

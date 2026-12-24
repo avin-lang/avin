@@ -21,20 +21,39 @@ module avin
 // Depth 6 is the deepest: 6 levels of 5 bits, with a middle of up to 64 nodes, reach 2^31 elements,
 // more than an `int` length can count.
 
+// A vector of any depth, whose leaf at an index each of the classes below finds in its own shape.
+private abstract class VectorTree[+T]: Vector[T]
+  // The leaf that holds the element at `index`, which is in range, or an empty one when there are no
+  // elements. Every leaf is used whole, so the leaf that holds an index where one leaf ends begins
+  // there.
+  leafAt(index: int) -> FrozenArray[T]
+
+  // Steps through the elements a leaf at a time.
+  override iterator() -> Iterator[T]
+    val n = vectorLength(self)
+    VectorIterator(self, endLeaf(self, 0, n), n)
+
+  // Steps through the elements from the last to the first, a leaf at a time.
+  override reverseIterator() -> Iterator[T]
+    val n = vectorLength(self)
+    val leaf = endLeaf(self, n - 1, n)
+    VectorReverseIterator(self, leaf, n - leaf.length)
+
 // The vector with no elements.
-private class Vector0[+T](): Vector[T]
+private class Vector0[+T](): VectorTree[T]
   override length -> int = 0
 
   override apply(index: int) -> T = fail("index out of range")
 
+  override leafAt(index: int) -> FrozenArray[T] = emptyArray()
+
 // A vector of 1 to 32 elements, all in one leaf.
-private class Vector1[+T](val data1: FrozenArray[T]): Vector[T]
+private class Vector1[+T](val data1: FrozenArray[T]): VectorTree[T]
   override length -> int = data1.length
 
   override apply(index: int) -> T = data1(index)
 
-  // The leaf that holds the element at `index`.
-  leafAt(index: int) -> FrozenArray[T] = data1
+  override leafAt(index: int) -> FrozenArray[T] = data1
 
 // A vector of depth 2: a prefix leaf, full leaves in the middle, and a suffix leaf. `len1` is the
 // prefix's length.
@@ -44,7 +63,7 @@ private class Vector2[+T](
     val data2: FrozenArray[FrozenArray[T]],
     val suffix1: FrozenArray[T],
     val total: int,
-): Vector[T]
+): VectorTree[T]
   override length -> int = total
 
   override apply(index: int) -> T
@@ -54,7 +73,7 @@ private class Vector2[+T](
     val d2 = io >> 5
     if d2 < data2.length then data2(d2)(io & 31) else suffix1(io & 31)
 
-  leafAt(index: int) -> FrozenArray[T]
+  override leafAt(index: int) -> FrozenArray[T]
     if index < len1 then return prefix1
     val d2 = (index - len1) >> 5
     if d2 < data2.length then data2(d2) else suffix1
@@ -70,7 +89,7 @@ private class Vector3[+T](
     val suffix2: FrozenArray[FrozenArray[T]],
     val suffix1: FrozenArray[T],
     val total: int,
-): Vector[T]
+): VectorTree[T]
   override length -> int = total
 
   override apply(index: int) -> T
@@ -87,7 +106,7 @@ private class Vector3[+T](
     elif d2 < suffix2.length then suffix2(d2)(d1)
     else suffix1(d1)
 
-  leafAt(index: int) -> FrozenArray[T]
+  override leafAt(index: int) -> FrozenArray[T]
     if index < len12
       if index < len1 then return prefix1
       return prefix2((index - len1) >> 5)
@@ -111,7 +130,7 @@ private class Vector4[+T](
     val suffix2: FrozenArray[FrozenArray[T]],
     val suffix1: FrozenArray[T],
     val total: int,
-): Vector[T]
+): VectorTree[T]
   override length -> int = total
 
   override apply(index: int) -> T
@@ -133,7 +152,7 @@ private class Vector4[+T](
     elif d2 < suffix2.length then suffix2(d2)(d1)
     else suffix1(d1)
 
-  leafAt(index: int) -> FrozenArray[T]
+  override leafAt(index: int) -> FrozenArray[T]
     if index < len123
       if index < len12
         if index < len1 then return prefix1
@@ -165,7 +184,7 @@ private class Vector5[+T](
     val suffix2: FrozenArray[FrozenArray[T]],
     val suffix1: FrozenArray[T],
     val total: int,
-): Vector[T]
+): VectorTree[T]
   override length -> int = total
 
   override apply(index: int) -> T
@@ -192,7 +211,7 @@ private class Vector5[+T](
     elif d2 < suffix2.length then suffix2(d2)(d1)
     else suffix1(d1)
 
-  leafAt(index: int) -> FrozenArray[T]
+  override leafAt(index: int) -> FrozenArray[T]
     if index < len1234
       if index < len123
         if index < len12
@@ -232,7 +251,7 @@ private class Vector6[+T](
     val suffix2: FrozenArray[FrozenArray[T]],
     val suffix1: FrozenArray[T],
     val total: int,
-): Vector[T]
+): VectorTree[T]
   override length -> int = total
 
   override apply(index: int) -> T
@@ -264,7 +283,7 @@ private class Vector6[+T](
     elif d2 < suffix2.length then suffix2(d2)(d1)
     else suffix1(d1)
 
-  leafAt(index: int) -> FrozenArray[T]
+  override leafAt(index: int) -> FrozenArray[T]
     if index < len12345
       if index < len1234
         if index < len123
@@ -2141,15 +2160,17 @@ private class VectorLevels[T]()
     if n3 > 0 then s.chunk3(freeze(l3.slice(0, n3)))
     if n2 > 0 then s.chunk2(freeze(l2.slice(0, n2)))
 
-// The leaf of `v` that holds the element at `index`, which is in range. Every leaf is used whole, so
-// the leaf that holds an index where one leaf ends begins there.
+// The leaf of `v` that holds the element at `index`, as `leafAt` answers it: a function, so that a
+// caller calls one thing whatever the vector's depth, and stays small.
+private treeLeaf[T](v: VectorTree[T], index: int) -> FrozenArray[T] = v.leafAt(index)
+
+// The leaf an iterator of `v` starts at: the one that holds the element at `index`, or an empty one
+// when `v`, whose length is `n`, has no elements.
+private endLeaf[T](v: VectorTree[T], index: int, n: int) -> FrozenArray[T] =
+  if n == 0 then emptyArray() else v.leafAt(index)
+
 private vectorLeaf[T](v: Vector[T], index: int) -> FrozenArray[T] = v match
-  x: Vector2[T] -> x.leafAt(index)
-  x: Vector3[T] -> x.leafAt(index)
-  x: Vector1[T] -> x.data1
-  x: Vector4[T] -> x.leafAt(index)
-  x: Vector5[T] -> x.leafAt(index)
-  x: Vector6[T] -> x.leafAt(index)
+  t: VectorTree[T] -> t.leafAt(index)
   _ -> fail("index out of range")
 
 // The vector of the elements of `a`, which nothing writes to again: a short one keeps `a` as its one

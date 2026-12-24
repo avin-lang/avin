@@ -6,8 +6,18 @@ module avin
 // `flatMap`, `filter` and `foldLeft` implement them, and the impls below give only what a type lacks.
 
 // A constructor whose values can be mapped: `map(x -> x)` is the value, and `map(f).map(g)` is
-// `map(x -> g(f(x)))`.
+// `map(x -> g(f(x)))`. `Option`, `Result`, `Either` and the immutable sequences are functors, so one
+// function serves them all:
+//
+// ```
+// doubled[F[_]: Functor](xs: F[int]) -> F[int] = xs.map(x -> x * 2)
+//
+// main()
+//   println(doubled([1, 2]))    // prints [2, 4]
+//   println(doubled(Some(4)))   // prints Some(8)
+// ```
 trait Functor[A]
+  // The same structure with `f` applied to each value in it.
   map[B](f: (A) -> B) -> Self[B]
 
 // A type whose elements can be folded, first to last. Its methods never write `Self`, so it is a
@@ -15,48 +25,87 @@ trait Functor[A]
 // `Foldable[T]`, and `[F[_]: Foldable]` asks that of every application of `F`. Every `Iterable` is
 // one, at its element type.
 trait Foldable[+A]
+  // `f` applied to `initial` and the first element, then to that result and the second, and so on to
+  // the last; `initial` when there are no elements. `[1, 2, 3].foldLeft(0, (sum, x) -> sum + x)` is 6.
   foldLeft[B](initial: B, f: (B, A) -> B) -> B
 
-// A functor that can lift a value, `pure`, and combine two of its values, `map2`. `map2Lazy` is
-// `map2` with `other` evaluated only where the answer needs it: a constructor whose failure decides
-// the answer alone overrides it to leave `other` alone then, and `traverse` so stops there.
+// A functor that can lift a value, `pure`, and combine two of its values, `map2`.
 trait Applicative[A]: Functor[A]
+  // The structure that holds `value` and nothing else: `Some(value)`, `Ok(value)`, `[value]`.
   static pure[X](value: X) -> Self[X]
+
+  // `f` of the value here and the value in `other`: `Some(1).map2(Some(2), (a, b) -> a + b)` is
+  // `Some(3)`. Where either is a failure (`None`, `Err`, `Left`), the answer is the first failure. Two
+  // sequences pair every element of this one with every element of `other`.
   map2[B, C](other: Self[B], f: (A, B) -> C) -> Self[C]
+
+  // `map2` with `other` evaluated only where the answer needs it: not after a `None`, an `Err` or a
+  // `Left`, which decides the answer alone. An implementation whose failure does so overrides this,
+  // and `traverse` then stops at the first failure. The default evaluates `other` always.
   map2Lazy[B, C](other: -> Self[B], f: (A, B) -> C) -> Self[C] = map2(other, f)
 
 // An applicative whose values chain: `pure(a).flatMap(f)` is `f(a)`, `m.flatMap(Self.pure)` is `m`,
 // and `flatMap` is associative. A constructor giving `pure` and `flatMap` has `map` and `map2` from
 // them; a sequence's `map2` so pairs every element with every element.
+//
+// ```
+// pairs[F[_]: Monad, A, B](a: F[A], b: F[B]) -> F[(A, B)] = a.flatMap(x -> b.map(y -> (x, y)))
+//
+// main()
+//   println(pairs(Some(1), Some("a")))     // prints Some((1, a))
+//   println(pairs([1, 2], ["a", "b"]))     // prints [(1, a), (1, b), (2, a), (2, b)]
+// ```
 trait Monad[A]: Applicative[A]
+  // `f` applied to each value here, and the structures it answers joined into one. A failure here is
+  // the answer, and `f` is not called.
   flatMap[B](f: (A) -> Self[B]) -> Self[B]
+
+  // As [Functor.map](Functor.map), written with `flatMap` and `pure` where a type gives no `map` of its
+  // own.
   override map[B](f: (A) -> B) -> Self[B] = flatMap(a -> Self.pure(f(a)))
+
+  // As [Applicative.map2](Applicative.map2), written with `flatMap` and `map` where a type gives no
+  // `map2` of its own.
   override map2[B, C](other: Self[B], f: (A, B) -> C) -> Self[C] =
     flatMap(a -> other.map(b -> f(a, b)))
 
 // A functor that can keep only the elements meeting a predicate.
 trait Filter[A]: Functor[A]
+  // The same structure with only the elements `p` answers `true` for, in their order: `[1, 2]` keeps
+  // `[2]` under `x -> x > 1`, and `Some(1)` becomes `None`.
   filter(p: (A) -> bool) -> Self[A]
 
-// A functor whose elements can each be turned into an applicative's value, and the values gathered:
-// `traverse` answers the applicative of all the results, or the first failure among them. `f` is
-// given each element in order, and none after the first `None`, `Err` or `Left` it answers.
+// A functor whose elements can each be turned into an applicative's value, and the values gathered.
+// It is the way to run a step that can fail on every element, and to have all the results or the
+// failure:
+//
+// ```
+// println(["1", "2"].traverse(s -> s.toIntOption))    // prints Some([1, 2])
+// println(["1", "x"].traverse(s -> s.toIntOption))    // prints None
+// ```
 trait Traverse[A]: Functor[A], Foldable[A]
+  // The applicative of all the results of `f`, in the shape of this structure, or the first failure
+  // among them. `f` is given each element in order, and none after the first `None`, `Err` or `Left`
+  // it answers.
   traverse[G[_]: Applicative, B](f: (A) -> G[B]) -> G[Self[B]]
 
-// Every traversable of applicatives turns inside out: `[Some(1), Some(2)].sequence()` is
-// `Some([1, 2])`, and `[Some(1), None].sequence()` is `None`.
 impl[F[_]: Traverse, G[_]: Applicative, A] F[G[A]]
+  // The structure turned inside out: `[Some(1), Some(2)].sequence()` is `Some([1, 2])`, and
+  // `[Some(1), None].sequence()` is `None`. It is `traverse` for values already made.
   sequence() -> G[F[A]] = traverse(x -> x)
 
-// A functor whose functions run on another thread: its holes carry `Sendable` and its functions are
-// `@sendable`.
+// A functor whose functions may run on another thread, as `Future`'s do: its values are `Sendable` and
+// its functions are `@sendable`, so what they capture is sendable too.
 trait SendableFunctor[A: Sendable]
+  // The same structure with `f` applied to the value in it.
   map[B: Sendable](@sendable f: (A) -> B) -> Self[B]
 
-// The monad of the sendable pair, `Future`'s.
+// A monad whose functions may run on another thread, as `Future`'s do: [`Monad`] for sendable values.
 trait SendableMonad[A: Sendable]: SendableFunctor[A]
+  // The structure that holds `value` and nothing else: for a `Future`, one already completed.
   static pure[X: Sendable](value: X) -> Self[X]
+
+  // The structure `f` answers for the value here. A failure here is the answer, and `f` is not called.
   flatMap[B: Sendable](@sendable f: (A) -> Self[B]) -> Self[B]
 
 // The results of `f` on the elements folded by `fold`, gathered in the applicative `G` as a list in

@@ -1,27 +1,90 @@
+// Collections that change in place: maps, sets, bit sets and a priority queue.
+//
+// The collections of `avin` itself are values: an update makes a new one and leaves the old one as
+// it was. The ones here are objects: `m(key) = value` changes the map that everybody who holds `m`
+// sees. Use one to build up a result step by step, to count, or to keep state. When it is ready,
+// `toMap`, `toSet`, `toTreeMap` or `toTreeSet()` gives a value of the same contents. Start with
+// [Map] and [Set].
+//
+// | Type | Best at | Finding, adding, removing |
+// | --- | --- | --- |
+// | [Map], [Set] | general use; goes in insertion order | constant time |
+// | [LinkedMap], [LinkedSet] | taking the oldest or newest, moving one to the end | constant time |
+// | [TreeMap], [TreeSet] | sorted order, ranges, the nearest key | logarithmic time |
+// | [BitSet] | many small non-negative `int`s | constant time |
+// | [PriorityQueue] | taking the greatest element again and again | logarithmic time |
+//
+// The names `Map`, `Set`, `TreeMap`, `TreeSet` and `BitSet` are also names of immutable collections
+// of `avin`. An import of the mutable one hides the other in that file; import it under another
+// name, `import avin.collections.mutable.{Map as MutableMap}`, where a file needs both. None of
+// these collections may be used by two threads at once; a `Mutex` of `avin.threads` shares one.
+//
+// Each of them may be changed while a loop, an iterator, `foreach` or any method that calls your
+// function goes through it. The walk does not trap, and it ends. An entry that stays is given
+// exactly once, and one removed before the walk reaches it is not given. An entry added meanwhile
+// may be given or not; one that is removed and added again, or moved to the end, counts as added.
+//
+// ```
+// import avin.collections.mutable.{Map, Set}
+//
+// main()
+//   val counts = Map[string, int]().withDefaultValue(0)
+//   for word in "the cat saw the dog".split(" ") do counts(word) += 1
+//   println(counts)          // prints {the: 2, cat: 1, saw: 1, dog: 1}
+//   val seen = Set[int]()
+//   println(seen.add(7))     // prints true
+//   println(seen.add(7))     // prints false
+//   println(seen contains 7) // prints true
+// ```
 module avin.collections.mutable
 
 import avin.{Map as ImmutableMap, Set as ImmutableSet}
 
-// A mutable map from keys to values, each key present at most once, found by its hash and compared
-// with `==`. `m(key) = value` binds a key and `remove` unbinds one, in place. Iteration, display and
-// every method that visits the entries go in insertion order: a new key goes after every key already
-// there, binding a key that is there keeps its place, and a key removed and bound again goes last. A
-// map is the function `(K) -> V` from its keys to their values, its `apply`.
+// A mutable hash map: each key is bound to one value. A key is found by its hash and compared with
+// `==`. This is the map to use unless its order must be sorted ([TreeMap]) or it must give up its
+// oldest entry ([LinkedMap]).
 //
-// The entries sit in insertion order in three parallel arrays, and an open-addressed index of
-// positions in them, probed linearly from the slot the key's spread hash picks, finds a key. The
-// index has room for half as many entries again as the arrays, so it is never more than two thirds
-// full; a removal leaves its entry empty and moves later index slots of the same run back, so no
-// index slot is ever marked deleted. When the arrays are full they are rebuilt with the empty entries
-// left out, at the size the entries that remain need.
+// `m(key) = value` binds a key, `m(key)` reads one that must be there, `get` reads one that may be
+// missing, and `remove` unbinds one. Each takes constant time on average, however large the map is;
+// now and then a new key makes the map grow, which takes time in proportion to its size. A method
+// that goes through the entries, or makes a new map of them, takes time in proportion to their
+// number.
+//
+// Iteration, display and every method that visits the entries go in insertion order: a new key goes
+// after every key already there, binding a key that is there keeps its place, and a key removed and
+// bound again goes last. A map is the function `(K) -> V` from its keys to their values, its
+// `apply`.
+//
+// The map may be changed while a loop, an iterator or `foreach` goes through it. An entry removed
+// before it is reached is not given, one that stays is given exactly once with the value it has
+// then, and one added may be given or not. `keys` is a snapshot, which no change reaches.
+//
+// A key must not change while it is in the map in a way that changes its hash or what it is equal
+// to.
+//
+// ```
+// val ages: Map[string, int] = {"Ann": 41, "Bo": 7}
+// ages("Cy") = 30
+// println(ages("Ann"))    // prints 41
+// println(ages get "Dee") // prints None
+// ages.remove("Bo")
+// println(ages)           // prints {Ann: 41, Cy: 30}
+// ```
 class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
+  // The entries sit in insertion order in three parallel arrays, and an open-addressed index of
+  // positions in them, probed linearly from the slot the key's spread hash picks, finds a key. The
+  // index has room for half as many entries again as the arrays, so it is never more than two
+  // thirds full; a removal leaves its entry empty and moves later index slots of the same run back,
+  // so no index slot is ever marked deleted. When the arrays are full they are rebuilt with the
+  // empty entries left out, at the size the entries that remain need.
+
   // What `apply` answers for a key the map does not hold, where it has a default.
   private var default: Option[(K) -> V] = None
   // The index has `mask + 1` slots, a power of two; a slot holds 0 or one more than the position of
-  // an entry. Entry `e`, for `e` below `used`, holds a key when `hashes(e)` is not 0, the key and its
-  // value at `e` in `entryKeys` and `entryValues`. The arrays have one element more than the entries
-  // they have room for: the first key and value the map was given, which every empty entry holds too,
-  // so that every element of the arrays is a value and none holds on to a removed entry.
+  // an entry. Entry `e`, for `e` below `used`, holds a key when `hashes(e)` is not 0, the key and
+  // its value at `e` in `entryKeys` and `entryValues`. The arrays have one element more than the
+  // entries they have room for: the first key and value the map was given, which every empty entry
+  // holds too, so that every element of the arrays is a value and none holds on to a removed entry.
   private var index = Array.empty[int]()
   private var hashes = Array.empty[long]()
   private var entryKeys = Array.empty[K]()
@@ -29,6 +92,8 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   private var mask = 0
   private var used = 0
   private var count = 0
+  // The arrays as an iterator knows them: `rebuild` leaves in it the way to the ones that follow.
+  private var layout = TableLayout[K, V](hashes, entryKeys, entryValues)
 
   // The number of entries.
   override size -> int = count
@@ -38,8 +103,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   override holdsElements -> bool = true
 
+  // Whether the map holds no entries.
   isEmpty -> bool = count == 0
 
+  // Whether the map holds at least one entry.
   nonEmpty -> bool = count != 0
 
   // The value bound to `key`, or `None` when there is none.
@@ -58,8 +125,13 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
   // A new map of the same entries with a default: its `apply` of a key it does not hold answers `f`
   // of the key, where this map's own traps, so `counts(k) += 1` counts from it. The default is not
   // stored: `get`, `contains`, `getOrElse`, `size` and iteration see only the entries. `copy`,
-  // `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and `transform` make have
-  // none.
+  // `filter` and `filterKeys` keep the default; the maps `map`, `mapValues` and `transform` make
+  // have none.
+  // ```
+  // val lengths = Map[string, int]().withDefault(word -> word.charCount)
+  // println(lengths("four")) // prints 4
+  // println(lengths.size)    // prints 0
+  // ```
   withDefault(f: (K) -> V) -> Map[K, V]
     val result = copy()
     result.default = Some(f)
@@ -74,6 +146,7 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     val e = find(key, slotHash(key))
     if e < 0 then default else entryValues(e)
 
+  // Whether `key` is bound. A default (see `withDefault`) does not count.
   contains(key: K) -> bool = find(key, slotHash(key)) >= 0
 
   // Binds `key` to `value`, replacing the value it had and keeping its place; a new key goes last.
@@ -94,6 +167,12 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // The value bound to `key`; when there is none, `default` is evaluated, bound to `key` and
   // returned.
+  // ```
+  // val groups = Map[int, Buffer[string]]()
+  // for word in ["to", "be", "or", "not"] do
+  //   groups.getOrElseUpdate(word.charCount, Buffer[string]()) += word
+  // println(groups) // prints {2: [to, be, or], 3: [not]}
+  // ```
   getOrElseUpdate(key: K, default: -> V) -> V
     val e = find(key, slotHash(key))
     if e >= 0 then return entryValues(e)
@@ -125,7 +204,8 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     while used > 0 and hashes(used - 1) == 0 do used -= 1
     Some(removed)
 
-  // Removes every entry, keeping the map's capacity.
+  // Removes every entry. The map keeps the memory it has grown to, so filling it again does not
+  // grow it again; it takes time in proportion to that memory.
   clear()
     for e in 0..<used
       if hashes(e) != 0 then vacate(e)
@@ -138,10 +218,10 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     for (k, v) in settled(entries, entries === self) do update(k, v)
 
   // The keys, in iteration order.
-  keysIterator() -> Iterator[K] = TableKeys(hashes, entryKeys, used)
+  keysIterator() -> Iterator[K] = TableKeys(layout.walk(), 0, used)
 
   // The values, in iteration order.
-  valuesIterator() -> Iterator[V] = TableValues(hashes, entryValues, used)
+  valuesIterator() -> Iterator[V] = TableValues(layout.walk(), 0, used)
 
   // The keys in iteration order, as a vector snapshot.
   keys -> Vector[K] = keysIterator().toVector
@@ -158,8 +238,19 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Calls `f` with each key and its value, in insertion order.
   foreach(f: (K, V) -> unit)
-    for e in 0..<used
-      if hashes(e) != 0 then f(entryKeys(e), entryValues(e))
+    val began = layout.walk()
+    val end = used
+    val hs = hashes
+    val ks = entryKeys
+    val vs = entryValues
+    var index = 0
+    for e in 0..<end
+      if hs(e) != 0
+        index = e + 1
+        f(ks(e), vs(e))
+    // A rebuild by `f` left `hs` empty, and the rest of the entries in other arrays.
+    if began.next is Some(_)
+      for (k, v) in TableEntries(began, index, end) do f(k, v)
 
   // Binds `key` to `value`: `m += (key, value)`, which needs no `var`.
   +=(entry: (K, V))
@@ -179,6 +270,15 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
 
   // Replaces the value of `key` by what `f` makes of the value it has now, or of `None` when it has
   // none: `Some(v)` binds `key` to `v` and `None` leaves it unbound. Answers the new binding.
+  // ```
+  // val stock: Map[string, int] = {"pen": 1, "ink": 5}
+  // takeOne(n: Option[int]) -> Option[int] = n match
+  //   Some(k) if k > 1 -> Some(k - 1)
+  //   _ -> None
+  // stock.updateWith("ink", takeOne)
+  // stock.updateWith("pen", takeOne)
+  // println(stock) // prints {ink: 4}
+  // ```
   updateWith(key: K, f: (Option[V]) -> Option[V]) -> Option[V]
     val updated = f(get(key))
     updated match
@@ -279,7 +379,7 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
     result
 
   // The entries as `(key, value)` pairs, in insertion order.
-  override iterator() -> Iterator[(K, V)] = TableEntries(hashes, entryKeys, entryValues, used)
+  override iterator() -> Iterator[(K, V)] = TableEntries(layout.walk(), 0, used)
 
   // The position of `key`'s entry, or -1 when it has none.
   private find(key: K, h: long) -> int
@@ -337,10 +437,13 @@ class Map[K: Eq & Hash, V]: Iterable[(K, V)], (K) -> V, ErasedMap
         entryValues(used) = oldValues(e)
         place(oldHashes(e), used)
         used += 1
+    val next = TableLayout(hashes, entryKeys, entryValues)
+    layout.leadTo(next)
+    layout = next
 
-// A mutable map seen through a test of its entries, which a guard of a `for` with `yield` makes: each
-// entry is tested just before the call after it would use it, so a guard runs in turn with the rest of
-// the comprehension, entry by entry. What it makes is a new mutable map.
+// A mutable map seen through a test of its entries, which a guard of a `for` with `yield` makes:
+// each entry is tested just before the call after it would use it, so a guard runs in turn with the
+// rest of the comprehension, entry by entry. What it makes is a new mutable map.
 class FilteredMap[K: Eq & Hash, V](
     private val source: Map[K, V],
     private val p: ((K, V)) -> bool,
@@ -403,8 +506,8 @@ class FilteredMap[K: Eq & Hash, V](
     for entry in source
       if p(entry) then f(entry)
 
-// Two mutable maps are equal when they hold the same keys bound to equal values at the moment they are
-// compared, as arrays compare by their contents; `===` tells two maps apart.
+// Two mutable maps are equal when they hold the same keys bound to equal values at the moment they
+// are compared, as arrays compare by their contents; `===` tells two maps apart.
 impl[K, V: Eq] Eq for Map[K, V]
   equals(other: Map[K, V]) -> bool
     if size != other.size then return false
@@ -439,8 +542,8 @@ impl[K: Debug, V: Debug] Debug for Map[K, V]
       entry.1.debug(w, FormatSpec())
     writeBraced(out, spec, iterator(), writeEntry)
 
-// Writes `items` between braces, separated by commas, each by `item`, padded as a whole to the field
-// `spec` describes: the rendering of maps and sets, which mirrors their literals.
+// Writes `items` between braces, separated by commas, each by `item`, padded as a whole to the
+// field `spec` describes: the rendering of maps and sets, which mirrors their literals.
 private writeBraced[T](out: Writer, spec: FormatSpec, items: Iterator[T], item: (Writer, T) -> unit)
   if spec.width > 0
     val text = StringWriter()
@@ -455,44 +558,175 @@ private writeBraced[T](out: Writer, spec: FormatSpec, items: Iterator[T], item: 
     first = false
   out.write("}")
 
-// Steps through the first `end` entries of a map, in order, passing over the empty ones.
-private class TableEntries[K, V](
-    hashes: Array[long],
-    keys: Array[K],
-    values: Array[V],
-    end: int,
-): Iterator[(K, V)]
-  private var index = nextOccupied(hashes, 0, end)
+// The arrays of a map between two rebuilds, and the layout that follows. The map holds only its
+// present layout, so an old one lives as long as an iterator is still in it.
+//
+// An iterator looks for its next entry when it is asked for it, so an entry removed before that is
+// passed over with no more than the test that passes over any empty one. A rebuild empties the
+// `hashes` that an iterator reads, which brings the iterator to its end with nothing more to give;
+// there, and only there, it looks for a layout that follows, and finds its place in that.
+private class TableLayout[K, V](
+    val hashes: Array[long],
+    var keys: Array[K],
+    var values: Array[V],
+)
+  // Whether an iterator may be in this layout, or come to it from an older one.
+  var walked = false
+  // The layout that replaced this one, and what `hashes` held then.
+  var next: Option[TableLayout[K, V]] = None
+  var last = hashes
 
-  override hasNext() -> bool = index < end
+  // This layout, for an iterator to begin in.
+  walk() -> TableLayout[K, V]
+    walked = true
+    self
+
+  // Leaves the way to `layout`, which replaces this one and has the same entries in the same order
+  // without the empty ones between them.
+  leadTo(layout: TableLayout[K, V])
+    if walked
+      last = hashes.slice(0, hashes.length)
+      for e in 0..<hashes.length do hashes(e) = 0
+      keys = Array.empty[K]()
+      values = Array.empty[V]()
+      layout.walked = true
+      next = Some(layout)
+
+// A place in a map's arrays: the entry an iterator goes on from, and the one it stops before.
+private class TablePlace[K, V](val layout: TableLayout[K, V], val index: int, val end: int)
+
+// The place in the map's present layout of an iterator that was at `index`, stopping before `end`,
+// in `from` when that was replaced; an entry is at the place, unless none is left.
+private presentPlace[K, V](from: TableLayout[K, V], index: int, end: int) -> TablePlace[K, V]
+  var layout = from
+  var start = index
+  var stop = end
+  while layout.next is Some(newer)
+    var before = 0
+    var all = 0
+    for e in 0..<stop
+      if layout.last(e) != 0
+        all += 1
+        if e < start then before += 1
+    start = before
+    stop = all
+    layout = newer
+  TablePlace(layout, nextOccupied(layout.hashes, start, stop), stop)
+
+// Steps through the entries of a map from `index` up to `end`, in order, passing over the empty
+// ones.
+//
+// The compiler keeps an iterator that never leaves a loop in registers, where its methods are small
+// and hand it to no other function: so what is seldom done is in `presentPlace`, which is given
+// what it needs and not the iterator.
+private class TableEntries[K, V](
+    private var layout: TableLayout[K, V],
+    private var index: int,
+    private var end: int,
+): Iterator[(K, V)]
+  private var hashes = layout.hashes
+  private var keys = layout.keys
+  private var values = layout.values
+
+  override hasNext() -> bool = occupied(hashes, index, end) or settle()
 
   override next() -> (K, V)
-    if index >= end then fail("next on an exhausted iterator")
-    val entry = (keys(index), values(index))
-    index = nextOccupied(hashes, index + 1, end)
-    entry
+    if not hasNext() then fail("next on an exhausted iterator")
+    val e = index
+    index = e + 1
+    pairAt(keys, values, e)
 
-private class TableKeys[K](hashes: Array[long], keys: Array[K], end: int): Iterator[K]
-  private var index = nextOccupied(hashes, 0, end)
+  // Finds the next entry where there is none at `index`; whether there is one.
+  private settle() -> bool
+    val e = nextOccupied(hashes, index, end)
+    if e < end
+      index = e
+      return true
+    layout.next is Some(_) and move()
 
-  override hasNext() -> bool = index < end
+  // Goes to the arrays of the map's present layout; whether they hold a next entry.
+  private move() -> bool
+    val place = presentPlace(layout, index, end)
+    layout = place.layout
+    hashes = layout.hashes
+    keys = layout.keys
+    values = layout.values
+    index = place.index
+    end = place.end
+    index < end
+
+private class TableKeys[K, V](
+    private var layout: TableLayout[K, V],
+    private var index: int,
+    private var end: int,
+): Iterator[K]
+  private var hashes = layout.hashes
+  private var keys = layout.keys
+
+  override hasNext() -> bool = occupied(hashes, index, end) or settle()
 
   override next() -> K
-    if index >= end then fail("next on an exhausted iterator")
-    val key = keys(index)
-    index = nextOccupied(hashes, index + 1, end)
-    key
+    if not hasNext() then fail("next on an exhausted iterator")
+    val e = index
+    index = e + 1
+    keys(e)
 
-private class TableValues[V](hashes: Array[long], values: Array[V], end: int): Iterator[V]
-  private var index = nextOccupied(hashes, 0, end)
+  // Finds the next entry where there is none at `index`; whether there is one.
+  private settle() -> bool
+    val e = nextOccupied(hashes, index, end)
+    if e < end
+      index = e
+      return true
+    layout.next is Some(_) and move()
 
-  override hasNext() -> bool = index < end
+  // Goes to the arrays of the map's present layout; whether they hold a next entry.
+  private move() -> bool
+    val place = presentPlace(layout, index, end)
+    layout = place.layout
+    hashes = layout.hashes
+    keys = layout.keys
+    index = place.index
+    end = place.end
+    index < end
+
+private class TableValues[K, V](
+    private var layout: TableLayout[K, V],
+    private var index: int,
+    private var end: int,
+): Iterator[V]
+  private var hashes = layout.hashes
+  private var values = layout.values
+
+  override hasNext() -> bool = occupied(hashes, index, end) or settle()
 
   override next() -> V
-    if index >= end then fail("next on an exhausted iterator")
-    val value = values(index)
-    index = nextOccupied(hashes, index + 1, end)
-    value
+    if not hasNext() then fail("next on an exhausted iterator")
+    val e = index
+    index = e + 1
+    values(e)
+
+  // Finds the next entry where there is none at `index`; whether there is one.
+  private settle() -> bool
+    val e = nextOccupied(hashes, index, end)
+    if e < end
+      index = e
+      return true
+    layout.next is Some(_) and move()
+
+  // Goes to the arrays of the map's present layout; whether they hold a next entry.
+  private move() -> bool
+    val place = presentPlace(layout, index, end)
+    layout = place.layout
+    hashes = layout.hashes
+    values = layout.values
+    index = place.index
+    end = place.end
+    index < end
+
+private pairAt[K, V](keys: Array[K], values: Array[V], e: int) -> (K, V) = (keys(e), values(e))
+
+// Whether entry `e` is before `end` and holds a key.
+private occupied(hashes: Array[long], e: int, end: int) -> bool = e < end and hashes(e) != 0
 
 // The first entry holding a key at or after `from`, or `end` when there is none before it.
 private nextOccupied(hashes: Array[long], from: int, end: int) -> int
@@ -522,12 +756,14 @@ private fail(reason: string) -> Nothing
 impl[K: Eq & Hash, V] Buildable[(K, V)] for Map[K, V]
   static newBuilder() -> Builder[(K, V), Map[K, V]] = Map.newBuilder[K, V]()
 
+// Makes mutable maps: empty, or of the pairs given.
 object Map
   // A new, empty map.
   empty[K: Eq & Hash, V]() -> Map[K, V] = Map[K, V]()
 
   // A new map of the pairs given, a later pair's value replacing an earlier one's for the same key:
-  // `Map(1 -> "a", 2 -> "b")`.
+  // `Map((1, "a"), (2, "b"))`, which the literal `{1: "a", 2: "b"}` also makes where a
+  // mutable `Map` is expected.
   apply[K: Eq & Hash, V](pairs: (K, V)*) -> Map[K, V] = from(pairs)
 
   // A new map of the pairs of `pairs`, a later pair's value replacing an earlier one's for the same
@@ -542,7 +778,8 @@ object Map
   // expected gives the call its `K` and `V`.
   newBuilder[K, V]() -> Builder[(K, V), Map[K, V]] = MapBuilder[K, V]()
 
-// Builds a mutable map by storing each pair in it.
+// The builder `Map.newBuilder` makes: `addOne` and `addAll` take elements, and `result()` hands
+// over the map once. Adding to it after that traps, until `clear()` starts a new map.
 class MapBuilder[K: Eq & Hash, V]: Builder[(K, V), Map[K, V]]
   private var map = Map[K, V]()
   private var spent = false
