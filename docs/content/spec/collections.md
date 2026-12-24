@@ -1178,8 +1178,10 @@ checked after the others and against the type they agree on. So `[{1: [2]}, {}]`
 `Vector[Map[int, Vector[int]]]`, `if c then {1: [2]} else {}` a `Map[int, Vector[int]]`, and
 `[{1: {}}, {2: {3: "x"}}]` a vector of `Map[int, Map[int, string]]`; `{}` beside a set is the empty
 set, and beside a sequence, which a set literal cannot build, it is still a set. An empty literal
-with nothing else to say what it holds takes its type from a later use, as `None` does, and is
-otherwise an error asking for an annotation: `if c then {} else {}` and `[{}, {}]` are. A literal compared with `==`, `!=` or an ordering takes the other
+with nothing else to say what it holds takes its type from a later use, as `None` does. Where no
+use gives one, `[]` is a `Vector[Nothing]`, as `None` is an `Option[Nothing]`; `{}`, whose type
+argument is invariant, is an error asking for an annotation, and so `if c then {} else {}` and
+`[{}, {}]` are errors (see [inference](/spec/generics/#inference)). A literal compared with `==`, `!=` or an ordering takes the other
 operand's type as its expected type, so `xs == [1, 2]` compares a `List` with a `List` when `xs` is
 one. That type is only suggested to it: where it is one no literal builds, such as a `Range`, the
 literal is its default, so `(1..3) == [1, 2, 3]`

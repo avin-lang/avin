@@ -1,0 +1,113 @@
+// expect: exit 0
+// A wall reading in a zone: `resolve`'s three cases, `atZone`'s errors and their messages,
+// `atZoneEarlier` and `atZoneLater`, and `atStartOfDay`. The changes are Toronto's hour, Lord Howe's
+// half hour, a midnight that is skipped (Havana) or repeated, a gap that begins before midnight
+// (Toronto in 1919), and a whole day skipped (Apia in 2011).
+import avin.time.{
+  Date, DateTime, Instant, Repeated, Resolution, Skipped, Unique, Zone, ZoneTimeError, date,
+  dateTime, days, fixedZone, hours, minutes, seconds, utc, zone
+}
+
+named(name: string) -> Zone = zone(name).getOrElse(fail(s"no zone $name"))
+
+show(dt: DateTime, z: Zone)
+  z.resolve(dt) match
+    Unique(at) -> println(s"$dt once $at")
+    Repeated(earlier, later) -> println(s"$dt twice $earlier $later, ${later - earlier} apart")
+    Skipped(before, after) -> println(s"$dt never in $z, $before to $after")
+  println(s"  ${dt.atZoneEarlier(z)} ${dt.atZoneLater(z)}")
+  dt.atZone(z) match
+    Ok(at) -> println(s"  ok $at")
+    Err(e) -> println(s"  ${e.message}")
+
+main()
+  val toronto = named("America/Toronto")
+
+  // The spring gap: the last microsecond before it, its first, its middle, its last and the first after.
+  show(dateTime(2026, 3, 8, 1, 59, 59, 999999), toronto)
+  show(dateTime(2026, 3, 8, 2, 0), toronto)
+  show(dateTime(2026, 3, 8, 2, 30), toronto)
+  show(dateTime(2026, 3, 8, 2, 59, 59, 999999), toronto)
+  show(dateTime(2026, 3, 8, 3, 0), toronto)
+
+  // The autumn overlap, at the same five places.
+  show(dateTime(2026, 11, 1, 0, 59, 59, 999999), toronto)
+  show(dateTime(2026, 11, 1, 1, 0), toronto)
+  show(dateTime(2026, 11, 1, 1, 30), toronto)
+  show(dateTime(2026, 11, 1, 1, 59, 59, 999999), toronto)
+  show(dateTime(2026, 11, 1, 2, 0), toronto)
+
+  // A change of half an hour, both ways.
+  val lordHowe = named("Australia/Lord_Howe")
+  show(dateTime(2026, 10, 4, 2, 15), lordHowe)
+  show(dateTime(2026, 10, 4, 2, 30), lordHowe)
+  show(dateTime(2026, 4, 5, 1, 45), lordHowe)
+  show(dateTime(2026, 4, 5, 1, 29), lordHowe)
+
+  // Zones with no daylight saving, and fixed ones: every reading is shown once.
+  for z in [
+    named("Asia/Tokyo"),
+    named("Asia/Kolkata"),
+    named("Asia/Kathmandu"),
+    utc,
+    fixedZone(hours(5) + minutes(30)),
+    fixedZone(-(hours(23) + minutes(59))),
+  ]
+    show(dateTime(2026, 3, 8, 2, 30), z)
+
+  // The errors as values, and their display.
+  val gap = dateTime(2026, 3, 8, 2, 30)
+  val overlap = dateTime(2026, 11, 1, 1, 30)
+  println(gap.atZone(toronto) == Err(ZoneTimeError.Skipped(gap, toronto, hours(-5), hours(-4))))
+  println(overlap.atZone(toronto)
+    == Err(ZoneTimeError.Repeated(
+      overlap,
+      toronto,
+      overlap.atZoneEarlier(toronto),
+      overlap.atZoneLater(toronto),
+    )))
+  println(toronto.resolve(gap) == Resolution.Skipped(hours(-5), hours(-4)))
+  println(gap.atZone(toronto))
+  println(overlap.atZone(toronto).err.map(e -> s"$e"))
+
+  // The first instant of a day: an ordinary midnight, a skipped one, a repeated one (the earlier), a gap
+  // from 23:30 to 00:30, and a day the zone never had.
+  val havana = named("America/Havana")
+  show(dateTime(2024, 3, 10, 0, 0), havana)
+  show(dateTime(2024, 11, 3, 0, 0), havana)
+  startOfDay(date(2024, 3, 11), havana)
+  startOfDay(date(2024, 3, 10), havana)
+  startOfDay(date(2024, 11, 3), havana)
+  startOfDay(date(2026, 3, 8), toronto)
+  startOfDay(date(1919, 3, 31), toronto)
+  show(dateTime(1919, 3, 31, 0, 0), toronto)
+  val apia = named("Pacific/Apia")
+  show(dateTime(2011, 12, 30, 12, 0), apia)
+  startOfDay(date(2011, 12, 30), apia)
+  startOfDay(date(2011, 12, 31), apia)
+  startOfDay(date(2026, 3, 8), utc)
+  println(date(2026, 3, 8).atStartOfDay())
+  println(Date.Max.atStartOfDay())
+
+  // An offset with seconds in the table is held to whole minutes; a reading past the table's last
+  // change follows the rule the file ends with, its gaps and overlaps included.
+  val old = dateTime(1850, 6, 1, 12, 0).atZoneEarlier(toronto)
+  println(s"$old ${old.offset.micros rem minutes(1).micros} ${old.dateTime == dateTime(1850, 6, 1, 12, 0)}")
+  val far = dateTime(9999, 1, 1, 12, 0)
+  println(s"${far.atZoneEarlier(toronto)} ${far.atZone(toronto).isOk}")
+  println(dateTime(9999, 7, 1, 12, 0).atZoneEarlier(toronto))
+  show(dateTime(2050, 3, 13, 2, 30), toronto)
+  show(dateTime(2050, 11, 6, 1, 30), toronto)
+  println(dateTime(-5000, 1, 1, 12, 0).atZoneEarlier(named("Asia/Tokyo")).dateTime)
+
+  // The ends of the timeline read back from their own readings.
+  for z in [utc, fixedZone(hours(23)), fixedZone(hours(-23))]
+    for t in [Instant.Min, Instant.Max]
+      println(t.atZone(z).dateTime.atZone(z).map(_.toInstant) == Ok(t))
+  for z in [toronto, apia]
+    for t in [Instant.Min + days(2), Instant.Max]
+      println(t.atZone(z).dateTime.atZone(z).map(_.toInstant) == Ok(t))
+
+startOfDay(d: Date, z: Zone)
+  val start = d.atStartOfDay(z)
+  println(s"$d starts at $start, after ${(start - seconds(1)).dateTime}")
