@@ -551,7 +551,7 @@ not narrowed by the function's preconditions.
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
   impl of its own, since a value tested as its base must behave as its base. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
-  `Month.zero()` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
+  `Month.zero` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
   writes `Self` inside another type, as `static fromText(s: string) -> Option[Self]` does, would hand
   out the base's values unchecked, so the type does not conform to it, nor to a trait requiring it;
   such a static member called on the type itself answers the root's type. An
@@ -791,7 +791,9 @@ actor Counter(start: int) receives CounterMsg
 ```
 
 ```text
-avin: trap in Counter#3: invariant of Counter failed: count >= 0 at counter.avin:3:3, after Increment
+avin: trap in Counter#3: invariant of Counter failed: count >= 0
+  at counter.avin:3:3
+  after Increment
 ```
 
 A state machine's invariants hold in every state.
@@ -867,18 +869,31 @@ what it admits is known only by testing.
 
 ## A violation
 
-Every broken contract is a trap, reported in the form every trap takes, `avin: trap: <reason> at
-<file>:<line>:<column>`, with the condition's text when the clause gives no message:
+Every broken contract is a trap, reported in the [form every trap takes](/spec/errors/#a-traps-report):
+the reason, then each place on a line of its own. A clause that gives no message reports its
+condition as written, in backquotes:
 
-| Broken | Reported |
-|---|---|
-| A precondition | `` avin: trap: requirement failed: n >= 0 at main.avin:2:11, called at main.avin:9:3 `` |
-| …with a message | `` avin: trap: requirement failed: half of a negative number, -3 at main.avin:2:11, called at main.avin:9:3 `` |
-| A postcondition | `` avin: trap: guarantee failed: result * 2 <= n at main.avin:3:10, returning at main.avin:5:3 `` |
-| An invariant | `` avin: trap: invariant of Account failed: ada is over the limit at bank.avin:2:13, after Account.lower at main.avin:14:3 `` |
-| A range | `` avin: trap: 110 is out of range for Percent (0..100) at main.avin:3:45 `` |
-| A predicate | `` avin: trap: 7 is not an Even (self rem 2 == 0) at main.avin:6:12 `` |
+```text
+avin: trap: requirement failed: `n >= 0`; `n` was -3
+  at main.avin:2:11
+  called at main.avin:9:3
+```
 
+| Broken | Reason | Places |
+|---|---|---|
+| A precondition | ``requirement failed: `n >= 0`; `n` was -3`` | `at main.avin:2:11`, `called at main.avin:9:3` |
+| …with a message | `requirement failed: half of a negative number, -3` | `at main.avin:2:11`, `called at main.avin:9:3` |
+| A postcondition | ``guarantee failed: `result * 2 <= n`; `result * 2` was 8, `n` was 7`` | `at main.avin:3:10`, `returning at main.avin:5:3` |
+| An invariant | `invariant of Account failed: ada is over the limit` | `at bank.avin:2:13`, `after Account.lower at main.avin:14:3` |
+| A range | `110 is out of range for Percent (0..100)` | `at main.avin:3:45` |
+| A predicate | `7 is not an Even (self rem 2 == 0)` | `at main.avin:6:12` |
+
+- **A comparison shows the values it compared.** Where a clause with no message is a comparison, its
+  failure says what each operand was, as `assertEq` does: the operands that are numbers, `char`s or
+  `bool`s, but for literals, whose values are already in the condition. Each operand is evaluated
+  once, for the check, and the failure shows that value. A chain such as `low <= x < high` stops at
+  the first link that fails, and shows the operands evaluated up to there. A condition joined by
+  `and` or `or` shows only its text, and an operand whose type is a type parameter is not shown.
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
   is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an
   early `return` is told from falling off the end; an invariant's is the call or assignment that left
@@ -886,7 +901,8 @@ Every broken contract is a trap, reported in the form every trap takes, `avin: t
 - A precondition of a core library function reports the program's call, as every trap in the library
   [does](/spec/errors/).
 - A range or predicate trap shows the value when it is a number, a `char` or a `bool`, and says
-  `the value` otherwise, so a trap never prints a string or a structure that may be large or private.
+  `the value` otherwise. No contract's trap prints a string or a structure of its own accord, since
+  it may be large or private; a message shows one by interpolating it.
 - A trap runs no deferred statement and no postcondition, and is never a `Result`; it reaches the
   thread's or actor's supervision as every trap does. A test expects one with
   `@test(should_trap: "requirement failed")`.

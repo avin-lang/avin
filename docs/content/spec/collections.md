@@ -118,7 +118,7 @@ iterable by conforming to `Iterable[A]` and returning an `Iterator[A]` of its ow
   itself: `max(3, 9, 4)` is `9`, `min(x, ys*)` the least of `x` and the elements of `ys`.
   `sum` and `product` are added to `Iterable` the same way, so every collection has them, ranges
   and sets included, where its elements have `Add` or `Mul`: they answer the total or the product,
-  and the identity (`T.zero()`, `T.one()`) when empty, so `[1, 2, 3].sum` is `6`, `(1..5).product`
+  and the identity (`T.zero`, `T.one`) when empty, so `[1, 2, 3].sum` is `6`, `(1..5).product`
   is `120`, and the `sum` of no `real`s is `0.0` and of no strings is `""`. Overflow traps as `+` does,
   and strings concatenate in `sum` but have no `product`.
   `average` and `averageOption` are added for elements that are
@@ -287,8 +287,8 @@ the empty one, which is 0) and a program's own `Iterable` that has not overridde
 `size` then counts. Both are overridable members, so the answer through `Iterable[T]` is the
 collection's own. `xs.sizeCompare(n)` is negative, zero or positive as the count is less than, equal to
 or greater than `n` (`-1`, `0` or `1`), reading at most `n` elements of an iterable whose count is not
-known. A class that implements `Iterable` cannot have a member named `size`, `knownSize` or
-`sizeCompare` of its own other than as an `override`.
+known. A class that implements `Iterable` cannot have a member named `size`, `knownSize`,
+`sizeCompare` or `holdsElements` (below) of its own other than as an `override`.
 
 **A view is an iterator.** `xs.view()`, on every collection, is `xs.iterator()` taken as the start of
 a lazy pipeline: nothing is computed until the view is read, each element is computed once as it is
@@ -300,6 +300,36 @@ source as it goes, so a mutable source changed before the view is read is seen c
 (1..1000000000).view().filter(isPrime).map(x -> x * x).take(3).toList   // reads up to 5
 map.view().filter(e -> e.1 > 0).map(e -> e.0).toVector                     // a map's entries as pairs
 ```
+
+**A mutable collection changed by the elements of an `Iterable` takes them as they were when the call
+began.** That holds for every method of a `Buffer`, a `Deque`, a `PriorityQueue` and the mutable maps
+and sets that is given one (`++=`, `--=`, `addAll`, `appendAll`, `prependAll`, `insertAll`,
+`patchInPlace`, `enqueue`), so the elements may be computed from the collection itself, however
+indirectly: by a view of it, a `withFilter`, a `zip`, or an `Iterable` of the program's own.
+
+```avin run
+main()
+  val b = Buffer(1, 2, 3)
+  b ++= b.view().map(x -> x * 10)
+  println(b)
+  b.filterInPlace(x -> x * 10 <= b.last)
+  println(b)
+```
+
+```text output
+[1, 2, 3, 10, 20, 30]
+[1, 2, 3]
+```
+
+Elements that could be computed from the collection are all read
+before it changes, into a sequence of their own; an iterator without end is therefore read for ever.
+Those of a collection that holds its elements go straight in. `xs.holdsElements` says which `xs` is:
+it is `true` for the library's own collections and ranges, and `false` where a function may compute the
+elements as they are reached (an iterator, a view, a `LazyList`, a range's `takeWhile`, the result of
+`withFilter`) and for a program's own `Iterable` that has not overridden it. A
+class whose `iterator()` only steps through what it holds may override it to answer `true`, which
+saves the copy. Likewise `filterInPlace(p)` tests every element before it takes any out, so `p` may
+read the collection.
 
 ## Methods every Seq has
 
@@ -933,10 +963,26 @@ are first read; made from an iterator, the list takes the iterator over.
 
 **Lazy methods** evaluate nothing when called; each makes a list whose cells read the source's cells
 as they are themselves read: `map`, `filter`, `filterNot`, `take`, `drop`, `takeWhile`, `dropWhile`,
-`zip` (with another lazy list), `zipWithIndex`, `flatMap` (`f` yielding any `Iterable`, read through
-its iterator) and `++`, whose right operand is by name and evaluated only when the cell after the
-left's last is first read. `take(n)` never reads the cell after its `n`th; `takeWhile` reads the
-element that ends it and nothing after.
+`zip` (with another lazy list or any collection), `zipWithIndex`, `flatMap` (`f` yielding any
+`Iterable`, read through its iterator, or an `Option`) and `++`, whose right operand is by name and
+evaluated only when the cell after the left's last is first read. `take(n)` never reads the cell after
+its `n`th; `takeWhile` reads the element that ends it and nothing after.
+
+So are these, which on other collections make vectors:
+
+| Method on `LazyList[T]` | Result |
+|---|---|
+| `scanLeft(initial, f)` | `LazyList[B]`: `initial`, whose cell reads nothing of the source, then each partial fold, one call of `f` a cell |
+| `collect(pf)` | `LazyList[B]`: `pf` of each element it is defined at |
+| `withFilter(p)` | `filter(p)`, so a guarded comprehension over a lazy list is a lazy list |
+| `tapEach(f)` | `LazyList[T]`: the elements, `f` called with each when its cell is first read, and not again |
+| `concat(other)` | `LazyList[W]`: the elements, then those of any collection, whose iterator is asked for when they are reached |
+| `partition(p)`, `partitionMap(f)` | two lazy lists; the function is called once for each element, when either list first needs to know |
+| `span(p)` | two lazy lists, the elements before the first that fails `p`, and the rest; `p` is called once for each element and not after it first fails |
+
+`LazyList.from(1).scanLeft(0, _ + _).take(4).toList` is `[0, 1, 3, 6]`. `grouped` and `sliding` are
+iterators, as on every collection, that read the list as they are read. `flatten` makes a vector and
+so forces the list; `flatMap(xs -> xs)` joins a lazy list of collections, or of options, lazily.
 
 **Forcing methods** evaluate the cells they need: `head`, `tail` and `headOption` the first
 cell, `isEmpty` and `nonEmpty` the first cell, `apply(i)` and `lift(i)` the cells up to `i` (none
@@ -969,14 +1015,32 @@ so `val fibs = 0 #:: fibs` is an error naming `fibs` as needed by its own initia
 
 **Display.** A lazy list's `Display` and `Debug` show the elements evaluated so far, in brackets,
 and evaluate nothing: `[0, 1, 4, 9]` when every cell has been evaluated, `[0, 1, …]` when the cell
-after 1 has not, `[…]` when nothing has.
+after 1 has not, `[…]` when nothing has. A list that goes round, its last cell followed by an earlier
+one, is shown with each element once and then `↻` in place of the elements that come again:
+
+```text
+lazy val ones: LazyList[int] = 1 #:: ones
+lazy val turns: LazyList[string] = "left" #:: "right" #:: turns
+
+println(ones)                         // […]
+println(ones.take(3).toList)          // [1, 1, 1]
+println(ones)                         // [1, ↻]
+println(turns.take(3).toList)         // [left, right, left]
+println(turns.tail)                   // [right, left, ↻]
+```
+
+The mark comes once the whole circle has been evaluated; until then the end is `…`, as in any other
+list. Elements before the circle are shown first: 0 and then 1 and 2 for ever is `[0, 1, 2, ↻]`. A
+list made from a circle, `ones.map(f)`, has new cells for ever and does not go round.
 
 **Equality.** Two lazy lists are equal when they have the same elements in the same order. Comparing
 them evaluates the cells of both up to the first difference or the end of one, so comparing equal
 lists forces both whole, and comparing two endless lists that never differ does not finish. A list
 is equal to itself at once, evaluating nothing, and two lists that come to share a tail,
-`(1 +: xs) == (1 +: xs)`, are equal without evaluating it. Equal lists hash alike, and a hash forces the
-whole list.
+`(1 +: xs) == (1 +: xs)`, are equal evaluating no more than its first cell. So two lists that go
+round one circle are equal once both are at the same cell of it, `ones == ones.tail`; two circles made
+apart that never differ are compared for ever, like any two endless lists. Equal lists hash alike, and
+a hash forces the whole list, so the hash of a circle does not end.
 
 `LazyList` is an `Iterable` and not a `Seq`, and `::` and list patterns are `List`'s: there is no
 `head #:: tail` pattern, since a pattern names an extractor by a word and only `::` is written between
@@ -1132,8 +1196,9 @@ Literals always build the library's types, even when a user type named `Vector` 
 `b ++= xs` appends each in turn, `prepend(x)` and `prependAll(xs)` put elements in front,
 `insert(i, x)`, `insertAll(i, xs)` and `remove(i)` work at any index, `sizeHint(n)` makes room for
 `n` elements at once, and `clear()` empties it. A buffer given itself to add or insert, `b ++= b`,
-places the elements it held when the call began, once. `b(i)` and `b(i) = v` read and replace an element, and an index outside `0..<length` traps
-at the caller's line. Its elements live in an array with spare capacity, which never holds a value
+places the elements it held when the call began, once, and so does
+[a view of it](#methods-every-iterable-has). `b(i)` and `b(i) = v` read and replace an element, and
+an index outside `0..<length` traps at the caller's line. Its elements live in an array with spare capacity, which never holds a value
 that is read before one is written, so a buffer needs no value to fill it with.
 
 A buffer changes in place beyond adding and removing one element: `remove(i, n)` takes out `n`
@@ -1145,7 +1210,8 @@ of `other` (read before any change, so `b.patchInPlace(i, b, n)` is well defined
 element equal to `x` and answers whether there was one. A range or count outside the buffer traps at
 the call (`n = 0` is always fine at `0..<length` and at `length`). A predicate or function given
 to `filterInPlace` or `mapInPlace` must not change the buffer: the call traps once it returns to a
-buffer whose length changed.
+buffer whose length changed. Either may read it, and the function given to `mapInPlace` then finds
+the elements before the one it was given already replaced.
 
 ## Vector
 
@@ -1312,7 +1378,9 @@ queue of the rest as a pair, trapping on an empty queue, `q.dequeueOption` answe
 and `q.front` and `q.frontOption` read the front. Each leaves `q` as it was, so any earlier
 version stays usable. The elements are held in two lists, the front in order and the back reversed;
 when the front runs out the back is turned around into it. `enqueue`, `dequeue`, `front` and `isEmpty`
-take amortized constant time, and `q(i)` takes time proportional to `i`.
+take amortized constant time. `q(i)` steps through the front to its element, and for one in the back
+through the whole front and then the back from the queue's last element: never more steps than the
+queue has elements, and no list is made.
 
 A queue is a `Seq`, front first, so it has every sequence method, compares and hashes as any sequence
 does (equal to a `Vector` or `List` of the same elements, however its two lists are split),
