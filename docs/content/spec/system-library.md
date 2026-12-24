@@ -883,7 +883,7 @@ import avin.time.seconds
 
 // Ends the program by Ctrl-C where `asked`, told of it, has not ended it within two seconds, or by a
 // second Ctrl-C, whatever the main thread is doing.
-endOnInterrupt(asked: Sendable () -> unit) -> Result[unit, IoError]
+endOnInterrupt(asked: @sendable () -> unit) -> Result[unit, IoError]
   val w = signal.watch(signal.Interrupt, background = true)?
   _ = spawn(() ->
     while true

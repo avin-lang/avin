@@ -2,9 +2,11 @@
 // `avin.signal` in programs that real signals are sent to, each this program started again to play a
 // part. A program whose main thread, or any thread, waits for a signal is not deadlocked; one whose
 // threads wait for something else is, whatever it watches in the background. A thread hears a signal
-// while the main thread loops for ever, gives it two short limits and ends the program by it. A signal
-// ignored as the program starts stays ignored. An idle watcher uses next to no processor time.
+// while the main thread loops for ever, and ends the program by it after a limit or a second one. A signal
+// ignored as the program starts stays ignored, and still reopens a log, whose thread hides no deadlock. An idle watcher uses next to no processor time.
+import avin.fs
 import avin.io.IoError
+import avin.log
 import avin.process
 import avin.process.{Child, Command, ExitStatus, Exited, Signalled}
 import avin.signal
@@ -45,15 +47,15 @@ aside(w: Watch, limit: Option[Duration])
 
 background(sig: int) -> Watch = ok(signal.watch(sig, background = true))
 
-// Ends the program by Interrupt once it has gone unanswered for two waits, or comes again.
-insist()
+// Ends the program by Interrupt once `limit` has passed since it came, or it comes again.
+insist(limit: Duration)
   val w = background(signal.Interrupt)
   _ = spawn(() ->
     w.wait()
     if not signal.isWatched(signal.Interrupt)
       println("heard")
       flush()
-      if not w.wait(millis(100)) then _ = w.wait(seconds(60))
+      _ = w.wait(limit)
       _ = w.defaultAction())
 
 play(part: string) = part match
@@ -113,18 +115,25 @@ play(part: string) = part match
     while parked() != 1 do ()
     stuck()
   "loops" ->
-    insist()
+    insist(millis(200))
+    ready()
+    var n = 1
+    while n > 0 do n = n rem 10 + 1
+  "loops until asked again" ->
+    insist(hours(1))
     ready()
     var n = 1
     while n > 0 do n = n rem 10 + 1
   "answers itself" ->
-    insist()
+    insist(millis(1))
     val mine = ok(signal.watch(signal.Interrupt))
     ready()
     mine.wait()
     // The other watch has heard it too, and left it alone.
     sleep(millis(300))
     println("mine", background(signal.Interrupt).defaultAction())
+    // The end by a signal writes nothing out.
+    flush()
     // Without the program's own watch, the one in the background may act.
     _ = mine.close()
     _ = background(signal.Interrupt).defaultAction()
@@ -145,6 +154,18 @@ play(part: string) = part match
     val w = ok(signal.watch(signal.Interrupt))
     ready()
     w.wait()
+  "reopens" ->
+    val dir = fs.createTempDir("avin-signal").ok.get
+    val sink = log.fileSink(s"$dir/log", hours(1)).ok.get
+    val reopener = log.reopenOnSignal(sink).ok.get
+    _ = fs.rename(s"$dir/log", s"$dir/old")
+    _ = process.signal(process.pid(), signal.Hangup)
+    while not fs.exists(s"$dir/log") do sleep(millis(5))
+    _ = fs.removeDirAll(dir)
+    println("reopened")
+    flush()
+    stuck()
+    reopener.stop()
   "closes" ->
     val w = ok(signal.watch(signal.Terminate))
     _ = process.signal(process.pid(), signal.Terminate)
@@ -221,11 +242,17 @@ main(args: Vector[string])
   deadlocked("stuck beside a select")
 
   sent("loops", signal.Interrupt)
+  println("loops until asked again")
+  val looping = start(me("loops until asked again"))
+  ok(looping.signal(signal.Interrupt))
+  println(ok(looping.stdout().readLine()).get)
+  ok(looping.signal(signal.Interrupt))
+  finish(looping)
   sent("answers itself", signal.Interrupt)
 
   println("ignores")
-  val ignoring = start(Command(
-    "/bin/sh", "-c", "trap '' INT; exec \"$0\" ignores", process.executable().get))
+  val ignoring =
+    start(Command("/bin/sh", "-c", "trap '' INT; exec \"$0\" ignores", process.executable().get))
   ok(ignoring.signal(signal.Interrupt))
   sleep(millis(100))
   ok(ignoring.signal(signal.Terminate))
@@ -233,16 +260,25 @@ main(args: Vector[string])
 
   println("waits for an ignored one")
   val deaf = start(Command(
-    "/bin/sh", "-c", "trap '' INT; exec \"$0\" 'waits for an ignored one'", process.executable().get))
+    "/bin/sh",
+    "-c",
+    "trap '' INT; exec \"$0\" 'waits for an ignored one'",
+    process.executable().get,
+  ))
   ok(deaf.signal(signal.Interrupt))
   sleep(millis(100))
   println(s"  ${deaf.isAlive()}")
   ok(deaf.signal(signal.Terminate))
   finish(deaf)
 
+  println("reopens")
+  val reopening =
+    start(Command("/bin/sh", "-c", "trap '' HUP; exec \"$0\" reopens", process.executable().get))
+  finish(reopening)
+
   println("closes")
   val closing = ok(me("closes").pipeOutput().start())
-  for _ in 0 ..< 3 do println(ok(closing.stdout().readLine()).get)
+  for _ in 0..<3 do println(ok(closing.stdout().readLine()).get)
   ok(closing.signal(signal.Terminate))
   finish(closing)
 

@@ -39,6 +39,11 @@ int32_t avin_rt_signal_silence(void) {
 #endif
 }
 
+/* Closes a descriptor `avin_rt_signal_silence` answered. */
+void avin_rt_signal_silence_end(int32_t fd) {
+    close(fd);
+}
+
 /* Has `sig` do to the program what the system does with it where nobody has said otherwise, on the
  * calling thread and before this returns: for most signals it never does. A signal that stops the
  * program returns once it is continued, one whose default is nothing at once, and the signal is then
