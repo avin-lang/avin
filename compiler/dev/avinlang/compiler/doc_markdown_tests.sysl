@@ -1,0 +1,206 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.Buf
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.parent
+
+// `avin doc --markdown`, the descriptions a member inherits, `--check --complete`, the defaults a
+// header shows, and the impls that belong to private types.
+
+private struct MarkdownRun
+    status: int
+    said: string
+    noted: string
+
+private md_avin(args: []const string) -> MarkdownRun
+    var said = ""
+    var noted = ""
+    val status = run_cli(args, Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n")
+    MarkdownRun(status, said, noted)
+
+private md_put(file: string, text: string)
+    make_dir_all(parent(file).unwrap()).unwrap()
+    write_text(file, text).unwrap()
+
+private md_page(dir: string, name: string) -> string = read_text(dir + "/" + name).unwrap_or("")
+
+// Lays `lib` out as module `p` of a program in `dir`, and documents it into `dir/out` with `flags`.
+private md_module(dir: string, lib: string, flags: []const string) -> MarkdownRun
+    md_put(dir + "/p/p/lib.avin", lib)
+    md_put(dir + "/p/main.avin", "import p.*\n\nmain() = ()\n")
+    var args: Buf[string] = sysl.buf.buf()
+    for a in ["avin", "doc", dir + "/p"]
+        args.push(a)
+    for f in flags
+        args.push(f)
+    md_avin(args.view())
+
+private md_elsewhere(dir: string) -> [4]string = ["-o", dir + "/out", "--std-url", "https://avin.example/std"]
+
+@test("doc --markdown: a package's pages are Markdown for the juicerapi theme, with the anchors of the HTML pages and links between files")
+doc_markdown_package()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val run = md_avin(["avin", "doc", "tests/doc/shapes", "-o", dir + "/out", "--markdown", "--std-url", "https://avin.example/std"])
+    assert_eq(run.noted, "")
+    assert_eq(run.status, 0)
+    assert_eq(run.said, s"wrote $dir/out/_index.md\n")
+    for name in ["shapes.md", "shapes-geometry.md", "units.md", "avindoc.css", "search.js"]
+        assert(exists(dir + "/out/" + name), name)
+    assert(!exists(dir + "/out/index.html"))
+    assert(!exists(dir + "/out/style.css"))
+    val index = md_page(dir + "/out", "_index.md")
+    assert(index.starts_with("---\ntitle: \"shapes\"\nlayout: api-index\nheadingShift: 0\n---\n"))
+    assert(index.contains("- [`shapes`](shapes.md): Plane shapes and what can be measured of them.\n"))
+    assert(index.contains("- [`shapes.geometry`](shapes-geometry.md)"))
+    val page = md_page(dir + "/out", "shapes.md")
+    assert(page.starts_with("---\ntitle: \"shapes\"\nlayout: api-module\nheadingShift: 0\nmodule: \"shapes\"\n---\n"))
+    assert(page.contains("## Index\n\n[`Shape`](#Shape)\n"))
+    assert(page.contains("## Types\n\n### `Shape` {#Shape}\n\n<pre class=\"avindoc-sig\"><span class=\"hl-keyword\">data</span>"))
+    // A member has the address it has on the HTML page, and is no heading.
+    assert(page.contains("<pre class=\"avindoc-sig\" id=\"Shape.Circle\">"))
+    assert(!page.contains("{#Shape.Circle}"))
+    // An overload is listed once and has an address of its own.
+    assert(page.contains("### `area` {#area}"))
+    assert(page.contains("### `area` {#area-2}"))
+    assert(!page.contains("[`area`](#area-2)"))
+    // Links in a signature are the site's addresses; those in a comment name the file.
+    assert(page.contains("<a href=\"../shapes-geometry/#Point\"><span class=\"hl-type\">Point</span></a>"))
+    assert(page.contains("<a href=\"#Shape\"><span class=\"hl-type\">Shape</span></a>"))
+    assert(page.contains("<a href=\"https://avin.example/std/avin.html#Vector\">"))
+    assert(page.contains("see [Shape.Circle](shapes.md#Shape.Circle) for"))
+    assert(page.contains("[`geometry.Point`](shapes-geometry.md#Point) places"))
+    // A block of Avin says so.
+    assert(page.contains("```avin\nval s = Circle(1.0)\n"))
+    assert(page.ends_with("<script src=\"../search.js\"></script>\n"))
+    val names = md_page(dir + "/out", "search.js")
+    assert(names.contains("\"shapes/#Shape.Circle\""))
+    assert(names.contains("a.href = avinDocBase + n[2];"))
+
+@test("doc --markdown: a directory changes between Markdown and HTML with no page of the other left")
+doc_markdown_rewrites()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    assert_eq(md_module(dir, "module p\n\n// One.\none() -> int = 1\n", md_elsewhere(dir)).status, 0)
+    assert(exists(dir + "/out/p.html"))
+    val flags = ["--markdown", "-o", dir + "/out", "--std-url", "https://avin.example/std"]
+    assert_eq(md_module(dir, "module p\n\n// One.\none() -> int = 1\n", flags).status, 0)
+    assert(!exists(dir + "/out/p.html"))
+    assert(exists(dir + "/out/p.md"))
+
+@test("doc --markdown: a comment's links of every form lead to files, its headings go under the page's, and a block left open is closed")
+doc_markdown_comments()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val lib = "module p\n\n// First.\n//\n// # Use\n//\n// See [one], [`one`], [the first](one), [titled](one \"T\"), [far][x], [web](https://a.b/c) and [words].\n//\n// `a[one]` is code.\n//\n// [x]: one\none() -> int = 1\n\n// Open:\n//\n// ```\n// one()\ntwo() -> int = 2\n\n// After.\nthree() -> int = 3\n"
+    val run = md_module(dir, lib, ["--markdown", "-o", dir + "/out", "--std-url", "https://avin.example/std"])
+    assert_eq(run.status, 0)
+    val page = md_page(dir + "/out", "p.md")
+    assert(page.contains("\n#### Use\n"))
+    assert(page.contains("See [one](p.md#one), [`one`](p.md#one), [the first](p.md#one), [titled](p.md#one \"T\"), [far](p.md#one), [web](https://a.b/c) and [words]."))
+    assert(page.contains("`a[one]` is code."))
+    assert(page.contains("```avin\none()\n```\n"))
+    assert(page.contains("### `three` {#three}"))
+
+@test("doc --markdown: an address of the site from a page, from the index, and to another site")
+doc_markdown_urls()
+    assert_eq(doc_site_url("a-b.md#X", "a-b.md"), "#X")
+    assert_eq(doc_site_url("a-b.md", "a-b.md"), "../a-b/")
+    assert_eq(doc_site_url("a-b.md#X", "c.md"), "../a-b/#X")
+    assert_eq(doc_site_url("a-b.md#X", "_index.md"), "a-b/#X")
+    assert_eq(doc_site_url("_index.md#X", "c.md"), "../#X")
+    assert_eq(doc_site_url("_index.md", "_index.md"), "./")
+    assert_eq(doc_site_url("https://a.b/x.md#X", "c.md"), "https://a.b/x.md#X")
+    assert_eq(doc_site_url("https://a.b/avin.html#X", "c.md"), "https://a.b/avin.html#X")
+    assert_eq(doc_markdown_page_name("avin.net.http"), "avin-net-http.md")
+    assert_eq(doc_markdown_page_name(""), "_index.md")
+
+private const DocInheriting: string = "module p\n\n// Named things.\ntrait Named\n  // The name; see [other].\n  name -> string\n\n  // Its size.\n  size -> int\n\n  // Shouted.\n  shout -> string = name + \"!\"\n\n  // Another.\n  other() -> int = 0\n\n// Louder.\ntrait Loud: Named\n  override shout -> string = name + \"!!\"\n\n// A record.\ndata Rec(name: string, n: int)\n\nimpl Loud for Rec\n  size -> int = n\n  // Its own.\n  override other() -> int = 1\n  override shout -> string = \"rec\"\n\n// An open class.\nopen class Base\n  // Runs it.\n  run(n: int) -> int = n\n\n// A class.\nclass Sub: Base, Named\n  override run(n: int) -> int = n + 1\n  val name: string = \"sub\"\n  size -> int = 1\n\nimpl Named for int\n  name -> string = \"int\"\n  size -> int = 4\n"
+
+private md_after(page: string, anchor: string) -> string
+    val at = page.index_of(s"id=\"$anchor\"").unwrap()
+    val rest = page[at..]
+    rest.index_of("</section>") match
+        Some(i) -> rest[0..<i]
+        None -> rest
+
+@test("doc: a member with no comment shows that of the member it implements or overrides, with a link to it, and its own where it has one")
+doc_inherited()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val run = md_module(dir, DocInheriting, md_elsewhere(dir))
+    assert_eq(run.noted, "")
+    assert_eq(run.status, 0)
+    val page = md_page(dir + "/out", "p.html")
+    val from = (name: string) -> s"<p class=\"from\">From <a href=\"p.html#$name\"><code>$name</code></a></p>"
+    // An impl for a data type, a built-in type, a class's own trait, and a class's override.
+    for anchor in ["Rec.size", "Sub.size", "int.size"]
+        assert(md_after(page, anchor).contains("<p>Its size.</p>"), anchor)
+        assert(md_after(page, anchor).contains(from("Named.size")), anchor)
+    assert(md_after(page, "Sub.run").contains("<p>Runs it.</p>"))
+    assert(md_after(page, "Sub.run").contains(from("Base.run")))
+    // A field that supplies a trait's member, in a class and in a record; a link in the comment is
+    // read from the trait.
+    for anchor in ["Sub.name", "Rec.name"]
+        assert(md_after(page, anchor).contains("The name; see <a href=\"p.html#Named.other\">other</a>."), anchor)
+        assert(md_after(page, anchor).contains(from("Named.name")), anchor)
+    // Past an override that has no comment either.
+    assert(md_after(page, "Rec.shout").contains("<p>Shouted.</p>"))
+    assert(md_after(page, "Loud.shout").contains(from("Named.shout")))
+    // Its own comment is the one shown.
+    assert(md_after(page, "Rec.other").contains("<p>Its own.</p>"))
+    assert(!md_after(page, "Rec.other").contains("class=\"from\""))
+    // The Markdown pages say the same.
+    val flags = ["--markdown", "-o", dir + "/md", "--std-url", "https://avin.example/std"]
+    assert_eq(md_module(dir, DocInheriting, flags).status, 0)
+    assert(md_page(dir + "/md", "p.md").contains("Its size.\n\n<p class=\"avindoc-from\">From <a href=\"#Named.size\"><code>Named.size</code></a></p>\n"))
+
+@test("doc --check --complete: every public declaration with no description and every module with no introduction is told with its place, an inherited description, an impl, an export and a private name are not")
+doc_complete()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val lib = "module p\n\ntrait Named\n  // The name.\n  name -> string\n\n  size -> int\n\ndata Rec(n: int)\n\n// Two, `a` first.\nclass Pair(val a: int)\n  val b: int = 1\n\nimpl Named for Rec\n  name -> string = \"r\"\n  size -> int = n\n\nprivate hidden() -> int = 1\n\nbare() -> int = 2\n"
+    val lax = md_module(dir, lib, ["--check"])
+    assert_eq(lax.noted, "")
+    assert_eq(lax.status, 0)
+    val run = md_module(dir, lib, ["--check", "--complete"])
+    assert_eq(run.status, 1)
+    assert_eq(run.said, "")
+    val at = "/p/lib.avin:"
+    for told in ["1:1: module `p` has no introduction", "3:7: `p.Named` has no description", "7:3: `p.Named.size` has no description", "9:6: `p.Rec` has no description", "9:10: `p.Rec.n` has no description", "13:7: `p.Pair.b` has no description", "17:3: `p.Rec.size` has no description", "21:1: `p.bare` has no description"]
+        assert(run.noted.contains(at + told), told + "\n" + run.noted)
+    // A field in the parentheses is described by the comment of its type.
+    assert(!run.noted.contains("p.Pair.a"), run.noted)
+    assert(run.noted.ends_with("avin: 8 documentation problems are reported above\n"), run.noted)
+    val whole = md_module(dir, "// All of it.\nmodule p\n\n// One.\none() -> int = 1\n", ["--check", "--complete"])
+    assert_eq(whole.noted, "")
+    assert_eq(whole.status, 0)
+
+@test("doc: a default is shown as written, a class's parameter's, a variant's field's, a function's and a method's")
+doc_defaults()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val lib = "module p\n\nclass Limits(val depth: int = 2 * 8, name: string = \"a b\")\n  grow(by: int = 1) -> int = depth + by\n\ndata Shape\n  Circle(radius: real = 1.5)\n  Dot\n\nopen(path: string, retries: int = 3) -> int = retries\n"
+    assert_eq(md_module(dir, lib, md_elsewhere(dir)).status, 0)
+    val page = md_page(dir + "/out", "p.html")
+    val number = (n: string) -> s"<span class=\"hl-operator\">=</span> <span class=\"hl-number\">$n</span>"
+    assert(md_after(page, "Limits").contains(number("2") + " <span class=\"hl-operator\">*</span> <span class=\"hl-number\">8</span>"))
+    assert(md_after(page, "Limits").contains("&quot;a b&quot;"))
+    assert(md_after(page, "Limits.grow").contains(number("1")))
+    assert(md_after(page, "Shape.Circle").contains(number("1.5")))
+    assert(md_after(page, "open").contains(number("3")))
+
+@test("doc: an impl for a private type, of a private trait, or for a type made of a private one is left out, and the others stay")
+doc_private_impls()
+    val dir = make_temp_dir("avin-doc-md").unwrap()
+    defer _ = remove_dir_all(dir)
+    val lib = "module p\n\ntrait Shown\n  shown -> string\n\nprivate data Inner(n: int)\n\nprivate class Held\n  val n: int = 1\n\nprivate trait Secret\n  secret -> int\n\ndata Outer(n: int)\n\nimpl Shown for Inner\n  shown -> string = \"inner\"\n\nimpl Shown for Held\n  shown -> string = \"held\"\n\nimpl Secret for Outer\n  secret -> int = n\n\nimpl Shown for Outer\n  shown -> string = \"outer\"\n\nimpl Shown for int\n  shown -> string = \"int\"\n"
+    val run = md_module(dir, lib, md_elsewhere(dir))
+    assert_eq(run.noted, "")
+    assert_eq(run.status, 0)
+    val page = md_page(dir + "/out", "p.html")
+    for name in ["Inner", "Held", "Secret", "secret"]
+        assert(!page.contains(name), name)
+    assert(page.contains("id=\"Outer.shown\""))
+    assert(page.contains("id=\"int.shown\""))

@@ -1,0 +1,270 @@
+module dev.avinlang.compiler
+
+import sh.sysl.markdown.{Event, Kind, NodeId, gfm, parse_with}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{StrBuilder, replace_all, str_builder}
+
+// `avin doc --markdown`: the pages of `avin doc` as Markdown, for a site made with juicer to render
+// beside its other pages, in its own look.
+//
+// **A page is written for juicer's `juicerapi` theme**: front matter naming the layout `api-index` or
+// `api-module`, a heading for each kind of declaration and each declaration, its signature under the
+// heading, and its doc comment as the Markdown it was written in. A member is not a heading, so the
+// list of headings beside a page stays short enough to read; it has an address of its own all the same,
+// `#Vector.map`, the same as on the HTML page.
+//
+// **A signature is HTML**, since a Markdown code block holds no links: coloured by the classes juicer
+// colours code with, each type it names a link. juicer leaves the address of a link in HTML as it is
+// written, so such a link is written as the site has it, `../avin-random/#Random`, where a link in
+// Markdown names the file, `avin-random.md#Random`, and is right in a repository too.
+//
+// **The search box, the stylesheet and the names** go beside the pages, as with the HTML ones: juicer's
+// own search finds pages, not the declarations on them.
+
+/** The file of the list of modules, the front page of its directory. */
+const DocMarkdownIndex: string = "_index.md"
+
+/** The file a module is written to: its name with `-` for `.`, in lower case, as juicer names the
+ * page's directory; the root module's declarations are on the index. */
+doc_markdown_page_name(module_name: string) -> string =
+    if module_name == "" then DocMarkdownIndex else replace_all(module_name, ".", "-").to_lower() + ".md"
+
+/** Every file of the site as Markdown: the index, a page per module that has something to show, the
+ * stylesheet and the names the search box finds. */
+doc_markdown_pages(site: *DocSite) -> Buf[DocPage]
+    site.markdown = true
+    for m in 0..<site.modules.len()
+        if site.modules[m].group != LibraryModule || site.std_url == "" then site.modules[m].page = doc_markdown_page_name(site.modules[m].name)
+    val shown = doc_paged(site)
+    var out: Buf[DocPage] = buf()
+    out.push(DocPage(DocMarkdownIndex, doc_markdown_index(site, shown)))
+    for m in shown
+        if site.modules[m].name != "" then out.push(DocPage(site.modules[m].page, doc_markdown_module(site, m)))
+    out.push(DocPage("avindoc.css", doc_markdown_style()))
+    out.push(DocPage("search.js", doc_search_script(*site, shown)))
+    out
+
+/** A URL of the site, `page.md#anchor`, as an address in the HTML of page `here`: a page is a
+ * directory of its own, beside the others, and the index is the directory they are in. A URL of
+ * another site is itself. */
+doc_site_url(url: string, here: string) -> string
+    val (page, anchor) = url.index_of("#") match
+        Some(i) -> (url[0..<i], url[i..])
+        None -> (url, "")
+    if page.contains("/") || !page.ends_with(".md") then return url
+    if page == here && anchor != "" then return anchor
+    val up = if here == DocMarkdownIndex then "" else "../"
+    if page == DocMarkdownIndex then return (if up == "" then "./" else up) + anchor
+    up + page[0..<page.bytes.len - 3] + "/" + anchor
+
+// Text as a YAML string.
+private doc_yaml(text: string) -> string = "\"" + replace_all(replace_all(text, "\\", "\\\\"), "\"", "\\\"") + "\""
+
+private doc_markdown_index(site: *DocSite, shown: Buf[usize]) -> string
+    val library = site.modules.len() > 0 && site.modules[0].group == OwnModule && site.module_index.get(CoreModule) is Some(0)
+    var out = str_builder()
+    out.push(s"---\ntitle: ${doc_yaml(if library then "Standard library" else site.title)}\n")
+    if library then out.push("summary: Every module, type and function of the standard library, from the comments in its source.\nweight: 20\n")
+    out.push("layout: api-index\nheadingShift: 0\n---\n\n")
+    out.push(doc_find_box(""))
+    for m in shown
+        if site.modules[m].name == ""
+            out.push(doc_markdown_text(site, site.modules[m].doc, m, None, doc_module_source(*site, m), 1))
+            doc_markdown_sections(site, &out, m)
+    for g in 0..<3
+        val listed = doc_grouped(*site, shown, g)
+        if listed.len() == 0 then continue
+        out.push(s"## ${doc_group_heading(g)}\n\n")
+        for m in listed
+            val first = doc_markdown_text(site, doc_first_paragraph(site.modules[m].doc), m, None, doc_module_source(*site, m), 1)
+            out.push(s"- [`${site.modules[m].name}`](${site.modules[m].page})")
+            if first != "" then out.push(": " + replace_all(first.trim_end(), "\n", " "))
+            out.push("\n")
+        out.push("\n")
+    out.push(doc_find_script(""))
+    out.finish()
+
+private doc_markdown_module(site: *DocSite, m: usize) -> string
+    val name = site.modules[m].name
+    var out = str_builder()
+    out.push(s"---\ntitle: ${doc_yaml(name)}\nlayout: api-module\nheadingShift: 0\n")
+    // The core library is in scope everywhere, so its page shows no line that imports it.
+    if name != CoreModule then out.push(s"module: ${doc_yaml(name)}\n")
+    out.push("---\n\n")
+    out.push(doc_find_box("../"))
+    out.push(doc_markdown_text(site, site.modules[m].doc, m, None, doc_module_source(*site, m), 1))
+    doc_markdown_sections(site, &out, m)
+    out.push(doc_find_script("../"))
+    out.finish()
+
+// The stylesheet and the search box, `up` leading from the page to where the files are.
+private doc_find_box(up: string) -> string =
+    s"<link rel=\"stylesheet\" href=\"${up}avindoc.css\">\n\n<div class=\"avindoc-find\">\n<input id=\"search\" type=\"search\" placeholder=\"Find a name\" autocomplete=\"off\" aria-label=\"Find a name\">\n<ul id=\"results\" hidden></ul>\n</div>\n\n"
+
+private doc_find_script(up: string) -> string = s"<script src=\"${up}search.js\"></script>\n"
+
+// A module's declarations: a list of their names, then each kind's under its heading.
+private doc_markdown_sections(site: *DocSite, out: *StrBuilder, m: usize)
+    var listed: Map[string, bool] = map()
+    var names = str_builder()
+    for section in 0..<3
+        for k in doc_section(*site, m, section)
+            val e = site.entries[k]
+            // Overloads are together, so the first leads to them all.
+            if listed.get(e.name) is Some(_) then continue
+            listed.put(e.name, true)
+            names.push(s"[`${e.name}`](#${e.anchor})\n")
+    if listed.len() > 1 then out.push("## Index\n\n" + names.finish() + "\n")
+    for section in 0..<4
+        val entries = doc_section(*site, m, section)
+        if entries.len() == 0 then continue
+        out.push(s"## ${doc_section_heading(section)}\n\n")
+        for k in entries
+            val e = site.entries[k]
+            out.push(s"### `${if e.kind == "impl" then e.signature else e.name}` {#${e.anchor}}\n\n")
+            doc_markdown_entry(site, out, k, "")
+    val exports = site.modules[m].exports
+    if exports.len() == 0 then return
+    out.push("## Exports\n\n")
+    for x in exports
+        out.push(x.target match
+            Some(t) -> s"- [`${x.text}`](${doc_entry_url(*site, t)})\n"
+            None -> s"- `${x.text}`\n")
+    out.push("\n")
+
+// An entry's signature, with `id`, its address, where no heading has it; its description; its members.
+private doc_markdown_entry(site: *DocSite, out: *StrBuilder, k: usize, id: string)
+    val e = site.entries[k]
+    val here = site.modules[e.home].page
+    if id == "" then out.push("<pre class=\"avindoc-sig\">")
+    else out.push(s"<pre class=\"avindoc-sig\" id=\"$id\"><a class=\"avindoc-anchor\" href=\"#$id\" aria-label=\"link to ${doc_escape(e.name)}\"></a>")
+    out.push(highlight_avin_linked(e.signature, word -> doc_type_url(*site, k, word).map(url -> doc_site_url(url, here))))
+    out.push("</pre>\n\n")
+    if e.from_module != "" then out.push(s"<p class=\"avindoc-from\">In module <code>${doc_escape(e.from_module)}</code></p>\n\n")
+    val t = doc_text(*site, k)
+    out.push(doc_markdown_text(site, t.text, t.module, t.entry, t.source, if id == "" then 3 else 4))
+    if t.from != "" then out.push("<p class=\"avindoc-from\">" + doc_from_html(t.from, doc_site_url(t.url, here)) + "</p>\n\n")
+    if e.members.len() == 0 then return
+    out.push("<div class=\"avindoc-members\">\n\n")
+    // Variants, fields and methods, then the impls with their own.
+    for pass in 0..<2
+        for c in e.members
+            if (site.entries[c].kind == "impl") == (pass == 1) then doc_markdown_entry(site, out, c, site.entries[c].anchor)
+    out.push("</div>\n\n")
+
+/** One change to a doc comment's text: the bytes from `start` to `end` become `text`. */
+struct DocEdit
+    start: usize
+    end: usize
+    text: string
+
+/** A doc comment as Markdown for a page of others: each link to a declaration leads to its page, a
+ * block of Avin says that it is, each heading is `down` levels lower, under the page's own, and a block
+ * left open is closed, so that it ends with the comment. */
+doc_markdown_text(site: *DocSite, text: string, m: usize, k: Option[usize], source: DocSource, down: usize) -> string
+    if text == "" then return ""
+    val doc = doc_linked(site, text, m, k, source)
+    var edits: Buf[DocEdit] = buf()
+    for (event, n) in doc.walk()
+        if event != Event.Enter then continue
+        val at = doc.span(n)
+        // What follows the comment's text is the definitions `doc_linked` reads it with.
+        if at.end > text.bytes.len && at.start >= text.bytes.len then continue
+        doc.kind(n) match
+            Kind.Link(dest, _) -> doc_link_edit(text, at.start, at.end, dest, edits)
+            Kind.CodeBlock(info, _, true) if info.trim() == "" ->
+                val mark = doc_fence_end(text, at.start)
+                edits.push(DocEdit(mark, mark, "avin"))
+            Kind.Heading(level, _) ->
+                if at.start < text.bytes.len && text.bytes[at.start] == u8('#')
+                    val more = if usize(level) + down > 6 then 6 - usize(level) else down
+                    edits.push(DocEdit(at.start, at.start, "######"[0..<more]))
+            _ -> ()
+    var out = str_builder()
+    var from = 0usize
+    for e in edits
+        // A link inside another's text is written with it.
+        if e.start < from then continue
+        out.push(text[from..<e.start])
+        out.push(e.text)
+        from = e.end
+    out.push(text[from..<text.bytes.len])
+    out.push(doc_open_fence(text))
+    out.push("\n\n")
+    out.finish()
+
+// The change that makes the link written at `start..<end` lead to `dest`: `[text](old)` and
+// `[text][label]` have what follows the text replaced, and `[label]` alone gains it.
+private doc_link_edit(text: string, start: usize, end: usize, dest: string, edits: Buf[DocEdit])
+    if end > text.bytes.len || start >= end || text.bytes[start] != u8('[') then return
+    val written = text[start..<end]
+    if written.ends_with(")")
+        if written.last_index_of("](") is Some(i)
+            // A title after the destination stays.
+            val old = start + i + 2
+            var stop = old
+            while stop < end - 1 && text.bytes[stop] != u8(' ') && text.bytes[stop] != u8('\n')
+                stop += 1
+            if text.bytes[old] != u8('<') && text[old..<stop] != dest then edits.push(DocEdit(old, stop, dest))
+    elif written.ends_with("]")
+        val from = written.last_index_of("][") match
+            Some(i) -> start + i + 1
+            None -> end
+        edits.push(DocEdit(from, end, s"($dest)"))
+
+// The end of the run of marks a fenced block opens with at `start`.
+private doc_fence_end(text: string, start: usize) -> usize
+    var at = start
+    while at < text.bytes.len && text.bytes[at] == text.bytes[start]
+        at += 1
+    at
+
+// The fence that closes the block a comment ends inside, or nothing: read by whether a line written
+// after the comment is in the block.
+private doc_open_fence(text: string) -> string
+    val beyond = "avindoc-after"
+    val doc = parse_with(text + "\n" + beyond, gfm())
+    for i in 0..<doc.len()
+        val n = NodeId(u32(i))
+        if doc.kind(n) is Kind.CodeBlock(_, literal, true)
+            if literal.trim_end().ends_with(beyond)
+                val start = doc.span(n).start
+                return "\n" + text[start..<doc_fence_end(text, start)]
+    ""
+
+// What the pages add to the theme's own look, in the theme's own colours: signatures, members set in
+// under their type, and the search box.
+private doc_markdown_style() -> string = raw"""
+    .juicerdocs-content .avindoc-sig {
+      position: relative; margin: 1.4rem 0 0.6rem; padding: 0.6rem 0.9rem; overflow-x: auto;
+      font-size: 0.85rem; line-height: 1.55; scroll-margin-top: calc(var(--topbar-h, 4rem) + 1rem);
+    }
+    .juicerdocs-content h3 + .avindoc-sig { margin-top: 0.85rem; }
+    .juicerdocs-content .avindoc-sig a { color: inherit; text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 0.2em; }
+    .juicerdocs-content .avindoc-sig a:hover { text-decoration-color: currentColor; }
+    .juicerdocs-content .avindoc-sig:target { border-color: var(--brand); }
+    .juicerdocs-content .avindoc-sig .avindoc-anchor { position: absolute; right: 0.6rem; top: 0.5rem; color: var(--muted); text-decoration: none; opacity: 0; }
+    .avindoc-anchor::before { content: "#"; }
+    .avindoc-sig:hover .avindoc-anchor, .avindoc-anchor:focus { opacity: 1; }
+    @media (hover: none) { .avindoc-sig .avindoc-anchor { display: none; } }
+    .avindoc-members { margin: 1rem 0 0; padding-left: 1.1rem; border-left: 2px solid var(--border); }
+    .juicerdocs-content .avindoc-from { margin: 0.3rem 0 0.8rem; font-size: 0.85rem; color: var(--muted); }
+    .avindoc-find { position: relative; margin: 0 0 1.75rem; }
+    .avindoc-find input {
+      box-sizing: border-box; width: 100%; padding: 0.55rem 0.85rem; font: inherit; font-size: 0.95rem;
+      color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+    }
+    .avindoc-find input:focus { outline: 2px solid var(--brand); outline-offset: 1px; }
+    .juicerdocs-content .avindoc-find ul {
+      position: absolute; z-index: 5; left: 0; right: 0; max-height: 22rem; overflow-y: auto; margin: 0.3rem 0 0;
+      padding: 0.4rem 0; list-style: none; background: var(--bg); border: 1px solid var(--border);
+      border-radius: var(--radius-md); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+    }
+    .juicerdocs-content .avindoc-find ul[hidden] { display: none; }
+    .juicerdocs-content .avindoc-find li { margin: 0; }
+    .juicerdocs-content .avindoc-find li a { display: inline-block; padding: 0.2rem 0.85rem; font-family: var(--font-mono); font-size: 0.85rem; overflow-wrap: anywhere; }
+    .avindoc-find .kind { color: var(--muted); font-size: 0.8rem; }
+    @media (max-width: 40rem) { .avindoc-members { padding-left: 0.6rem; } }
+    @media print { .avindoc-find { display: none; } }
+    """
