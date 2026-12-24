@@ -5342,6 +5342,8 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         record_slots[i] = slot
     // Each array parameter's pointer and length, the length an `int`, by the prototype's index.
     val arrays = c_arrays_in(l, symbol, p, blocking)
+    // The copies the binding gives C with the functions that free them.
+    val given = c_given_in(l, symbol, p, arrays, at)
     // The C memory each mirror passed in was converted into, freed after the call.
     var structs: Buf[CHeld] = buf()
     var avin_types: Buf[&Type] = buf()
@@ -5409,6 +5411,22 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
                     passed.push(memory)
                 None -> passed.push(SlotAddress(slot.slot))
             continue
+        // The function that frees what C is given, null where C is given nothing, and the `userdata`
+        // that carries the memory to it.
+        if q.frees != ""
+            val freer = fresh(l, MPtr)
+            var takes: Buf[CScalar] = buf()
+            takes.push(CAddress)
+            var memory: Buf[Operand] = buf()
+            memory.push(given.of[c_param_index(p, q.frees)].unwrap())
+            l.insts.push(Call(Some(freer), CFunction(c_freer_glue(n, k), takes, Some(CAddress)), memory))
+            scalars.push(CAddress)
+            passed.push(Value(freer))
+            continue
+        if q.userdata && c_freed_of_userdata(p, k) is Some(j)
+            scalars.push(CAddress)
+            passed.push(given.of[j].unwrap())
+            continue
         // A `userdata` is the address of the record of the function it carries, and a function
         // pointer the trampoline C calls it through.
         if q.userdata
@@ -5465,6 +5483,11 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             passed.push(c_converted(l, pointer, h.class_index, q.text))
             continue
         val form = c_text_form(t, l.program.data, l.program.classes)
+        if given.of[k] is Some(memory)
+            scalars.push(CAddress)
+            args.push(memory)
+            passed.push(memory)
+            continue
         if form is TextString(optional)
             val copy = c_string_in(l, symbol, t, x, optional, i - skipped, at)
             copies.push(copy)
@@ -5529,6 +5552,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             values.push(v)
         store(l, slot, Some(variant_object(l, result_type, "Ok", c_assemble(l, c_errno_ok(result_type, l.program.data).unwrap(), values))))
         finish_into(l, Jump(join), no)
+        c_give_refused(l, given, ConstInt(32, 1))
         // An array C answered before failing is freed unread, as is a string `free:` names.
         c_free_array_outs(l, outs, n)
         c_free_text_outs(l, symbol, calls, outs, n)
@@ -5537,6 +5561,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         val error = if c_errno_type(e, l.program.data) then c_errno_answer(l, code, e) else c_answer(l, code, CSigned(32), e, at)
         store(l, slot, Some(variant_object(l, result_type, "Err", Some(error))))
         finish_into(l, Jump(join), join)
+        c_give_end(l, given)
         c_release_copies(l, copies)
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
@@ -5571,6 +5596,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             None -> c_answer(l, x, CSigned(64), e, at)
         store(l, slot, Some(variant_object(l, answered, "Err", Some(error))))
         finish_into(l, Jump(join), join)
+        c_give_end(l, given)
         c_release_copies(l, copies)
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
@@ -5597,6 +5623,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         val ok_type = c_status_ok(answered)
         store(l, slot, Some(variant_object(l, answered, "Ok", c_assemble(l, ok_type, read.values))))
         finish_into(l, Jump(join), no)
+        c_give_refused(l, given, ConstInt(32, 1))
         // An array C answered before failing is freed unread, as is a string `free:` names.
         c_free_array_outs(l, outs, n)
         c_free_text_outs(l, symbol, calls, outs, n)
@@ -5605,6 +5632,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
             None -> c_answer(l, Value(answer), s, e, at)
         store(l, slot, Some(variant_object(l, answered, "Err", Some(code))))
         finish_into(l, Jump(join), join)
+        c_give_end(l, given)
         c_release_copies(l, copies)
         c_release_structs(l, symbol, structs, arrays)
         c_free_records(l, record_slots)
@@ -5637,6 +5665,9 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_call(l, Call(Some(answer), CFunction(callee, scalars, Some(CAddress)), passed), blocking, arrays, objects)
         val handle = c_handle_out(l, symbol, calls, Value(answer), answered, h, s"`${p.symbol}` answered", at)
         first = Some(handle.value)
+        // A call that answered no handle failed.
+        if h.optional && given.refused is Some(_)
+            c_give_refused(l, given, convert_op(l, ZeroExtend, MInt(32), compare(l, CmpEq, Value(answer), NullAddress)))
         made = Some(handle.object)
         made_optional = h.optional
     elif c_struct_of(answered, l.program.data) is Some(d)
@@ -5665,6 +5696,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         c_call(l, Call(Some(answer), CFunction(callee, scalars, Some(s)), passed), blocking, arrays, objects)
         first = Some(c_answer(l, Value(answer), s, answered, at))
     val read = c_read_outs(l, symbol, calls, outs, outs_read, at)
+    c_give_end(l, given)
     c_release_copies(l, copies)
     c_release_structs(l, symbol, structs, arrays)
     if made is None
@@ -5698,6 +5730,9 @@ private struct CArrayIn
     converted: Option[usize]
     /** Whether it is a `ByteBlock`, whose bytes C is passed where they are, and never a copy. */
     block: bool
+    /** Whether C is given the copy, with the function that frees it: it is never copied back, nor
+     * freed by the call but through `c_give_end`. */
+    given: bool
 
 /** The arrays a binding passes, by the prototype's index of each. */
 private struct CArraysIn
@@ -5759,17 +5794,70 @@ private c_arrays_in(l: *Lowering, symbol: FunctionSymbol, p: CPrototype, blockin
             limit = convert_op(l, SignExtend, MInt(64), length)
         if c_struct_of(form.element, l.program.data) is Some(d)
             val memory = c_struct_array_in(l, symbol, d, a, length, symbol.decl.name_span)
-            of.push(Some(CArrayIn(a, memory, length, limit, c_struct_size(l, d), false, Some(d), false)))
+            of.push(Some(CArrayIn(a, memory, length, limit, c_struct_size(l, d), false, Some(d), false, false)))
             continue
         var pointer = a
-        if blocking then pointer = runtime_call(l, "avin_rt_c_array_copy", [MRef, MInt(64)], MPtr, [a, ConstInt(64, long(size))])
+        val gives = c_freer_param(p, q.name) is Some(_)
+        if gives then pointer = runtime_call(l, "avin_rt_c_give_array", [MRef, MInt(64)], MPtr, [a, ConstInt(64, long(size))])
+        elif blocking then pointer = runtime_call(l, "avin_rt_c_array_copy", [MRef, MInt(64)], MPtr, [a, ConstInt(64, long(size))])
         elif form.optional then pointer = runtime_call(l, "avin_rt_c_array_elements", [MRef], MPtr, [a])
         else
             val elements = fresh(l, MPtr)
             l.insts.push(Offset(elements, a, ArrayHeader))
             pointer = Value(elements)
-        of.push(Some(CArrayIn(a, pointer, length, limit, size, write, None, false)))
+        of.push(Some(CArrayIn(a, pointer, length, limit, size, write, None, false, gives)))
     CArraysIn(of)
+
+/** The memory a binding gives C with the functions that free it: by the prototype's index of each such
+ * parameter, the copy C is passed, null for `None`; and, where there is one, the slot holding 1 once
+ * the call has failed. */
+private struct CGiven
+    of: Buf[Option[Operand]]
+    refused: Option[Place]
+
+// The copies the binding `symbol` gives C: each array's, which `arrays` made, and each string's.
+private c_given_in(l: *Lowering, symbol: FunctionSymbol, p: CPrototype, arrays: CArraysIn, at: Span) -> CGiven
+    var of: Buf[Option[Operand]] = buf()
+    var refused: Option[Place] = None
+    val skipped = symbol.params.len() - symbol.decl.params.len()
+    var in_at = 0usize
+    for k in 0..<p.params.len()
+        val q = p.params[k]
+        val i = in_at
+        if c_is_avin_param(q) then in_at += 1
+        if c_freer_param(p, q.name) is None
+            of.push(None)
+            continue
+        if refused is None
+            val slot = machine_slot(l, MInt(32))
+            store(l, slot, Some(ConstInt(32, 0)))
+            refused = slot
+        if arrays.of[k] is Some(a)
+            of.push(Some(a.pointer))
+            continue
+        val t = representation(concrete(l, symbol.params[i]))
+        val optional = c_text_form(t, l.program.data, l.program.classes) match
+            TextString(optional) -> optional
+            _ -> false
+        val copy = c_string_in(l, symbol, t, Value(l.param_values[i].unwrap()), optional, i - skipped, at)
+        of.push(Some(runtime_call(l, "avin_rt_c_give_text", [MPtr], MPtr, [copy])))
+    CGiven(of, refused)
+
+// Notes whether the call failed, `failed` not zero, so that C has not what it was given.
+private c_give_refused(l: *Lowering, given: CGiven, failed: Operand)
+    if given.refused is Some(_) then store(l, given.refused, Some(failed))
+
+// Ends the call's own hold on what it gave C, once what C answered has been read.
+private c_give_end(l: *Lowering, given: CGiven)
+    for x in given.of
+        if x is Some(memory)
+            var types: Buf[MirType] = buf()
+            types.push(MPtr)
+            types.push(MInt(32))
+            var args: Buf[Operand] = buf()
+            args.push(memory)
+            args.push(load(l, given.refused).unwrap())
+            l.insts.push(Call(None, Runtime("avin_rt_c_give_end", l.signatures.plain(types, None)), args))
 
 // The block `x` passed to C: checked to belong to the code running, then its address and its length,
 // an `int` and a `long`, no `int` being too short for it.
@@ -5784,7 +5872,7 @@ private c_block_in(l: *Lowering, x: Operand, at: Span) -> CArrayIn
     val pointer = load_field(l, x, FieldSlot(0, MPtr))
     val limit = load_field(l, x, FieldSlot(CMemoryLength, MInt(64)))
     val length = resize(l, limit, 64, 32, true)
-    CArrayIn(x, pointer, length, limit, 1, true, None, true)
+    CArrayIn(x, pointer, length, limit, 1, true, None, true, false)
 
 // The index of the prototype's parameter named `name`.
 private c_param_index(p: CPrototype, name: string) -> usize
@@ -5805,7 +5893,7 @@ private c_call(l: *Lowering, call: Inst, blocking: bool, arrays: CArraysIn, obje
     l.insts.push(Call(None, Runtime("avin_rt_leave_safe", l.signatures.plain(buf(), None)), buf()))
     for x in arrays.of
         if x is Some(a)
-            if a.converted is Some(_) || a.block then continue
+            if a.converted is Some(_) || a.block || a.given then continue
             var types: Buf[MirType] = buf()
             types.push(MRef)
             types.push(MPtr)
