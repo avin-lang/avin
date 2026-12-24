@@ -24,7 +24,32 @@ area(shape: Shape) -> real = shape match
 
 main()
   val shapes = [Circle(1.0), Rect(2.0, 3.0)]
-  println(shapes.map(area).sum)
+  val areas = shapes map area
+  println(areas.sum)
+```
+
+A method that takes one argument can be written between its two operands, without the dot and the
+parentheses, so code often reads as you would say it. No declaration asks for it: it works for every
+such method, your own included.
+
+```avin run
+isPrime(n: int) -> bool = n > 1 and (2..<n forall (n rem _ != 0))
+
+main()
+  val primes = 1..30 filter isPrime
+  println(primes)
+  println(1..1000 count isPrime)
+  println(primes contains 29)
+  println(["ada", "bo"] zip [36, 4])
+  println({1, 2, 3} union {3, 4} contains 4)
+```
+
+```text output
+[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+168
+true
+[(ada, 36), (bo, 4)]
+true
 ```
 
 A list may be endless. Here every prime there is, in one lazy list: `#::` puts a prime in front of a
