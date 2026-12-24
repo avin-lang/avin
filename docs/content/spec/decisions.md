@@ -21200,6 +21200,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
   reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
   steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
+- Proposed 2026-12-24 (branch `fmt-one-pass`): **one run of `avin fmt` is enough**: each link of a
+  chain broken at its dots, each operand on a line of its own and each statement of a block form is
+  laid out for itself, so a lambda's body goes under its `->` in one link whatever the others hold.
+  WHY: a second run reads these lines one by one. ALTERNATIVES: one choice for the whole statement
+  (the second run then changed what the first wrote).
 - Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
   the `=`, whole where it fits a line there and in block form where not**, as a definition's body
   does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
