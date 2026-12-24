@@ -20040,6 +20040,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reaches it**: a string or an object made at compile time for a module-level `val` that nothing reads
   is left out of the program's text, so a table in a module costs a program that does not use it
   nothing. ALTERNATIVE: leave it to the optimizer, which has to be handed the text first.
+- Proposed (branch `unicode-case`): **the full case mappings and case folding are functions of
+  [`avin.unicode`](/spec/system-library/#full-case-mapping-and-folding)**: `lowerCase`, `upperCase`,
+  `titleCase`, `foldCase`, `equalsFolded` and `compareFolded`, each with a `CaseLanguage`
+  (`AnyLanguage`, `Turkic`, `Lithuanian`) that defaults to `AnyLanguage`. `string.toLower` and
+  `toUpper` stay the simple mappings. WHY: a full mapping changes a text's length and depends on its
+  neighbours, which a name a `char` also has should not do; and the language is the text's, so the
+  caller says it and the machine's setting is never read. ALTERNATIVES: make `toUpper` itself full
+  (`s.toUpper` and its characters' `toUpper` would disagree); members of `string` (six names in
+  every program); a language tag as a string (a misspelled one would silently mean no rules).
+- Proposed (branch `unicode-case`): **title case finds words by Unicode's default word boundaries**
+  (UAX #29), as the standard defines the mapping, and **`wordEnd(text, from)` is public** over byte
+  offsets of a string. WHY: capitalizing after every character that is no letter gives `Don'T`.
+  ALTERNATIVES: words as runs of cased and case-ignorable characters (no table, but `hello...world`
+  is one word); keep `wordEnd` private (its conformance file could not be tested).
+- Proposed (branch `unicode-case`): **a dot above the letter that title case capitalizes is mapped to
+  title case with it**, where the standard's definition lowers everything after the first letter. WHY:
+  lowered, the dot of a Turkic `I` + U+0307 disappears, which makes it another letter, and a
+  Lithuanian capital keeps a dot it does not have. ALTERNATIVE: the definition to the letter.
+- Proposed (branch `unicode-case`): **`char.byteLength` is the number of bytes UTF-8 encodes it in**,
+  the name `string` has for the same count. ALTERNATIVES: `utf8Length` (a second word for one thing);
+  `encodedLength` (does not say in what).
 - Settled on the user's delegation 2026-12-24 (branch `unicode-properties`): **a character's Unicode properties are functions of
   [`avin.unicode`](/spec/system-library/#character-properties)**, `script(c)`, `bidiClass(c)` and the
   rest, each of a `char` or of an `int` code point. WHY: text layout works on arrays of code points,

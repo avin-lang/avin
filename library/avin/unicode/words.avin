@@ -1,0 +1,119 @@
+module avin.unicode
+
+// Where the words of a string end, by the default word boundaries of Unicode's text segmentation
+// (UAX #29) at version 17.0.0.
+
+// The word break property, decoded the first time a character beyond ASCII asks for it.
+private lazy val WordBreaks: RunMap = runMap(WordBreakRuns)
+
+// The word break values, as the table numbers them. It adds 32 for a pictographic character.
+private val WordOther: int = 0
+private val WordCr: int = 1
+private val WordLf: int = 2
+private val WordNewline: int = 3
+private val WordExtend: int = 4
+private val WordZwj: int = 5
+private val WordFormat: int = 6
+private val WordRegionalIndicator: int = 7
+private val WordKatakana: int = 8
+private val WordHebrewLetter: int = 9
+private val WordLetter: int = 10
+private val WordSingleQuote: int = 11
+private val WordDoubleQuote: int = 12
+private val WordMidNumLet: int = 13
+private val WordMidLetter: int = 14
+private val WordMidNum: int = 15
+private val WordNumeric: int = 16
+private val WordExtendNumLet: int = 17
+private val WordSpace: int = 18
+
+private wordBreak(c: char) -> int
+  if c.isAsciiLetter then return WordLetter
+  if c == ' ' then return WordSpace
+  WordBreaks.valueOf(int(c), 0)
+
+private isLetterKind(kind: int) -> bool = kind == WordLetter or kind == WordHebrewLetter
+
+// Whether it is passed over inside a word: it belongs to the character before it.
+private isJoinedKind(kind: int) -> bool = WordExtend <= kind <= WordFormat
+
+private isLineKind(kind: int) -> bool = WordCr <= kind <= WordNewline
+
+// The kind of the first character at or after `from` that is not joined to the one before it, or
+// `WordOther` at the end.
+private nextWordKind(text: string, from: int) -> int
+  var i = from
+  while i < text.byteLength
+    val c = text.charAt(i)
+    val kind = wordBreak(c) & 31
+    if not isJoinedKind(kind) then return kind
+    i += c.byteLength
+  WordOther
+
+// Whether it joins the letters on either side of it into one word.
+private isBetweenLetters(kind: int) -> bool =
+  kind == WordMidLetter or kind == WordMidNumLet or kind == WordSingleQuote
+
+// Whether it joins the digits on either side of it into one word.
+private isBetweenDigits(kind: int) -> bool =
+  kind == WordMidNum or kind == WordMidNumLet or kind == WordSingleQuote
+
+// Whether a letter or number goes on from a character of kind `last`, itself after one of kind
+// `before`, to one of kind `kind`, the next after that at or after `past`.
+private wordGoesOn(before: int, last: int, kind: int, text: string, past: int) -> bool
+  if isLetterKind(last)
+    if isLetterKind(kind) or kind == WordNumeric or kind == WordExtendNumLet then return true
+    if last == WordHebrewLetter and kind == WordSingleQuote then return true
+    if last == WordHebrewLetter and kind == WordDoubleQuote
+      return nextWordKind(text, past) == WordHebrewLetter
+    return isBetweenLetters(kind) and isLetterKind(nextWordKind(text, past))
+  if last == WordNumeric
+    if kind == WordNumeric or isLetterKind(kind) or kind == WordExtendNumLet then return true
+    return isBetweenDigits(kind) and nextWordKind(text, past) == WordNumeric
+  if last == WordKatakana then return kind == WordKatakana or kind == WordExtendNumLet
+  if last == WordExtendNumLet
+    if isLetterKind(kind) or kind == WordNumeric then return true
+    return kind == WordKatakana or kind == WordExtendNumLet
+  // A character between two letters or two digits, which was let in only with the second after it.
+  if isLetterKind(before)
+    return isLetterKind(kind) and (isBetweenLetters(last) or last == WordDoubleQuote)
+  before == WordNumeric and isBetweenDigits(last) and kind == WordNumeric
+
+// Whether the character whose value is `value` belongs to the word that ends in one of value
+// `previous`, whatever letters and digits are before that: a pictograph after a joiner, a space after
+// a space, the second half of a flag.
+private isPaired(previous: int, value: int, halfFlag: bool) -> bool
+  if previous == WordZwj and (value & 32) != 0 then return true
+  if previous == WordSpace and value == WordSpace then return true
+  halfFlag and value == WordRegionalIndicator
+
+// The byte offset at which the word that starts at byte offset `from` ends. Every character is in a
+// word: a run of letters, digits and what joins them (`don't`, `3.14`, `snake_case`), a run of
+// spaces, an emoji, or a punctuation mark on its own. `from` is below `text.byteLength`, at the start
+// or where another word ends.
+wordEnd(text: string, from: int) -> int
+  val first = text.charAt(from)
+  var i = from + first.byteLength
+  // The value of the character just before `i`, and the kinds of the last two that are not joined to
+  // the one before them.
+  var previous = wordBreak(first)
+  var last = previous & 31
+  var before = WordOther
+  // Whether the characters so far end in an odd number of regional indicators, half of a flag.
+  var halfFlag = last == WordRegionalIndicator
+  while i < text.byteLength
+    val c = text.charAt(i)
+    val value = wordBreak(c)
+    val kind = value & 31
+    val past = i + c.byteLength
+    if isLineKind(last) then return if last == WordCr and kind == WordLf then past else i
+    if isLineKind(kind) then return i
+    if not isJoinedKind(kind)
+      if not isPaired(previous, value, halfFlag) and not wordGoesOn(before, last, kind, text, past)
+        return i
+      halfFlag = kind == WordRegionalIndicator and not halfFlag
+      before = last
+      last = kind
+    previous = value
+    i = past
+  i
