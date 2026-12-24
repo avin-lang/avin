@@ -1,0 +1,105 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// The formatter's layout of a call's sole argument: it starts against the opening bracket, the closing
+// one follows its end, and a line too long is broken inside it.
+
+// The text laid out at `width`, without falling back to the source's breaks, and the same again.
+private argued(width: usize, text: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", text), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_reflowed_at(source_of("probe.avin", once), width).unwrap(), once)
+    once
+
+private inside(width: usize, line: string, wanted: string)
+    assert_eq(argued(width, s"main()\n  $line\n"), s"main()\n$wanted\n")
+
+@test("fmt: a binding whose sole argument is an `if` goes under its `=` where it then fits, and else breaks before the `else` and in the test")
+fmt_lone_argument_if()
+    val line = "val child = a(if right < size and a(right) > a(left) then right else left)"
+    inside(80, line, "  " + line)
+    inside(72, line, "  val child =\n    a(if right < size and a(right) > a(left) then right else left)")
+    inside(60, line, "  val child = a(if right < size\n      and a(right) > a(left) then right\n    else left)")
+    inside(60, "return a(if right < size and right > left then right else left)", "  return a(if right < size and right > left then right\n    else left)")
+
+@test("fmt: a sole `if` argument takes a line for each `elif` and `else`, a named one's value too, and `then` goes on the next line where that makes both fit")
+fmt_lone_argument_elif()
+    inside(72, "val picked = choose(if firstCandidate.isReady then firstCandidate elif secondCandidate.isReady then secondCandidate else fallback)", "  val picked = choose(if firstCandidate.isReady then firstCandidate\n    elif secondCandidate.isReady then secondCandidate\n    else fallback)")
+    inside(72, "val opt = configure(limit = if settings.isUnlimited then defaultMaximumLimit else settings.limit)", "  val opt = configure(limit = if settings.isUnlimited\n      then defaultMaximumLimit\n    else settings.limit)")
+
+@test("fmt: a sole lambda is broken after its `->`, a pattern's and a curried one's too, and its body then as any other")
+fmt_lone_argument_lambda()
+    inside(72, "val names = people.map(person -> person.firstName + \" \" + person.middleName + \" \" + person.lastName)", "  val names = people.map(person ->\n    person.firstName + \" \" + person.middleName + \" \" + person.lastName)")
+    inside(72, "val sized = tables.flatMap((Some(table)) -> table.columns.filter(c -> c.isVisible).map(c -> c.displayWidth))", "  val sized = tables.flatMap((Some(table)) ->\n    table.columns.filter(c -> c.isVisible).map(c -> c.displayWidth))")
+    inside(72, "val curried = pairs.map(a -> b -> combineTheTwoValues(a.firstComponent, b.secondComponent, extra))", "  val curried = pairs.map(a -> b ->\n    combineTheTwoValues(a.firstComponent, b.secondComponent, extra))")
+    inside(72, "val lam = people.map(p -> if p.isActive and p.age > minimumAge then p.fullName else p.shortName + \"x\")", "  val lam = people.map(p ->\n    if p.isActive and p.age > minimumAge then p.fullName\n    else p.shortName + \"x\")")
+    // What follows the call stays after its bracket.
+    inside(72, "val chained = people.filter(p -> p.age > minimumAge and p.isActive).map(p -> p.name).toVector.sorted", "  val chained = people.filter(p ->\n    p.age > minimumAge and p.isActive).map(p -> p.name).toVector.sorted")
+    // A body that is a call too long for the next line is broken inside its own brackets.
+    inside(60, "val curried = pairs.map(a -> b -> combineTheTwoValues(a.firstComponent, b.secondComponent, extra))", "  val curried = pairs.map(a -> b -> combineTheTwoValues(\n    a.firstComponent,\n    b.secondComponent,\n    extra,\n  ))")
+
+@test("fmt: a sole argument that is a call is broken in its own list, both closing brackets on one line, and nested ones the same way")
+fmt_lone_argument_call()
+    inside(72, "val joined = render(describe(firstColumnName, secondColumnName, thirdColumnName, fourthName))", "  val joined = render(describe(\n    firstColumnName,\n    secondColumnName,\n    thirdColumnName,\n    fourthName,\n  ))")
+    inside(60, "val built = Some(Some(Request(method = \"GET\", target = \"/a/long/path\", body = None)))", "  val built = Some(Some(Request(\n    method = \"GET\",\n    target = \"/a/long/path\",\n    body = None,\n  )))")
+
+@test("fmt: a sole argument with operators, an index included, breaks before its loosest, and a tighter one deeper")
+fmt_lone_argument_operators()
+    inside(72, "val cell = grid(rowOffset + rowIndex * columnCount + columnIndex + additionalOffsetForHeaders)", "  val cell = grid(rowOffset\n    + rowIndex * columnCount\n    + columnIndex\n    + additionalOffsetForHeaders)")
+    inside(60, "val cond = check(firstCondition(alpha, beta) and secondCondition(gamma, delta) or thirdOne(epsilon))", "  val cond = check(firstCondition(alpha, beta)\n      and secondCondition(gamma, delta)\n    or thirdOne(epsilon))")
+    inside(60, "val negated = check(not (firstCondition(alpha, beta) and secondCondition(gamma, delta) or thirdOne))", "  val negated = check(not (firstCondition(alpha, beta)\n      and secondCondition(gamma, delta)\n    or thirdOne))")
+
+@test("fmt: a sole argument with nowhere to break, a string, an interpolation, a name or a short call, stays on its long line")
+fmt_lone_argument_unbroken()
+    for line in ["val a = log(\"one string that is much too long for the line it is on\")", "val a = log(s\"a hole holds ${f(1, 2)} and nothing in it is ever broken, no\")", "val a = someRatherLongFunctionName(someRatherLongArgumentName(shortName))"]
+        for width in 20..60
+            val out = argued(width, s"main()\n  $line\n")
+            assert(out == s"main()\n  $line\n" || out.contains("val a =\n"))
+            assert(!out.contains("(\n"))
+
+@test("fmt: a sole argument the source put on its own line is joined to its call, and a list written one item per line inside it is kept")
+fmt_lone_argument_joined()
+    inside(72, "val a = f(\n    g(x) + 1\n  )", "  val a = f(g(x) + 1)")
+    inside(72, "val a = f(\n    g(\n      x,\n      y,\n    )\n  )", "  val a = f(g(\n    x,\n    y,\n  ))")
+
+@test("fmt: several arguments keep one line each, a trailing `if` broken under itself, and a lone tuple keeps its brackets")
+fmt_lone_argument_several()
+    inside(60, "val last = combine(first, second, if firstCandidate.isReady then firstCandidate else secondCandidate)", "  val last = combine(\n    first,\n    second,\n    if firstCandidate.isReady then firstCandidate\n    else secondCandidate,\n  )")
+    inside(20, "val p = (somewhatLongName,)", "  val p = (\n    somewhatLongName,\n  )")
+
+@test("fmt: a header's sole argument goes on four columns in, clear of its block, and no line ends at its lambda's `->`")
+fmt_lone_argument_header()
+    val broken = "  if xs.exists(x -> someLongPredicateName(x, anotherArgument)\n      and anotherPredicate(x))\n    report(1)"
+    inside(72, "if xs.exists(x -> someLongPredicateName(x, anotherArgument) and anotherPredicate(x)) then report(1)", broken)
+    inside(72, "if xs.exists(x -> someLongPredicateName(x, anotherArgument) and anotherPredicate(x))\n    report(1)", broken)
+    inside(60, "for x in xs.filter(x -> firstPredicate(x) and secondPredicate(x))\n    report(x)", "  for x in xs.filter(x -> firstPredicate(x)\n      and secondPredicate(x))\n    report(x)")
+
+@test("fmt: a header's call with no break inside it keeps its long line, and one after a list that breaks does not end a line at its `->`, the arms a step under either")
+fmt_lone_argument_header_long()
+    val arms = "      Ok(c) -> c.close()\n      Err(e) -> report(e)\n"
+    val src = s"main()\n  if secure\n    serverOfCertificate.flatMap(stream -> openTheStreamOf(stream)) match\n$arms"
+    assert_eq(argued(56, src), src)
+    val listed = s"main()\n  if secure\n    TlsServer.of(certificate, key).flatMap(s -> TlsStream.server(tcp, s)) match\n$arms"
+    assert_eq(argued(56, listed), s"main()\n  if secure\n    TlsServer.of(\n      certificate,\n      key,\n    ).flatMap(s -> TlsStream.server(tcp, s)) match\n$arms")
+
+@test("fmt: a sole `for … yield` breaks before its `yield` and never among its generators, whose commas make no list")
+fmt_lone_argument_comprehension()
+    inside(60, "println(for a in xs, b in xs if a < b, c in xs if b < c yield a + b)", "  println(for a in xs, b in xs if a < b, c in xs if b < c\n    yield a + b)")
+    inside(60, "println((for x in Maybe(Some(2)), y in Maybe(Some(5)) if x < y yield x + y).show())", "  println((for x in Maybe(Some(2)), y in Maybe(Some(5)) if x < y\n    yield x + y).show())")
+    // A `do` loop, a lambda's body, breaks in the call after its `do`.
+    val out = argued(60, "main()\n  val r = send(p -> for i in 0..<n do p.command(\"INCR\", someKeyName(i)))\n")
+    assert(out.contains("for i in 0..<n do"))
+
+@test("fmt: a lambda is not broken after its `->` where the statement has lines that would move when it is read again")
+fmt_lone_argument_reads_back()
+    val out = argued(60, "main()\n  assert(wrapped.length == n and range(n).forall(i -> wrapped(i) == f(n + i)) and rest.isEmpty)\n")
+    assert(!out.contains("->\n"))
+    val _ = argued(60, "make[T](head: T, tail: LazyList[T]) -> LazyList[T] = lazily(list -> cell(head, tail, list))\n")
+
+@test("fmt: a `match` arm's sole argument breaks as any other")
+fmt_lone_argument_arm()
+    val src = "g(x: Shape) -> int = x match\n  Circle(r) -> compute(if r > 10 and r < 20 then someValueOfCircle(r) else anotherValueOfCircle(r))\n  _ -> 0\n"
+    assert_eq(argued(72, src), "g(x: Shape) -> int = x match\n  Circle(r) -> compute(if r > 10 and r < 20 then someValueOfCircle(r)\n    else anotherValueOfCircle(r))\n  _ -> 0\n")
