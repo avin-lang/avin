@@ -183,7 +183,7 @@ None
   literal, ranged or predicate type that admits it. Of two literal types that hold it, the one whose
   values are all the other's is the more specific.
 - **A decoder reads a field of a literal type at its root** and answers its error for any other value,
-  naming the ones allowed: `` method: PUT is not "GET" | "POST" ``. As with a ranged type, that is the
+  naming the ones allowed: `` method: the value is not "GET" | "POST" ``. As with a ranged type, that is the
   field itself: a `Vector[Method]` has no decoder, since a collection's elements are not admitted one
   by one.
 - Written as a type argument in an expression, a literal is an index, `m["GET"]`; name the type by an
