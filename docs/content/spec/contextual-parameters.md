@@ -41,7 +41,7 @@ everywhere. Givens do not take part in that:
 - **A contextual parameter's type names no type parameter**, of its function or of an enclosing
   class, trait or impl: `using codec: Codec[T]` is an error. Its type is fixed where the function is
   declared, so every call resolves it the same way at every instance. What a type parameter needs
-  of its argument is a bound.
+  of its argument is a bound, and a value whose type depends on one is an ordinary parameter.
 - **A given has no type parameters.** A given is a value, and no value in Avin is generic.
 - **A given's type is a type of the program's own kind**: a class, an object's type, a trait used as
   a type, a `data` type or an [opaque type](/spec/declarations/#opaque-types), with closed type
@@ -316,8 +316,9 @@ Each error is at the place a reader would change, and says what to write:
   position is shown how it is passed: "expected `(Log) -> unit`, but `note` takes `log` after
   `using`; pass `log -> note(log = log)`".
 - *positional*: "`tx` is a contextual parameter of `insert`, passed by name: `tx = …`".
-- *a type parameter*: "`codec: Codec[T]` names the type parameter `T`; a contextual parameter's
-  type is fixed where its function is declared, and what `T` needs is a bound: `[T: Codec]`".
+- *a type parameter*: "`codec: Codec[T]` names the type parameter `T`, and a contextual
+  parameter's type is fixed where its function is declared; take `codec` as an ordinary parameter,
+  before the `using`".
 - *a built-in type*: "a given is of a class, object, trait or data type: `int` would be given
   wherever an `int` is asked for; give it a type of its own (`data Retries(count: int)`)".
 - *no given for a function value*: "this `(using Tx) -> int` needs a `Tx` for its `using` section,
