@@ -9300,6 +9300,24 @@ private compare_values(l: *Lowering, op: CompareOp, t: &Type, a: Operand, b: Ope
         return compare(l, compare_op(op, Int(32)), order, ConstInt(32, 0))
     compare(l, compare_op(op, t), a, b)
 
+/** `a op b` by `Ord`'s order of the type `t`, a built-in one: the comparison of its values, but on a
+ * real, whose order has NaN after every other number and equal to itself where the machine's
+ * comparisons are false. Only `b` being NaN puts a number before it or level with it, and only `a`
+ * being NaN puts one after it, so each answer takes one more test. */
+private order_values(l: *Lowering, op: CompareOp, t: &Type, a: Operand, b: Operand) -> Operand
+    if !(*t is Real) then return compare_values(l, op, t, a, b)
+    op match
+        Less -> real_before(l, FGe, a, b, a)
+        LessEqual -> binary(l, MBool, OpOr, compare(l, FLe, a, b), compare(l, FNe, b, b))
+        Greater -> real_before(l, FLe, a, b, b)
+        GreaterEqual -> binary(l, MBool, OpOr, compare(l, FGe, a, b), compare(l, FNe, a, a))
+        _ -> compare_values(l, op, t, a, b)
+
+/** Whether `a opposite b` fails, with `first`, the one that would come first, not a NaN. */
+private real_before(l: *Lowering, opposite: MirCmp, a: Operand, b: Operand, first: Operand) -> Operand
+    val fails = binary(l, MBool, OpXor, compare(l, opposite, a, b), ConstBool(true))
+    binary(l, MBool, OpAnd, fails, compare(l, FEq, first, first))
+
 /** An operand of a comparison: its value, a placeholder for a unit value, which has none and is equal
  * to every other, or `None` in code no path reaches. */
 private link_operand(l: *Lowering, e: &TExpr) -> Option[Operand]
@@ -9309,7 +9327,8 @@ private link_operand(l: *Lowering, e: &TExpr) -> Option[Operand]
 
 // One link of a comparison chain between values of types `x` and `y`, which may name the instance's
 // type parameters. `==` and `!=` are equality of any type; `<` and the others are the machine's on a
-// built-in type and `Ord`'s methods on any other.
+// built-in type and `Ord`'s methods on any other. On a value whose type is written as a type parameter
+// they are `Ord`'s whatever type the instance has for it, which on a real differs over NaN.
 private compare_link(l: *Lowering, op: CompareOp, x: &Type, y: &Type, a: Operand, b: Operand) -> Operand
     val s = concrete(l, x)
     val t = concrete(l, y)
@@ -9350,9 +9369,25 @@ private compare_link(l: *Lowering, op: CompareOp, x: &Type, y: &Type, a: Operand
         val left = if is_scalar_union(s) then cell_as_any(l, s, a) else a
         val right = if is_scalar_union(t) then cell_as_any(l, t, b) else b
         return compare_values(l, op, s, left, right)
-    if is_machine_scalar(s) then return compare_values(l, op, s, a, b)
+    if is_machine_scalar(s)
+        val written = solve(l.program.vars, x)
+        return if *written is Real then compare_values(l, op, s, a, b) else order_values(l, op, s, a, b)
     val name = compare_operator_method(op).unwrap().method
+    // Two values written as a distinct type of `real` have the operators two `real`s have.
+    if *solve(l.program.vars, x) is Opaque(_, _, _, _) && orders_as_real(l, s, name) then return compare_values(l, op, Real, a, b)
     operator_call(l, s, name, [a, b], Some(MBool)).unwrap_or(ConstBool(false))
+
+/** Whether the opaque type `t` is a distinct type of `real`: laid out as one, with `real`'s own `Ord`
+ * method `name` in its table, where any other opaque type has only what its own impls give it. */
+private orders_as_real(l: *Lowering, t: &Type, name: string) -> bool
+    if !(*representation(t) is Real) then return false
+    val position = core_position(l, l.program.core.method_named(name).unwrap())
+    val own = checker_table(l, t)
+    val base = checker_table(l, Real)
+    if position >= own.len() || position >= base.len() then return false
+    own[position] match
+        Some(m) -> base[position] is Some(n) && m == n
+        None -> false
 
 /** A call of a runtime entry point that returns a value. */
 private runtime_call(l: *Lowering, symbol: string, params: []MirType, result: MirType, args: []Operand) -> Operand
@@ -10105,7 +10140,7 @@ private core_call(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr]) -
     if name == "hash" then return Some(hash_value(l, t, ops[0]))
     if is_machine_scalar(t)
         if name == "negate" then return Some(negate_value(l, t, ops[0], e.span))
-        if method_compare_op(name) is Some(op) then return Some(compare_values(l, op, t, ops[0], ops[1]))
+        if method_compare_op(name) is Some(op) then return Some(order_values(l, op, t, ops[0], ops[1]))
         if method_binary_op(name) is Some(op) then return Some(scalar_arith(l, t, op, ops[0], ops[1], e.span))
     operator_values(l, t, name, values, machine(l, e.ty))
 

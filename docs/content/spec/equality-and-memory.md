@@ -48,13 +48,19 @@ display. A type parameter no field needs the trait of [is not asked for
 it](/spec/derivation/#derives-with-a-library-trait): `data Id[S](n: long) derives Ord` orders an
 `Id[Plain]`.
 
-**`compare` is a total order, `real`'s too.** The operators on reals are IEEE 754's, so `<`, `<=`,
-`>`, `>=` and `==` are false where either side is NaN, and `!=` is true; the methods they are written
-with, `less` to `greaterOrEqual` and `equals`, answer the same, and so does generic code over a
-`T: Ord` that writes an operator. `compare` orders the reals by value with **NaN after every other,
-the infinity included, and equal to itself**, whatever its sign and payload; `-0.0` and `0.0` are
-equal, as `==` has them and their hash agrees. What puts values in order goes by `compare`, and so
-works with a NaN among them:
+**`compare` is a total order, `real`'s too.** It orders the reals by value with **NaN after every
+other, the infinity included, and equal to itself**, whatever its sign and payload; `-0.0` and `0.0`
+are equal, as `==` has them and their hash agrees. `Ord`'s methods `less`, `lessOrEqual`, `greater` and
+`greaterOrEqual` go by it, and so do `<`, `<=`, `>` and `>=` in generic code, on values whose type is a
+type parameter: `a <= b or b <= a` holds for any two values of a `T: Ord`.
+
+**Between two values written as `real`s the operators are IEEE 754's instead**, or as a distinct type
+of `real`: `<`, `<=`, `>` and `>=` are false where either side is NaN. That is the one difference
+between the two, and only a NaN shows it. `==` has no such pair of meanings: a NaN equals nothing,
+itself included, on a `real`, by `equals` and through a `T: Eq` alike, so in generic code `a <= b and
+a >= b` holds for two NaNs where `a == b` does not; ask `a.compare(b) == 0`.
+
+What puts values in order goes by `compare`, and so works with a NaN among them:
 
 - the sorts put NaN last, a descending one first; `search` finds it there; a priority queue takes it
   out first;
@@ -70,7 +76,6 @@ works with a NaN among them:
 `max` and `min` are arithmetic, as `math.max` is: NaN where any value is NaN, wherever it stands,
 whether written `a max b`, `max(a, b, c)` or `xs.max`. `x.clamp(low, high)` leaves a NaN `x` as it is,
 traps on a NaN `low`, which orders after every other `high`, and takes a NaN `high` for no upper bound.
-Code of your own that needs an order over a `T: Ord`, rather than an operator, calls `compare`.
 
 ```text
 val xs = [2.0, real.NaN, 1.0]
@@ -78,6 +83,9 @@ xs.sorted                          // [1, 2, NaN]
 xs.max                             // NaN
 real.NaN.compare(1.0)              // 1
 real.NaN < 1.0 or real.NaN >= 1.0  // false
+
+atLeast[T: Ord](a: T, b: T) -> bool = a >= b
+atLeast(real.NaN, 1.0)             // true
 ```
 
 All five derivations are [derive templates](/spec/derivation/#the-built-in-derivations) in the core
