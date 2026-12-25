@@ -21699,8 +21699,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
   - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
     whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
-    It is not complete: what is stored through a shared, trait or callback-lent handle is not seen, nor
-    is what C code Sysl calls keeps without its declaration saying so.
+    It is not complete: what is stored in a handle held in an `Option`, a collection or a mirror, or one a
+    callback is given or answers, is not seen, nor is what C code Sysl calls keeps without its declaration
+    saying so.
     ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
     parameter saying it is borrowed (says what the type says already).
   - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are
@@ -21709,6 +21710,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
+- Proposed 2026-12-24 (branch `lent-arrays`; [filled arrays](/spec/sysl-bindings/#filled-arrays)): **an
+  `Array[byte]` that is a binding's own parameter is lent for the call where Sysl's compiler finds that the
+  call keeps nothing of it, and copied in and back where it keeps the slice or the check cannot tell.** WHY:
+  the shims lent every such array in place, and a Sysl function that kept the slice read freed memory after
+  a collection. Lending is what makes reading a file or a socket cost no copy, and a copy is what the binding
+  promised, so a function that keeps its slice works as written, and only it pays.
+  ALTERNATIVES: refusing the binding, as a kept `ByteView` is (breaks bindings that are right by the
+  promise, and the cure it could name, a `Vector[byte]`, loses what the function writes); always copying
+  (slows every read and write). What it costs: whether a callback's writes to the array during the call are
+  seen depends on what the Sysl function does, which the chapter says.
+  - **The check sees every handle passed by itself**: a call lent bytes takes each handle's reference from a
+    parameter that is always empty where that holds one, so Sysl follows the value a `shared`, trait or
+    callback-lent handle holds too, and a `ByteView` gains the same. An array beside a handle in an
+    `Option`, a collection or a mirror, or one a callback is given or answers, is copied.
 
 ## Open
 
