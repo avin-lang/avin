@@ -1013,7 +1013,10 @@ reported at its own place, as it is anywhere else. So is one in what `old(…)` 
   `4200.00`). A derived `Display` or `Debug` of a data type shows such a field as its
   base would.
 - A derive template's walk sees a field's declared type: a `FieldType` names `Percent`, and a template
-  bounded by a trait reaches the field through its base's impl.
+  bounded by a trait reaches the field through its base's impl. `T.walkShape`, which has no value to
+  pass, gives its hook the declared type where that meets the hook's bound, and the root where it does
+  not: a trait with a member answering `Self` in a `Result` has no impl for `Percent`, and the field is
+  described as the `int` it is built from.
 - **`T.build(b)` checks what it makes.** A field of a ranged or predicate type is read through the
   builder's `field` or `missing` hook at its root, and admitted as it is supplied; a distinct type
   admits every value of its base. A builder's input comes from outside, so a failure is never a trap:

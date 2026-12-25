@@ -322,7 +322,7 @@ error: the lambda passed to `spawn` may use only sendable values from around it,
 
 A captured `var` lives in a box on the heap that the closure would share with the code that made
 it, so it is never captured for another thread, whatever its type: the closure copies it into a
-`val` first, or the two share an `Atomic`. A closure is checked by what it captures, the closures
+`val` first, or the two share an `Atomic`, or a `Mutex` where the value is itself mutable. A closure is checked by what it captures, the closures
 it makes and the local functions it calls included; a method value captures its object, so
 `spawn(counter.tick)` needs a sendable `counter`; and a by-name body, as `Future(body)` takes, is a
 closure too. A function value of a plain function type is not sendable, since its type does not say

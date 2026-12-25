@@ -20202,8 +20202,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   shared field; not built.
 - Settled on the user's delegation 2026-12-22 (branch `tour-ch5`;
   [the interactive session](/getting-started/#the-interactive-session)): **the REPL echoes an instance of a class the session
-  declared with no `Debug` of its own as its debug form**, `Light(on = false)`: the class's name and
-  each `val`/`var` of its constructor in order, each field echoed the same way, `<function>` for a
+  declared with no `Debug` of its own as its debug form**: the class's name and
+  each `val`/`var` of its constructor in order (written as below), each field echoed the same way, `<function>` for a
   function, `…` for an instance already being echoed further out (a cycle); a class with no such
   field is its bare name, as a derived `Debug` writes one with no parameters. A value inside another
   type's `Debug` (an `Option`, a vector) is that type's to write, so a class there still shows by its
@@ -20214,6 +20214,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
   REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs
   from what `%?` writes.
+- Proposed (branch `tour-leftovers`): **the message for a missing bound shows the type parameter as
+  it is then written**, `` `+` on `T` needs `T` to have the bound `Add`; write `[T: Ord & Add]` ``,
+  the bounds and the variance it has kept, and only where the bound may be added: not on a method's
+  own parameter where the method may override or implement another, nor on one bounded by another
+  parameter. A trait's `Self` is told to have the trait require it. ALTERNATIVES: always show
+  `[T: Add]` (drops a bound the parameter has, and is refused on an override).
+- Proposed (branch `tour-leftovers`;
+  [the interactive session](/getting-started/#the-interactive-session)): **that echo has the shape of a derived `Debug`**,
+  `hall: Light = Light(false)`, no longer `Light(on = false)`, with `_` in the place of a
+  constructor parameter the session cannot read (one that is no `val` or `var`, or is private).
+  WHY: [Display and Debug](/spec/equality-and-memory/#display-and-debug) gives one shape for a
+  value written by its fields, and adding `derives Debug` to the class should not change how the
+  session writes it; the names made a third form. The `_` keeps each value in its parameter's place,
+  where leaving one out would put the next value there. ALTERNATIVES: name the fields in every
+  derived `Debug` (changes every data type's rendering, and each test that pins one); leave the
+  unreadable parameters out (reads as a constructor call of fewer arguments).
 - Proposed (branch `tour-ch5`): **clause coverage's message offers the call of wildcards for the
   rest in every form**, `missing `fee(Voucher(_))`; add a clause for it, or `fee(_)` for the rest`,
   as a `match` offers `_`; several parameters name one call, as a tuple's `match` names one value.
@@ -20505,8 +20521,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   start of a body (they are part of the language).
 - Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
   how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
-  to compare the result"), the link before the failing one grouped, or at the first link the one
-  after it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
+  to compare the result"), every link before the failing one grouped, or every link after it, offered
+  only where a `bool` stands beside it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
   and points at `.flatten` for `Option` elements, or a guard otherwise; **alternatives that bind
   names** are one error for the pattern, the names standing defined (as values in error) in the arm;
   **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
@@ -21934,6 +21950,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
   arguments without `--check`**: ``2 files are not formatted; `avin fmt --width 80 src` rewrites them``, each
   argument quoted as a shell needs.
+- Settled on the user's delegation 2026-12-25: **`T.walkShape` gives its hook a field of a ranged or
+  predicate type at the declared type where that meets the hook's bound, and at its root where it does
+  not** ([contracts](/spec/contracts/#display-and-derivation)). WHY: a decoder's bound has a member
+  answering `Result[Self, …]`, which a `Percent` does not have from `int`, so a template that both
+  builds a type and describes it, as a JSON decoder with a schema does, could build such a field and not
+  describe it. ALTERNATIVES: always the root, as `build` does, which hides the declared type from a hook
+  that had it before; refusing, as before, which leaves each such template to do without a description.
+- Proposed (branch `advice-that-works`): **the first repair a message offers, applied word for word,
+  compiles and does what the program meant; where none can be known, the message says what is wrong
+  and offers nothing.** Each repair is applied in a test (`tests/run/advice_applied.avin`). So `as`
+  offers a call only where the call is accepted, a test where the type is narrower, and `toString` for
+  a `string`; a contextual parameter naming a type parameter is offered an ordinary parameter; an
+  `Atomic` is offered only for a sendable value, a mutable one being held in a `Mutex`; a member with
+  no parameter list is offered the lambda the function type takes (`_ -> x.head`); a `?` in a `map`
+  is offered `traverse` first; `m(k) += v` on an immutable map is offered a mutable one with a default
+  value; a comparison chain is offered a grouping only beside a `bool`; and a `break` with a value in
+  a `for` with several generators is offered a function that returns it. WHY: the tour book's readers
+  followed each message into a second error. ALTERNATIVES: an `else` allowed on a `for` with several
+  generators (no one loop owns its `break`s); a bound `[T: Codec[T]]` for a contextual parameter (it
+  asks the type itself to be the codec, another program); every grouping of a chain offered (most
+  compare a `bool` with a number).
 
 ## Open
 
