@@ -98,7 +98,37 @@ a square of area 2.25
 
 `describe` has a body in the trait, so `Square` gets it as it is, and `Circle` replaces it with its
 own. A `Vector[Shape]` holds squares and circles alike, and each call of `describe` runs the method of
-the object it is called on. The [trait](/spec/declarations/#trait) section has more.
+the object it is called on.
+
+A method that replaces another often only adds to it. `super` calls the one replaced:
+
+```avin run
+trait Greeter
+  name -> string
+  greet() -> string = s"hello, $name"
+
+trait Counter
+  greet() -> string = "one, two, three"
+
+class Host(val name: string): Greeter
+  override greet() -> string = super.greet() + ", and welcome"
+
+class Teacher(val name: string): Greeter, Counter
+  override greet() -> string = super[Greeter].greet() + ": " + super[Counter].greet()
+
+main()
+  println(Host("Ada").greet())
+  println(Teacher("Tom").greet())
+```
+
+```text output
+hello, Ada, and welcome
+hello, Tom: one, two, three
+```
+
+`Teacher` has a `greet` from each of its traits, so it must write its own, and it says which one it
+calls by the trait's name in brackets. The [trait](/spec/declarations/#trait) section has more, and
+[what an override replaces](/spec/declarations/#calling-what-an-override-replaces) has all of `super`.
 
 ## Inheritance
 

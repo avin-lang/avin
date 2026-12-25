@@ -65,7 +65,8 @@ a decision changes, this page and the chapter change together.
 - An abstract method is a method without a body, allowed only in an `abstract` class; an abstract
   class cannot be instantiated, and every concrete subclass implements each abstract method.
 - A call through a receiver whose static type is an `open` or `abstract` class reaches the override
-  of the object's class; a call through a final class's type, and `super.m()`, are direct.
+  of the object's class; a call through a final class's type, and `super.m()`, are direct. `super`
+  names a trait's default as well as a superclass's method (settled by the user 2026-12-25, below).
 - `if` and `match` branches yielding different classes join to their nearest common superclass;
   where they have none, to the expected type when both conform to it, such as a trait.
 - A class implementing a trait's method marks it `override`, whether the trait's method is abstract
@@ -22011,6 +22012,38 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
   `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
   ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
+- Settled by the user 2026-12-25 (branch `trait-super`;
+  [calling what an override replaces](/spec/declarations/#calling-what-an-override-replaces)): **where
+  a type inherits several implementations of a method, plain `super.m()` is an error that names them,
+  and the program chooses one by name.** The order of the traits never decides. WHY: the `:` list says
+  what a type conforms to, so reordering it must not change what a program does, and what
+  `super.m()` calls can be read from the declarations. Allowing more later breaks no program;
+  changing a silent choice would.
+- Settled by the user 2026-12-25 (branch `trait-super`): **`super` inside a trait calls the default it
+  overrides, of the trait it requires.** It is fixed by the declaration and never depends on the
+  class that conforms. WHY: as for the last.
+- Proposed (branch `trait-super`): **the choice is written `super[Base].m()`**, `Base` the superclass
+  or a trait the type conforms to, bare or through its module and without type arguments. WHY:
+  brackets after a name hold a type everywhere in Avin, and `super` is no value and takes no type
+  arguments, so nothing else could be meant; a method's own type arguments stay after its name,
+  `super[Source].map[int](f)`. ALTERNATIVES: `Base.super.m()`, which reads as a member of `Base`;
+  `super(Base).m()`, which reads as a call; `Base.m(self)`, which is how a static member is called
+  and would look like a virtual call; taking the type arguments too, `super[Source[int]]`, which say
+  nothing, since a type conforms to a trait once.
+- Proposed (branch `trait-super`): **`super` reaches a trait's default wherever a method can take its
+  place**: in a class, an object, a trait, and an impl for a class, a `data` type, some instances of
+  one, or a built-in type; and in any method of the type, as `super` on a superclass is. An impl
+  that adds methods to another module's type or to a trait has none, nor has one of a trait for a
+  trait type, whose objects need not conform to the trait the default is written for.
+  ALTERNATIVES: only in a method marked `override`, which an impl's are not; only the method of the
+  same name, which a class's `super` never was held to.
+- Proposed (branch `trait-super`): **`super[Base].m()` reaches only what the type inherits.** Where a
+  trait or the superclass overrides `Base`'s `m`, naming `Base` is an error that says whose stands.
+  WHY: a parent that replaces a default has a reason to, as a superclass's superclass cannot be
+  reached past it. ALTERNATIVE: calling any trait's default by name, overridden or not.
+- Proposed (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
+  it lacks. ALTERNATIVE: `super.zero` in an impl's static member calling the trait's static default,
+  which can be added without breaking a program.
 
 ## Open
 
