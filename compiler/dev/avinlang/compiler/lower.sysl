@@ -2032,6 +2032,7 @@ private constant_vector(l: *Lowering, e: &TExpr, elements: Buf[&TExpr]) -> Optio
 // read-only data, the `type_of` intrinsic's value: a named type by its name and the module declaring
 // it, a built-in one with the empty module, and a tuple, a function type or a union named for its
 // form with its parts as arguments, as the checker writes a field's declared type (`field_type_code`).
+// A ranged or predicate type says what it narrows (`narrowing_description`).
 // The type's parameters are substituted first, so `parameter` is set nowhere an instance is complete.
 // Equal types are one object, since a constant is named by its content. `None` where a type has more
 // than 1056 arguments, more than `shared_vector` lays out.
@@ -2085,10 +2086,67 @@ private type_description(l: *Lowering, t: &Type) -> Option[Operand]
     values.push(string_constant(l, home))
     values.push(vector)
     values.push(ConstBool(parameter))
+    values.push(narrowing_description(l, t)?)
+    Some(shared_variant(l, shape, values))
+
+/** The `Option[TypeNarrowing]` of the `FieldType` describing `t`, as `narrowing_code` writes it in a
+ * field's shape: a ranged or predicate type's base, its own interval and whether it has a predicate,
+ * and `None` for any other type. */
+private narrowing_description(l: *Lowering, t: &Type) -> Option[Operand]
+    val narrowing_type: &Type = Data(core_data(l, "TypeNarrowing")?, "TypeNarrowing", buf())
+    val (id, base) = *t match
+        Opaque(id, _, _, repr) ->
+            if !narrows_alias(l, id) then return shared_option(l, narrowing_type, None)
+            (id, repr)
+        _ -> return shared_option(l, narrowing_type, None)
+    val rule = l.program.narrow_rules[id]
+    val interval_type: &Type = Data(core_data(l, "TypeInterval")?, "TypeInterval", buf())
+    val interval = rule.interval match
+        Some(v) -> Some(interval_description(l, interval_type, t, v)?)
+        None -> None
+    var values: Buf[Operand] = buf()
+    values.push(type_description(l, base)?)
+    values.push(shared_option(l, interval_type, interval)?)
+    values.push(ConstBool(rule.predicated))
+    shared_option(l, narrowing_type, Some(shared_variant(l, layout(l, narrowing_type).variants[0], values)))
+
+/** Interval `v` of the ranged type `t` as a `TypeInterval`. */
+private interval_description(l: *Lowering, interval_type: &Type, t: &Type, v: Interval) -> Option[Operand]
+    val character = *representation(t) is Char
+    var values: Buf[Operand] = buf()
+    if v.real_root
+        values.push(ConstReal(v.low_real))
+        values.push(ConstReal(v.high_real))
+        values.push(ConstBool(v.open))
+    else
+        val bits: u32 = if character then 32 else 64
+        values.push(ConstInt(bits, v.low))
+        values.push(ConstInt(bits, v.high))
+    val wanted = if v.real_root then "RealInterval" elif character then "CharInterval" else "IntegerInterval"
+    val variants = l.program.data[core_data(l, "TypeInterval")?].variants
+    for i in 0..<variants.len()
+        if variants[i].name == wanted then return Some(shared_variant(l, layout(l, interval_type).variants[i], values))
+    None
+
+/** A data value of the variant laid out as `shape`, of the constants `values`, as an object named by
+ * its content and shared with every equal one. */
+private shared_variant(l: *Lowering, shape: VariantLayout, values: Buf[Operand]) -> Operand
+    if l.descriptors[shape.descriptor].constant then return ConstObject(shape.descriptor)
     var fields: Buf[ConstantField] = buf()
     for i in 0..<values.len()
         if shape.fields[i] is Some(slot) then fields.push(ConstantField(slot.offset, slot.ty, values[i]))
-    Some(constant_object(l, shape.descriptor, l.descriptors[shape.descriptor].size, fields, true))
+    constant_object(l, shape.descriptor, l.descriptors[shape.descriptor].size, fields, true)
+
+/** An `Option[element]` of the constant `value`, or `None`. */
+private shared_option(l: *Lowering, element: &Type, value: Option[Operand]) -> Option[Operand]
+    var args: Buf[&Type] = buf()
+    args.push(element)
+    val t: &Type = Data(core_data(l, "Option")?, "Option", args)
+    if pointer_option(l, t) then return Some(value.unwrap_or(NullAddress))
+    var values: Buf[Operand] = buf()
+    if value is Some(v) then values.push(v)
+    val variant = if value is Some(_) then some_variant(l) else none_variant(l)
+    Some(shared_variant(l, layout(l, t).variants[variant], values))
 
 // A `Vector[element]` of constants laid out as the library lays out the vectors it builds, named by
 // its content and shared with every equal one: only a value that answers the same vector every time

@@ -1108,6 +1108,47 @@ reused_generic_slots_in_the_other_order()
     val after = Count + "\n" + Show + "\nmain()\n    println(count([\"2\"]))\n    println(show([[\"x\", \"y\"]]))\n"
     rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "<program>.count", "2\n[<x>|<y>]\n")
 
+// Code holding a ranged type's description holds its interval, which no other text of the type shows: an
+// edit of the interval alone, or of the predicate being there, lowers that code again.
+
+/** A module whose ranged type is declared as `declared`, with a data type of a field of it. */
+private ranged_geo(declared: string) -> string = "module geo\n\ntype Percent = " + declared + "\n\ntype Few = int within 1..3\n\ndata Score(points: Percent, few: Few)\n\ntrait Fields\n    static fields() -> Vector[FieldType]\n\nderive Fields for T\n    static fields() -> Vector[FieldType] = T.shape.variants(0).fields.map(f -> f.fieldType)\n\ndata Kept(points: Percent) derives Fields\n"
+
+private const RangedMain: string = "import geo.{Percent, Few, Kept}\n\nlimits[A]() -> string\n    val t = typeOf[A]()\n    t.interval().map(i -> i.text()).getOrElse(\"any\") + (if t.hasPredicate() then \" and a rule\" else \"\")\n\nmain()\n    println(limits[Percent]())\n    println(limits[Few]())\n    println(typeOf[Vector[Percent]]().arguments(0).interval())\n    println(Kept.fields() == [typeOf[Percent]()])\n"
+
+private ranged_edit_prints(before: string, after: string, want: string) =
+    rebuild_prints(RangedMain, ranged_geo(before), PlainExtra, RangedMain, ranged_geo(after), PlainExtra, "", want)
+
+@test("a ranged type's interval edited is what a description says after a warm build")
+description_after_interval_edit() =
+    ranged_edit_prints("int within 0..100", "int within 0..50", "0..50\n1..3\nSome(IntegerInterval(0, 50))\ntrue\n")
+
+@test("a `real` interval that comes to leave its high end out says so after a warm build")
+description_after_exclusion_edit() =
+    ranged_edit_prints("real within 0.0..1.0", "real within 0.0..<1.0", "0..<1\n1..3\nSome(RealInterval(0, 1, true))\ntrue\n")
+
+@test("a predicate added to a ranged type is in its description after a warm build")
+description_after_predicate_edit() =
+    ranged_edit_prints("int within 0..100", "int within 0..100 where self != 7", "0..100 and a rule\n1..3\nSome(IntegerInterval(0, 100))\ntrue\n")
+
+@test("a base's interval edited is in the description of the type over it after a warm build")
+description_after_base_edit()
+    val main = "import geo.Teen\n\nmain()\n    println(typeOf[Teen]().narrowing.map(n -> n.base.interval()))\n"
+    val geo = "module geo\n\ntype Percent = int within 0..100\n\ntype Teen = Percent within 13..19\n"
+    rebuild_prints(main, geo, PlainExtra, main, edited(geo, "0..100", "0..99"), PlainExtra, "", "Some(Some(IntegerInterval(0, 99)))\n")
+
+@test("a ranged type's edited interval lowers the code compiled for the type and none of another ranged type's own functions")
+interval_edit_lowers_its_readers()
+    val dir = make_temp_dir("avin-ic-range").unwrap()
+    defer _ = remove_dir_all(dir)
+    _ = cached(program_of(dir, RangedMain, ranged_geo("int within 0..100"), PlainExtra), dir + "/cache")
+    val second = cached(program_of(dir, RangedMain, ranged_geo("int within 0..99"), PlainExtra), dir + "/cache")
+    val lowered = lowered_of(second)
+    assert(holds(lowered.fresh, "geo.Percent.is"))
+    assert(holds(lowered.fresh, "<program>.limits[opaque geo.Percent[]].lambda#1"))
+    assert(holds(lowered.reused, "geo.Few.is"))
+    assert(holds(lowered.reused, "geo.Few.entry"))
+
 // A value built of constants inside a function is made at compile time, and a reused function's
 // code names each such object by its name. An object holding a real used to be named by its place
 // among every such object the build had made so far, so a build that made another one first gave a
