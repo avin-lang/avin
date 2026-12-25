@@ -229,6 +229,20 @@ where no `?` or `return` could pass a failure on. A lambda written inside one is
 own and follows the rule. Values of every other type are dropped freely, a function with a warning
 (below): a statement such as `buffer.append(x)` that answers the buffer needs no `_ =`.
 
+### A `Result` kept and never read is warned of
+
+A `val` that holds a `Result` no code reads hides a failure as a dropped one does, so **it is warned
+of**, at the `val`:
+
+```avin
+save(text: string)
+  val saved = fs.writeText("out.txt", text) // warning: `saved` holds a `Result` that is never read
+  println("saved")
+```
+
+Reading it anywhere, a lambda included, is enough; `_ = e` drops it on purpose. `val _ = e` says as
+much, as does a name that begins with `_`, and neither is warned of.
+
 ### A function thrown away is warned of
 
 A function value thrown away is nearly always a call whose parentheses were forgotten, so **it
