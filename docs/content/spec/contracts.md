@@ -75,7 +75,9 @@ the clause and at the call that passed `-1`.
 
 `require`, `ensure` and `invariant` are keywords only where they begin a clause, at the start of a
 line in the places this chapter gives, followed by a space and the condition. Everywhere else they
-are ordinary names: a field `ensure`, a method `require(x)` and a local `invariant` stay legal.
+are ordinary names: a field `ensure`, a method `require(x)` and a local `invariant` stay legal. A
+condition may begin with a sign, written against its operand: `require -5 <= n` is a clause, and
+`require - 5` takes 5 from a value called `require`.
 
 ### `result` and `old`
 
