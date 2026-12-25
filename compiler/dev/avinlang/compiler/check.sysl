@@ -1110,6 +1110,8 @@ struct Checker
     whole_names: bool = false
     /** The local `val`s a program names, by `sendable_val_key`. */
     kept_results: Map[string, KeptResult] = map()
+    /** The tests `e is x` and `e is _`, which any value passes, by `span_key`. */
+    sure_tests: Map[string, SureTest] = map()
     /** The value being checked that a declaration with no type gives a name, for what is said of a `_`
      * in it. */
     untyped: Option[UntypedValue] = None
@@ -1977,6 +1979,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     val tests = check_tests(&c)
     warn_lost_functions(&c)
     warn_unread_results(&c)
+    warn_sure_tests(&c)
     val completions = finish_completion(&c)
     val references = finish_index(&c)
     val overrides = finish_ties(&c)
@@ -19993,7 +19996,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                         if i != j then others.push(typed[i])
                     val covered = decl.clauses[j].bodies.len() == 1 && clauses_cover(others, seen_params, coverage_types(c))
                     val hint = if covered then hiding_clause_hint(c, unit, decl.name, typed[j].patterns, names) else ""
-                    c.note(unit, at, s"this clause is never reached: the clause ${on_line(c, unit, decl.clauses[j].span.start)} already matches every argument it would${binds_hint(c, typed[j].patterns)}$hint")
+                    c.note(unit, at, s"this clause is never reached: the clause ${on_line(c, unit, decl.clauses[j].span.start)} already matches every argument it would$hint")
                 None -> c.note(unit, at, "this clause is never reached: the clauses before it already match every argument it would")
     // A body after one with no guard is never tried.
     for clause in decl.clauses
@@ -21566,6 +21569,76 @@ private warn_unread_results(c: *Checker)
         if local.name != k.name then continue
         if checked_answer(c, zonk(c, local.ty)) is Some("Result")
             c.units[k.unit].report.add(warning(k.at, s"`${k.name}` holds a `Result` that is never read, so a failure goes unseen; handle it (`?`, `match`, `getOrElse`), or write `_ = …` to drop it on purpose"))
+
+/** A test any value passes, `e is x` or `e is _`, at `at` in file `unit`, and what its warning says. */
+struct SureTest
+    unit: usize
+    at: Span
+    message: string
+
+// Notes the test `e` of `value`, of type `ty`, where its whole pattern is `_` or a name it binds, which
+// matches every value.
+private note_sure_test(c: *Checker, e: &Expr, value: &Expr, pattern: &Pattern, ty: &Type, negated: bool)
+    if c.derived_context is Some(_) then return
+    val unit = unit_of(c)
+    val answer = if negated then "false" else "true"
+    val message = pattern.kind match
+        Wildcard -> s"this test is always $answer: `_` matches every value"
+        Name(name) ->
+            if is_capitalized(name) || variants_named(c, name).len() > 0 || names_a_type(c, unit, name) then return
+            val op = if negated then "!=" else "=="
+            val text = from_utf8_unchecked(c.units[unit].src.text(value.span))
+            val cure = if text.bytes.len > 40 || text.contains("\n") then s"compare with `$op`" else s"write `$text $op $name`"
+            val hint = if tests_known_value(c, name, ty) then s"; to compare with the value `$name` in scope, $cure" else ""
+            s"this test is always $answer: `$name` is a new name, which matches every value, and nothing reads it$hint"
+        _ -> return
+    c.sure_tests.put(span_key(unit, e.span), SureTest(unit, e.span, message))
+
+// Whether `name` is already a value in scope that `==` compares with one of type `ty`.
+private tests_known_value(c: *Checker, name: string, ty: &Type) -> bool
+    if lookup_local(c, name) is Some(i) then return comparable_values(c, zonk(c, ty), zonk(c, c.body.locals[i].ty))
+    if param_index(c, name) is Some(i) then return comparable_values(c, zonk(c, ty), zonk(c, c.symbols[c.body.root].params[i]))
+    if global_named(c, name) is Some(g)
+        if c.symbols[c.globals[g].init].result is Some(t) then return comparable_values(c, zonk(c, ty), zonk(c, t))
+    false
+
+// Warns of each test every value passes, `e is x` where no code reads `x` or `e is _`, found in the
+// bodies and contracts kept. A program with errors is not warned, since what would read the name may be
+// refused, nor is one whose test a dependency holds.
+private warn_sure_tests(c: *Checker)
+    if c.reported_count > 0 || c.sure_tests.len() == 0 then return
+    var read: Map[string, bool] = map()
+    for id in 0..<c.symbols.len()
+        for part in checked_parts(c, id)
+            note_reads(c.symbols[id].root.unwrap_or(id), part, &read)
+    for id in 0..<c.symbols.len()
+        for part in checked_parts(c, id)
+            find_sure_tests(c, c.symbols[id].root.unwrap_or(id), c.symbols[id].unit, part, read)
+
+// The expressions checked for function `id`: its body and its contract's clauses.
+private checked_parts(c: *Checker, id: usize) -> Buf[&TExpr]
+    var parts: Buf[&TExpr] = buf()
+    if id < c.bodies.len()
+        if c.bodies[id] is Some(body) then parts.push(body)
+    if c.contracts.get(id) is Some(contract)
+        for r in contract.requires do parts.push(r.condition)
+        for o in contract.olds do parts.push(o.value)
+        for r in contract.ensures do parts.push(r.condition)
+    parts
+
+private find_sure_tests(c: *Checker, root: usize, unit: usize, e: &TExpr, read: Map[string, bool])
+    if e.kind is Is(_, pattern, _)
+        val unread = pattern.kind match
+            PWildcard -> true
+            PBind(x) -> read.get(s"$root:$x") is None
+            _ -> false
+        if unread
+            val key = span_key(unit, e.span)
+            if c.sure_tests.get(key) is Some(t)
+                c.sure_tests.remove(key)
+                if !c.units[t.unit].foreign then c.units[t.unit].report.add(warning(t.at, t.message))
+    for x in texpr_children(e)
+        find_sure_tests(c, root, unit, x, read)
 
 // Marks as read each `val` a REPL's input makes at its own level, the `resN` of an expression among
 // them: its value has been shown, and a later input may read it. One in a block of the input or in a
@@ -39567,13 +39640,11 @@ private report_unreached_arms(c: *Checker, unit: usize, typed: Buf[TArm], ty: &T
         u.by match
             Some(j) ->
                 val earlier = typed[j].pattern
-                var patterns: Buf[&TPattern] = buf()
-                patterns.push(earlier)
                 var others: Buf[TArm] = buf()
                 for i in 0..<typed.len()
                     if i != j then others.push(typed[i])
                 val hint = if match_covers(others, ty, coverage_types(c)) then hiding_value_hint(c, unit, earlier, " if ") else ""
-                c.note(unit, at, s"this arm is never reached: ${arm_named(c, unit, earlier)} already matches every value it would${binds_hint(c, patterns)}$hint")
+                c.note(unit, at, s"this arm is never reached: ${arm_named(c, unit, earlier)} already matches every value it would$hint")
             None -> c.note(unit, at, "this arm is never reached: the arms before it already match every value it would")
 
 // The arms of a lambda written as clauses that no argument reaches, each an error worded as a
@@ -39588,13 +39659,11 @@ private report_unreached_clauses(c: *Checker, unit: usize, typed: Buf[TArm], ty:
                 if earlier.span.start == arm.pattern.span.start && earlier.span.end == arm.pattern.span.end
                     c.note(unit, arm.body.span, "this body is never reached: a body before it in the clause has no guard, so it is always taken")
                 else
-                    var patterns: Buf[&TPattern] = buf()
-                    patterns.push(earlier)
                     var others: Buf[TArm] = buf()
                     for i in 0..<typed.len()
                         if i != j then others.push(typed[i])
                     val hint = if match_covers(others, ty, coverage_types(c)) then hiding_value_hint(c, unit, earlier, " | ") else ""
-                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause ${on_line(c, unit, earlier.span.start)} already matches every argument it would${binds_hint(c, patterns)}$hint")
+                    c.note(unit, arm.pattern.span, s"this clause is never reached: the clause ${on_line(c, unit, earlier.span.start)} already matches every argument it would$hint")
             None -> c.note(unit, arm.pattern.span, "this clause is never reached: the clauses before it already match every argument it would")
 
 // An earlier arm as an unreachable arm's message names it: its pattern, when that is short, and its
@@ -39606,34 +39675,6 @@ private arm_named(c: *Checker, unit: usize, p: &TPattern) -> string
     if p.kind is PWildcard && text != "_" then return s"the `else` arm $placed"
     if text.len == 0 || text.len > 40 || text.contains("\n") then return s"the arm $placed"
     s"the arm `$text` $placed"
-
-// Where an arm that hides later ones binds a name spelled as a type or a variant is, says so: the
-// name was most likely meant as a variant that is not in scope, and binds whatever value comes.
-private binds_hint(c: *Checker, patterns: Buf[&TPattern]) -> string
-    var out = ""
-    for p in patterns
-        out = out + capitalized_binders(c, p)
-    out
-
-private capitalized_binders(c: *Checker, p: &TPattern) -> string = p.kind match
-    PBind(local) ->
-        val name = c.body.locals[local].name
-        if !(name.len > 0 && name.bytes[0] >= u8('A') && name.bytes[0] <= u8('Z')) then return ""
-        val near = pattern_name_note(c, name)
-        val offer = if near == "" then "" else s"; $near"
-        s"; `$name` binds a new name there, since no variant `$name` is in scope$offer"
-    PNamed(_, inner) -> capitalized_binders(c, inner)
-    PVariant(_, fields, _) ->
-        var out = ""
-        for f in fields
-            out = out + capitalized_binders(c, f)
-        out
-    PSequence(_, _, _, items, _) ->
-        var out = ""
-        for item in items
-            out = out + capitalized_binders(c, item)
-        out
-    _ -> ""
 
 /** A name an arm's pattern binds that a value around the match has too, its place in the pattern, and
  * a name nothing there has, to bind instead of it. */
@@ -39815,6 +39856,7 @@ private condition_parts(c: *Checker, e: &Expr) -> Condition
         val v = check_expr(c, value, None)
         val outer_row = c.pattern_row
         c.pattern_row = PatternRow(c.body.equalities.len(), "pattern")
+        note_sure_test(c, e, value, pattern, v.ty, negated)
         val p = check_pattern(c, pattern, v.ty, "")
         c.pattern_row = outer_row
         var bound: Buf[usize] = buf()
@@ -39884,6 +39926,7 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
         c.note(unit, p.span, message)
         return TPattern(p.span, ErrorType, PWildcard)
     if type_name_pattern(c, p) is Some(typed) then return check_pattern_kind(c, typed, ty, no_bind)
+    if unknown_name_pattern(c, p, ty) then return TPattern(p.span, ErrorType, PWildcard)
     if *zonk(c, ty) is Union(members)
         if applies_to_members(c, p) then return union_pattern(c, p, zonk(c, ty), members, no_bind)
     if narrow_id(c, zonk(c, ty)) is Some(id)
@@ -40080,6 +40123,55 @@ private type_name_pattern(c: *Checker, p: &Pattern) -> Option[&Pattern]
         return Some(Pattern(p.span, InvalidPattern))
     Some(Pattern(p.span, Typed(Pattern(p.span, Wildcard), TypeExpr(p.span, Named(name, buf())))))
 
+// Whether `p` is a bare name spelled as a variant or a type is, with a capital first letter, that names
+// neither: an error, since the name would match every value where one was to be tested for. The name is
+// declared as a value in error, so its uses report nothing more. On a value whose type is in error
+// nothing is said, since that type's variants are not known.
+private unknown_name_pattern(c: *Checker, p: &Pattern, ty: &Type) -> bool
+    val name = p.kind match
+        Name(n) -> n
+        _ -> return false
+    if !is_capitalized(name) || variants_named(c, name).len() > 0 then return false
+    if !(*zonk(c, ty) is ErrorType)
+        if variant_meant(c, name, ty, "") is Some(message) then c.note(unit_of(c), p.span, message)
+        elif name_meaning(c, name) is Some((what, word))
+            val cure = if word == "function" then "which no pattern tests for; a name a pattern binds starts with a small letter" else s"which a name in a pattern does not compare with: write `==`, as in the guard `x if x == $name`, or bind a name that starts with a small letter"
+            c.note(unit_of(c), p.span, s"`$name` here is $what, $cure")
+        else c.note_with(unit_of(c), p.span, s"no variant or type `$name` is in scope for this pattern to test for; a name a pattern binds starts with a small letter", unknown_pattern_note(c, name, ty))
+    if lookup_local(c, name) is None then add_local(c, p.span, name, ErrorType, false)
+    true
+
+// The cure for a pattern's `name` that nothing in scope has: the import of a type of that name a value
+// of type `ty` may be, a variant or type in scope spelled nearly the same, or a variant of `ty` that is.
+private unknown_pattern_note(c: *Checker, name: string, ty: &Type) -> string
+    if c.muted > 0 || c.derived_context is Some(_) then return ""
+    var imports = ""
+    var seen: Buf[string] = buf()
+    for f in c.files
+        val m = f.module_name
+        if contains_name(seen, m) then continue
+        seen.push(m)
+        if !importable(c, m, name) then continue
+        val key = qualified(m, name)
+        var found: Option[&Type] = None
+        if c.class_types.get(key) is Some(k)
+            if c.classes[k].decl.type_params.len() == 0 then found = Some(Class(k, name, buf()))
+        elif c.types.get(key) is Some(d)
+            if c.data[d].decl.type_params.len() == 0 then found = Some(Data(d, name, buf()))
+        if found is Some(t)
+            if may_match(c, ty, t) then imports = imports + s"${if imports == "" then "add" else " or"} `import $key`"
+    if imports != "" then return imports
+    val near = pattern_name_note(c, name)
+    if near != "" then return near
+    for m in members_of(zonk(c, ty))
+        if *zonk(c, m) is Data(id, _, _)
+            var cands: Buf[Candidate] = buf()
+            for v in c.data[id].variants
+                cands.push(Candidate(v.name, 0, ValueTarget("val ", v.name, ErrorType, FieldRole), None, false, None, false))
+            if suggestion(name, cands) is Some(n)
+                if data_written(c, id, n) is Some(written) then return did_you_mean(Some(s"$written.$n"))
+    ""
+
 // How many type parameters the type a pattern's bare `name` resolves to takes, or `None` where the
 // name is no type in scope.
 private type_params_named(c: *Checker, unit: usize, name: string) -> Option[usize]
@@ -40119,7 +40211,7 @@ private union_in_type_pattern(c: *Checker, options: Buf[&Pattern]) -> Option[str
             Name(n) ->
                 if variants_named(c, n).len() > 0 then return None
                 names = names + " | " + n
-                if !names_a_type(c, unit_of(c), n) then binds = true
+                if !names_a_type(c, unit_of(c), n) && !is_capitalized(n) then binds = true
             _ -> return None
     if !binds then return None
     val bound = binder.kind match
