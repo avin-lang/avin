@@ -226,8 +226,8 @@ save(text: string)
   println("saved")
 ```
 
-Reading it anywhere, a lambda included, is enough; `_ = e` drops it on purpose. A name that begins with
-`_` is warned of as any other is.
+Reading it anywhere, a lambda included, is enough; `_ = e` drops it on purpose. `val _ = e` says as
+much, as does a name that begins with `_`, and neither is warned of.
 
 ### A function thrown away is warned of
 

@@ -21711,7 +21711,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     mirrors' fields and collections are refused too: each may outlive the call.
 - Proposed 2026-12-24 (branch `messages-say-more`; [a `Result` kept and never
   read](/spec/errors/#a-result-kept-and-never-read-is-warned-of)): **a `val` holding a `Result` that no
-  code reads is a warning.** WHY: `val r = save()` hides a failure as well as `save()` alone, which is
+  code reads is a warning**, but for `val _` and a name that begins with `_`. WHY: `val r = save()` hides a failure as well as `save()` alone, which is
   an error. ALTERNATIVES: an error as for a dropped one (a value half used while a program is being
   written would stop it compiling); every unread `val` (most hide nothing); a `Future` too (one is
   often started and left to run, and its failure is reported where it is awaited).
