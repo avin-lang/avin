@@ -191,7 +191,7 @@ parameterless accessors, and on an iterator they read from it: `it.head` takes o
 | `average` (`T: Numeric`) | `real`, the mean; traps when empty | O(n) |
 | `averageOption` (`T: Numeric`) | `Option[real]`, the mean, or `None` when empty | O(n) |
 | `mkString(sep)`, `mkString(start, sep, end)` (`T: Display`) | `string` | O(n) |
-| `partition(p)` | `(Vector[T], Vector[T])`: those that satisfy `p`, those that do not | O(n) |
+| `partition(p)` | `(Vector[T], Vector[T])`: those that satisfy `p`, those that do not; two sets of a set's own kind, two maps of a map's | O(n) |
 | `groupBy(key)` | `Map[K, Vector[T]]` | O(n) |
 | `groupMap(key, f)` | `Map[K, Vector[V]]` | O(n) |
 | `groupMapReduce(key, f, combine)` | `Map[K, V]` | O(n) |
@@ -604,14 +604,29 @@ default is never stored, and `get`, `contains`, `getOrElse`, `size`, iteration, 
 only the entries. `copy`, `filter`, `filterKeys` and a tree map's ranges of keys keep the default; the
 maps that `map`, `mapValues` and `transform` make have none. The function `f` may be any.
 
-A hash, tree or ordered map's `partition((k, v) -> bool)` answers two maps of its own kind, the
-entries that pass and those that do not, each keeping the order of the whole and `p` called once per
-entry; this holds through `Map`, `SortedMap` and `SeqMap` as well, whose `partition((k, v) -> bool)`
-answers maps of the receiver's kind (a class implementing `Map` inherits a default built on
-`removed`, and may override it). Likewise `partition(p)` of a hash, tree, ordered or bit set answers
-two sets of its own kind; held as a `Set`, `partition` is `Iterable`'s and answers vectors, since a
-set is not a vector. Given a function of one pair, a map's `partition` is `Iterable`'s and answers
-vectors. `s.subsets()` visits every subset of a set and `s.subsets(k)` those of `k` elements, as
+**`partition` answers the kinds `filter` answers.** On a set or a map, immutable or mutable, it is a
+pair of the receiver's own kind, the elements that satisfy `p` and those that do not, each part in
+the order of the whole and `p` called once for each element. A map's `p` takes a key and a value, or
+the entry as one pair, as `filter`'s does. It holds through a trait: a `TreeSet` held as a `Set` or a
+`SortedSet` answers two tree sets, typed as that trait. A class of the program's own that implements
+`Set` or `Map` inherits a `partition` built on `excl` or `removed`, and may override it. Held as an
+`Iterable`, a set or a map answers vectors, as every other `Iterable` does.
+
+```avin run
+main()
+  val marks: Set[int] = TreeSet(40, 75, 90, 62)
+  val (passed, failed) = marks.partition(_ >= 60)
+  println(passed, failed)
+  val stock = OrderedMap(("pear", 3), ("fig", 0), ("plum", 8))
+  println(stock.partition((name, count) -> count > 0))
+```
+
+```text output
+{62, 75, 90}, {40}
+({pear: 3, plum: 8}, {fig: 0})
+```
+
+`s.subsets()` visits every subset of a set and `s.subsets(k)` those of `k` elements, as
 iterators that make each subset only when it is asked for: each is a set of the receiver's kind,
 visited by size, the empty set first and the set itself last, and those of one size in the
 lexicographic order of their elements' positions in iteration order. A set of `n` elements has `2^n`
