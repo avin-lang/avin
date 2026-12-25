@@ -566,7 +566,9 @@ for (word, n) in counts do println(s"$word $n")
 ```
 
 `m(k)` reads a value and traps when the key is absent; `m.get(k)` returns an `Option`, and
-`m.getOrElse(k, d)` evaluates `d` only when the key is absent. A set is a function from elements to
+`m.getOrElse(k, d)` evaluates `d` only when the key is absent. The trap shows the key as `debug` does,
+its first 60 characters where it is longer, `key not found in the map: "Cy"`; a key of a type with no
+`Debug` is not shown. A set is a function from elements to
 `bool`: `s(x)` is `true` when `x` is an element of `s` and `false` otherwise, `s.contains(x)`. Sets have `union`, `intersect`, `diff` and `subsetOf`, which read
 well infix: `odds union evens`. Their symbol forms take any collection: `s ++ xs` is `s` with every
 element of `xs` in it and `s -- xs` is `s` without them, an element of `xs` that `s` lacks being
