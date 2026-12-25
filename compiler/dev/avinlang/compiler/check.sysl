@@ -1011,6 +1011,9 @@ struct Checker
     suggested: Buf[Candidate]
     /** The lines a message names as the reader numbers them: see `line_label`. */
     lines_shown: ShownLines
+    /** The unions each class and data type is laid out by, once every declaration is known: see
+     * `layouts.sysl`. */
+    laid: UnionLayouts
     /** Whether a pattern's literal is being checked: it is matched as written and cannot
      * interpolate, so no `$name` in its string is taken for a missing `s`. */
     in_pattern: bool = false
@@ -1752,7 +1755,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * records what could be written there, in `Checked.completions`. `shown` says how a message numbers
  * the lines it names. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown)
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -1823,6 +1826,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         check_data_parameterless_overloads(&c, id)
     // Type arguments written in declarations are held to their bounds once every conformance is known.
     c.conformances_known = true
+    c.laid = laid_unions(&c)
     // A type left without its automatic `Display` or `Debug` has lost it before any argument is held.
     settle_derived_bounds(&c)
     for dv in c.derivations
@@ -1863,6 +1867,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     // Class bodies first: a function a body calls then finds each field the body declared before
     // the call already typed, and a field whose type needs itself is reported by name.
     mark_static_impl_methods(&c)
+    c.laid = laid_unions(&c)
     for k in 0..<c.classes.len()
         val init = c.classes[k].initializer
         if c.symbols[init].owner_class is Some(owner) && owner == k then check_function(&c, init)
@@ -1874,6 +1879,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         check_class_variance(&c, id)
         check_static_overrides(&c, id)
     settle_unknowns(&c, 0)
+    check_inferred_unions(&c)
     check_sendable_declarations(&c)
     check_late_sendables(&c)
     check_initialization(&c)
@@ -1976,7 +1982,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var sites: Buf[RefineSite] = buf()
     for s in c.sites
         sites.push(RefineSite(s.matched, s.data, s.variant))
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests, c.laid)), references, overrides, completions)
 
 /** Each view with its unknowns solved, each distinct one once. */
 private solved_views(vars: Buf[Option[&Type]], views: Buf[TypeView]) -> Buf[TypeView]
@@ -5507,13 +5513,13 @@ private is_trait_class(f: Conformances, t: &Type) -> bool = *t match
 private view_as_type(f: Conformances, x: &Type, to: &Type) -> &Type = *to match
     Class(k, name, ys) -> holding_ancestor_from(f, x, k, false) match
         Some(up) -> *up match
-            Class(_, _, xs) -> Class(k, name, vary_args(f, f.classes[k].decl.type_params, xs, ys))
+            Class(_, _, xs) -> Class(k, name, vary_args(f, f.classes[k].decl.type_params, f.laid.of_class(k), class_owner(k), xs, ys))
             _ -> up
         None -> x
     Data(d, name, ys) -> *x match
         Data(e, _, xs) ->
             if e != d then return x
-            Data(d, name, vary_args(f, f.data[d].decl.type_params, xs, ys))
+            Data(d, name, vary_args(f, f.data[d].decl.type_params, f.laid.of_data(d), data_owner(d), xs, ys))
         _ -> x
     Tuple(ys) -> *x match
         Tuple(xs) ->
@@ -5573,8 +5579,9 @@ private view_function(f: Conformances, x: &Type, to: &Type) -> &Type = function_
     Some(up) -> view_as(f, up, to)
     None -> x
 
-// The type arguments `xs` seen as `ys`, one parameter's variance at a time.
-private vary_args(f: Conformances, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type]) -> Buf[&Type]
+// The type arguments `xs` of a type seen as `ys`, one parameter's variance at a time; `xs` where the
+// type, whose parameters `owner` owns, would lay out one of `unions` otherwise at them.
+private vary_args(f: Conformances, params: Buf[TypeParam], unions: Buf[LaidUnion], owner: usize, xs: Buf[&Type], ys: Buf[&Type]) -> Buf[&Type]
     if xs.len() != ys.len() || xs.len() != params.len() then return xs
     var out: Buf[&Type] = buf()
     for i in 0..<xs.len()
@@ -5586,6 +5593,7 @@ private vary_args(f: Conformances, params: Buf[TypeParam], xs: Buf[&Type], ys: B
         elif v is Covariant then out.push(view_part(f, xs[i], ys[i]))
         elif v is Contravariant then out.push(view_contra(f, xs[i], ys[i]))
         else out.push(xs[i])
+    if unions.len() > 0 && union_laid_apart(unions, owner, xs, out) is Some(_) then return xs
     out
 
 // A part in a covariant position: `x` seen as `to` where both are references, so the object `x`
@@ -8417,7 +8425,7 @@ private declared_site(c: *Checker, owner: usize, index: usize) -> string
     ""
 
 /** The conformances as a meeting asks of them: of types alone, with no generic scope. */
-private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), conformance_answers())
+private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, conformance_answers())
 
 /** Whether a value of type `x` is one of type `to` with no conversion: the same type, or a reference
  * seen as a supertype of it, as a covariant part is. */
@@ -9030,6 +9038,59 @@ private shape_mismatch(c: *Checker, m: usize, target: usize) -> Option[string]
         Some(t) -> if *zonk(c, t) is ErrorType then "body" else type_name(zonk(c, t))
         None -> "body"
     if mine then Some(s"which is declared with a parameter list, `$name()`; declare this one `$name() -> $shown` too") else Some(s"which is declared without a parameter list; declare this one `$name -> $shown` too")
+
+/** The unions each class and data type is laid out by, as far as its types are known. A method an impl
+ * adds to a final class or a trait is called directly, at the type its receiver is seen as, and so is
+ * one at a position `mark_static_impl_methods` records. */
+private laid_unions(c: *Checker) -> UnionLayouts
+    var direct: Buf[bool] = buf()
+    for _ in c.symbols do direct.push(false)
+    for m in c.impl_methods
+        val k = c.symbols[m].owner_class match
+            Some(k) -> k
+            None -> continue
+        val modifier = c.classes[k].decl.modifier
+        if modifier != "open" && modifier != "abstract"
+            direct[m] = true
+        elif c.classes[k].static_slots.len() > 0
+            if table_position(c, k, m) is Some(p) then direct[m] = contains_id(c.classes[k].static_slots, p)
+    union_layouts(c.classes, c.data, c.symbols, c.vars, direct)
+
+/** Refuses a field or a method whose inferred type brings its class a union to be laid out by that no
+ * written type does: the bodies checked before it was inferred saw the class's instances as laid out
+ * alike. */
+private check_inferred_unions(c: *Checker)
+    val known = c.laid
+    c.laid = laid_unions(c)
+    for id in 0..<c.classes.len()
+        val before = known.of_class(id)
+        for u in c.laid.of_class(id)
+            if union_among(before, u) then continue
+            val k = c.classes[id]
+            for f in k.fields
+                if f.owner != id then continue
+                if f.ty is Some(t)
+                    if names_union(zonk(c, t), u) then c.note(k.unit, f.span, inferred_union_message(s"the type of `${f.name}`", zonk(c, t), k.name, u))
+            for m in k.methods
+                val s = c.symbols[m]
+                if s.decl.result is Some(_) || s.static_member then continue
+                if s.result is Some(t)
+                    if names_union(zonk(c, t), u) then c.note(s.unit, s.decl.name_span, inferred_union_message(s"the result of `${s.decl.name}`", zonk(c, t), k.name, u))
+
+private inferred_union_message(what: string, t: &Type, owner: string, u: LaidUnion) -> string =
+    s"write $what, `${type_name(t)}`: `$owner` is laid out by its `${type_name(u.written)}`, which has to be known before any value of one is used"
+
+private union_among(unions: Buf[LaidUnion], u: LaidUnion) -> bool
+    for x in unions
+        if same_type(x.form, u.form) then return true
+    false
+
+// Whether the union `u` is written somewhere in `t`.
+private names_union(t: &Type, u: LaidUnion) -> bool
+    if same_type(t, u.written) then return true
+    for p in inner_types(t)
+        if names_union(p, u) then return true
+    false
 
 // A method an impl adds to an `open` or `abstract` class whose parameters, or the bounds of whose own
 // type parameters, name a covariant or contravariant parameter of the class where its variance forbids
@@ -10925,12 +10986,14 @@ struct Conformances
     /** In an arm of a refined variant, the bounds a type parameter of the enclosing code gains by
      * being equated with a bounded parameter of the variant. */
     gained: Buf[GainedBound]
+    /** The unions each class and data type is laid out by, which an instance seen as another keeps. */
+    laid: UnionLayouts
     /** The answers already worked out from these facts. They hold for these facts alone, so a
      * `Conformances` with any fact changed starts fresh ones (`without_instances`). */
     answers: ConformanceAnswers
 
     /** These conformances without the instance impls, which answer from scratch. */
-    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, conformance_answers())
+    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, conformance_answers())
 
 /** What `holding_ancestors` answered of a closed type and a target, by `answer_key`, worked out from
  * one `Conformances`'s facts. Whether a type meets an impl's bounds asks the same of each of its type
@@ -11051,7 +11114,7 @@ private rebuilt(t: &Type, parts: Buf[&Type]) -> &Type = *t match
     _ -> t
 
 /** The conformances as the code being checked sees them. */
-private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), conformance_answers())
+private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, conformance_answers())
 
 // In an arm of a refined variant, a type parameter of the enclosing code that an equality in scope
 // equates with a bounded parameter of the variant has that parameter's bounds there: the value was
@@ -14508,6 +14571,10 @@ private hold_constructor(c: *Checker, unit: usize, at: Span, owner: usize, param
             None ->
                 if j >= declared.len() then continue
                 val p = declared[j]
+                if !(demand is Invariant) && variance_meets(p.variance, demand)
+                    if union_naming(type_unions(c, body), type_owner, j) is Some(u)
+                        c.note(unit, at, s"`$shown` lays out `${type_name(u.written)}` by what its parameter `${p.name}` is, so its instances are not always each other's, and `${written_param(tp)}` takes only a constructor whose instances are")
+                        continue
                 if !variance_meets(p.variance, demand)
                     c.note(unit, at, s"`$shown` is ${variance_word(p.variance)} in its parameter `${p.name}`, and `${written_param(tp)}` takes only a constructor ${variance_word(demand)} there")
                     continue
@@ -14622,6 +14689,20 @@ private constructor_mismatch(c: *Checker, wanted: &Type, found: &Type) -> Option
 private bound_refusal(c: *Checker, bounding: string, name: string, tp: TypeParam, promised: Buf[&Type]) -> string =
     if promised.len() == 0 then s"$bounding, and `${tp.name}` may be applied to any type, so `$name` is no constructor for `${written_param(tp)}`"
     else s"$bounding, which `${written_param(tp)}` does not promise of the types `${tp.name}` is applied to, so `$name` is no constructor for it"
+
+/** The first of `unions` with type parameter `index` of `owner` as a member, if one has it. */
+private union_naming(unions: Buf[LaidUnion], owner: usize, index: usize) -> Option[LaidUnion]
+    for u in unions
+        for m in members_of(u.form)
+            if *m is TypeVar(o, i, _)
+                if o == owner && i == index then return Some(u)
+    None
+
+/** The unions the class or data type `t` is an instance of is laid out by. */
+private type_unions(c: *Checker, t: &Type) -> Buf[LaidUnion] = *t match
+    Data(d, _, _) -> c.laid.of_data(d)
+    Class(k, _, _) -> c.laid.of_class(k)
+    _ -> buf()
 
 /** Whether a constructor of variance `offered` at an argument meets a hole demanding `demand`. */
 private variance_meets(offered: Variance, demand: Variance) -> bool = demand match
@@ -21178,6 +21259,8 @@ private is_option_data(c: *Checker, d: usize) -> bool = core_data(c, "Option") m
 // type parameter is boxed too, since an instance may be a built-in type; where the instance is an
 // object, lowering takes the box as the object itself.
 private to_trait(c: *Checker, given: &TExpr, want: &Type) -> &TExpr
+    // A union each of whose members is of a ranged or predicate type over `want` is taken out of it.
+    if all_down_to(c, given.ty, want) then return TExpr(given.span, want, Box(given))
     if !is_trait_type(c, want) then return given
     // A ranged or predicate value has its root's traits, through the root's impls.
     val typed = widened(c, given)
@@ -21185,6 +21268,17 @@ private to_trait(c: *Checker, given: &TExpr, want: &Type) -> &TExpr
     if !(is_builtin_or_opaque(t) || *t is Tuple(_) || *t is Union(_) && !is_reference(t) || *t is TypeVar(_, _, _)) then return typed
     if !conforms_to_bound(c, t, want) then return typed
     TExpr(typed.span, want, Box(typed))
+
+/** Whether `t` is a union each of whose members is `want`, no union, or has it down its chain of bases. */
+private all_down_to(c: *Checker, t: &Type, want: &Type) -> bool
+    val w = zonk(c, want)
+    if *w is Union(_) then return false
+    *zonk(c, t) match
+        Union(members) ->
+            for m in members
+                if !on_narrow_chain(c, zonk(c, m), w) then return false
+            true
+        _ -> false
 
 /** Whether a value of type `t` converts to `want` by being boxed as a trait's value: see `to_trait`. */
 private boxes_to(c: *Checker, t: &Type, want: &Type) -> bool
@@ -29140,6 +29234,13 @@ private join_args(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
             continue
         if !(params[i].variance is Covariant) || !is_reference(xs[i]) || !is_reference(ys[i]) then return None
         args.push(join(c, xs[i], ys[i])?)
+    // Neither is an instance that lays out a union in it otherwise.
+    if *a is Data(d, _, _)
+        val unions = c.laid.of_data(d)
+        if laid_apart(c, unions, data_owner(d), xs, args) is Some(_) || laid_apart(c, unions, data_owner(d), ys, args) is Some(_) then return None
+    if *a is Class(k, _, _)
+        val unions = c.laid.of_class(k)
+        if laid_apart(c, unions, class_owner(k), xs, args) is Some(_) || laid_apart(c, unions, class_owner(k), ys, args) is Some(_) then return None
     *a match
         Data(d, name, _) -> Some(Data(d, name, args))
         Class(k, name, _) -> Some(Class(k, name, args))
@@ -29262,6 +29363,20 @@ private all_through_lowers(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> bool
         if !through_lowers(c, zonk(c, xs[i]), zonk(c, ys[i])) then return false
     true
 
+// Whether a ranged or predicate type is among the union members `xs`, and each of them converts to one
+// of `ys`.
+private narrow_members_convert(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> bool
+    var narrow = false
+    for x in xs
+        if narrow_base(c, zonk(c, x)) is Some(_) then narrow = true
+    if !narrow then return false
+    for x in xs
+        var found = false
+        for y in ys
+            if !found && member_converts(c, zonk(c, x), zonk(c, y)) then found = true
+        if !found then return false
+    true
+
 private viewed(c: *Checker, x: &Type, to: &Type) -> &Type
     // Every value converts to `Any`, by boxing where it is written; never inside a tuple or as a
     // type argument, whose parts are already laid out.
@@ -29270,6 +29385,10 @@ private viewed(c: *Checker, x: &Type, to: &Type) -> &Type
     val target = zonk(c, to)
     if narrow_base(c, x) is Some(b)
         if !(*target is Var(_)) && !same_type(x, target) then return viewed(c, b, to)
+    // So is a member of a union, which is put in the other union where it is written.
+    if *x is Union(xs)
+        if *target is Union(ys)
+            if narrow_members_convert(c, xs, ys) then return target
     // A value of a type parameter is an instance of its bounds.
     if *x is TypeVar(_, _, _)
         if *zonk(c, to) is Class(k, _, _)
@@ -29298,18 +29417,54 @@ private narrow_parts_widened(c: *Checker, x: &Type, to: &Type) -> &Type
                 Tuple(parts)
             _ -> x
         Data(d, name, xs) -> *y match
-            Data(e, _, ys) -> if d == e then Data(d, name, narrow_args_widened(c, c.data[d].decl.type_params, xs, ys)) else x
+            Data(e, _, ys) -> if d == e then Data(d, name, narrow_args_widened(c, c.data[d].decl.type_params, c.laid.of_data(d), data_owner(d), xs, ys)) else x
             _ -> x
         Class(k, name, xs) -> *y match
-            Class(j, _, ys) -> if k == j then Class(k, name, narrow_args_widened(c, c.classes[k].decl.type_params, xs, ys)) else x
+            Class(j, _, ys) -> if k == j then Class(k, name, narrow_args_widened(c, c.classes[k].decl.type_params, c.laid.of_class(k), class_owner(k), xs, ys)) else x
+            _ -> x
+        // A union each of whose members is one of the other's, itself or down its chain, is that union
+        // where the two are laid out alike: a `Percent | string` is an `int | string`.
+        Union(xs) -> *y match
+            Union(ys) -> if narrow_members(c, xs, ys) && unions_laid_alike(zonk(c, x), y) then y else x
             _ -> x
         _ -> x
 
-private narrow_args_widened(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type]) -> Buf[&Type]
+// Whether each of the union members `xs` is one of `ys`, or of a ranged or predicate type with one of
+// them down its chain of bases.
+private narrow_members(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> bool
+    for x in xs
+        var found = false
+        for y in ys
+            if on_narrow_chain(c, zonk(c, x), zonk(c, y)) then found = true
+        if !found then return false
+    true
+
+/** `union_laid_apart` with what is already decided of the type arguments in place. */
+private laid_apart(c: *Checker, unions: Buf[LaidUnion], owner: usize, xs: Buf[&Type], ys: Buf[&Type]) -> Option[LaidUnion]
+    if unions.len() == 0 || xs.len() != ys.len() then return None
+    var a: Buf[&Type] = buf()
+    var b: Buf[&Type] = buf()
+    for x in xs do a.push(zonk(c, x))
+    for y in ys do b.push(zonk(c, y))
+    union_laid_apart(unions, owner, a, b)
+
+/** The union that `x` and `y`, two instances of one class or data type, lay out differently, if there is
+ * one. */
+private instances_laid_apart(c: *Checker, x: &Type, y: &Type) -> Option[LaidUnion] = *x match
+    Data(d, _, xs) -> *y match
+        Data(e, _, ys) -> if d == e then laid_apart(c, c.laid.of_data(d), data_owner(d), xs, ys) else None
+        _ -> None
+    Class(k, _, xs) -> *y match
+        Class(j, _, ys) -> if k == j then laid_apart(c, c.laid.of_class(k), class_owner(k), xs, ys) else None
+        _ -> None
+    _ -> None
+
+private narrow_args_widened(c: *Checker, params: Buf[TypeParam], unions: Buf[LaidUnion], owner: usize, xs: Buf[&Type], ys: Buf[&Type]) -> Buf[&Type]
     if xs.len() != ys.len() || xs.len() != params.len() then return xs
     var out: Buf[&Type] = buf()
     for i in 0..<xs.len()
         out.push(if params[i].variance is Covariant then narrow_part_widened(c, xs[i], ys[i]) else xs[i])
+    if laid_apart(c, unions, owner, xs, out) is Some(_) then return xs
     out
 
 private narrow_part_widened(c: *Checker, x: &Type, to: &Type) -> &Type
@@ -35845,11 +36000,11 @@ private other_layout_inside(c: *Checker, p: &Type, t: &Type) -> bool
             Function(_, q, _) -> other_layout(c, r, q)
             _ -> false
         Data(d, _, xs) -> *v match
-            Data(e, _, ys) if d == e -> other_layout_among(c, Some(c.data[d].decl.type_params), xs, ys)
+            Data(e, _, ys) if d == e -> laid_apart(c, c.laid.of_data(d), data_owner(d), ys, xs) is Some(_) || other_layout_among(c, Some(c.data[d].decl.type_params), xs, ys)
             _ -> false
         Class(k, _, xs) -> ancestor_type(c.classes, c.data, v, k) match
             Some(up) -> *up match
-                Class(_, _, ys) -> other_layout_among(c, Some(c.classes[k].decl.type_params), xs, ys)
+                Class(_, _, ys) -> laid_apart(c, c.laid.of_class(k), class_owner(k), ys, xs) is Some(_) || other_layout_among(c, Some(c.classes[k].decl.type_params), xs, ys)
                 _ -> false
             None -> false
         _ -> false
@@ -35868,7 +36023,9 @@ private other_layout(c: *Checker, x: &Type, y: &Type) -> bool
     val w = zonk(c, x)
     val v = zonk(c, y)
     if same_type(w, v) || !lays_out(w) || !lays_out(v) then return false
-    if *w is Union(_) && !is_reference(w) then return true
+    // A ranged or predicate type is laid out as each type down its chain of bases.
+    if on_narrow_chain(c, v, w) then return false
+    if *w is Union(_) && !is_reference(w) then return !(*v is Union(_) && fits(c, v, w) && unions_laid_alike(v, w))
     is_reference(w) != is_reference(v) || other_layout_inside(c, w, v)
 
 // Whether `t` says by itself how its values are laid out: a type still unknown and a type parameter
@@ -37623,6 +37780,127 @@ private parameter_name_for(t: &Type, taken: Buf[string]) -> string
         n += 1
     name
 
+/** Two instances of one generic type, met where a value of the second is expected as the first, and the
+ * union they lay out differently. */
+private struct LaidApart
+    wanted: &Type
+    found: &Type
+    union: LaidUnion
+
+/** Why a value at `at` of type `found`, which would be a `wanted` by variance alone, is not one: a union
+ * the two lay out differently, and how to build the value again. "" where that is not the reason. */
+private laid_apart_hint(c: *Checker, wanted: &Type, found: &Type, at: Span) -> string
+    val apart = apart_inside(c, wanted, found) match
+        Some(x) -> x
+        None -> return ""
+    val laid = c.laid
+    val saved = save_vars(c)
+    var views: Buf[TypeView] = buf()
+    for v in c.views do views.push(v)
+    c.laid = no_union_layouts()
+    val otherwise = fits(c, found, wanted)
+    c.laid = laid
+    c.views = views
+    restore_vars(c, saved)
+    if !otherwise then return ""
+    val (owner, xs, ys) = *apart.found match
+        Data(d, _, xs) -> (data_owner(d), xs, inner_types(apart.wanted))
+        Class(k, _, xs) -> (class_owner(k), xs, inner_types(apart.wanted))
+        _ -> return ""
+    val has = type_name(substitute(apart.union.written, owner, xs))
+    val needs = type_name(substitute(apart.union.written, owner, ys))
+    val why = s"`${type_name(apart.found)}` holds `$has` where `${type_name(apart.wanted)}` holds `$needs`, which is laid out differently, so a value of one becomes the other only when built again"
+    if same_type(apart.found, found)
+        if built_again(c, apart, receiver_text(c, at, "x")) is Some(form) then return s"; write `$form`: $why"
+        return s"; $why"
+    // One argument of a collection, an option or a result is built again by its `map`.
+    val parts = inner_types(found)
+    for i in 0..<parts.len()
+        if !same_type(zonk(c, parts[i]), apart.found) || !instances_alike(c, found, wanted, i) then continue
+        val each = built_again(c, apart, "x")
+        val whole = rebuilt_at(c, receiver_text(c, at, example_name(c, found)), found, i, "")
+        if each is Some(made)
+            if whole is Some(form)
+                if form.ends_with("(x -> x)") then return s"; write `${form[0..<form.bytes.len - 7]}x -> $made)`: $why"
+    s"; $why"
+
+/** Whether `x` and `y` are instances of one class or data type with the same type arguments but for the
+ * one at `except`. */
+private instances_alike(c: *Checker, x: &Type, y: &Type, except: usize) -> bool
+    val same = *x match
+        Data(d, _, _) -> *y match
+            Data(e, _, _) -> d == e
+            _ -> false
+        Class(k, _, _) -> *y match
+            Class(j, _, _) -> k == j
+            _ -> false
+        _ -> false
+    if !same then return false
+    val xs = inner_types(x)
+    val ys = inner_types(y)
+    for i in 0..<xs.len()
+        if i != except && !same_type(zonk(c, xs[i]), zonk(c, ys[i])) then return false
+    true
+
+/** The instances inside `found`, or `found` itself, that a union keeps from being the ones in their
+ * places in `wanted`. */
+private apart_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[LaidApart]
+    val w = zonk(c, wanted)
+    var f = zonk(c, found)
+    if *w is Class(k, _, _)
+        if ancestor_type(c.classes, c.data, f, k) is Some(up) then f = zonk(c, up)
+    if instances_laid_apart(c, f, w) is Some(u) then return Some(LaidApart(w, f, u))
+    if *f is Data(_, _, _) || *f is Class(_, _, _) || *f is Tuple(_) || *f is Function(_, _, _)
+        val xs = inner_types(w)
+        val ys = inner_types(f)
+        if xs.len() != ys.len() then return None
+        for i in 0..<xs.len()
+            if apart_inside(c, xs[i], ys[i]) is Some(x) then return Some(x)
+            // A parameter taken is seen the other way.
+            if apart_inside(c, ys[i], xs[i]) is Some(x) then return Some(x)
+    None
+
+/** The construction that makes `subject`, a value of `apart.found`, an `apart.wanted`: `D[int](d.x)`,
+ * where the type has one variant or is a final class made of fields the code may read, each of which is
+ * or converts to the field it becomes. */
+private built_again(c: *Checker, apart: LaidApart, subject: string) -> Option[string]
+    val xs = inner_types(apart.found)
+    val ys = inner_types(apart.wanted)
+    var names: Buf[string] = buf()
+    var types: Buf[&Type] = buf()
+    var name = ""
+    var owner = 0usize
+    *apart.wanted match
+        Data(d, _, _) ->
+            val variants = c.data[d].variants
+            if variants.len() != 1 || variants[0].params.len() != xs.len() then return None
+            name = variants[0].name
+            owner = data_owner(d)
+            names = variants[0].field_names
+            types = variants[0].fields
+        Class(k, n, _) ->
+            if c.classes[k].decl.modifier != "" then return None
+            name = n
+            owner = class_owner(k)
+            for f in c.classes[k].fields
+                if !f.param || !field_visible(c, f) || f.mutable then return None
+                names.push(f.name)
+                types.push(f.ty.unwrap_or(ErrorType))
+        _ -> return None
+    if names.len() != types.len() then return None
+    // A value that takes a call to make is made once.
+    if names.len() > 1 && subject.contains("(") then return None
+    var args = ""
+    for i in 0..<names.len()
+        val had = zonk(c, substitute(zonk(c, types[i]), owner, xs))
+        val needed = zonk(c, substitute(zonk(c, types[i]), owner, ys))
+        if names[i] == "" || names[i] == "_" || !(fits(c, had, needed) || all_down_to(c, had, needed)) then return None
+        args = args + (if i > 0 then ", " else "") + s"$subject.${names[i]}"
+    var written = ""
+    for i in 0..<ys.len()
+        written = written + (if i > 0 then ", " else "") + type_name(ys[i])
+    Some(s"$name[$written]($args)")
+
 /** What to write where `value`, of type `found`, does not fit the function type or the union `wanted`,
  * after a `;`, or nothing. */
 private sendable_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> string = mismatch_hint(c, wanted, found, value, false)
@@ -37634,6 +37912,8 @@ private mismatch_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr, op
     val f = zonk(c, found)
     val adapted = section_adapter(c, w, f, yielded_part(value))
     if adapted != "" then return adapted
+    val apart = laid_apart_hint(c, w, f, yield_site(value))
+    if apart != "" then return apart
     if scalar_union_inside(c, w, f) is Some(u)
         val why = s"`${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
         return rebuilding_call(c, w, f, yield_site(value), open) match

@@ -567,7 +567,8 @@ not narrowed by the function's preconditions.
   `impl` that adds methods, with no trait, is allowed; it adds no [operator
   method](/spec/operators-and-control-flow/#operator-methods), since the operators are the root's.
 - In a union, a ranged or predicate type is absorbed by its base as any subtype is: `Percent | int`
-  is `int`, an error naming the type to write; `Percent | string` keeps both.
+  is `int`, an error naming the type to write; `Percent | string` keeps both, and is
+  an `int | string` where one is expected.
 - Values that must agree on one type agree on the nearest type both chains of bases share: the
   branches of an `if` and the arms of a `match`, a collection literal's elements and two arguments
   given one type parameter. `if c then month else month + 12` is an `int`, a `Teen` and a `Percent`

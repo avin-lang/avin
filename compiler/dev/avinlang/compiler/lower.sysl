@@ -508,6 +508,18 @@ private pair_key(a: usize, b: usize) -> usize = a * 4294967296 + b
 // no code, and an abstract class's constructor is never called: its subclasses run its initializer.
 lower_program(program: TProgram) -> MirProgram = lower_program_cached(program, map(), false)
 
+/** The unions the program's types are laid out by, for the key of every instance: whether one instance of
+ * a type is seen as another is decided by them. Empty where there are none. */
+private layouts_text(program: TProgram) -> string
+    var out = str_builder()
+    for id in 0..<program.laid.classes.len()
+        for u in program.laid.classes[id]
+            out.push(s", ${program.classes[id].module_name}.${program.classes[id].name} ${type_name(u.written)}")
+    for id in 0..<program.laid.data.len()
+        for u in program.laid.data[id]
+            out.push(s", ${program.data[id].module_name}.${program.data[id].name} ${type_name(u.written)}")
+    out.finish()
+
 /** `lower_program` with the instance cache's lowered entries `cached`: with `caching`, an instance
  * whose own key has an entry there is read back rather than lowered, and every instance lowered that
  * an entry can hold gets one, in the program's `key_inputs`. With `debug`, every function the source
@@ -538,7 +550,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if x.table.len() > generic_base then generic_base = x.table.len()
     val local = local_values(program)
     val plan = option_plan(program)
-    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}" + guarded_types(program)
+    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}${layouts_text(program)}" + guarded_types(program)
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
@@ -1490,7 +1502,7 @@ private fill_used_slots(l: *Lowering) -> bool
  * so these facts are the same at every call, and the answers worked out from them are kept for the
  * whole lowering. */
 private lowering_conformances(l: *Lowering) -> Conformances =
-    Conformances(l.program.classes, l.program.data, l.program.builtins, l.program.conditional, l.program.instances, l.program.core, l.program.bounds, None, map(), None, buf(), l.memo.answers)
+    Conformances(l.program.classes, l.program.data, l.program.builtins, l.program.conditional, l.program.instances, l.program.core, l.program.bounds, None, map(), None, buf(), l.program.laid, l.memo.answers)
 
 // Whether variant `v` of data type `id`, at its arguments `full` (its type's, then its own), meets
 // the bounds it declares on its own parameters that its result names. A value is made only at
@@ -3409,6 +3421,7 @@ private narrow_always_is(l: *Lowering, from: &Type, to: &Type) -> bool
 private names_narrow(l: *Lowering, t: &Type) -> bool = *t match
     Opaque(id, _, args, _) -> narrows_alias(l, id) || any_names_narrow(l, args)
     Tuple(items) -> any_names_narrow(l, items)
+    Union(members) -> any_names_narrow(l, members)
     Data(_, _, args) -> any_names_narrow(l, args)
     Class(_, _, args) -> any_names_narrow(l, args)
     _ -> false
@@ -3462,13 +3475,25 @@ private narrow_widened(l: *Lowering, from: &Type, to: &Type) -> Option[&Type]
             Data(e, _, ys) ->
                 if d != e then return None
                 val args = widened_args(l, l.program.data[d].decl.type_params, xs, ys)?
+                if union_laid_apart(l.program.laid.of_data(d), data_owner(d), xs, args) is Some(_) then return None
                 Some(Data(d, name, args))
             _ -> None
         Class(k, name, xs) -> *to match
             Class(j, _, ys) ->
                 if k != j then return None
                 val args = widened_args(l, l.program.classes[k].decl.type_params, xs, ys)?
+                if union_laid_apart(l.program.laid.of_class(k), class_owner(k), xs, args) is Some(_) then return None
                 Some(Class(k, name, args))
+            _ -> None
+        // A union each of whose members is one of the other's or has it down its chain, laid out as it is.
+        Union(xs) -> *to match
+            Union(ys) ->
+                for x in xs
+                    var found = false
+                    for y in ys
+                        if on_narrow_chain(l, x, y) then found = true
+                    if !found then return None
+                if unions_laid_alike(from, to) then Some(to) else None
             _ -> None
         _ -> None
 
@@ -9019,8 +9044,10 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
         // that type, laid out as it is: a value of it is already one, and is not boxed.
         if same_type(from, to) then return v
         // A value injected into a union with a scalar member becomes its cell; into anything else
-        // it is seen as an `Any`.
+        // it is seen as an `Any`. A union of ranged or predicate types over a scalar gives that scalar.
         if is_scalar_union(to) then inject_cell(l, from, to, v)
+        elif is_scalar_union(from) && is_scalar_member(to) then cell_member(l, from, to, v?)
+        elif on_narrow_chain(l, from, to) then v
         else box_value(l, from, v)
     NoneAs(value) ->
         // The value is always `None`, so it is the other option's own `None`: null where that option
