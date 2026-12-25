@@ -129,12 +129,42 @@ private class WorkerPool(private val target: int): Sendable
       task()
       lock.acquire()
 
+  // How many tasks wait for a worker, read by a deadlock's report, when nothing else runs.
+  unstarted -> int = tasks.length
+
+// Gives the runtime `run`, which leaves in `words`, an array of one string, what a deadlock's report says
+// of the tasks no worker was free to start, the one time it runs.
+@intrinsic("unstarted_tasks")
+private giveUnstarted(run: () -> unit, words: Any)
+
 // The pool each worker thread serves, by the thread's identity. Every thread reaches it, and its map
 // is read and changed only under its lock, so it is sendable.
-@trusted_sendable("its map of pools is read and written only while its lock is held")
+@trusted_sendable("its map of pools is read and written only while its lock is held, but by the thread that reports a deadlock, every other parked, which alone writes `words`; `counting` is set as the registry is made")
 private class Registry(): Sendable
   private val lock = Lock()
   private val pools = MutableMap[long, WorkerPool]()
+  // What a deadlock's report runs, and where that leaves its words.
+  private var counting: () -> unit = () -> ()
+  private val words = Array.fill(1, "")
+
+  // Gives the runtime what counts the tasks never started, and answers this registry.
+  opened() -> Registry
+    counting = () -> countUnstarted()
+    giveUnstarted(counting, words)
+    self
+
+  // Leaves in `words` how many tasks wait in the pools of the workers there are, which are all the
+  // pools with one waiting: a task given to a pool with no worker starts one.
+  private countUnstarted()
+    var counted = Vector.empty[WorkerPool]()
+    var n = 0
+    for (_, p) in pools
+      if not counted.exists(q -> q === p)
+        counted = counted :+ p
+        n += p.unstarted
+    words(0) = if n == 0 then ""
+    else if n == 1 then "1 future or task, every thread of its pool waiting"
+    else s"$n futures or tasks, every thread of their pool waiting"
 
   enrol(me: long, p: WorkerPool)
     lock.acquire()
@@ -153,7 +183,7 @@ private class Registry(): Sendable
     p
 
 // The workers of every pool, made with the first pool.
-private lazy val registry: Registry = Registry()
+private lazy val registry: Registry = Registry().opened()
 
 // The pool `Future(body)` uses, one worker for each processor, made by the first thread to need it; a
 // program that makes no future never makes it.

@@ -126,27 +126,27 @@ contract_keyword_ahead(p: *Parser) -> string
 /** Whether an `invariant` clause begins `offset` tokens ahead, on the terms `require` does. */
 invariant_ahead(p: *Parser, offset: usize) -> bool = p.ahead(offset) == "invariant" && clause_begins(p, offset)
 
-/** Refuses the `invariant` clause at the parser's place, which is read whole so that nothing after
- * it is misread. A class's body runs statements as its constructor, and a data type (`data`) has no
- * body that runs. */
-refuse_invariant(p: *Parser, data: bool)
+/** Refuses the `invariant` clause at the parser's place in the body of an actor or a machine, which
+ * is read whole so that nothing after it is misread. */
+refuse_invariant(p: *Parser)
     val clause = parse_contract_clause(p, false)
-    val instead = if data then "`require` in each method and in the function that makes the value" else "`assert(…)` in the class body and `require` in each method"
-    p.report.add(error(clause.span, s"invariants are not built yet; check the condition with $instead"))
+    p.report.add(error(clause.span, "invariants of actors and state machines are not built yet; check the condition with `assert(…)` where the state changes"))
 
-/** Refuses the `invariant` clauses of an indented block that begins with one, under a data type of
- * one line or a variant, where nothing else may stand. */
-refuse_invariant_block(p: *Parser)
-    if !p.at_kind(Indent) || !invariant_ahead(p, 1) then return
+/** Reads the `invariant` clauses of an indented block that begins with one, under a data type of one
+ * line or a variant, where nothing else may stand; none where no such block is ahead. */
+parse_invariant_block(p: *Parser) -> Buf[ContractClause]
+    var clauses: Buf[ContractClause] = buf()
+    if !p.at_kind(Indent) || !invariant_ahead(p, 1) then return clauses
     p.toks.advance()
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
         if p.accept_kind(Newline) then continue
         val reported = p.report.len()
-        if invariant_ahead(p, 0) then refuse_invariant(p, true)
+        if invariant_ahead(p, 0) then clauses.push(parse_contract_clause(p, false))
         if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent)
             if p.report.len() == reported then p.report.add(error(p.toks.here(), "only `invariant` clauses stand in this block"))
             skip_line(p)
+    clauses
 
 /** Whether the word `offset` tokens ahead is followed, on the same line after a space, by a token that
  * begins an expression, as a contract clause's keyword is. */
@@ -164,7 +164,11 @@ private clause_begins(p: *Parser, offset: usize) -> bool
         Quoted -> true
         Interpolated -> true
         CharQuoted -> true
-        _ -> text == "(" || text == "["
+        _ -> text == "(" || text == "[" || (text == "-" || text == "+" || text == "~") && sign_written_against(p, at + 1)
+
+/** Whether the token at `at` is written against the one after it, as the sign of `-5` is and the
+ * operator of `n - 5` is not. */
+private sign_written_against(p: *Parser, at: usize) -> bool = at + 1 < p.toks.items.len() && p.toks.items[at + 1].span.start == p.toks.items[at].span.end && p.toks.items[at + 1].value != Newline
 
 /** Reads one contract clause: the keyword, the condition, and the message after a comma. */
 parse_contract_clause(p: *Parser, guarantee: bool) -> ContractClause
@@ -751,7 +755,13 @@ next_line_is_arm(p: *Parser) -> bool
 // `fallback` is set, has no pattern and no arrow. `alone` marks the one arm on a `match` function's
 // own line.
 match_arm(p: *Parser, fallback: bool, alone: bool) -> Arm
+    p.holds_bounds = !fallback
     val pattern: &Pattern = if fallback then Pattern(p.toks.here(), Wildcard) else parse_pattern(p)
+    p.holds_bounds = false
+    val test = if p.at("->") then bounds_test(p, pattern.span) else None
+    report_bounds(p, test match
+        Some(t) -> s"; to compare with a value, write `${t.pattern} if ${t.test} ->`"
+        None -> "")
     var guard: Option[&Expr] = None
     if p.accept("if")
         val previous = p.lambda_boundary

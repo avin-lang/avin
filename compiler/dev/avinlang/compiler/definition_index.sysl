@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 import sh.sysl.parsing.{Source, Span}
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
-import sysl.text.{from_utf8_lossy, str_builder}
+import sysl.text.{StrBuilder, from_utf8_lossy, str_builder}
 
 // Where the things a program names were declared, and what the checker knew about them: what an
 // editor asks of a compiler beside anything a build does.
@@ -504,7 +504,7 @@ private index_typed(c: *Checker, unit: usize, at: Span, t: &TExpr)
         Box(v) -> index_typed(c, unit, at, v)
         NoneAs(v) -> index_typed(c, unit, at, v)
         Reveal(v) -> index_typed(c, unit, at, v)
-        Block(items) -> if items.len() > 0 then index_typed(c, unit, at, items[items.len() - 1])
+        Block(items) -> if items.len() > 0 then index_typed(c, unit, at, yielded_by(c, items))
         Collection(_, built) -> index_typed(c, unit, at, built)
         CallValue(callee, _) -> index_typed(c, unit, at, callee)
         Local(i) -> index_local(c, unit, at, i, t.ty)
@@ -524,6 +524,17 @@ private index_typed(c: *Checker, unit: usize, at: Span, t: &TExpr)
         LazyGlobal(g, _, _) -> index_global(c, unit, at, g, t.ty)
         TypeReceiver -> index_type(c, unit, at, t.ty)
         _ -> ()
+
+// The expression whose value a block yields: its last, or, where that reads a local of the compiler's own,
+// what the block keeps there, as the block that makes a data value and then checks its invariants does.
+private yielded_by(c: *Checker, items: Buf[&TExpr]) -> &TExpr
+    val last = items[items.len() - 1]
+    if last.kind is Local(x)
+        if x < c.body.locals.len() && c.body.locals[x].name == ""
+            for item in items
+                if item.kind is Let(y, value)
+                    if x == y then return value
+    last
 
 private index_field(c: *Checker, unit: usize, at: Span, value: &TExpr, index: usize, ty: &Type)
     *solve(c.vars, value.ty) match
@@ -767,7 +778,11 @@ render_target(c: *Checker, target: Target) -> string = target match
     DataTarget(id) -> data_header(c, id)
     ClassTarget(k) -> class_header(c, k)
     AliasTarget(id) -> alias_header(c.aliases[id].decl, c.units[c.aliases[id].unit].src)
-    VariantTarget(id, index) -> s"${c.data[id].name}.${variant_header(c.data[id].decl.variants[index], c.units[c.data[id].unit].src)}"
+    VariantTarget(id, index) ->
+        // A value the variant makes is held to its invariants, then to its type's.
+        val d = c.data[id].decl
+        val src = c.units[c.data[id].unit].src
+        s"${d.name}.${variant_header(d.variants[index], src)}${invariant_lines(src, d.variants[index].invariants)}${invariant_lines(src, d.invariants)}"
     ModuleTarget(name) -> s"module $name"
     TypeParamTarget(name) -> s"type parameter $name"
 
@@ -854,18 +869,29 @@ private variadic_element(t: &Type) -> Option[string]
 contract_lines(src: Source, contract: Buf[ContractClause]) -> string
     var out = str_builder()
     for clause in contract
-        out.push(if clause.guarantee then "\n  ensure " else "\n  require ")
-        out.push(clause.text)
-        if clause.message is Some(m) then out.push(", " + collapsed_text(src, m.span))
+        push_clause(&out, src, if clause.guarantee then "\n  ensure " else "\n  require ", clause)
     out.finish()
+
+/** A type's `invariant` clauses as written, each on a line of its own under its header, `indent` in from
+ * the line's start. */
+invariant_lines(src: Source, invariants: Buf[ContractClause], indent: string = "  ") -> string
+    var out = str_builder()
+    for clause in invariants
+        push_clause(&out, src, s"\n${indent}invariant ", clause)
+    out.finish()
+
+private push_clause(out: *StrBuilder, src: Source, head: string, clause: ContractClause)
+    out.push(head)
+    out.push(clause.text)
+    if clause.message is Some(m) then out.push(", " + collapsed_text(src, m.span))
 
 private class_header(c: *Checker, k: usize) -> string = class_decl_header(c.classes[k].decl, c.units[c.classes[k].unit].src)
 
 /** A class, trait or object's header as its declaration would be written: modifiers, type and value
  * parameters with their defaults as written in `src`, the source declaring it, parents and derived
- * traits. */
+ * traits, and its invariants under it. */
 class_decl_header(d: &ClassDecl, src: Source) -> string
-    if d.object then return "object " + d.name
+    if d.object then return "object " + d.name + invariant_lines(src, d.invariants)
     var out = str_builder()
     if d.modifier == "trait" then out.push("trait ")
     else
@@ -891,6 +917,7 @@ class_decl_header(d: &ClassDecl, src: Source) -> string
         out.push((if i == 0 then ": " else ", ") + parent_text(d.parents[i]))
     for i in 0..<d.derives.len()
         out.push((if i == 0 then " derives " else ", ") + show_type(d.derives[i]))
+    out.push(invariant_lines(src, d.invariants))
     out.finish()
 
 // A parent after `:` as it is written: a type, with its type arguments, and a superclass's
@@ -921,8 +948,11 @@ private data_header(c: *Checker, id: usize) -> string
     val d = c.data[id].decl
     var out = str_builder()
     out.push(data_head(d))
+    val src = c.units[c.data[id].unit].src
     for v in d.variants
-        out.push("\n  " + variant_header(v, c.units[c.data[id].unit].src))
+        out.push("\n  " + variant_header(v, src))
+        out.push(invariant_lines(src, v.invariants, "    "))
+    out.push(invariant_lines(src, d.invariants))
     out.finish()
 
 /** A data type's first line as its declaration would be written: its name, type parameters and

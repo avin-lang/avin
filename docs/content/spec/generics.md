@@ -513,6 +513,9 @@ constructor passed, not a variance of the parameter.
   by boxing, which never happens inside a container, so `List[int]` is not a `List[Any]`.
   `Nothing` is the exception: no value has it, so a covariant `Nothing` argument is any type, and
   `List[Nothing]` is a `List[int]` too.
+- A type that makes a union with its parameter, `data D[+T](x: T | long)`, varies only where that
+  union keeps its layout: see [union types](/spec/unions/#subtyping). A constructor passed for a hole
+  marked `F[+_]` or `F[-_]` makes no such union with the argument left open.
 - Tuple parts are covariant and function types take contravariant parameters and covariant
   results, on the same terms: `(Animal) -> int` is a `(Dog) -> int`, and `() -> string` is a
   `() -> Any`, but `() -> int` is not. A lambda may declare its parameter that wide where the

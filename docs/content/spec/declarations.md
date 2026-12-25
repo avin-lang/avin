@@ -2532,7 +2532,7 @@ not empty. After it come, each at most once:
 | written | means |
 |---|---|
 | `@test(should_trap)` | the test **passes** by trapping, and fails by returning |
-| `@test(should_trap: "index out of range")` | …and what the run printed contains the text |
+| `@test(should_trap: "index out of range")` | …and the trap's own report contains the text |
 | `@test(timeout: 30)` | the test may run for 30 seconds, in place of the run's limit of 60; `0` is no limit |
 | `@test(ignore: "why")` | the test is compiled and checked, and **not run**; the reason is required |
 
@@ -2547,6 +2547,13 @@ it run. What the test started goes with it, a program it started in a process gr
 An ignored test is reported with
 its reason, `skip  name  ignored: why`, starts no process, runs none of its module's hooks and fails
 nothing; the summary counts it, `3 passed, 1 failed, 1 ignored`.
+
+The text of `should_trap` is looked for in the report of the trap that stopped the test: its reason
+and its places, however the report was broken into lines, and the threads a
+[deadlock](/spec/threads/#diagnostics) lists. What the test printed itself is not part of it, on
+standard error either, so a test that prints the text and traps for another reason fails, reading
+`trapped without printing "index out of range": division by zero`. Neither is the report of a trap
+that did not stop the test, such as one that failed only an [actor](/spec/actors/).
 
 Only the description names a test. The text `should_trap` carries is what the trap must print, and
 the text `ignore` carries is a reason: neither is a name, whatever else the annotation holds. So
