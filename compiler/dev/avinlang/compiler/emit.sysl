@@ -93,10 +93,13 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
     for i in 0..<program.constants.len()
         if reached.constants[i] then emit_constant(&out, program, i)
     // A trap site is what the runtime reports when the program stops there: the reason and the file
-    // as constant strings, then the line and column.
+    // as constant strings, the line and column, then the contract clause it is in, or null.
     for i in 0..<program.traps.len()
         val t = program.traps[i]
-        out.push(s"${trap_symbol(program, i)} = private constant { ptr, ptr, i64, i64 } { ptr ${symbol(str_name(program, t.reason))}, ptr ${symbol(str_name(program, t.file))}, i64 ${t.line}, i64 ${t.col} }, align 8\n")
+        val clause = t.clause match
+            Some(c) -> symbol(str_name(program, c))
+            None -> "null"
+        out.push(s"${trap_symbol(program, i)} = private constant { ptr, ptr, i32, i32, ptr } { ptr ${symbol(str_name(program, t.reason))}, ptr ${symbol(str_name(program, t.file))}, i32 ${t.line}, i32 ${t.col}, ptr $clause }, align 8\n")
     // The module-level values that hold references are the slots of one frame, laid out as a
     // function's shadow-stack frame is, which `main` gives the runtime as a root of every
     // collection; each such value's name is an alias of its slot, so code reading it names the value
@@ -682,6 +685,8 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
             if uses_caller_site(f) then out.push("  %caller.site = getelementptr inbounds i8, ptr %ctx, i64 24\n")
             // The owner of the running code, which a use of a Sysl handle compares; offset 32.
             if uses_owner_word(f) then out.push("  %owner.word = getelementptr inbounds i8, ptr %ctx, i64 32\n")
+            // The second place of the contract clause being checked; offset 64.
+            if uses_clause_word(f) then out.push("  %clause.word = getelementptr inbounds i8, ptr %ctx, i64 64\n")
             if roots > 0
                 // Only the slots the collector might read before the function stores to them start
                 // null; every other slot is written before any collection can see it.
@@ -965,6 +970,13 @@ private uses_owner_word(f: MirFunction) -> bool
             if inst is Load(_, OwnerWord) then return true
     false
 
+// Whether any instruction of `f` writes the second place of a contract clause.
+private uses_clause_word(f: MirFunction) -> bool
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Store(ClauseWord, _) then return true
+    false
+
 // A safepoint poll: when a collection has asked the other threads to stop, the runtime parks this one
 // until the collection is over. Every reference the function still needs after the poll is already
 // in its frame, so the stack is consistent wherever a poll is placed. The flag is read with a relaxed atomic load and the
@@ -1113,6 +1125,7 @@ private reached_constants(program: MirProgram) -> ReachedConstants
     for t in program.traps
         r.strings[t.reason] = true
         r.strings[t.file] = true
+        if t.clause is Some(c) then r.strings[c] = true
     for f in program.functions
         for block in f.blocks
             for inst in block.insts
@@ -1883,6 +1896,7 @@ private operand_type(program: MirProgram, f: MirFunction, a: Operand) -> MirType
     TrapSiteAddress(_) -> MPtr
     CallerSite -> MPtr
     OwnerWord -> MPtr
+    ClauseWord -> MPtr
     ClosureRunner -> MPtr
     TrampolineAddress(_) -> MPtr
 
@@ -1907,6 +1921,7 @@ private operand(program: MirProgram, f: MirFunction, a: Operand) -> string = a m
     TrapSiteAddress(site) -> trap_symbol(program, site)
     CallerSite -> "%caller.site"
     OwnerWord -> "%owner.word"
+    ClauseWord -> "%clause.word"
     ClosureRunner -> "@avin.run_closure"
     TrampolineAddress(i) -> trampoline_symbol(program, i)
 

@@ -358,6 +358,11 @@ private struct Lowering
      * call that entered it, which a failed clause reports: the caller's site on entry, and each
      * self call's site where the function loops on itself. */
     contract_caller: Option[Place] = None
+    /** While the condition or the message of a contract clause of the program is lowered, the clause as
+     * written, `require n / k > 0`, which the trap sites made there keep, and the slot of its second
+     * place, the call that owes it or the way out taken; otherwise empty. */
+    clause: string = ""
+    clause_second: Option[Place] = None
     /** While an inherited contract clause is lowered, the function whose declaration it was written
      * in, which its places, and so its trap sites, belong to (`trap_site`). */
     site_owner: Option[usize] = None
@@ -4738,6 +4743,8 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
     l.contract_value = None
     l.contract_exit = None
     l.contract_caller = None
+    l.clause = ""
+    l.clause_second = None
     f.body match
         Some(body) ->
             // A function with postconditions has something left to do after every call it makes,
@@ -5109,6 +5116,16 @@ struct ContractPlace
     owner: Option[usize]
 
 private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
+    // A trap in the clause's own code says that the clause was being checked. In the core library it is
+    // reported at the program's call, as its other traps are.
+    if !l.library
+        l.clause = (if guarantee then "ensure " else "require ") + clause.text
+        l.clause_second = if guarantee then l.contract_exit else l.contract_caller
+    check_clause_code(l, clause, guarantee)
+    l.clause = ""
+    l.clause_second = None
+
+private check_clause_code(l: *Lowering, clause: TCondition, guarantee: bool)
     val holds = lower_expr(l, clause.condition) match
         Some(c) -> c
         None -> return
@@ -5126,6 +5143,8 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
             runtime_call(l, "avin_rt_string_concat", [MRef, MRef], MRef, [string_constant(l, prefix), text])
         None -> string_constant(l, prefix + s"`${clause.text}`")
     if clause.shown.len() > 0 then show_compared(l, reason, clause.shown)
+    // The clause's own failure names it in its reason.
+    l.clause = ""
     val site = trap_site(l, "", clause.condition.span)
     var types: Buf[MirType] = buf()
     var values: Buf[Operand] = buf()
@@ -8453,18 +8472,33 @@ private load(l: *Lowering, place: Option[Place]) -> Option[Operand] = place matc
  * asked for, so every instance of a generic function shares its sites. A site names its file
  * without the directories it was compiled from, so a report reads the same wherever it was built. */
 private trap_site(l: *Lowering, reason: string, at: Span) -> usize
+    if l.clause != "" then hand_over_second_place(l, &l.insts)
+    named_trap_site(l, reason, at)
+
+// Adds to `insts`, code of a contract clause's condition about to do what may trap, the store that gives
+// the context the clause's second place, which the trap's report shows after the place of the trap.
+private hand_over_second_place(l: *Lowering, insts: *Buf[Inst])
+    if l.clause_second is Some(p)
+        val second = fresh(l, MPtr)
+        insts.push(Load(second, p.address))
+        insts.push(Store(ClauseWord, Value(second)))
+
+// `trap_site`, with no code added for it.
+private named_trap_site(l: *Lowering, reason: string, at: Span) -> usize
     // A place in an inherited contract clause is kept counted from the start of the declaration the
     // clause was written in, which is named, so the site is made again where that declaration is now.
     if l.site_owner is Some(owner)
         if begin_request(l, "Y")
             record_function(l, owner)
             l.requests.text(reason)
+            l.requests.text(l.clause)
             record_place(l, l.program.symbols[owner].decl.span, at)
         val made = trap_site_made(l, reason, at)
         l.depth -= 1
         return made
     if begin_request(l, "A")
         l.requests.text(reason)
+        l.requests.text(l.clause)
         record_place(l, instance_declaration(l, l.function_index), at)
     val made = trap_site_made(l, reason, at)
     l.depth -= 1
@@ -8512,11 +8546,20 @@ private instance_declaration(l: *Lowering, k: usize) -> Span
     val function = l.instances[k].function
     l.program.symbols[l.program.symbols[function].root.unwrap_or(function)].decl.span
 
+// Makes the trap site a stored instance asked for, which `clause` holds where it is not empty.
+private replay_trap_site(l: *Lowering, reason: string, clause: string, at: Span)
+    val outer = l.clause
+    l.clause = clause
+    _ = named_trap_site(l, reason, at)
+    l.clause = outer
+
 private trap_site_made(l: *Lowering, reason: string, at: Span) -> usize
     // An empty span is code the compiler wrote rather than the source, placed nowhere in it: its
     // site is the function being lowered's own.
     val made = if at.start == at.end then lowering_scope(l) else ""
-    val key = if made == "" then s"${l.unit}:${at.start}:$reason" else s"${l.unit}:made $made:$reason"
+    // Two clauses may hold one place: a member's, checked under each contract it is in.
+    val told = if l.clause == "" then reason else s"$reason\n${l.clause}"
+    val key = if made == "" then s"${l.unit}:${at.start}:$told" else s"${l.unit}:made $made:$told"
     if l.trap_index.get(key) is Some(index) then return index
     val src = l.program.sources[l.unit]
     // A site the compiler made is placed where its function is declared: it is one site however
@@ -8524,8 +8567,9 @@ private trap_site_made(l: *Lowering, reason: string, at: Span) -> usize
     val placed = if made != "" && l.function_index < l.instances.len() then instance_declaration(l, l.function_index).start else at.start
     val position = src.locate(placed)
     val file = file_name(src.name).unwrap_or(src.name)
-    val name = if made == "" then trap_name(l, reason, at, file) else s"$made+made:" + content_key(reason)[0..<12]
-    l.traps.push(TrapSite(name, intern(l, reason), intern(l, l.trap_files[l.unit]), position.line, position.col))
+    val name = if made == "" then trap_name(l, told, at, file) else s"$made+made:" + content_key(told)[0..<12]
+    val clause = if l.clause == "" then None else Some(intern(l, l.clause))
+    l.traps.push(TrapSite(name, intern(l, reason), intern(l, l.trap_files[l.unit]), position.line, position.col, clause))
     l.trap_index.put(key, l.traps.len() - 1)
     l.traps.len() - 1
 
@@ -8639,11 +8683,12 @@ private owes_preconditions(l: *Lowering, callee: Callee) -> bool = callee match
 /** Continues only when `flag` is false; otherwise the program traps for `reason` at `at`. The
  * checks of one operation for one reason branch to one block, which is cold and ends the program. */
 private trap_if(l: *Lowering, flag: Operand, reason: string, at: Span)
-    val site = trap_site(l, reason, at)
+    val site = named_trap_site(l, reason, at)
     val block = l.trap_blocks.get(site) match
         Some(b) -> b
         None ->
             val b = new_block(l)
+            if l.clause != "" then hand_over_second_place(l, &l.blocks[b].insts)
             l.blocks[b].term = trap_terminator(l, site)
             l.trap_blocks.put(site, b)
             b
@@ -11116,18 +11161,20 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
             if apply then note_calls_values(l)
         elif tag == "A"
             val reason = r.text()
+            val clause = r.text()
             // The instance is entered only once the requests are made.
             val at = read_place(l, r, if apply then instance_declaration(l, l.function_index).start else 0)?
-            if apply then _ = trap_site(l, reason, at)
+            if apply then replay_trap_site(l, reason, clause, at)
         elif tag == "Y"
             val owner = function_named(l, r.text())?
             val reason = r.text()
+            val clause = r.text()
             val at = read_place(l, r, l.program.symbols[owner].decl.span.start)?
             if apply
                 val outer = ContractPlace(l.unit, l.site_owner)
                 l.unit = l.program.symbols[owner].unit
                 l.site_owner = Some(owner)
-                _ = trap_site(l, reason, at)
+                replay_trap_site(l, reason, clause, at)
                 leave_declaration(l, outer)
         elif tag == "N"
             val text = r.text()
@@ -11269,6 +11316,7 @@ private write_operand(l: *Lowering, w: *EntryWriter, o: Operand) -> bool
             w.text(l.traps[site].name)
         CallerSite -> w.word("cs")
         OwnerWord -> w.word("ow")
+        ClauseWord -> w.word("lw")
         ClosureRunner -> w.word("cr")
         TrampolineAddress(_) -> return false
     true
@@ -11288,6 +11336,7 @@ private read_operand(l: *Lowering, r: *EntryReader, resolve: bool) -> Option[Ope
     if tag == "n" then return Some(NullAddress)
     if tag == "cs" then return Some(CallerSite)
     if tag == "ow" then return Some(OwnerWord)
+    if tag == "lw" then return Some(ClauseWord)
     if tag == "cr" then return Some(ClosureRunner)
     if tag == "k" || tag == "f"
         if !resolve

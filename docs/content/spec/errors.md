@@ -100,6 +100,9 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   called at main.avin:9:3
 ```
 
+A trap in the code of a contract clause [says which clause](/spec/contracts/#a-trap-in-a-clause) was being
+checked.
+
 A reason wider than 76 columns is wrapped at spaces, as a compile-time message is, each later line
 under the reason's first character and no backquoted span broken. A line break in the reason itself
 is kept. A place is never broken, whatever its width.
