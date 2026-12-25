@@ -28191,7 +28191,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
     // `big * i` and `i * big`. A compound assignment's target keeps its type, so only its value is
     // converted.
     if binary_operator_method(op) is Some(_)
-        // A `BigInt` meets a type that takes decimals, `BigDecimal` among them, the same way.
+        // A `BigInt` meets a type that takes decimals, `BigDecimal` among them, or a `Rational` the same way.
         if big_int_beside(c, r.ty, l.ty)
             return operate(c, at, op_at, op, spelling, l, from_big_int(c, r, zonk(c, l.ty)))
         if !compound_spelling(spelling) && big_int_beside(c, l.ty, r.ty)
@@ -28227,7 +28227,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
         if binary_operator_method(op) is Some(om)
             if !same_type(zonk(c, l.ty), zonk(c, r.ty))
                 val what = s"`$spelling` needs two values of one type, not ${apart_and(c, l.ty, r.ty)}"
-                if width_conversion(c, l, r, compound_spelling(spelling)) is Some((operand, hint))
+                if operand_conversion(c, op, l, r, compound_spelling(spelling)) is Some((operand, hint))
                     c.note(unit_of(c), operand, s"$what; $hint")
                 else
                     c.note(unit_of(c), at, what + real_beside_decimal(c, l, r))
@@ -28251,7 +28251,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
             return TExpr(at, ErrorType, UnitConst)
     if !numeric || !same_type(l.ty, r.ty)
         val what = s"`$spelling` needs two values of one type, not ${apart_and(c, l.ty, r.ty)}"
-        if width_conversion(c, l, r, compound_spelling(spelling)) is Some((operand, hint))
+        if operand_conversion(c, op, l, r, compound_spelling(spelling)) is Some((operand, hint))
             c.note(unit_of(c), operand, s"$what; $hint")
         else
             c.note(unit_of(c), at, what + real_beside_decimal(c, l, r) + union_operand_hint(c, l.ty, r.ty) + char_operand_hint(c, l.ty, r.ty))
@@ -28304,15 +28304,26 @@ private big_decimal_type(c: *Checker, t: &Type) -> bool
         if c.class_types.get(qualified(CoreModule, "BigDecimal")) is Some(d) then return d == k
     false
 
-// Whether a value of type `value`, a `BigInt`, meets one of type `other`, which takes decimals and is
-// not a `BigInt` itself, and so is converted to it.
-private big_int_beside(c: *Checker, value: &Type, other: &Type) -> bool =
-    big_int_type(c, value) && !big_int_type(c, other) && takes_decimals(c, other)
+// Whether `t` is `avin.math`'s `Rational`.
+private rational_type(c: *Checker, t: &Type) -> bool
+    if *zonk(c, t) is Class(k, _, _)
+        if c.class_types.get(qualified("avin.math", "Rational")) is Some(q) then return q == k
+    false
 
-/** `value`, a `BigInt`, as a value of `to`, a type that takes decimals: `to.fromBigInt(value)`. */
+// Whether a value of type `value`, a `BigInt`, meets one of type `other`, which takes decimals or is a
+// `Rational`, and so is converted to it. A `BigInt` itself takes no decimals.
+private big_int_beside(c: *Checker, value: &Type, other: &Type) -> bool =
+    big_int_type(c, value) && !big_int_type(c, other) && (takes_decimals(c, other) || rational_type(c, other))
+
+/** `value`, a `BigInt`, as a value of `to`: `to.fromBigInt(value)` where `to` takes decimals, and
+ * `Rational(value)` where it is a `Rational`, which takes none. */
 private from_big_int(c: *Checker, value: &TExpr, to: &Type) -> &TExpr
     var args: Buf[Argument] = buf()
     args.push(Argument(value.span, None, checked_slot(c, value), false))
+    if rational_type(c, to)
+        if *zonk(c, to) is Class(k, _, _)
+            if c.classes[k].companion is Some(o)
+                return call_method(c, value.span, value.span, global_read(c, value.span, c.classes[o].global.unwrap()), "apply", methods_named(c, o, "apply"), args, None, Some(to), false)
     static_call(c, value.span, value.span, checked_slot(c, TExpr(value.span, to, TypeReceiver)), to, "fromBigInt", args, None, Some(to), false)
 
 /** A real literal, its value `value` and its spelling `spelling`, negated when `negative`: where a type
@@ -28468,6 +28479,50 @@ private width_conversion(c: *Checker, l: &TExpr, r: &TExpr, fixed: bool) -> Opti
     if widens_to(c, x, y) then return Some((l.span, conversion_hint(c, l, y)))
     if widens_to(c, y, x) then return Some((r.span, conversion_hint(c, r, x)))
     None
+
+/** The conversion that lets `l op r` be done, `op` an operator that is no comparison: `width_conversion`'s,
+ * or under `+`, `-`, `*`, `/`, `rem` and `mod`, which every number has, `number_conversion`'s. */
+private operand_conversion(c: *Checker, op: BinaryOp, l: &TExpr, r: &TExpr, fixed: bool) -> Option[(Span, string)]
+    if width_conversion(c, l, r, fixed) is Some(found) then return Some(found)
+    if op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder || op is Modulo then return number_conversion(c, l, r, fixed)
+    None
+
+/** The conversion that joins a `real` with a `BigInt` or a `Rational`, or a `Rational` with a
+ * `BigDecimal`, as `width_conversion` answers. A `BigInt` or a `Rational` becomes a `real`, and a
+ * `BigDecimal` a `Rational`, which holds it exactly. Where `fixed`, the right operand becomes the left
+ * one's type whatever it loses, which the hint says. A `real` beside a `BigDecimal` whose type may
+ * change is `real_beside_decimal`'s. */
+private number_conversion(c: *Checker, l: &TExpr, r: &TExpr, fixed: bool) -> Option[(Span, string)]
+    val x = zonk(c, l.ty)
+    val y = zonk(c, r.ty)
+    if *x is Real && (big_int_type(c, y) || rational_type(c, y) || fixed && big_decimal_type(c, y)) then return Some((r.span, to_real_hint(c, r)))
+    if rational_type(c, x) && big_decimal_type(c, y) then return Some((r.span, to_rational_hint(c, r)))
+    if !fixed
+        if *y is Real && (big_int_type(c, x) || rational_type(c, x)) then return Some((l.span, to_real_hint(c, l)))
+        if big_decimal_type(c, x) && rational_type(c, y) then return Some((l.span, to_rational_hint(c, l)))
+        return None
+    if *y is Real
+        val text = operand_text(c, r.span, "x")
+        if big_int_type(c, x) then return Some((r.span, s"write `BigDecimal.fromRealExact($text).toBigInt` (its whole part, toward zero)"))
+        if rational_type(c, x) then return Some((r.span, s"write `Rational(BigDecimal.fromRealShortest($text).toString)` (its shortest decimal) or `Rational(BigDecimal.fromRealExact($text).toString)` (its exact binary value)"))
+    if big_decimal_type(c, x) && rational_type(c, y)
+        // The operand is written twice, so only one with no call in it is filled in.
+        val text = operand_text(c, r.span, "")
+        val plain = text != "" && simple_operand(text) && !text.contains("(")
+        val q = if plain then text else "q"
+        val named = if plain then "" else ", with `q` the `Rational`"
+        return Some((r.span, s"write `BigDecimal($q.numerator) / $q.denominator`$named (its quotient to 34 significant digits)"))
+    None
+
+// How to write `operand`, a number of the library, as a `real`.
+private to_real_hint(c: *Checker, operand: &TExpr) -> string
+    val text = receiver_text(c, operand.span, "")
+    if text == "" then s"convert the ${type_name_quoted(zonk(c, operand.ty))} with `toReal`" else s"write `$text.toReal`"
+
+// How to write `operand`, a `BigDecimal`, as a `Rational`: its text is every digit it holds.
+private to_rational_hint(c: *Checker, operand: &TExpr) -> string
+    val text = receiver_text(c, operand.span, "")
+    if text == "" then "convert the `BigDecimal` `d` with `Rational(d.toString)`" else s"write `Rational($text.toString)`"
 
 // Whether a value of type `from` converts to `to` without losing its meaning: the direction a mixed
 // operation is joined in.
@@ -28647,7 +28702,7 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
             if !(ops[i] is Same || ops[i] is NotSame)
                 if integer_type(c, zonk(c, typed[i].ty)) && takes_integers(c, typed[i + 1].ty) then typed[i] = from_integer(c, typed[i], zonk(c, typed[i + 1].ty))
                 elif takes_integers(c, typed[i].ty) && integer_type(c, zonk(c, typed[i + 1].ty)) then typed[i + 1] = from_integer(c, typed[i + 1], zonk(c, typed[i].ty))
-                // and a `BigInt` beside a type that takes decimals is converted to that type.
+                // and a `BigInt` beside a type that takes decimals, or a `Rational`, is converted to that type.
                 elif big_int_beside(c, typed[i].ty, typed[i + 1].ty) then typed[i] = from_big_int(c, typed[i], zonk(c, typed[i + 1].ty))
                 elif big_int_beside(c, typed[i + 1].ty, typed[i].ty) then typed[i + 1] = from_big_int(c, typed[i + 1], zonk(c, typed[i].ty))
     // `==` between an `Any` and a value of another type compares the value as an `Any`.
@@ -28769,6 +28824,13 @@ private compare_link(c: *Checker, op: CompareOp, l: &Expr, r: &Expr, left: &TExp
     if !identity && !same_type(zonk(c, a.ty), zonk(c, b.ty)) && !fits(c, zonk(c, a.ty), zonk(c, b.ty)) && !fits(c, zonk(c, b.ty), zonk(c, a.ty))
         if width_conversion(c, a, b, false) is Some((operand, hint))
             c.note(unit_of(c), operand, s"`$spelling` cannot compare ${apart_with(c, zonk(c, a.ty), zonk(c, b.ty))}; $hint")
+            return
+        if number_conversion(c, a, b, false) is Some((operand, hint))
+            c.note(unit_of(c), operand, s"`$spelling` cannot compare ${apart_with(c, zonk(c, a.ty), zonk(c, b.ty))}; $hint")
+            return
+        val explicit = real_beside_decimal(c, a, b)
+        if explicit != ""
+            c.note(unit_of(c), at, s"`$spelling` cannot compare ${apart_with(c, zonk(c, a.ty), zonk(c, b.ty))}$explicit")
             return
     if op is Equal || op is NotEqual then return equality_link(c, at, spelling, l, r, zonk(c, a.ty), zonk(c, b.ty))
     if !identity then return ordering_link(c, at, spelling, l, r, zonk(c, a.ty), zonk(c, b.ty))
