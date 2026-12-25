@@ -87,3 +87,48 @@ generic_lambda_format()
     keeps_format("val f = [T: Ord & Show, F[_]: Functor] -> (x: T, y: T) -> if x < y then y else x\n")
     keeps_format("val f = [T] -> (x: T) ->\n  val y = x\n  y\n")
     keeps_format("both(f: [T] -> (T) -> T) -> (int, string) = (f[int](1), f(\"one\"))\n")
+
+// The checked program `text`.
+private lambda_program(text: string) -> TProgram
+    val tc = repository_toolchain()
+    val loaded = load_units(tc.library_dir(), single_file(source_of("test.avin", text)), false, src -> src) match
+        Ok(l) -> l
+        Err(m) -> panic(m)
+    val result = check_program(loaded.units, loaded.root_module, false)
+    if result.has_errors() then panic(result.render())
+    result.program.unwrap()
+
+// How many generic function values the program `text` makes, by the classes a call through a generic
+// function type may reach.
+private values_made(text: string) -> int
+    var n = 0
+    for k in lambda_program(text).classes
+        if k.made_for is Some(_) && k.traits.len() > 0 then n += 1
+    n
+
+private const Tried: string = "type Same = [T] -> (T) -> T\npick(f: Same, n: int) -> int = f(n)\npick(f: Same, s: string) -> string = f(s)\nkeep[T](a: T, b: T) -> T = a\nlisted(f: Same) -> Vector[string] = [f(\"l\")]\nval inferred = [T] -> (x: T) -> [x]\n"
+
+@test("a generic lambda checked on trial leaves nothing a call may reach: each one written is one value")
+generic_lambda_trials()
+    assert_eq(values_made("main() = println(1)\n"), 0)
+    assert_eq(values_made("main()\n  val f = [T] -> (x: T) -> x\n  println(f(1))\n"), 1)
+    assert_eq(values_made(Tried + "main() = println(pick([T] -> x -> x, 1))\n"), 2)
+    assert_eq(values_made(Tried + "main() = println(pick([T] -> x -> x, \"s\"))\n"), 2)
+    assert_eq(values_made(Tried + "main() = println(keep([\"a\"], listed([T] -> x -> x)))\n"), 2)
+    assert_eq(values_made(Tried + "main() = println(keep([\"a\"], [s\"${inferred(1)}\"]))\n"), 1)
+    assert_eq(values_made(Tried + "main() = println(pick([T] -> (x: T) -> ([U] -> (y: U) -> y)(x), 1))\n"), 3)
+
+@test("a generic function value in a lambda, a default, a local function and a lazy value is kept")
+generic_lambda_kept()
+    assert_eq(values_made("run(g: () -> int) -> int = g()\nmain() = println(run(() -> ([T] -> (x: T) -> x)(1)))\n"), 1)
+    assert_eq(values_made("run(f: [T] -> (T) -> T = [T] -> (x: T) -> x) -> int = f(1)\nmain() = println(run())\n"), 1)
+    assert_eq(values_made("main()\n  local(n: int) -> int = ([T] -> (x: T) -> x)(n)\n  println(local(1))\n"), 1)
+    assert_eq(values_made("lazy val f = [T] -> (x: T) -> x\nmain()\n  lazy val g = [T] -> (x: T) -> [x]\n  println((f(1), g(1)))\n"), 2)
+
+@test("a generic function type first written in a body is laid out by the unions of the types it names")
+generic_lambda_layouts()
+    val p = lambda_program("data Pair[+A, +B](x: A | B)\nmain()\n  val f = [T] -> (x: T) -> Pair[T, int](x)\n  println(f(true).x)\n")
+    var unions = 0usize
+    for id in 0..<p.classes.len()
+        if p.classes[id].shape_parts is Some(_) then unions += p.laid.of_class(id).len()
+    assert_eq(unions, 1usize)

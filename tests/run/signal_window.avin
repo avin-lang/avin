@@ -1,0 +1,103 @@
+// expect: exit 0
+// How a library with a loop on the main thread, as a window has, answers Interrupt with `avin.signal`: a
+// thread of its own watches in the background, asks the loop to end, and ends the program by the signal
+// where the loop does not hear it in time, or on a second one. A callback that never ends is ended so; one
+// that waits for ever is a deadlock, reported although the library watches; one that ends lets the
+// loop hear the request; and once the loop has ended the signal does what it did before.
+import avin.process
+import avin.process.{Child, Command}
+import avin.signal
+import avin.signal.Watch
+import avin.threads.{Channel, Thread, sleep, spawn}
+import avin.time.{hours, millis}
+
+val Step = millis(20)
+
+// Watches until `closed` is, sending what it asks the loop on `quit`; `heard` says that the loop has it.
+listen(quit: Channel[unit], heard: Channel[unit], closed: Channel[unit], steps: int) -> Thread[unit]
+  val made = Channel[unit]()
+  val t = spawn(() ->
+    val w = signal.watch(signal.Interrupt, background = true).ok.get
+    made.send(())
+    var asked: Option[Watch] = None
+    var left = 0
+    var open = true
+    while open
+      select
+        w.readable() ->
+          if w.take() and not signal.isWatched(signal.Interrupt)
+            if asked.isDefined then _ = w.defaultAction()
+            asked = Some(w)
+            left = steps
+            quit.send(())
+        heard.receive() as _ -> left = 0
+        closed.receive() as _ -> open = false
+        after Step if left > 0 ->
+          left -= 1
+          if left == 0 then asked.foreach(a -> _ = a.defaultAction())
+    _ = w.close())
+  made.receive()
+  t
+
+// The loop: calls `callback` once a turn until it is asked to end.
+run(steps: int, callback: () -> unit)
+  val quit = Channel[unit](8)
+  val heard = Channel[unit](8)
+  val closed = Channel[unit]()
+  val listener = listen(quit, heard, closed, steps)
+  println("ready")
+  flush()
+  var open = true
+  while open
+    callback()
+    select
+      quit.receive() as _ ->
+        heard.send(())
+        open = false
+      else ()
+  closed.close()
+  listener.join()
+
+play(part: string) = part match
+  "loops" -> run(5, () ->
+    var n = 1
+    while n > 0 do n = n rem 10 + 1)
+  "loops, asked twice" -> run(1000000, () ->
+    var n = 1
+    while n > 0 do n = n rem 10 + 1)
+  "waits for ever" -> run(5, () -> println(Channel[int]().receive()))
+  "ends" ->
+    run(1000000, () -> sleep(millis(5)))
+    println("ended by the request")
+    flush()
+    _ = process.signal(process.pid(), signal.Interrupt)
+    sleep(hours(1))
+  _ -> fail(part)
+
+start(part: string) -> Child
+  println(part)
+  val child = Command(process.executable().get, part).pipeOutput().errorsToOutput().start().ok.get
+  println(child.stdout().readLine().get.getOrElse("nothing"))
+  child
+
+finish(child: Child)
+  while child.stdout().readLine().get is Some(line) do println(s"  $line")
+  println(s"  ${child.waitFor().get}")
+
+main(args: Vector[string])
+  if args.length == 1
+    play(args(0))
+    return
+  val one = start("loops")
+  _ = one.signal(signal.Interrupt)
+  finish(one)
+  val two = start("loops, asked twice")
+  _ = two.signal(signal.Interrupt)
+  sleep(millis(300))
+  println(s"  ${two.isAlive()}")
+  _ = two.signal(signal.Interrupt)
+  finish(two)
+  finish(start("waits for ever"))
+  val ends = start("ends")
+  _ = ends.signal(signal.Interrupt)
+  finish(ends)

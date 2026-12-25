@@ -1,0 +1,63 @@
+module avin.rt
+@tests
+
+import sysl.buf.{Buf, buf}
+
+@test("a time shows three digits in the unit that fits it")
+profile_time_text()
+    val times = [0u64, 999, 1000, 1234, 99950, 999499, 999500, 45600000, 999499999, 999500000, 1240000000, 123456000000000]
+    val texts = ["0ns", "999ns", "1.00us", "1.23us", "100us", "999us", "1.00ms", "45.6ms", "999ms", "1.00s", "1.24s", "123456s"]
+    for i in 0..<times.len do assert_eq(profile_time(times[i]), texts[i])
+
+@test("a size shows three digits in the unit that fits it")
+profile_size_text()
+    val sizes = [0u64, 1, 999, 1000, 9995, 999499, 999500, 1560000, 2500000000, 7000000000000]
+    val texts = ["0", "1B", "999B", "1.00kB", "10.0kB", "999kB", "1.00MB", "1.56MB", "2.50GB", "7.00TB"]
+    for i in 0..<sizes.len do assert_eq(profile_size(sizes[i]), texts[i])
+
+private line_of(name: string, file: string, line: usize, calls: u64, own: u64) -> ProfileLine = ProfileLine(name, file, line, 1, ProfileSum(calls, own, 640, own * 2))
+
+@test("the report goes by self time, or without times by calls, then by place")
+profile_order()
+    var rows: Buf[ProfileLine] = buf()
+    rows.push(line_of("a", "m.avin", 9, 1234567, 1000))
+    rows.push(line_of("b", "m.avin", 2, 3, 2500000))
+    rows.push(line_of("c", "m.avin", 1, 3, 2500000))
+    assert_eq(profile_table(rows, true, false, 3000000), "avin: profile: 3 functions called, 3.00ms\n    calls    self   total  memory  function\n        3  2.50ms  5.00ms    640B  c m.avin:1\n        3  2.50ms  5.00ms    640B  b m.avin:2\n1,234,567  1.00us  2.00us    640B  a m.avin:9\n")
+    assert_eq(profile_table(rows, false, false, 0), "avin: profile: 3 functions called\n    calls  memory  function\n1,234,567    640B  a m.avin:9\n        3    640B  c m.avin:1\n        3    640B  b m.avin:2\n")
+    assert_eq(profile_table(buf(), true, false, 0), "avin: profile: 0 functions called, 0ns\n")
+
+@test("two functions of one name on one line are shown with their columns, and no others are")
+profile_columns()
+    var rows: Buf[ProfileLine] = buf()
+    rows.push(ProfileLine("lambda in main", "m.avin", 4, 31, ProfileSum(7, 0, 0, 0)))
+    rows.push(ProfileLine("lambda in main", "m.avin", 4, 12, ProfileSum(7, 0, 0, 0)))
+    rows.push(ProfileLine("lambda in main", "m.avin", 5, 12, ProfileSum(3, 0, 0, 0)))
+    rows.push(ProfileLine("lambda in main", "n.avin", 4, 9, ProfileSum(2, 0, 0, 0)))
+    rows.push(ProfileLine("main", "m.avin", 4, 1, ProfileSum(1, 0, 0, 0)))
+    assert_eq(profile_table(rows, false, false, 0), "avin: profile: 5 functions called\ncalls  memory  function\n    7       0  lambda in main m.avin:4:12\n    7       0  lambda in main m.avin:4:31\n    3       0  lambda in main m.avin:5\n    2       0  lambda in main n.avin:4\n    1       0  main m.avin:4\n")
+
+@test("a function whose namesake on its line is among those left out of the report still shows its column")
+profile_columns_beyond_the_shown()
+    var rows: Buf[ProfileLine] = buf()
+    rows.push(ProfileLine("lambda in main", "m.avin", 4, 12, ProfileSum(100, 0, 0, 0)))
+    for i in 0..<ProfileRows do rows.push(ProfileLine("f", "m.avin", 10 + i, 1, ProfileSum(50, 0, 0, 0)))
+    rows.push(ProfileLine("lambda in main", "m.avin", 4, 31, ProfileSum(1, 0, 0, 0)))
+    val text = profile_table(rows, false, false, 0)
+    assert(text.contains("lambda in main m.avin:4:12\n"), text)
+    assert(!text.contains("4:31"), text)
+
+@test("no line of the report is wider than 72 columns, whatever the names")
+profile_narrow()
+    var long_name = ""
+    for _ in 0..<12 do long_name = long_name + "largeé"
+    var rows: Buf[ProfileLine] = buf()
+    rows.push(line_of(long_name, "a_file_with_quite_a_long_name.avin", 12345, 12345678901234, 1))
+    rows.push(line_of("short", long_name + ".avin", 1, 1, 1))
+    rows.push(ProfileLine("short", long_name + ".avin", 1, 123456, ProfileSum(1, 1, 640, 2)))
+    for line in profile_table(rows, true, false, 1).lines()
+        var columns = 0
+        for b in line.bytes
+            if b & 0xC0 != 0x80 then columns += 1
+        assert(columns <= 72, line)
+        assert(!line.contains("large") || line.contains(".."), line)

@@ -81,6 +81,13 @@ struct Context
      * is part of: a lock held, a `lazy val` being initialized, an Avin function Sysl called. A trap
      * inside one stops the program even in an actor. */
     doubt: u32
+    /** 1 while the thread is checking an object's invariants, inside which no other is checked, or 0.
+     * Compiled code reads and writes it directly, at offset 60. */
+    checking: u32
+    /** The second place of the contract clause the thread checks, the call that owes it or the way out
+     * taken: set before each operation of the clause's own code that may trap, and read only by the
+     * report of a trap there (`trap_place`). Compiled code writes it directly, at offset 64. */
+    clause_second: *TrapSite
     /** The previous attached context, so a context leaves the list in one step however many there
      * are. */
     prev: *Context
@@ -115,9 +122,14 @@ struct Context
      * is no actor's; and whether it is an exit hook's (`recovery.sysl`). */
     acts_for: *u8
     acts_in_hook: bool
+    /** The calls the thread is inside, in a program built with `--profile`; null until its first, and
+     * always in any other program (`profile.sysl`). */
+    profile: *Profile
 
 @assert(offsetof(Context, caller) == 24, "the compiler writes a context's caller site at 24")
 @assert(offsetof(Context, owner) == OwnerOffset, "the compiler reads a context's owner at 32")
+@assert(offsetof(Context, checking) == 60, "the compiler keeps whether a context checks an invariant at 60")
+@assert(offsetof(Context, clause_second) == 64, "the compiler writes a clause's second place at 64")
 
 /** A context's state while its thread may touch references. */
 const Running: u32 = 0
@@ -126,7 +138,7 @@ const Running: u32 = 0
 const Safe: u32 = 1
 
 /** A context no thread is running yet: safe, with an empty stack, and an owner of its own. */
-new_context() -> Context = Context(null, null, Atomic(Safe), null, fresh_owner(), null, null, 0, null, new_waiter(), null, 0, Atomic(0), Atomic(0), null, 0, 0, null, 0, null, null, false)
+new_context() -> Context = Context(null, null, Atomic(Safe), null, fresh_owner(), null, null, 0, 0, null, null, new_waiter(), null, 0, Atomic(0), Atomic(0), null, 0, 0, null, 0, null, null, false, null)
 
 /** One operating system thread's state: the chunk of the heap that the contexts running on the thread
  * allocate from with no lock, and, on a worker of the scheduler, what the scheduler keeps about the
@@ -209,11 +221,14 @@ struct Carrier
     /** How many bytes of objects the contexts running on the carrier have allocated, headers not
      * counted; only the running context adds to it. */
     allocated: usize
+    /** What each function has cost while running on the carrier, in a program built with `--profile`
+     * (`profile.sysl`); null until one has. */
+    profile: *ProfileSum
 
 /** A carrier holding no chunk, for an attached thread or, with `worker`, for a worker of the
  * scheduler. It keeps itself alive until `me` is cleared. */
 new_carrier(worker: bool) -> *Carrier
-    val k: &Carrier = Carrier(gc.chunk(), null, None, worker, fiber.Context.new(), AfterNothing, null, null, 0, null, Atomic(0), Atomic(0), Atomic(0), 0, false, Atomic(0), Atomic(0), null, null, [], false, [0usize; 256], Atomic(0), Atomic(0), Atomic(0), false, 0, false, null, false, Condvar.new(), 0, buf(), null, 0, 0)
+    val k: &Carrier = Carrier(gc.chunk(), null, None, worker, fiber.Context.new(), AfterNothing, null, null, 0, null, Atomic(0), Atomic(0), Atomic(0), 0, false, Atomic(0), Atomic(0), null, null, [], false, [0usize; 256], Atomic(0), Atomic(0), Atomic(0), false, 0, false, null, false, Condvar.new(), 0, buf(), null, 0, 0, null)
     k.me = Some(k)
     ptr_cast(&*k)
 
@@ -782,6 +797,7 @@ link_context(c: *Context)
  * thread detaches its context when it has finished running compiled code, with no frame left on it;
  * the context is safe from then on. Detaching a context that is not attached changes nothing. */
 detach(c: *Context)
+    profile_end(c)
     if current_context == c then current_context = null
     mark_safe(c)
     heap_lock.lock()

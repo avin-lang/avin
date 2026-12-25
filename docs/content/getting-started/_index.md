@@ -26,7 +26,9 @@ itself, through any symbolic link to it. It never writes there: the runtime arch
 shims it builds are kept in `~/Library/Caches/avin/<version>` (`$XDG_CACHE_HOME/avin` or
 `~/.cache/avin` elsewhere; `AVIN_CACHE` names another directory), and so are a program's executables
 and what its builds keep for the next, in a directory of the program's own under `build/` there.
-Nothing is written beside the program.
+Nothing is written beside the program. The packages a program depends on are fetched into `avin/pkg` in
+the user's cache directory whatever `AVIN_CACHE` says: it names the directory of builds only
+([fetched packages](/spec/packages/#fetched-packages-and-avinsum)).
 
 What an installed `avin` runs:
 
@@ -100,6 +102,8 @@ A program is a source file or a directory: `avin run my-program` builds every `.
 file under `my-program/`. `build`, `run` and `test` all take `-O0` or `-O2`, and build at `-O2` by
 default. `build` and `emit-llvm` also take `-g`, which builds the program with debug information
 for a debugger such as lldb: [Debugging](/getting-started/debugging/) shows a session.
+`run` and `build` take `--profile`, which counts and times the calls of the program's functions:
+[Profiling](/getting-started/profiling/) finds a slow one.
 
 `run` is the default command and the current directory the default program, so inside a package
 (or a directory of `.avin` files) these are all the same:
@@ -322,9 +326,11 @@ the program's own; `avin run tool.avin -O0 -- data.json` keeps the usual rule, w
 built and run at once. An expression's value is shown with its type and kept under the next name
 `res0`, `res1`, …; a `val` or `var` is shown by its own name, and a function by its header. A
 value is shown by its `Debug`, and an instance of a class the session declared with no `Debug` of
-its own by its constructor's `val` and `var` fields, `hall: Light = Light(on = false)`, each field
-shown the same way, a function as `<function>`, and an instance already being shown further out as
-`…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
+its own in the form [a derived `Debug`](/spec/equality-and-memory/#display-and-debug) writes, the
+class's name and its constructor's parameters, `hall: Light = Light(false)`: each `val` and `var`
+shown the same way, a parameter that is neither, or is private, as `_`, a function as `<function>`,
+and an instance already being shown further out as `…`. A class none of whose parameters can be read
+is shown by its name. `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
 ```avin
@@ -491,7 +497,7 @@ error: `undefinedName` is not defined
 
 `avin fmt` rewrites every `.avin` and `.lavin` file under the paths it is given (the current
 directory when there are none) in Avin's one style, and `avin fmt --check` lists the files that are
-not in it and fails, for a build or a commit hook:
+not in it, names the command that rewrites them, and fails, for a build or a commit hook:
 
 ```sh
 ./compiler/avin fmt hello

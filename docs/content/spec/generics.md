@@ -511,6 +511,9 @@ constructor passed, not a variance of the parameter.
   by boxing, which never happens inside a container, so `List[int]` is not a `List[Any]`.
   `Nothing` is the exception: no value has it, so a covariant `Nothing` argument is any type, and
   `List[Nothing]` is a `List[int]` too.
+- A type that makes a union with its parameter, `data D[+T](x: T | long)`, varies only where that
+  union keeps its layout: see [union types](/spec/unions/#subtyping). A constructor passed for a hole
+  marked `F[+_]` or `F[-_]` makes no such union with the argument left open.
 - Tuple parts are covariant and function types take contravariant parameters and covariant
   results, on the same terms: `(Animal) -> int` is a `(Dog) -> int`, and `() -> string` is a
   `() -> Any`, but `() -> int` is not. A lambda may declare its parameter that wide where the
@@ -676,6 +679,12 @@ infer is.
   literal takes the type the other arguments decide, and so does one inside a value built around
   it, a collection literal, a tuple or a call such as `Some(1)`, wherever it is written: with
   `f() -> Vector[long]`, `assertEq(f(), [1, 2])` and `assertEq(Some(1), someLong())` are well typed.
+  A call holds a literal in this sense only where the literal's type takes part in the call's own:
+  `Some(1)` does, and `two("a", 7)` with `two(s: string, n: int) -> W` does not. It is a `W`
+  whatever the `7` is, and so decides for a literal beside it: with
+  `W = Result[int, List[string]]`, `same(two("a", 7), Err(["a"]))` builds a `List`, in either
+  order. The same holds for a call of a method, of a static or of a function value, and for a
+  generic function whose result does not name the type parameter the literal is given for.
   Only the numbers are taken; the classes in the decided type are still widened by such an argument,
   so `same(dogs, [Cat(2)])` is a `Vector[Animal]`; an invariant part of it, such as an `Array`'s
   element, is taken whole. An expression of literals alone (`1_000_000_000_000 + 2001`, `-(4 * 5)`,

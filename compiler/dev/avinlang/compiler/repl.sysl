@@ -144,6 +144,9 @@ struct ReplSession
     /** What holds the directory `file` is in for as long as the session lives; `None` where no slot
      * could be had, and `file` is in `scratch`. */
     slot: Option[Slot]
+    /** The imports the package the session was started in may not make, of packages its manifest does
+     * not name, which its inputs may not make either. */
+    undeclared: Buf[Fence] = buf()
     /** Whether the warnings of an input that checks are kept apart from what it shows, in `warned`, as
      * a session away from a terminal writes them to standard error. */
     apart: bool = false
@@ -203,6 +206,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     var c: Buf[CLibrary] = buf()
     var root = absolute_path(dir)
     var resources: Buf[PackageResources] = buf()
+    var undeclared: Buf[Fence] = buf()
     if holds_program(dir)
         // A session runs the program's modules, so it reads them as `avin run` does, without its tests.
         val program = load_program_with(dir, default_fetching(), no_feature_flags().choice(false), None, false).map_err(m -> m.trim_end() + "\n" + taken_as_program(dir))?
@@ -210,6 +214,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
         sysl = program.sysl
         c = program.c
         resources = program.resources
+        undeclared = program.undeclared
         // The root module is the program's `main` and what it calls; the session takes its place.
         for f in program_sources(program)
             if !f.dependency && f.module_name.unwrap_or("-") == ""
@@ -223,7 +228,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
             if f.module_name is Some(m) && !is_package_info_module(m)
                 var parsed = parse(f.src)
                 place_file(&parsed, m, false)
-                if parsed.report.has_errors() then misplaced = misplaced + parsed.report.render(f.src)
+                if parsed.report.has_errors() then misplaced = misplaced + rendered_report(parsed.report, f.src)
         if misplaced != "" then return Err(misplaced.trim_end() + "\n" + taken_as_program(dir))
     val entry = build_cache(tc.builds, root)
     make_dir_all(entry).map_err(e -> s"avin: $entry: ${e.to_string()}")?
@@ -242,7 +247,7 @@ repl_session(tc: Toolchain, dir: string) -> Result[ReplSession, string]
     val home = slot match
         Some(s) -> s.dir
         None -> scratch
-    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot))
+    Ok(ReplSession(tc, home + "/repl.avin", scratch, base, package, sysl, c, buf(), buf(), 1, 0, buf(), false, resources, 0, slot, undeclared))
 
 /** The errors of the files of the program session `s` was started in, the session's own files left
  * out, as `avin check` renders them; "" where they check. */
@@ -254,11 +259,11 @@ private program_errors(s: *ReplSession) -> string
     var out = str_builder()
     if loaded.broken
         for u in loaded.units
-            if u.report.has_errors() && !session_file(s, u.src.name) then out.push(u.report.render(u.src))
+            if u.report.has_errors() && !session_file(s, u.src.name) then out.push(rendered_report(u.report, u.src))
         return out.finish()
     val checked = check_program(loaded.units, loaded.root_module, false, true)
     for u in checked.units
-        if u.report.has_errors() && !session_file(s, u.src.name) then out.push(u.report.render(u.src))
+        if u.report.has_errors() && !session_file(s, u.src.name) then out.push(rendered_report(u.report, u.src))
     out.finish()
 
 /** Why a session started in `dir` read a program there, and how to start one of its own, said after
@@ -1427,8 +1432,9 @@ private hex_digit(n: u32) -> char = if n < 10 then char(u32('0') + n) else char(
 // ---- the program a session is ----
 
 /** A class an echo shows by its fields: its name, its type parameters as a function would declare
- * them, `[T: Ord]`, and as arguments, `[T]`, or "" for none, and its constructor's `val` and `var`
- * fields with their types. */
+ * them, `[T: Ord]`, and as arguments, `[T]`, or "" for none, and its constructor's parameters
+ * with their types, a parameter that is no public `val` or `var`, which the session cannot read,
+ * by the name "". */
 private struct EchoedClass
     name: string
     type_params: string
@@ -1452,14 +1458,17 @@ private echoed_classes(cell: ReplCell) -> Buf[EchoedClass]
                     if !plain || d.object || !has_name(cell.names, d.name) then continue
                     var fields: Buf[string] = buf()
                     var types: Buf[&TypeExpr] = buf()
+                    var readable = false
                     for p in d.params
-                        if !p.public then continue
-                        p.param.pattern.kind match
-                            Name(n) ->
-                                fields.push(n)
-                                types.push(p.param.ty)
-                            _ -> ()
-                    if fields.len() == 0 then continue
+                        var field = ""
+                        if p.public
+                            p.param.pattern.kind match
+                                Name(n) -> field = n
+                                _ -> ()
+                        if field != "" then readable = true
+                        fields.push(field)
+                        types.push(p.param.ty)
+                    if !readable then continue
                     var params = ""
                     var args = ""
                     for p in d.type_params
@@ -1489,8 +1498,9 @@ private echoed_generic(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClass]], upt
     None
 
 /** The functions of the session's module `k` that write its classes' debug forms,
- * `ReplDebugLight(v, seen, echo)`: the class's name and each `val` or `var` of its constructor in
- * order, `Light(on = false)`, each value written by `echo`, and `…` for an instance already being
+ * `ReplDebugLight(v, seen, echo)`: what a derived `Debug` would write, the
+ * class's name and its constructor's parameters in order, `Light(false)`, each value written by
+ * `echo`, `_` for a parameter the session cannot read, and `…` for an instance already being
  * written further out, so a cycle ends. A value whose class has a `Debug` of its own, or is a
  * subclass of the one named, is not written by its name there, and is left to `echo`. They stand in
  * the class's module, where every name its declaration uses means what it meant there. */
@@ -1509,7 +1519,10 @@ private echoed_class_functions(cells: Buf[ReplCell], classes: Buf[Buf[EchoedClas
         for i in 0..<d.fields.len()
             val field = d.fields[i]
             val lead = if i == 0 then "" else ", "
-            out.push(s" + \"$lead$field = \" + ")
+            if field == ""
+                out.push(s" + \"${lead}_\"")
+                continue
+            out.push(s" + \"$lead\" + ")
             out.push(generic_field_writer(cells, classes, k, d.types[i]) match
                 Some(writer) -> s"$writer(v.$field, within, echo)"
                 None -> s"echo(v.$field, within)")
@@ -1733,10 +1746,10 @@ private repl_files_with(s: *ReplSession, program: ReplProgram, file: string, tex
     for f in s.base do files.push(f)
     for m in program.modules
         val written = if m.file == file then text else m.text
-        files.push(ProgramFile(source_of(m.file, written), Some(m.name), false, buf(), s.package))
+        files.push(ProgramFile(source_of(m.file, written), Some(m.name), false, s.undeclared, s.package))
     val module_name: Option[string] = if s.base.len() > 0 then Some("") else None
     val root = if s.file == file then text else program.text
-    files.push(ProgramFile(source_of(s.file, root), module_name, false, buf(), s.package))
+    files.push(ProgramFile(source_of(s.file, root), module_name, false, s.undeclared, s.package))
     files
 
 /** Whether `name` is one of the files the session writes. */
@@ -1814,7 +1827,7 @@ private repl_broken_files(s: *ReplSession, program: ReplProgram) -> Buf[string]
  * said to be in an earlier input; any other is rendered against its own file. Of the session's files'
  * warnings, only the newest input's are among them, and with `warns` false none. */
 repl_render(s: *ReplSession, src: Source, report: Report, place: ReplPlace, warns: bool) -> string
-    if !session_file(s, src.name) then return report.render(src)
+    if !session_file(s, src.name) then return rendered_report(report, src)
     val here = if src.name == place.file then place else ReplPlace(src.name, 0, 0, 0, 0)
     // Two at one place stay in the order they were reported.
     var placed: Buf[Diagnostic] = buf()

@@ -225,7 +225,8 @@ Data crosses the boundary in a fixed set of shapes:
 | --- | --- |
 | `i8`, `i16`, `int`, `long`, `byte`, `real`, `char`, `bool`, `unit` | By value; Sysl's `u8` is `byte`. An integer result, and an integer a result holds, takes [any Sysl integer](#integer-results); an integer parameter goes into [any](#integer-parameters), and so does a callback's integer answer [too](#callbacks). A `real` goes into and comes out of [any Sysl floating-point type](#real-numbers), `f32` among them |
 | `string` | Copied into a Sysl `string` in each direction |
-| `Array[byte]` | Copied into a Sysl `[]u8` and, as a binding's own parameter, [copied back](#filled-arrays) after the call; out of a Sysl `[]u8`, `[]const u8` or `Buf[u8]`, by itself or held in an `Option`, a `Result` or a collection |
+| `Array[byte]` | As a binding's own parameter, a Sysl `[]u8` over the array's bytes, [lent for the call](#filled-arrays), or a copy, copied back after, where the Sysl function may keep it. Held in anything else, copied into a `[]const u8`; out of a Sysl `[]u8`, `[]const u8` or `Buf[u8]`, by itself or held in an `Option`, a `Result` or a collection |
+| `avin.c.ByteView` | [Lent for the call](#bytes-lent-for-a-call) as a Sysl `[]const u8` over the same bytes, not copied. Only a binding's own parameter |
 | `Array[T]`, `Vector[T]` of any other boundary type | **Copied**, element by element: into a Sysl slice, and out of a Sysl `[]T` or `Buf[T]` into a new array or vector. An array of numbers, booleans or characters as a binding's own parameter is [copied back](#filled-arrays); any other array goes in as a `[]const T` |
 | `Option[T]`, `Result[T, E]` of boundary types | Converted variant by variant by the generated shim |
 | `data` declared with `@sysl("…")` mirroring a Sysl struct or enum of boundary types | Converted field by field, out of a value of the Sysl type or a [counted reference to one](#a-reference-is-a-value-copied) alike |
@@ -363,12 +364,14 @@ error: the Sysl binding `countReal` does not match `avintest.digits.digit_count`
 
 ### Collections are copies
 
-A collection crosses the boundary **as a copy**, so neither side ever holds the other's memory:
+A collection crosses the boundary **as a copy**, so neither side ever holds the other's memory. The one
+that does not is an [array of bytes](#filled-arrays) by itself, whose storage Sysl reads and writes only
+until the call returns:
 
 - **Into Sysl**, an `Array[T]` or a `Vector[T]` parameter becomes a fresh Sysl slice of its
   elements, each converted. A vector's slice is a `[]T`, which the Sysl function may take as a `[]T`
   or a `[]const T`: a vector never changes, so what Sysl writes into its copy is never missed. An
-  array the Sysl function may fill is [copied back](#filled-arrays) after the call; any other array
+  array the Sysl function may fill [holds what it wrote](#filled-arrays) after the call; any other array
   goes in as a `[]const T`, so a Sysl function that would write into it is refused.
 - **Out of Sysl**, a slice or a `Buf` of a boundary type becomes a fresh Avin collection. A binding
   usually declares a **`Vector[T]`**, the immutable sequence the standard library's functions answer
@@ -403,8 +406,8 @@ function that wraps the binding, and an `Array` or a `Vector` crosses only when 
 
 A Sysl function that fills a buffer its caller hands it, as a stream's `read` does, is bound with
 an `Array` parameter. An `Array` of `byte`, of an integer type, of `real`, `bool` or `char` that is
-the binding's **own parameter** is copied into a slice the Sysl function may write, `[]T`, and when
-the function returns, what it left in the slice is copied back into the array, element by element.
+the binding's **own parameter** goes in as a slice the Sysl function may write, `[]T`, and when the
+function returns, the array holds what it left in the slice.
 The function's result says how much it wrote, and the rest of the array keeps what it held:
 
 ```avin
@@ -420,11 +423,42 @@ main()
 2 [4, 2, 9, 9, 9, 9]
 ```
 
-A slice never grows, so the copy back covers the whole array, and an empty array is an empty
-slice. A handle's method fills an array as a function does. The array is kept as a root of the
-thread's stack from before the call until it is filled, so it lives through a collection that runs
-while the call waits or while its result is made, even where nothing else holds it. A function that
-takes its slice as a `[]const T` reads the copy, and the copy back leaves the array as it was.
+The slice has the array's length and never grows, and an empty array is an empty slice. A handle's
+method fills an array as a function does, and a function that takes its slice as a `[]const T` only reads
+it. The array is kept as a root of the thread's stack from before the call until it is filled, so it lives
+through a collection that runs while the call waits or while its result is made, even where nothing else
+holds it.
+
+**An `Array[byte]` is lent for the call**: the slice is over the array's own bytes, which the collector
+never moves, so reading or writing a file or a socket copies nothing. What Sysl writes is in the array at
+once, and a [callback](#callbacks) that changes the array changes what Sysl reads.
+
+**A Sysl function that keeps the slice is given a copy instead.** Once the call returns the collector may
+free the array, and a slice kept in module storage, a structure or a closure would then read memory that
+is something else's. Sysl's own compiler checks this where the shims are built, as it does for a
+[lent view](#bytes-lent-for-a-call): the shim calls the function as code that only borrows the slice, and
+where Sysl finds that the call keeps it, the array is copied into a slice of Sysl's own, and copied back
+into the array when the function returns. Nothing is written at the binding, and nothing is refused:
+
+```avin
+@sysl("avintest.lent.keep")
+keep(n: long, bytes: Array[byte]) -> long
+```
+
+- **What is kept is the copy.** The Sysl function may read it for ever. What it writes there after the call
+  has returned does not reach the array, nor does what Avin writes in the array reach it.
+- **What a callback writes during the call is lost** where the array is copied: Sysl does not see it, and
+  the copy back replaces it.
+- **Where the check cannot tell, the array is copied**: where the binding also takes handles in an `Option`,
+  a collection or a mirror, or a callback given or answering one, since the function may store the slice in
+  their values, which Sysl is not shown. A function that hands the slice to a closure is given a copy too,
+  since a closure may keep it.
+- **The check follows Sysl code.** A C function that Sysl hands the slice to is held to what its Sysl
+  declaration says it keeps, and an address Sysl turned into a number is not followed.
+
+**An array of anything else is copied** into a slice of Sysl's own, element by element, and copied back
+when the function returns, since an Avin element and Sysl's are converted: a Sysl function may keep that
+slice, and what a callback writes in the array during the call is lost.
 
 An array anywhere else — of strings, mirrors or other collections, or held in an `Option`, a
 `Result`, a collection or a mirror's field — has nothing to write back into, since Sysl's value and
@@ -436,12 +470,89 @@ whose writes are lost:
 error: the Sysl binding `names` does not match `avintest.digits.name_all`: Sysl may write the elements of its `[]string`, and an `Array` there crosses as a copy it may only read, so what it wrote would never reach the array: an `Array` is written back only as the binding's own parameter, of bytes, integers, reals, booleans or characters
 ```
 
-The array is copied rather than handed to Sysl as a view of its own elements. The collector never
-moves an object, so a view would be sound for the length of the call, but a Sysl slice of memory it
-does not own carries no owner, and nothing stops the Sysl function from keeping it: in a structure,
-a buffer, another thread. Once the call returns, the collector may free the array under that slice.
-A copy keeps the rule below whole, and costs one pass over the array each way, which beside the
-system call a buffer is usually filled by is nothing.
+### Bytes lent for a call
+
+Memory that is not on Avin's heap is lent too. A C library lends its pixels or samples as an
+[`avin.c.ByteView`](/spec/c-bindings/#buffers), and **a binding's `ByteView` parameter hands Sysl
+those very bytes**: the Sysl function takes a `[]const u8` over them, for the time of the call.
+A page of pixels goes from the library that drew it to the one
+that shows it with only the copy Sysl itself makes:
+
+```avin
+@sysl("ui.images.image_from")
+imageFrom(pixels: ByteView, width: int, height: int) -> Image
+
+show(page: Surface) -> Option[Image] =
+  Some(imageFrom(page.pixels()?, page.width, page.height))
+```
+
+A `MutByteView` and a `ByteBlock` are `ByteView`s, and are lent the same way:
+
+```avin run
+import avin.c.{ByteBlock, ByteView}
+
+@sysl("sysl.encoding.hex_string")
+hex(bytes: ByteView) -> string
+
+main()
+  val block = ByteBlock(4)
+  block.fill(1, 3, byte(171))
+  println(hex(block))
+  println(s"[${hex(ByteView())}]")
+```
+
+```text output
+00abab00
+[]
+```
+
+- **The bytes stay for the call.** The view is kept as a root of the thread's stack, and it keeps the
+  handle that lent it, so a collection during the call, in a [callback](#callbacks) or on another thread
+  while a [`blocking`](#calls-that-wait) call waits, frees neither.
+- **The lender may not be used while Sysl reads.** A use of it, by any bound method or its `close()`,
+  may free or replace the memory, so one made during the call, which only a callback can make, stops the
+  program before C is called:
+
+  ```text
+  avin: trap: `Frame` was used while Sysl was reading the view it lent
+    at main.avin:20:7
+  ```
+
+  A function C lent a view, returning while a Sysl call on another thread still reads it, stops the
+  program too.
+  The view itself may be read, written if it is a `MutByteView`, and lent again: Sysl sees what is
+  written, since the bytes are the same. After the call the view is as open as it was.
+- **A view is checked where the binding is called**, as at any use: one its lender closed, and one that
+  belongs to another thread, stop the program with the view's own reasons, before Sysl runs.
+- **Sysl may not keep the bytes, and Sysl's compiler checks it.** The shim calls the function as code
+  that only borrows the slice, so a function that keeps it, in module storage, a structure, a closure or
+  its answer, is refused where it is bound:
+
+  ```text
+  error: the Sysl binding `keep` does not match `avintest.lent.keep`: Sysl keeps its parameter 2 past the call, and a `ByteView` is lent only until the call returns: pass a copy for Sysl to keep, as a `Vector[byte]`
+  ```
+
+  An [array](#filled-arrays) is copied for such a function; a view never is, since it is written where a
+  copy is not wanted. The same holds for a function that stores the bytes in the value of a handle
+  it is passed or called on, and for one that hands them to a closure, which may keep them. The check follows Sysl code: a C
+  function that Sysl hands the bytes to is held to what its Sysl declaration says it keeps, and an address
+  Sysl turned into a number is not followed. Nor is what is stored in the value of a handle held in a
+  collection, an `Option` or a mirror, or one a [callback](#callbacks) is given or answers; there, not
+  keeping the bytes is the binding's promise.
+- **Sysl only reads.** A function that takes a `[]u8` is refused; bytes Sysl fills are an
+  [array's](#filled-arrays).
+- **An empty view is an empty slice**, `ByteView()` among them. A view has no slices of its own:
+  `slice` answers a new array, which crosses as an array does.
+
+A view crosses nowhere else. A parameter declared `MutByteView` or `ByteBlock` is written `ByteView`,
+which takes both; an `Option` of one is an empty view where there are no bytes. Bytes in a collection, a
+tuple or a mirror's field, a binding's result, and what a callback is given and answers are an
+`Array[byte]`, copied, and the message says so:
+
+```text
+error: `Option[ByteView]` cannot cross to Sysl: a `ByteView` is lent to Sysl by itself; where there are no bytes, pass an empty one, `ByteView()`
+error: `ByteView` cannot cross out of Sysl: bytes Sysl answers are copied, into an `Array[byte]`
+```
 
 ```text
 error: `Vector[List[int]]` cannot cross to Sysl; a binding's parameters and result are integers of 8, 16, 32 or 64 bits, `byte`, `real`, `char`, `bool`, `unit`, `string`, data types declared with `@sysl` to mirror a Sysl enum or struct, and `Array`, `Vector`, `Option`, `Result` and tuples of these
@@ -986,8 +1097,9 @@ The shim keeps the Sysl call away from the Avin heap while the thread is safe, b
 may then free any object no frame still holds:
 
 - **Every argument is converted before the call**, so the call reads Sysl copies, never an Avin
-  object. Since a collection [crosses as a copy](#collections-are-copies), no argument is a
-  pointer into the Avin heap.
+  object. The one pointer into the Avin heap is the storage of an array of bytes lent for the call.
+- **A [view's bytes](#bytes-lent-for-a-call) are not on the heap**: the call reads them where they are,
+  and the view stays held by the calling thread's stack throughout.
 - **A handle's method takes its own share** of the handle's Sysl value before it waits, so the value
   outlives the call even if the handle is collected, and its finalizer run, meanwhile. A handle
   passed as a parameter is held the same way: its share is taken before the call, and the copy or
@@ -995,10 +1107,10 @@ may then free any object no frame still holds:
 - **The result is converted after the call**, once the thread is running again, since converting
   makes Avin objects. Bytes a handle's method answers, which may be a view of the handle's value,
   are copied into Sysl memory first.
-- **A [filled array](#filled-arrays) is copied in before the call and back after it.** The Sysl
-  function writes its own slice while it waits, the array stays held by the calling thread's stack
-  throughout, and what the function left is copied into the array once the thread is running
-  again, after the result is converted. A blocking `read(into: Array[byte])` is bound this way.
+- **A [filled array](#filled-arrays) stays held by the calling thread's stack throughout**, and the
+  collector never moves it, so the Sysl function may write the storage of a lent array of bytes while it
+  waits. An array that is copied is copied in before the call, and back once the thread is running again,
+  after the result is converted. A blocking `read(into: Array[byte])` is bound this way.
 
 `blocking` is written alone and once, and only on a function or a handle's method: a type does not
 wait.

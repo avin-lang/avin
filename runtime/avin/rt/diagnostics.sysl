@@ -11,9 +11,10 @@ import sysl.sync.*
 // A program is deadlocked when its main thread waits, without a limit, on a lock, a condition, a join
 // or anything built on them, and at that moment no lightweight thread is running or ready, so every one
 // of them is parked, and nothing outside the threads can make one ready: no timer is set (a sleep, a
-// timed wait, a signal watch's wait, an actor's timer), no thread waits on a socket, no thread the
+// timed wait, an actor's timer), no thread waits on a socket or for a signal, no thread the
 // program did not start is attached, and no callback that such a thread may call is held. A thread in
-// a blocking call is running, so a program with one is never deadlocked. The main thread checks when
+// a blocking call is running, so a program with one is never deadlocked. A lightweight thread's wait
+// for a signal in the background, and that wait's timer, count for nothing (`signals.sysl`). The main thread checks when
 // it begins such a wait and again each time a worker finds no thread running or ready while it waits;
 // it reports and stops the program as a trap does. Every way a parked thread becomes ready goes through
 // `make_ready`, and every wake of a thread that is not lightweight through `wake_waiter`, and both
@@ -53,18 +54,31 @@ const WaitsOnLookup: u32 = 12
 const WaitsOnInput: u32 = 13
 /** A pipe to a child program's standard stream (`pipes.sysl`). */
 const WaitsOnPipe: u32 = 14
+/** A signal the program watches (`signals.sysl`). */
+const WaitsOnSignal: u32 = 15
 /** Added to a kind for a wait with a time limit. */
 const WaitTimed: u32 = 256
-/** Where a select's wait keeps how many channels it waits on: the bits from here up. */
+/** Where a select's wait keeps how many channels it waits on: the fourteen bits from here, a count past
+ * them kept as the most they hold. */
 const WaitCountShift: u32 = 16
+private const WaitCountMost: usize = 16383
+/** Added to a wait for a signal in the background, which the deadlock report leaves out. */
+const WaitAside: u32 = 1073741824
+/** Added to a select's wait where a signal is among what it waits on. */
+private const WaitSignal: u32 = 2147483648
 /** Where a select's wait keeps how many sockets its `readable()` arms wait on: the seven bits from
  * here, above the time limit's, a count past them kept as the most they hold. */
 const WaitSocketShift: u32 = 9
 private const WaitSocketMost: usize = 127
 
-/** What a select waiting on `channels` channels and `sockets` sockets waits on. */
-select_waits(channels: usize, sockets: usize) -> u32 =
-    WaitsOnSelect + (u32(if sockets > WaitSocketMost then WaitSocketMost else sockets) << WaitSocketShift) + (u32(channels) << WaitCountShift)
+/** What a select waiting on `channels` channels, `sockets` sockets and `signals` signals waits on, one of
+ * the signals watched in the background where `aside`. A wait for a signal alone is that and no select. */
+select_waits(channels: usize, sockets: usize, signals: usize, aside: bool) -> u32
+    val left_out = if aside then WaitAside else 0
+    if signals != 0 && channels == 0 && sockets == 0 then return WaitsOnSignal + left_out
+    val on_sockets = u32(if sockets > WaitSocketMost then WaitSocketMost else sockets) << WaitSocketShift
+    val on_channels = u32(if channels > WaitCountMost then WaitCountMost else channels) << WaitCountShift
+    WaitsOnSelect + on_sockets + on_channels + left_out + (if signals != 0 then WaitSignal else 0)
 
 /** The kind of a wait, without its time limit or a select's channel count. */
 wait_kind(waits: u32) -> u32 = waits & (WaitTimed - 1)
@@ -84,16 +98,18 @@ condition_kind(kind: i32) -> u32
 begin_waiting(ctx: *Context, kind: u32, timed: bool)
     ctx.waits_since.store(if runs_lightweight(ctx) then ctx.carrier.slice_start.load() else now_micros())
     ctx.waits.store(if timed then kind + WaitTimed else kind)
+    profile_pause(ctx)
 
 /** Marks the thread of `ctx` as no longer waiting. */
 end_waiting(ctx: *Context)
     ctx.waits.store(0)
+    profile_resume(ctx)
 
 /** What a thread waiting on `waits` is doing, in words. */
 private waiting_text(waits: u32) -> string
     val kind = wait_kind(waits)
     val what =
-        if kind == WaitsOnSelect then select_text(waits >> WaitCountShift, (waits >> WaitSocketShift) & u32(WaitSocketMost))
+        if kind == WaitsOnSelect then select_text((waits >> WaitCountShift) & u32(WaitCountMost), (waits >> WaitSocketShift) & u32(WaitSocketMost)) + (if (waits & WaitSignal) != 0 then " and a signal" else "")
         else kind_text(kind)
     if (waits & WaitTimed) != 0 && kind != WaitsOnSleep then what + " with a time limit" else what
 
@@ -124,6 +140,7 @@ private kind_text(kind: u32) -> string
     if kind == WaitsOnLookup then return "looking up a host name"
     if kind == WaitsOnInput then return "waiting for another thread's read of standard input"
     if kind == WaitsOnPipe then return "waiting on a pipe to a child program"
+    if kind == WaitsOnSignal then return "waiting for a signal"
     "waiting"
 
 /** How many threads the program did not start are attached now, running Avin code for a callback. */
@@ -156,18 +173,24 @@ all_waiting(w: *Waiter) -> bool
     if timers_pending() != 0 then return false
     if socket_waiters() != 0 then return false
     if foreign_attached.load() != 0 then return false
-    if threaded_callbacks_held() != 0 then return false
+    // The main waker is held as such a callback, but only the runtime calls it: it may wake something
+    // while it is busy and at no other time. A waker counts as held from after its callback is made
+    // until before that is given back, so the difference never falls short of the others.
+    if waker_busy() then return false
+    if threaded_callbacks_held() > long(wakers_held.load()) then return false
     if w.state.load() != WaitPending then return false
     wakes.load() == before
 
 /** Stops the program from the main thread, `ctx`, which waits on something no thread can end, listing
- * every thread and what it waits on, as a trap does, and the live actors that are idle. */
+ * every thread and what it waits on, as a trap does, the tasks no thread of a pool was free to start,
+ * and the live actors that are idle. */
 deadlocked(ctx: *Context) -> never
     val listing = threads_text(false)
     leave_safe(ctx)
     begin_stop(ctx)
+    val unstarted = unstarted_tasks_text(ctx)
     val actors = idle_actors_text(ctx)
-    eprints_safely(ctx, trap_prefix(ctx) + "deadlock: all threads are waiting\n" + listing + actors)
+    eprints_safely(ctx, trap_prefix(ctx) + "deadlock: all threads are waiting\n" + listing + unstarted + actors)
     end_trapped(ctx)
 
 /** Where the thread of `ctx` waits, and where the program started it, `started`, for the deadlock
@@ -205,8 +228,9 @@ waits_line(waits: u32, since: long, now: long, timed: bool) -> string
     val ms = if now > since then (now - since) / 1000 else 0
     what + ", " + ms.to_string() + " ms"
 
-/** Whether a thread waiting on `waits` is an idle worker, which the deadlock report leaves out. */
-idle_worker(waits: u32) -> bool = wait_kind(waits) == WaitsForWork
+/** Whether the deadlock report leaves out a thread waiting on `waits`: an idle worker, or one waiting
+ * for a signal in the background. */
+idle_worker(waits: u32) -> bool = wait_kind(waits) == WaitsForWork || (waits & WaitAside) != 0
 
 // The quit signal's thread dump. A handler written in C (`__posix__/thread_dump.c`) wakes a thread of
 // its own, which calls `avin_rt_thread_dump`; the program goes on as it was.

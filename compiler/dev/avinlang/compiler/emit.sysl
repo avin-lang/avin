@@ -30,7 +30,8 @@ struct Emitted
  * finished key and emission facts have an entry there is taken from it rather than emitted, and every
  * function gets an entry. A function's text is made from its code, which its finished key covers, and
  * from what the whole program decides for it here: whether each call may close a cycle of the call
- * graph or collect, each callee's signature, and the shims' extensions; `emission_facts` lists them. */
+ * graph or collect, each callee's signature, the shims' extensions and the trap sites' names;
+ * `emission_facts` lists them. */
 emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool) -> Emitted
     var keys: Buf[string] = buf()
     var payloads: Buf[string] = buf()
@@ -70,18 +71,20 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
     // A type record is the number of the type's ancestors, its equality and rendering entries,
     // whether handing a value over stops at its objects, the number of its parts, how many of its
     // first ancestors it is seen as when it is a tuple's part, the record of the type its values compare
-    // as, and its ancestors' records' addresses followed by its parts'.
+    // as, and its ancestors' records' addresses followed by its parts'. In a program that checks the
+    // invariants of objects by their own types, each ends with the check of its type's.
     for i in 0..<program.records.len()
         val r = program.records[i]
         val n = r.ancestors.len()
         val m = r.parts.len()
         val apart = if r.apart then 1 else 0
-        out.push(s"${record_symbol(program, i)} = private constant { i64, ptr, ptr, ptr, ptr, i64, i64, i64, ptr, [$n x ptr], [$m x ptr] } { i64 $n, ")
+        out.push(s"${record_symbol(program, i)} = private constant { i64, ptr, ptr, ptr, ptr, i64, i64, i64, ptr, [$n x ptr], [$m x ptr]${if program.record_invariants then ", ptr" else ""} } { i64 $n, ")
         out.push(entry_address(program, r.equals) + ", " + entry_address(program, r.hash) + ", ")
         out.push(entry_address(program, r.display) + ", " + entry_address(program, r.debug) + s", i64 $apart, i64 $m, i64 ${r.part_view}, ptr ${record_symbol(program, r.equal_as)}, [$n x ptr] ")
         record_addresses(&out, program, r.ancestors)
         out.push(s", [$m x ptr] ")
         record_addresses(&out, program, r.parts)
+        if program.record_invariants then out.push(", " + entry_address(program, r.invariant))
         out.push(" }, align 8\n")
     // A closure that captures nothing is constant: only a header naming its descriptor, whose `call`
     // is its entry.
@@ -92,10 +95,13 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
     for i in 0..<program.constants.len()
         if reached.constants[i] then emit_constant(&out, program, i)
     // A trap site is what the runtime reports when the program stops there: the reason and the file
-    // as constant strings, then the line and column.
+    // as constant strings, the line and column, then the contract clause it is in, or null.
     for i in 0..<program.traps.len()
         val t = program.traps[i]
-        out.push(s"${trap_symbol(program, i)} = private constant { ptr, ptr, i64, i64 } { ptr ${symbol(str_name(program, t.reason))}, ptr ${symbol(str_name(program, t.file))}, i64 ${t.line}, i64 ${t.col} }, align 8\n")
+        val clause = t.clause match
+            Some(c) -> symbol(str_name(program, c))
+            None -> "null"
+        out.push(s"${trap_symbol(program, i)} = private constant { ptr, ptr, i32, i32, ptr } { ptr ${symbol(str_name(program, t.reason))}, ptr ${symbol(str_name(program, t.file))}, i32 ${t.line}, i32 ${t.col}, ptr $clause }, align 8\n")
     // The module-level values that hold references are the slots of one frame, laid out as a
     // function's shadow-stack frame is, which `main` gives the runtime as a root of every
     // collection; each such value's name is an alias of its slot, so code reading it names the value
@@ -219,9 +225,19 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
         whole.push(out.finish())
         return Emitted(whole.finish(), keys, payloads, reused)
     val entry = program.functions[program.entry.unwrap()]
+    // A program built with a profile names its functions to the runtime before any of them runs.
+    val rows = program.profile_rows.len()
+    if program.profile != NotProfiled
+        out.push("declare void @avin_rt_profile_begin(ptr, ptr, i64, i32)\n")
+        out.push(s"@avin.profile = private constant [$rows x ptr] [")
+        for i in 0..<rows
+            if i > 0 then out.push(", ")
+            out.push("ptr " + trap_symbol(program, program.profile_rows[i]))
+        out.push("], align 8\n")
     out.push("\ndefine i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
     out.push("  %ctx = call ptr @avin_rt_start(i32 %argc, ptr %argv)\n")
     out.push(s"  call void @avin_rt_string_descriptor(ptr ${desc_symbol(program, program.string_descriptor)})\n")
+    if program.profile != NotProfiled then out.push(s"  call void @avin_rt_profile_begin(ptr %ctx, ptr @avin.profile, i64 $rows, i32 ${program.profile})\n")
     // The module-level values are roots before the first of them is stored, and are all
     // initialized before the entry runs.
     if roots > 0 then out.push("  call void @avin_rt_globals(ptr @avin.roots)\n")
@@ -259,13 +275,18 @@ emit_llvm_cached(program: MirProgram, texts: Map[string, string], caching: bool)
 /** What the whole program decides for the text of function `index` beyond its code: for each call,
  * the callee's symbol and signature, whether it may collect and whether the call may close a cycle of
  * the call graph; for a call into the runtime or a shim, how its arguments are extended; for a call of
- * the C unit's glue, its name, which numbers what it glues by the checker's indices; and the
- * function's own symbol, which its text defines. */
+ * the C unit's glue, its name, which numbers what it glues by the checker's indices; the function's
+ * own symbol, which its text defines; and each trap site its code names. A site's name holds the
+ * place it reports, counted from the declaration around it or, where several functions share that
+ * declaration, from the start of its file, and the code of a binding, which has no body, stops at
+ * places no key covers: text naming a site is this function's only while the site has that name. */
 private emission_facts(program: MirProgram, graph: CallGraph, collects: Buf[bool], shims: Map[string, string], index: usize) -> string
     var out = str_builder()
     out.push("s " + program.functions[index].symbol + "\n")
     for block in program.functions[index].blocks
         for inst in block.insts
+            for o in inst_operands(inst)
+                if o is TrapSiteAddress(site) then out.push("t " + program.traps[site].name + "\n")
             inst match
                 Call(_, Direct(g), _) ->
                     val callee = program.functions[g]
@@ -278,6 +299,10 @@ private emission_facts(program: MirProgram, graph: CallGraph, collects: Buf[bool
                     if shims.get(symbol) is Some(extensions) then out.push("r " + symbol + extensions + "\n")
                 Call(_, CFunction(symbol, _, _), _) -> out.push("c " + symbol + "\n")
                 _ -> ()
+        block.term match
+            Trap(site) -> out.push("t " + program.traps[site].name + "\n")
+            CallerTrap(site) -> out.push("t " + program.traps[site].name + "\n")
+            _ -> ()
     out.finish()
 
 /** Each shim's extensions of its arguments, as `emission_facts` lists them. */
@@ -539,13 +564,22 @@ private c_result(s: MirSignature) -> string = s.result match
     Some(t) -> c_type(t)
     None -> "void"
 
-// The context comes first, then the declared parameters, each with its extension from `extensions`
-// where there is one.
+// The context comes first, then the declared parameters, each with its extension (`argument_extension`).
 private c_params(s: MirSignature, extensions: Buf[string]) -> string
     var out = "ptr"
     for i in 0..<s.params.len()
-        out = out + ", " + c_type(s.params[i]) + (if i < extensions.len() then extensions[i] else "")
+        out = out + ", " + c_type(s.params[i]) + argument_extension(extensions, i, s.params[i])
     out
+
+// How argument `i`, of type `t`, of a call into the runtime or a shim is widened: as `extensions` says
+// for a shim's, and otherwise as the runtime's own functions take a narrow value, every one of theirs
+// a bool or a byte.
+private argument_extension(extensions: Buf[string], i: usize, t: MirType) -> string
+    if i < extensions.len() then return extensions[i]
+    t match
+        MBool -> " zeroext"
+        MInt(8) -> " zeroext"
+        _ -> ""
 
 // How a value of a boundary type narrower than 32 bits is widened in a register with the C
 // convention, which Sysl relies on at both ends of a call: a signed integer sign-extended, a byte
@@ -557,8 +591,7 @@ private extension(t: &Type) -> string = *t match
     _ -> ""
 
 // The extension of each parameter, after the context, of the binding whose shim is `symbol`, in the
-// order the shim takes them; nothing for any other runtime function, none of whose parameters is
-// narrow.
+// order the shim takes them; nothing for any other runtime function (see `argument_extension`).
 private shim_extensions(program: MirProgram, symbol: string) -> Buf[string]
     var out: Buf[string] = buf()
     for b in program.bindings
@@ -654,6 +687,10 @@ private emit_function_text(out: *StrBuilder, intrinsics: *Buf[string], program: 
             if uses_caller_site(f) then out.push("  %caller.site = getelementptr inbounds i8, ptr %ctx, i64 24\n")
             // The owner of the running code, which a use of a Sysl handle compares; offset 32.
             if uses_owner_word(f) then out.push("  %owner.word = getelementptr inbounds i8, ptr %ctx, i64 32\n")
+            // Whether the thread is checking an invariant; offset 60.
+            if uses_checking_word(f) then out.push("  %checking.word = getelementptr inbounds i8, ptr %ctx, i64 60\n")
+            // The second place of the contract clause being checked; offset 64.
+            if uses_clause_word(f) then out.push("  %clause.word = getelementptr inbounds i8, ptr %ctx, i64 64\n")
             if roots > 0
                 // Only the slots the collector might read before the function stores to them start
                 // null; every other slot is written before any collection can see it.
@@ -937,6 +974,21 @@ private uses_owner_word(f: MirFunction) -> bool
             if inst is Load(_, OwnerWord) then return true
     false
 
+// Whether any instruction of `f` reads whether the thread is checking an invariant, as each that sets it
+// does first.
+private uses_checking_word(f: MirFunction) -> bool
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Load(_, CheckingWord) then return true
+    false
+
+// Whether any instruction of `f` writes the second place of a contract clause.
+private uses_clause_word(f: MirFunction) -> bool
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Store(ClauseWord, _) then return true
+    false
+
 // A safepoint poll: when a collection has asked the other threads to stop, the runtime parks this one
 // until the collection is over. Every reference the function still needs after the poll is already
 // in its frame, so the stack is consistent wherever a poll is placed. The flag is read with a relaxed atomic load and the
@@ -1085,6 +1137,7 @@ private reached_constants(program: MirProgram) -> ReachedConstants
     for t in program.traps
         r.strings[t.reason] = true
         r.strings[t.file] = true
+        if t.clause is Some(c) then r.strings[c] = true
     for f in program.functions
         for block in f.blocks
             for inst in block.insts
@@ -1766,7 +1819,7 @@ private emit_inst(out: *StrBuilder,intrinsics: *Buf[string], program: MirProgram
             val extensions = shim_extensions(program, symbol)
             for i in 0..<args.len()
                 val a = args[i]
-                val ext = if i < extensions.len() then extensions[i] else ""
+                val ext = argument_extension(extensions, i, operand_type(program, f, a))
                 operand_type(program, f, a) match
                     MBool ->
                         out.push(s"  %t$next = zext i1 " + operand(program, f, a) + " to i8\n")
@@ -1855,6 +1908,8 @@ private operand_type(program: MirProgram, f: MirFunction, a: Operand) -> MirType
     TrapSiteAddress(_) -> MPtr
     CallerSite -> MPtr
     OwnerWord -> MPtr
+    CheckingWord -> MPtr
+    ClauseWord -> MPtr
     ClosureRunner -> MPtr
     TrampolineAddress(_) -> MPtr
 
@@ -1879,6 +1934,8 @@ private operand(program: MirProgram, f: MirFunction, a: Operand) -> string = a m
     TrapSiteAddress(site) -> trap_symbol(program, site)
     CallerSite -> "%caller.site"
     OwnerWord -> "%owner.word"
+    CheckingWord -> "%checking.word"
+    ClauseWord -> "%clause.word"
     ClosureRunner -> "@avin.run_closure"
     TrampolineAddress(i) -> trampoline_symbol(program, i)
 

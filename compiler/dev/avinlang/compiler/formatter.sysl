@@ -65,7 +65,8 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 
 /** The widest a formatted line is by default, in characters, before the formatter breaks it. A
  * package sets its own with `fmt { width = … }` in its avin.hocon, and `avin fmt --width` overrides
- * both. The indentation counts toward it, a comment after the code does not. */
+ * both. The indentation counts toward it, and so does the comma after a list's item; a comment after
+ * the code does not. */
 const FormatWidth: usize = 100
 
 /** The columns one block level is indented by. */
@@ -163,6 +164,11 @@ private struct Fmt
     /** For an opening bracket, whether it opens a parameter list with such comments, which is laid out
      * one parameter per line with each comment where it stood. */
     commented: Buf[bool]
+    /** What the piece being laid out is followed by on its last line: `after` columns, written once
+     * the tokens before the index `stop` are laid out (the comma after a list's item, the parenthesis
+     * put around a test). Tokens that end anywhere else end their line. See `fmt_fits`. */
+    stop: usize
+    after: usize
 
 /** A source file formatted, or why it is not: its diagnostics where it does not parse. */
 format_source(doc: Source) -> Result[string, string] = fmt_checked(doc, true, FormatWidth)
@@ -543,7 +549,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         elif is_closer(toks[k].text)
             if open.pop() is Some(o) then partner[o] = k
     fmt_measure(&lines, toks, n, lexed.argument_blocks, lexed.closing_commas, lexed.continued_lines)?
-    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true, true, buf(), buf())
+    var f = Fmt(toks, lines, partner, buf(), buf(), margin, width, true, false, true, true, buf(), buf(), 0, 0)
     fmt_find_remarks(&f)
     for k in 0..<f.toks.len()
         f.space.push(k > 0 && fmt_space(f, k))
@@ -998,6 +1004,21 @@ private fmt_width(text: string) -> usize
         if b < 0x80 || b >= 0xC0 then n += 1
     n
 
+// The columns written on the line of the tokens that end before token `b`, after them.
+private fmt_after(f: Fmt, b: usize) -> usize = if f.after > 0 && b == f.stop then f.after else 0
+
+// Whether tokens `a` to `b` fit one line `used` columns in, with what is written after them there. A
+// line's end is measured here, wherever the tokens may be the last of a list's item or of a test.
+private fmt_fits(f: Fmt, a: usize, b: usize, used: usize) -> bool =
+    used + fmt_width(fmt_flat(f, a, b)) + fmt_after(f, b) <= f.width
+
+// `f` for laying out tokens that end before token `stop` and have `after` columns written after them.
+private fmt_followed(f: Fmt, stop: usize, after: usize) -> Fmt
+    var g = f
+    g.stop = stop
+    g.after = after
+    g
+
 // A parameter list: brackets whose items are typed, `name: T`. Braces hold a map literal's
 // `key: value` entries, never parameters.
 private fmt_definition_list(f: Fmt, o: usize, c: usize) -> bool
@@ -1105,7 +1126,7 @@ private fmt_pack(f: Fmt, o: usize, c: usize, indent: usize, out: *Buf[string])
  * is the columns the first line has before the tokens, which the caller writes. */
 private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string], lead: usize = 0)
     val text = fmt_flat(f, a, b)
-    if indent + lead + fmt_width(text) <= f.width
+    if fmt_fits(f, a, b, indent + lead)
         if fmt_broken_list(f, a, b) is Some(o) then fmt_render_list(f, a, o, b, indent, nested, false, out)
         else out.push(fmt_spaces(indent) + text)
         return
@@ -1129,7 +1150,7 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
         var g = f
         g.written = false
         var broken = fmt_render_argument(g, a, o, b, indent, false, &laid, lead)
-        val settled = broken && (!f.alone || fmt_lines_fit(f, laid, lead))
+        val settled = broken && (!f.alone || fmt_lines_fit(f, laid, lead, b))
         val brackets = fmt_sole_brackets(f, a, b)
         if !settled && fmt_render_alone(f, a, b, brackets, indent, nested, true, out, lead) then return
         if !settled
@@ -1154,12 +1175,13 @@ private fmt_render(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, valu
     out.push(fmt_spaces(indent) + text)
 end fmt_render
 
-// Whether every one of `lines` is within the width, the first with `lead` columns before it. The comma
-// after a list's item is not counted, as it is not where the item is laid out.
-private fmt_lines_fit(f: Fmt, lines: Buf[string], lead: usize) -> bool
+// Whether every one of `lines`, tokens that end before token `b` laid out, is within the width: the
+// first with `lead` columns before it, the last with what is written after the tokens.
+private fmt_lines_fit(f: Fmt, lines: Buf[string], lead: usize, b: usize) -> bool
     for i in 0..<lines.len()
-        val comma = if lines[i].ends_with(",") then 1usize else 0usize
-        if fmt_width(lines[i]) + (if i == 0 then lead else 0usize) > f.width + comma then return false
+        val before = if i == 0 then lead else 0usize
+        val after = if i + 1 == lines.len() then fmt_after(f, b) else 0usize
+        if before + fmt_width(lines[i]) + after > f.width then return false
     true
 
 /** Tokens `a` to `b` with one sole argument on lines of its own between its brackets, a step in: the
@@ -1176,12 +1198,12 @@ private fmt_render_alone(f: Fmt, a: usize, b: usize, brackets: Buf[usize], inden
         val argument = fmt_width(fmt_flat(f, o + 1, end))
         val lambda = fmt_argument_of(f, o).arrow > 0 && fmt_chain_follows(f, f.partner[o], b)
         if argument <= FormatPackedItem && !lambda || indent + lead + fmt_width(fmt_flat(f, a, o + 1)) > f.width then continue
-        if whole && (under + argument > f.width || indent + fmt_width(fmt_flat(f, f.partner[o], b)) > f.width) then continue
+        if whole && (under + argument > f.width || !fmt_fits(f, f.partner[o], b, indent)) then continue
         var laid: Buf[string] = buf()
         laid.push(fmt_spaces(indent) + fmt_flat(f, a, o + 1))
         fmt_render_link(f, o + 1, end, under, true, &laid, 0)
         fmt_render_link(f, f.partner[o], b, indent, nested, &laid, 0)
-        if !whole && !fmt_lines_fit(f, laid, lead) then continue
+        if !whole && !fmt_lines_fit(f, laid, lead, b) then continue
         for line in laid.view()
             out.push(line)
         return true
@@ -1203,7 +1225,7 @@ private fmt_sole_brackets(f: Fmt, a: usize, b: usize) -> Buf[usize]
  * the whole item, after a named argument's `=`, a lambda's `->` or an operator that starts it. False,
  * writing nothing, where they are no such chain or it opens its last call's arguments instead. */
 private fmt_break_chain(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, value_from: usize, out: *Buf[string], lead: usize) -> bool
-    if !nested && value_from == 0 || indent + lead + fmt_width(fmt_flat(f, a, b)) <= f.width then return false
+    if !nested && value_from == 0 || fmt_fits(f, a, b, indent + lead) then return false
     val cuts = fmt_chain_cuts(f, if nested then fmt_item_value(f, a, b) else value_from, b, a, indent + lead)
     if cuts.len() == 0 then return false
     var g = f
@@ -1211,16 +1233,32 @@ private fmt_break_chain(f: Fmt, a: usize, b: usize, indent: usize, nested: bool,
     if !nested then g.opens = false
     fmt_render_link(g, a, cuts[0], indent, nested, out, lead)
     for i in 0..<cuts.len()
-        fmt_render_link(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, indent + FormatCallIndent, nested, out, 0)
+        val end = if i + 1 < cuts.len() then cuts[i + 1] else b
+        if nested || fmt_fits(f, cuts[i], end, indent + FormatCallIndent) then fmt_render_link(f, cuts[i], end, indent + FormatCallIndent, nested, out, 0)
+        else fmt_render_continued(f, cuts[i], end, indent + FormatCallIndent, out)
     true
 
 // Tokens `a` to `b`, moved to a line of their own by a chain broken at its dots or an argument that
 // stands alone: whole where they fit it, though the source broke a list in them, which wanted room
 // only on the line they shared.
 private fmt_render_link(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, out: *Buf[string], lead: usize)
-    val text = fmt_flat(f, a, b)
-    if indent + lead + fmt_width(text) <= f.width then out.push(fmt_spaces(indent) + text)
+    if fmt_fits(f, a, b, indent + lead) then out.push(fmt_spaces(indent) + fmt_flat(f, a, b))
     else fmt_render(f, a, b, indent, nested, 0, out, lead)
+
+/** Tokens `a` to `b`, a line that goes on with a statement outside brackets, at `indent`. When it is
+ * read again it is laid out by itself, so whether it may end at a `->` is settled here for it alone,
+ * whatever the lines before and after it do. */
+private fmt_render_continued(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string])
+    var g = f
+    g.opens = true
+    var laid: Buf[string] = buf()
+    fmt_render(g, a, b, indent, false, 0, &laid)
+    if !fmt_reads_back(laid, indent, f.width)
+        g.opens = false
+        laid.clear()
+        fmt_render(g, a, b, indent, false, 0, &laid)
+    for line in laid.view()
+        out.push(line)
 
 // Where the value of the item `a` to `b` of a bracketed list starts: after the last `=` or `->` outside
 // its brackets, or after a binary operator that starts it.
@@ -1312,7 +1350,6 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
         return
     var e = o + 1
     var items = 0usize
-    var comma_last = false
     while e < c
         var to = e
         var generators = false
@@ -1321,19 +1358,15 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
             elif f.toks[to].text == "yield" || f.toks[to].text == "do" then generators = false
             if is_opener(f.toks[to].text) then to = f.partner[to]
             to += 1
+        // The last item takes a comma too, so the list reads one item to a line throughout, but in
+        // parentheses holding one item, where the comma would make a one-item tuple.
+        val comma = to < c || f.toks[o].text != "(" || items > 0
         if to > e
             fmt_render_remarks(f, e, indent + step, out)
-            fmt_render(f, e, to, indent + step, true, 0, out)
+            fmt_render(fmt_followed(f, to, if comma then 1 else 0), e, to, indent + step, true, 0, out)
             items += 1
-        comma_last = to < c
-        if to < c
-            out[out.len() - 1] = out[out.len() - 1] + ","
-            to += 1
-        e = to
-    // The last item takes a comma too, so the list reads one item to a line throughout, but in
-    // parentheses holding one item, where the comma would make a one-item tuple.
-    if items > 0 && !comma_last && (f.toks[o].text != "(" || items > 1)
-        out[out.len() - 1] = out[out.len() - 1] + ","
+        if comma then out[out.len() - 1] = out[out.len() - 1] + ","
+        e = if to < c then to + 1 else to
     fmt_render_remarks(f, c, indent + step, out)
     fmt_render(f, c, b, indent, nested, 0, out)
 
@@ -1572,7 +1605,7 @@ private fmt_render_argument(f: Fmt, a: usize, o: usize, b: usize, indent: usize,
     val from = if g.arrow > 0 then g.arrow + 1 else g.value
     if g.arrow > 0 && !header && f.opens
         val opens = indent + lead + fmt_width(fmt_flat(f, a, from)) <= f.width
-        val fits = under + fmt_width(fmt_flat(f, from, b)) <= f.width
+        val fits = fmt_fits(f, from, b, under)
         val chain = fmt_chain_cuts(f, from, g.end, from, under).len() > 0
         if opens && (fits || chain || !fmt_is_primary(f, from, g.end) || fmt_pick(f, from, g.end, a, indent + lead) is None)
             // What follows the call would hang off the end of the body.
@@ -1605,7 +1638,7 @@ private fmt_render_argument(f: Fmt, a: usize, o: usize, b: usize, indent: usize,
  * from `under`, so an operator that binds tighter stands deeper than the one after the tokens. */
 private fmt_render_operands(f: Fmt, a: usize, from: usize, b: usize, indent: usize, under: usize, out: *Buf[string], lead: usize)
     val cuts = fmt_operator_cuts(f, from, b)
-    if cuts.len() == 0 || indent + lead + fmt_width(fmt_flat(f, a, b)) <= f.width
+    if cuts.len() == 0 || fmt_fits(f, a, b, indent + lead)
         fmt_render_from(f, a, from, b, indent, under, false, out, lead)
         return
     val step = under + FormatCallIndent
@@ -1628,7 +1661,7 @@ private fmt_render_header(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[s
 /** Tokens `a` to `b`, whose operand starts at `start`, with the first line at `indent` and those after it
  * measured from `under`; but where a list before the operand is the one to break, from `indent`. */
 private fmt_render_from(f: Fmt, a: usize, start: usize, b: usize, indent: usize, under: usize, nested: bool, out: *Buf[string], lead: usize)
-    if indent + lead + fmt_width(fmt_flat(f, a, b)) <= f.width
+    if fmt_fits(f, a, b, indent + lead)
         out.push(fmt_spaces(indent) + fmt_flat(f, a, b))
         return
     if fmt_pick(f, a, b, a, indent + lead) is Some(o) && o < start && !fmt_holds_one(f, o)
@@ -1673,13 +1706,13 @@ private fmt_render_branches(f: Fmt, a: usize, branches: Buf[FmtBranch], b: usize
         val end = if last then b else br.body_end
         val at = if i == 0 then indent else under
         val before = if i == 0 then lead else 0usize
-        val whole = at + before + fmt_width(fmt_flat(f, from, end)) <= f.width
+        val whole = fmt_fits(f, from, end, at + before)
         var marks: Buf[usize] = buf()
         if !whole && f.toks[br.head].text != "else"
             marks = fmt_operator_cuts(f, br.head + 1, br.head_end)
             if marks.len() > 0
-                if step + fmt_width(fmt_flat(f, marks[marks.len() - 1], end)) > f.width then marks.push(br.head_end)
-            elif at + before + fmt_width(fmt_flat(f, from, br.head_end)) <= f.width && step + fmt_width(fmt_flat(f, br.head_end, end)) <= f.width
+                if !fmt_fits(f, marks[marks.len() - 1], end, step) then marks.push(br.head_end)
+            elif fmt_fits(f, from, br.head_end, at + before) && fmt_fits(f, br.head_end, end, step)
                 marks.push(br.head_end)
         if whole
             out.push(fmt_spaces(at) + fmt_flat(f, from, end))
@@ -1726,7 +1759,9 @@ private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: b
     if value_from == a && !nested && fmt_reads_as_signature(f, a, cuts[0]) then return false
     fmt_render(f, a, cuts[0], indent, nested, 0, out)
     for i in 0..<cuts.len()
-        fmt_render(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, indent + FormatCallIndent, nested, 0, out)
+        val end = if i + 1 < cuts.len() then cuts[i + 1] else b
+        if nested then fmt_render(f, cuts[i], end, indent + FormatCallIndent, true, 0, out)
+        else fmt_render_continued(f, cuts[i], end, indent + FormatCallIndent, out)
     true
 
 // Whether tokens `a` to `b`, a statement's first line, would declare a function with the lines under
@@ -1822,6 +1857,8 @@ private fmt_render_test(f: Fmt, a: usize, t: usize, b: usize, indent: usize, out
         return
     val head = fmt_flat(f, a, t) + " ("
     val first_indent = indent + fmt_width(head)
+    // The closing parenthesis stands on the last operand's line.
+    val g = fmt_followed(f, hi, 1)
     var start = lo
     depth = 0
     for i in lo..<hi + 1
@@ -1834,10 +1871,10 @@ private fmt_render_test(f: Fmt, a: usize, t: usize, b: usize, indent: usize, out
         if !cut then continue
         if start == lo
             val from = out.len()
-            fmt_render(f, start, i, first_indent, true, 0, out)
+            fmt_render(g, start, i, first_indent, true, 0, out)
             out[from] = fmt_spaces(indent) + head + out[from][first_indent..]
         else
-            fmt_render(f, start, i, indent + FormatDefinitionIndent, true, 0, out)
+            fmt_render(g, start, i, indent + FormatDefinitionIndent, true, 0, out)
         start = i
     out[out.len() - 1] = out[out.len() - 1] + ")"
 
@@ -1952,14 +1989,24 @@ private fmt_flat_chain(f: *Fmt, branches: Buf[FmtBranch]) -> Buf[FmtBranch]
             chain.push(inner[i])
 
 /** The statement `a` to `b` at `indent`: in block form where it is a one-line form too wide for the
- * line, and broken by `fmt_render` otherwise. */
+ * line, and broken by `fmt_render` otherwise. Whether it may end a line at a `->` is settled for it
+ * alone, as `fmt_render_continued` does. */
 private fmt_render_statement(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string])
     if indent + fmt_width(fmt_flat(f, a, b)) > f.width
         val branches = fmt_one_line_branches(f, a, b)
         if branches.len() > 0
             fmt_render_block_form(f, branches, indent, out)
             return
-    fmt_render_expression(f, a, b, indent, fmt_value_in(f, a, b), out)
+    var g = f
+    g.opens = true
+    var laid: Buf[string] = buf()
+    fmt_render_expression(g, a, b, indent, fmt_value_in(f, a, b), &laid)
+    if !fmt_reads_back(laid, indent, f.width)
+        g.opens = false
+        laid.clear()
+        fmt_render_expression(g, a, b, indent, fmt_value_in(f, a, b), &laid)
+    for line in laid.view()
+        out.push(line)
 
 /** Tokens `a` to `b`, a statement no block follows, at `indent`, as `fmt_render` lays them out; but
  * where that leaves one line too wide and the statement is an expression of its own, it breaks
@@ -2397,6 +2444,20 @@ private fmt_doc_comments(lines: *Buf[FmtLine], f: Fmt, program: Source, document
             elif commented || !fmt_annotations_only(f, ln.first, ln.first + ln.count) then break
             above -= 1
 
+// Whether the deeper line under the head line `l` starts with a `++` or `--` between two operands, the
+// last one of `l` and one after it, and so goes on with the value as a line that starts with a `+` does.
+// Under a `for` header it is the block's first statement, `++n`.
+private fmt_step_goes_on(f: Fmt, l: usize) -> bool
+    val ln = f.lines[l]
+    if !fmt_steps(f.toks[ln.end].text) || !fmt_operand_end(f.toks[ln.end - 1]) || !fmt_operand_follows(f, ln.end) then return false
+    if f.toks[ln.first].text != "for" then return true
+    var k = ln.first
+    while k < ln.end
+        val t = f.toks[k].text
+        if t == "yield" || t == "do" then return true
+        k = if is_opener(t) then f.partner[k] + 1 else k + 1
+    false
+
 /** The statement of the head line `l`, laid out afresh. */
 private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     val ln = f.lines[l]
@@ -2415,7 +2476,7 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
             var g = f
             g.opens = false
             fmt_render(g, ln.first, ln.end, ln.indent, false, 0, out)
-        elif ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end)
+        elif ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end) && !fmt_step_goes_on(f, l)
             fmt_render_header(f, ln.first, ln.end, ln.indent, out)
         elif ln.next_level > ln.level
             fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
@@ -2424,7 +2485,9 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
 /** Whether a statement laid out as `lines` at `indent` is given the same indentation when it is read
  * again. A line that ends at a `->` opens a block inside brackets, so the statement then keeps its
  * lines, each measured from the brackets open where it starts, and a line that stands elsewhere (an
- * operator's, a parameter's) would move. Any other statement is laid out afresh. */
+ * operator's, a parameter's) would move. Any other statement is laid out afresh. Only the lines up to
+ * the next that starts outside brackets count: from there on each such line is laid out by itself, and
+ * was settled so (see `fmt_render_continued` and `fmt_render_statement`). */
 private fmt_reads_back(lines: Buf[string], indent: usize, width: usize) -> bool
     var opened = false
     for i in 0..<lines.len()
@@ -2440,6 +2503,7 @@ private fmt_reads_back(lines: Buf[string], indent: usize, width: usize) -> bool
         Err(_) -> false
         Ok(g) ->
             for i in 0..<lines.len()
+                if i > 0 && g.lines[i + 1].count > 0 && g.lines[i + 1].brackets == 0 then return true
                 if lines[i] != "" && fmt_width(lines[i]) != fmt_width(lines[i].trim_start()) + indent + g.lines[i + 1].indent then return false
             true
 

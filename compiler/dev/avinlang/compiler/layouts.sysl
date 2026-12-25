@@ -1,0 +1,262 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+
+// The unions a generic type is laid out by.
+//
+// An instance of a generic type is seen as another through its parameters' variance with no
+// conversion, so everything reached through it has to be laid out alike in both. A type argument
+// itself is: only references are seen as other references, and a ranged type is laid out as its
+// base. A union naming a type parameter as a member is not always: `T | long` is a `Percent | long`
+// in a `D[Percent]` and an `int | long` in a `D[int]`, and `T | int` is a tag and a payload in a
+// `D[string]` and one pointer in a `D[Any]`, which absorbs the `int`. So each generic type with a
+// covariant or contravariant parameter is given the unions its fields, its parents and the methods in
+// its method table name with such a member, directly or through another generic type, and one of its
+// instances is seen as another only where each of those unions keeps its layout.
+
+/** A union a generic type's values are laid out by, in the type's own type parameters. */
+struct LaidUnion
+    /** The union as the type's declaration, or that of a type it names, has it. */
+    written: &Type
+    /** The union as far as its layout goes: see `layout_type`. */
+    form: &Type
+
+/** For each class and data type, by index, the unions its instances are laid out by. */
+struct UnionLayouts
+    classes: Buf[Buf[LaidUnion]]
+    data: Buf[Buf[LaidUnion]]
+
+    /** Those of class or trait `id`. */
+    of_class(self, id: usize) -> Buf[LaidUnion] = if id < self.classes.len() then self.classes[id] else buf()
+
+    /** Those of data type `id`. */
+    of_data(self, id: usize) -> Buf[LaidUnion] = if id < self.data.len() then self.data[id] else buf()
+
+/** No type laid out by a union, as before any declaration is known. */
+no_union_layouts() -> UnionLayouts = UnionLayouts(buf(), buf())
+
+/** The unions each of `classes` and `data` is laid out by. `direct` tells of each of `symbols` whether
+ * it is a method called at the type its receiver is seen as, so its types are read through no view. */
+union_layouts(classes: Buf[ClassSymbol], data: Buf[DataSymbol], symbols: Buf[FunctionSymbol], vars: Buf[Option[&Type]], direct: Buf[bool]) -> UnionLayouts
+    var out = UnionLayouts(buf(), buf())
+    var class_items: Buf[Buf[&Type]] = buf()
+    var data_items: Buf[Buf[&Type]] = buf()
+    var some = false
+    for id in 0..<classes.len()
+        val items = if varies(classes[id].decl.type_params) then class_parts(classes, symbols, vars, direct, id) else buf()
+        var found: Buf[LaidUnion] = buf()
+        for t in items do own_unions(t, class_owner(id), &found)
+        if found.len() > 0 then some = true
+        class_items.push(items)
+        out.classes.push(found)
+    for id in 0..<data.len()
+        val items = if varies(data[id].decl.type_params) then data_parts(data, vars, id) else buf()
+        var found: Buf[LaidUnion] = buf()
+        for t in items do own_unions(t, data_owner(id), &found)
+        if found.len() > 0 then some = true
+        data_items.push(items)
+        out.data.push(found)
+    // A type naming one laid out by a union is laid out by it too, at the arguments it names.
+    while some
+        some = false
+        for id in 0..<classes.len()
+            var found = out.classes[id]
+            val had = found.len()
+            for t in class_items[id] do named_unions(out, t, class_owner(id), &found)
+            if found.len() == had then continue
+            out.classes[id] = found
+            some = true
+        for id in 0..<data.len()
+            var found = out.data[id]
+            val had = found.len()
+            for t in data_items[id] do named_unions(out, t, data_owner(id), &found)
+            if found.len() == had then continue
+            out.data[id] = found
+            some = true
+    out
+
+/** The first of `unions`, those a type with parameters owned by `owner` is laid out by, that an instance
+ * at `xs` and one at `ys` lay out differently, if one is. */
+union_laid_apart(unions: Buf[LaidUnion], owner: usize, xs: Buf[&Type], ys: Buf[&Type]) -> Option[LaidUnion]
+    for u in unions
+        val a = substitute(u.form, owner, layout_args(xs))
+        val b = substitute(u.form, owner, layout_args(ys))
+        if same_type(a, b) || *a is ErrorType || *b is ErrorType then continue
+        // No value has type `Nothing`, so none is laid out by a union that is `Nothing`.
+        if *a is Nothing || *b is Nothing then continue
+        if layout_name(a) != layout_name(b) then return Some(u)
+    None
+
+/** Whether the unions `x` and `y` are laid out alike. */
+unions_laid_alike(x: &Type, y: &Type) -> bool = layout_name(layout_type(x)) == layout_name(layout_type(y))
+
+private varies(params: Buf[TypeParam]) -> bool
+    for p in params
+        if !(p.variance is Invariant) then return true
+    false
+
+// The types a value of class or trait `id` is read through: its fields, its parents, and what the
+// methods in its method table take and answer. A final class's own methods are called directly.
+private class_parts(classes: Buf[ClassSymbol], symbols: Buf[FunctionSymbol], vars: Buf[Option[&Type]], direct: Buf[bool], id: usize) -> Buf[&Type]
+    val k = classes[id]
+    var out: Buf[&Type] = buf()
+    for f in k.fields
+        if f.ty is Some(t) then out.push(solve(vars, t))
+    for s in k.state
+        if s.field.ty is Some(t) then out.push(solve(vars, t))
+    if k.superclass is Some(t) then out.push(solve(vars, t))
+    for t in k.traits do out.push(solve(vars, t))
+    for t in k.functions do out.push(solve(vars, t))
+    if !in_method_table(k) then return out
+    for m in k.methods
+        val s = symbols[m]
+        if s.static_member || m < direct.len() && direct[m] then continue
+        for i in 1..<s.params.len() do out.push(solve(vars, s.params[i]))
+        if s.result is Some(t) then out.push(solve(vars, t))
+    out
+
+/** Whether a call of a method of class or trait `k` may go through a method table. */
+in_method_table(k: ClassSymbol) -> bool = k.decl.modifier == "trait" || k.decl.modifier == "open" || k.decl.modifier == "abstract"
+
+private data_parts(data: Buf[DataSymbol], vars: Buf[Option[&Type]], id: usize) -> Buf[&Type]
+    val d = data[id]
+    val owner = data_owner(id)
+    val n = d.decl.type_params.len()
+    var out: Buf[&Type] = buf()
+    for v in d.variants
+        // A refined variant's own parameter standing for one of the type's is that one.
+        var args: Buf[&Type] = buf()
+        for j in 0..<v.params.len()
+            args.push(TypeVar(owner, j, v.params[j].name))
+        if v.result is Some(r)
+            if *solve(vars, r) is Data(_, _, given)
+                for i in 0..<given.len()
+                    if i >= n then break
+                    if *given[i] is TypeVar(o, j, _)
+                        if o == owner && j >= n && j < args.len() then args[j] = TypeVar(owner, i, d.decl.type_params[i].name)
+        for t in v.fields do out.push(substitute(solve(vars, t), owner, args))
+    for t in d.traits do out.push(solve(vars, t))
+    for t in d.functions do out.push(solve(vars, t))
+    out
+
+// Adds to `found` each union in `t` with a parameter of `owner` as a member.
+private own_unions(t: &Type, owner: usize, found: *Buf[LaidUnion])
+    if *t is Union(_) then add_union(t, owner, found)
+    for p in inner_types(t) do own_unions(p, owner, found)
+
+// Adds to `found` each union that a generic type named in `t` is laid out by, at the arguments `t`
+// gives it, with a parameter of `owner` as a member there.
+private named_unions(known: UnionLayouts, t: &Type, owner: usize, found: *Buf[LaidUnion])
+    *t match
+        Data(id, _, args) ->
+            for u in known.of_data(id) do add_union(substitute(u.written, data_owner(id), args), owner, found)
+        Class(id, _, args) ->
+            for u in known.of_class(id) do add_union(substitute(u.written, class_owner(id), args), owner, found)
+        _ -> ()
+    for p in inner_types(t) do named_unions(known, p, owner, found)
+
+/** Adds to `found` each union that a type whose parts have the type `t` is laid out by: those `t` holds
+ * and those of the generic types it names, with a type parameter of `owner` as a member. */
+laid_through(known: UnionLayouts, t: &Type, owner: usize, found: *Buf[LaidUnion])
+    own_unions(t, owner, found)
+    named_unions(known, t, owner, found)
+
+private add_union(t: &Type, owner: usize, found: *Buf[LaidUnion])
+    var named = false
+    if *t is Union(members)
+        for m in members
+            if *m is TypeVar(o, _, _)
+                if o == owner then named = true
+    if !named then return
+    val form = layout_type(t)
+    for u in *found
+        if same_type(u.form, form) then return
+    found.push(LaidUnion(t, form))
+
+/** The types written directly inside `t`. */
+inner_types(t: &Type) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    *t match
+        Tuple(items) -> return items
+        Union(items) -> return items
+        Data(_, _, args) -> return args
+        Class(_, _, args) -> return args
+        Opaque(_, _, args, _) -> return args
+        Applied(_, args) -> return args
+        ByName(inner) -> out.push(inner)
+        Contextual(inner) -> out.push(inner)
+        Function(params, result, _) ->
+            for p in params do out.push(p)
+            out.push(result)
+        _ -> ()
+    out
+
+private layout_args(items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for t in items do out.push(layout_type(t))
+    out
+
+// `t` as far as a union holding it goes: a reference is a string, but a data type stays itself,
+// since an option may be kept as a pointer where it is no member of a union.
+private layout_type(t: &Type) -> &Type = *t match
+    Union(members) ->
+        var out: Buf[&Type] = buf()
+        for m in members do out.push(layout_type(m))
+        union_of(out)
+    Tuple(_) -> Str
+    Function(_, _, _) -> Str
+    Class(_, _, _) -> Str
+    Applied(_, _) -> Str
+    Data(_, _, _) -> cut(t, 5)
+    _ -> t
+
+// `t` with what is nested in it deeper than `depth` a string, which leaves finitely many types however a
+// declaration nests its own.
+private cut(t: &Type, depth: usize) -> &Type
+    if depth == 0 then return if inner_types(t).len() > 0 then Str else t
+    *t match
+        Tuple(items) -> Tuple(cut_all(items, depth))
+        Data(id, name, args) -> Data(id, name, cut_all(args, depth))
+        Class(id, name, args) -> Class(id, name, cut_all(args, depth))
+        Union(members) -> union_of(cut_all(members, depth))
+        Applied(head, args) -> Applied(head, cut_all(args, depth))
+        Function(params, result, sendable) -> Function(cut_all(params, depth), cut(result, depth - 1), sendable)
+        _ -> t
+
+private cut_all(items: Buf[&Type], depth: usize) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for t in items do out.push(cut(t, depth - 1))
+    out
+
+/** The layout of `t`, a union or what one is at some type arguments, as a name two types share exactly
+ * where they are laid out alike whatever the type parameters in them stand for. */
+private layout_name(t: &Type) -> string
+    val members = *t match
+        Union(ms) -> ms
+        AnyType -> return "object"
+        Str -> return "object"
+        _ -> return "alone " + type_key(t)
+    var open = false
+    for m in members
+        if *m is TypeVar(_, _, _) || *m is Var(_) then open = true
+    if !open && !is_scalar_union(t) then return "object"
+    var name = if union_holds_reference(t) then "tag, bits, reference" else "tag, bits"
+    // What a parameter stands for may come before or after any member, or be one of them, so with one
+    // among the members only the same scalars are laid out alike.
+    if open
+        var rest: Buf[&Type] = buf()
+        for m in members
+            if !(*m is Str) && !(*m is Data(_, _, _)) then rest.push(m)
+        var refs = false
+        for m in members
+            if *m is Str || *m is Data(_, _, _) then refs = true
+        val held = if refs then "reference " else ""
+        return "open " + held + (if rest.len() == 1 then type_key(rest[0]) else type_key(Union(rest)))
+    val scalars = union_scalars(t)
+    for i in 0..<scalars.len()
+        val root = type_key(representation(scalars[i]))
+        var alone = true
+        for j in 0..<scalars.len()
+            if i != j && type_key(representation(scalars[j])) == root then alone = false
+        name = name + (if alone then s", $root" else s", ${type_key(scalars[i])}")
+    name
