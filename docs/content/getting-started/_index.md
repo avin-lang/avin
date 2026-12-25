@@ -326,9 +326,11 @@ the program's own; `avin run tool.avin -O0 -- data.json` keeps the usual rule, w
 built and run at once. An expression's value is shown with its type and kept under the next name
 `res0`, `res1`, …; a `val` or `var` is shown by its own name, and a function by its header. A
 value is shown by its `Debug`, and an instance of a class the session declared with no `Debug` of
-its own by its constructor's `val` and `var` fields, `hall: Light = Light(on = false)`, each field
-shown the same way, a function as `<function>`, and an instance already being shown further out as
-`…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
+its own in the form [a derived `Debug`](/spec/equality-and-memory/#display-and-debug) writes, the
+class's name and its constructor's parameters, `hall: Light = Light(false)`: each `val` and `var`
+shown the same way, a parameter that is neither, or is private, as `_`, a function as `<function>`,
+and an instance already being shown further out as `…`. A class none of whose parameters can be read
+is shown by its name. `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
 ```avin
