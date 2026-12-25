@@ -189,6 +189,11 @@ and a field given in [`with { … }`](/spec/declarations/#changing-fields-with).
 - `None`, an empty collection literal and `Ok(x)` take their type from the member they are given to,
   where exactly one member is an instance of their type: `val o: Option[int] | string = None` is an
   `Option[int]`.
+- A tuple written out takes its parts' types, and [their names](/spec/types/#named-tuples), from the
+  member that is a tuple of as many parts, where there is one: with `type Row = (name: string, age:
+  int)`, `val r: Row | long = ("Ada", 36)` is a `Row`. One written with names is not matched with a
+  member of other names. Where several members fit, or a trait is a member, the tuple's own parts
+  decide.
 - A union value given where a wider union is expected is the same value in the wider union:
   `int | string` converts to `int | string | bool`.
 - A value of another union converts only where each of its members converts to a member of the

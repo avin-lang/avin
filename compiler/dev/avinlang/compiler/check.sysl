@@ -4161,11 +4161,12 @@ private family_view(stated: &Type, trait_type: &Type, t: &Type) -> &Type
             if *plain(t) is Tuple(parts) then return substitute(trait_type, tuple_owner(own.len()), parts)
     trait_type
 
-/** Whether the parts of tuple `t` meet the bounds of the parameters `params` of the tuple family
- * `owner` belongs to: where an impl for that family holds for `t`. Any other type holds at once. */
+/** Whether the parts of tuple `t`, or of the tuple a ranged or predicate type `t` narrows, meet the
+ * bounds of the parameters `params` of the tuple family `owner` belongs to: where an impl for that
+ * family holds for `t`. Any other type holds at once. */
 tuple_parts_hold(f: Conformances, owner: usize, params: Buf[TypeParam], t: &Type) -> bool
     if !is_tuple_owner(owner) then return true
-    val parts = *plain(t) match
+    val parts = *plain(representation(t)) match
         Tuple(parts) -> parts
         _ -> return true
     for i in 0..<parts.len()
@@ -8184,7 +8185,9 @@ private declare_narrow_conformances(c: *Checker)
             if !builtin_covers(b.ty, root) then continue
             if *b.trait_type is Class(k, _, _)
                 if self_inside(c, k, 0) then continue
-            c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), 0, buf()))
+            // An impl for every tuple of an arity holds where the root's parts meet its bounds.
+            val tuples = is_tuple_owner(b.owner)
+            c.builtins.push(BuiltinConformance(own, family_view(b.ty, b.trait_type, root), a.unit, a.decl.span, buf(), if tuples then b.owner else 0, if tuples then b.params else buf()))
 
 /** Whether trait `k`, or a trait it requires, writes `Self` inside another type: a result such as
  * `Option[Self]`, or a parameter such as `(Self) -> unit`. A ranged or predicate type does not conform
@@ -13947,7 +13950,7 @@ private check_sendable_declarations(c: *Checker)
         c.generic = outer_generic
     // Nor does an impl for every tuple of an arity, whose parts must be sendable under its bounds.
     for b in c.builtins
-        if !is_tuple_owner(b.owner) || ancestor_type(c.classes, c.data, b.trait_type, k) is None then continue
+        if !is_tuple_owner(b.owner) || !is_tuple(b.ty) || ancestor_type(c.classes, c.data, b.trait_type, k) is None then continue
         val outer_generic = c.generic
         c.generic = Some(GenericScope(b.owner, b.params))
         if sendability(conformances(c), b.ty, k) is CannotSend(why)
@@ -21214,6 +21217,12 @@ private union_hint(c: *Checker, e: &Expr, want: &Type) -> Option[Option[&Type]]
         ListLit(_) -> one_of(c, e, "a collection literal", want, collection_members(c, members))
         SetLit(_) -> one_of(c, e, "a collection literal", want, collection_members(c, members))
         MapLit(_, _) -> one_of(c, e, "a collection literal", want, collection_members(c, members))
+        // A tuple takes its parts' types and names from the one member it can be; among several, its
+        // parts decide.
+        Tuple(items) -> Some(first_if_one(tuple_members(c, members, items.len(), None)))
+        Labeled(names, tuple) -> tuple.kind match
+            Tuple(items) -> Some(first_if_one(tuple_members(c, members, items.len(), Some(label_names(names)))))
+            _ -> Some(None)
         _ -> Some(None)
 
 // The member a form is checked as, where exactly one fits it; where several do, the program has to
@@ -21252,6 +21261,24 @@ private variant_members(c: *Checker, name: string, members: Buf[&Type]) -> Buf[&
                 if v.data == d
                     found.push(m)
                     break
+    found
+
+// The members a tuple written with `n` parts can be: those with as many, and where it is written with
+// `names`, no other names. None where a trait is a member too, which a tuple of any parts may be a value of.
+private tuple_members(c: *Checker, members: Buf[&Type], n: usize, names: Option[Buf[string]]) -> Buf[&Type]
+    var found: Buf[&Type] = buf()
+    for m in members
+        val t = narrow_root(c, zonk(c, m))
+        if *t is Class(k, _, _)
+            if is_trait(c, k) then return buf()
+        if *plain(t) is Tuple(parts)
+            if parts.len() != n then continue
+            val apart = names match
+                Some(written) -> part_names(t) match
+                    Some(own) -> !same_names(written, own)
+                    None -> false
+                None -> false
+            if !apart then found.push(m)
     found
 
 // The members a collection literal can build: a `List`, and a type that implements `Buildable`.
@@ -24636,7 +24663,8 @@ private unshared_field(c: *Checker, id: usize, ty: &Type, name: string) -> strin
 // reaches is the base's. Paths sharing a prefix make that prefix's value once.
 private with_expr(c: *Checker, e: &Expr, base: &Expr, changes: Buf[FieldChange]) -> &TExpr
     val unit = unit_of(c)
-    val typed_base = check_expr(c, base, None)
+    // A copy of a value of a ranged or predicate type is one of its root, as any operation's result is.
+    val typed_base = widened(c, check_expr(c, base, None))
     val ty = zonk(c, typed_base.ty)
     if !with_base(c, base.span, ty)
         for change in changes do check_ignored(c, change.value)
@@ -24782,7 +24810,9 @@ private rebuilt_value(c: *Checker, at: Span, ty: &Type, held: usize, base_ty: &T
             var read: &TExpr = TExpr(at, base_ty, Local(held))
             for i in path do read = data_field_read(c, at, read, i)
             made.push(read)
-    TExpr(at, ty, proven(c, at, VariantRef(id, 0), ty, args, made, buf()))
+    *zonk(c, ty) match
+        Data(id, _, args) -> TExpr(at, ty, proven(c, at, VariantRef(id, 0), ty, args, made, buf()))
+        _ -> TExpr(at, ty, Construct(0, made, buf()))
 
 /** Whether two field paths are the same. */
 private same_indices(a: Buf[usize], b: Buf[usize]) -> bool
@@ -26138,7 +26168,7 @@ private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, 
             params.push(zonk(c, f))
     // A parameter neither the expected type nor written type arguments decide leaves the value's type
     // open, as a generic function's name leaves it.
-    val taken = if params.len() == fields.len() then params else tuple_elements(zonk(c, params[0]))
+    val taken = if params.len() == fields.len() then params else tuple_elements(c, zonk(c, params[0]))
     for p in taken
         if *p is Var(x)
             var named = "a type argument"
@@ -27430,7 +27460,7 @@ private never_made(at: Span, parts: Buf[&TExpr]) -> &TExpr
 
 // `t.0` reads a part of a tuple by its position.
 private tuple_index(c: *Checker, e: &Expr, target: &Expr, index: usize) -> &TExpr
-    val t = check_expr(c, target, None)
+    val t = widened(c, check_expr(c, target, None))
     *plain(zonk(c, t.ty)) match
         Tuple(types) ->
             if index < types.len() then return TExpr(e.span, types[index], Field(t, index))
@@ -32446,7 +32476,7 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
             elif is_number_literal(value)
                 if !number_literal_fits(c, s, type_args, &open, value, p, reach) then ok = false
             else
-                if !open_argument_fits(value, p) then ok = false
+                if !open_argument_fits(c, value, p) then ok = false
                 elif !written_parameters_fit(c, value, p, &open) then ok = false
     // Then the arguments that take their type from what the others decide, as they do in a call to
     // one function: an expression of number literals alone, a decimal one first, then a variant name
@@ -32560,7 +32590,7 @@ private apart_offered(c: *Checker, t: &Type, views: Buf[Buf[&Type]], signatures:
                 if *zonk(c, strict(p)) is Function(ps, _, _)
                     if ps.len() == 1
                         val one = zonk(c, ps[0])
-                        if *one is TypeVar(_, _, _) || tuple_elements(one).len() == arity then return true
+                        if *one is TypeVar(_, _, _) || tuple_elements(c, one).len() == arity then return true
             None -> ()
     false
 
@@ -32613,7 +32643,7 @@ private result_open_params(c: *Checker, signatures: Buf[Signature], views: Buf[B
         val s = is_sendable_function(zonk(c, given))
         // A lambda taking a tuple apart sees the same elements from every candidate giving it that
         // tuple, so its body decides the result alike.
-        val apart = ps.len() == 1 && written >= 2 && tuple_elements(zonk(c, ps[0])).len() == written
+        val apart = ps.len() == 1 && written >= 2 && tuple_elements(c, zonk(c, ps[0])).len() == written
         if ps.len() != written && !apart then return None
         val sig = signatures[k]
         for i in sig.known.len()..<sig.type_params.len()
@@ -32753,7 +32783,7 @@ private apart_expected(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     val declared = zonk(c, strict(argument_type(c, s, params, binding, args, j).unwrap()))
     var wanted: Option[&Type] = None
     if *declared is Function(ps, _, _)
-        if ps.len() == 1 && tuple_elements(zonk(c, ps[0])).len() >= 2
+        if ps.len() == 1 && tuple_elements(c, zonk(c, ps[0])).len() >= 2
             if muted_check(c, argument_value(args[j]), Some(declared)) is Some(t)
                 if fits(c, strict(t.ty), declared)
                     if *zonk(c, t.ty) is Function(taken, _, _)
@@ -32771,12 +32801,12 @@ private yields_error(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
 
 // Whether a literal or a lambda, which takes its type from its parameter, can be given one of type
 // `p`.
-private open_argument_fits(value: &Expr, p: &Type) -> bool
+private open_argument_fits(c: *Checker, value: &Expr, p: &Type) -> bool
     if *p is Var(_) || *p is ErrorType then return true
     if is_literal(value) then return literal_fits(value, p)
     value.kind match
         Lambda(params, _) -> *p match
-            Function(ps, _, _) -> ps.len() == params.len() || (contextual_count(ps) > 0 && ps.len() - contextual_count(ps) == params.len()) || ps.len() == 1 && params.len() >= 2 && tuple_elements(ps[0]).len() == params.len()
+            Function(ps, _, _) -> ps.len() == params.len() || (contextual_count(ps) > 0 && ps.len() - contextual_count(ps) == params.len()) || ps.len() == 1 && params.len() >= 2 && tuple_elements(c, ps[0]).len() == params.len()
             _ -> false
         MatchFunction(_) -> *p match
             Function(ps, _, _) -> ps.len() == 1
@@ -32815,7 +32845,7 @@ private written_parameters_fit(c: *Checker, value: &Expr, p: &Type, open: *Buf[u
     var wanted: Buf[&Type] = buf()
     if *p is Function(ps, _, _)
         if ps.len() == params.len() then wanted = ps
-        elif ps.len() == 1 then wanted = tuple_elements(zonk(c, ps[0]))
+        elif ps.len() == 1 then wanted = tuple_elements(c, zonk(c, ps[0]))
     if wanted.len() != params.len() then return true
     for i in 0..<params.len()
         if params[i].declared is Some(d)
@@ -34476,7 +34506,7 @@ private receiver_type_args(c: *Checker, receiver_type: &Type, m: usize) -> Buf[&
         return width
     // One of an impl for every tuple of an arity takes the receiver's parts as its parameters.
     if is_tuple_owner(c.symbols[m].type_owner)
-        if *plain(t) is Tuple(parts) then return parts
+        if *plain(representation(t)) is Tuple(parts) then return parts
     // A type parameter has the methods of its bounds, as an instance of them, and so does an
     // application of a constructor parameter, at its arguments.
     if bounded_receiver(t)
@@ -37044,7 +37074,7 @@ private apart_passing(c: *Checker, params: Buf[&Type], variadic: bool, type_args
         Function(ps, _, _) -> ps
         _ -> return None
     if wanted.len() != 1 then return None
-    val elements = tuple_elements(zonk(c, wanted[0]))
+    val elements = tuple_elements(c, zonk(c, wanted[0]))
     if elements.len() < 2 then return None
     if variadic
         if spread_params(c, params, Some(Function(elements, Unit, false))) is Some(ps) then return Some(Passing(one_type(Tuple(ps)), elements.len(), false))
@@ -37313,7 +37343,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                 c.note(unit, e.span, s"expected a function of ${count(before, "parameter")} before its `using` section, but this lambda takes ${params.len()}: ${if section == 1 then "the section's parameter is a given" else "the section's parameters are givens"} of its body unless written after `using`")
                 mismatched = true
             else
-                val elements = tuple_elements(zonk(c, if ps.len() == 1 then ps[0] else Unit))
+                val elements = tuple_elements(c, zonk(c, if ps.len() == 1 then ps[0] else Unit))
                 if params.len() >= 2 && elements.len() == params.len()
                     return untupled_lambda(c, e, params, body, elements, expected, delayed)
                 if placeholder_lambda(params)
@@ -37560,7 +37590,7 @@ private shown_param_name(name: string) -> string
         None -> rest
 
 /** The elements of `t` where it is a tuple, and none otherwise. */
-private tuple_elements(t: &Type) -> Buf[&Type] = *plain(t) match
+private tuple_elements(c: *Checker, t: &Type) -> Buf[&Type] = *plain(narrow_root(c, t)) match
     Tuple(items) -> items
     _ -> buf()
 
@@ -37854,7 +37884,7 @@ private value_hint(c: *Checker, value: &Expr, wanted: &Type, found: &Type) -> st
         Function(qs, q, _) -> (qs, q)
         _ -> return ""
     if ps.len() != 1 || qs.len() > 26 then return ""
-    val elements = tuple_elements(zonk(c, ps[0]))
+    val elements = tuple_elements(c, zonk(c, ps[0]))
     if elements.len() < 2 || elements.len() != qs.len() then return ""
     for i in 0..<qs.len()
         if !fits_settled(c, elements[i], qs[i]) then return ""
@@ -40134,6 +40164,13 @@ private check_pattern(c: *Checker, p: &Pattern, ty: &Type, no_bind: string) -> &
     if c.index is Some(_) then index_pattern(c, p, t)
     t
 
+/** Whether `p` takes a value of type `root` apart: a tuple's pattern, or a variant's for a data type. */
+private takes_apart(c: *Checker, p: &Pattern, root: &Type) -> bool = p.kind match
+    Tuple(_) -> true
+    Constructor(path, _, _) -> variant_of_member(c, path, root)
+    Name(name) -> variant_of_member(c, name, root)
+    _ -> false
+
 private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: string) -> &TPattern
     val unit = unit_of(c)
     // A value of a type parameter an equality in scope fixes is matched as the type it is there.
@@ -40145,6 +40182,8 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
     if type_name_pattern(c, p) is Some(typed) then return check_pattern_kind(c, typed, ty, no_bind)
     if *zonk(c, ty) is Union(members)
         if applies_to_members(c, p) then return union_pattern(c, p, zonk(c, ty), members, no_bind)
+    // What takes a value of a ranged or predicate type apart takes its root's.
+    if narrow_id(c, zonk(c, ty)) is Some(_) && takes_apart(c, p, narrow_root(c, zonk(c, ty))) then ty = narrow_root(c, zonk(c, ty))
     if narrow_id(c, zonk(c, ty)) is Some(id)
         if compares_constants(p) then return narrowed_constant_pattern(c, p, zonk(c, ty), id, no_bind)
     p.kind match
@@ -40302,7 +40341,7 @@ private check_pattern_kind(c: *Checker, p: &Pattern, given: &Type, no_bind: stri
             val local = binder_local(c, binder, target, no_bind)
             if *target is ErrorType || !settled(zonk(c, ty)) then return TPattern(p.span, ErrorType, PWildcard)
             if has_labels(target) && !says_names(c, zonk(c, ty), target)
-                c.note(unit, written.span, s"a value does not keep the names of a tuple's parts, and ${type_name_quoted(zonk(c, ty))} does not say them: match `${type_name(unlabeled(target))}`")
+                c.note(unit, written.span, s"a value does not keep the names of a tuple's parts, and ${type_name_quoted(zonk(c, ty))} does not say them: match `${type_name(unlabeled(narrow_root(c, target)))}`")
                 return TPattern(p.span, ErrorType, PWildcard)
             if narrow_id(c, target) is Some(id)
                 if !admitted_by(c, zonk(c, ty), id) then return admits_pattern(c, p, ty, target, id, local)
@@ -40792,8 +40831,10 @@ private has_parts_named(t: &Type, written: Buf[&Pattern]) -> bool
 /** Whether a value of type `ty` known to be of type `target`, its tuples' names aside, has the names
  * `target` gives them, since `ty` or a member of it says so. */
 private says_names(c: *Checker, ty: &Type, target: &Type) -> bool
+    // A ranged or predicate type's names are its root's, and the rest of it is tested.
+    val root = narrow_root(c, target)
     for m in members_of(ty)
-        if fits(c, m, target) then return true
+        if fits(c, m, root) then return true
     false
 
 /** The patterns `written` in the tuple pattern `p`, which names parts, in the order of the parts of

@@ -16727,6 +16727,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     parts stand beside the type they fill, while a value from elsewhere is the case a swap hides
     in. ALTERNATIVE: converting any tuple of the right types, which can still be allowed later,
     where the reverse would break programs.
+  - **A tuple written where a union is expected takes the names, and its parts' types, of the one
+    member with as many parts.** A trait among the members leaves the tuple to its own parts. WHY: the
+    literal is written beside the type as anywhere else, and a collection literal and `None` take
+    theirs so. ALTERNATIVE: an error asking for the names, or for a `val` of the member's type first.
   - **Names are erased once a program is checked.** WHY: the conversion to the plain tuple is then
     free at any depth, a generic function is compiled once, and `Any` holds one kind of pair.
     COST: a value held as `Any` has no names, it displays as `(Ada, 36)` (a data value displays its
@@ -16782,6 +16786,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - A rename that would give a tuple the names another of the program has is refused, since the two
     would become one kind of record.
   - A field or part changed by `with { x = 1 }` is a use of it, as hover, references and rename see it.
+- Proposed (branch `named-tuples`; [narrower types](/spec/contracts/#ranged-and-predicate-types)): **a
+  value of a predicate type is taken apart, and copied with `with`, as its root is**: by a tuple's or a
+  variant's pattern, by a lambda of as many parameters, by `.0` and by a part's name. The copy is of
+  the root, `(low: int, high: int)`, and not of the narrower type. WHY: its operations are its root's,
+  whose results are the root's too, and a copy may break the rule. ALTERNATIVE: a copy of the narrower
+  type, checked as it is made, which may trap where none is written.
 - Proposed (branch `named-tuples`; [formatting](/getting-started/)): **a named tuple's type is broken as
   its values are, one part a line and two columns in**, where a parameter list has four; and comments
   between its parts keep their places in both. WHY: it is written where values are, inside other types

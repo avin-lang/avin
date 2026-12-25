@@ -205,6 +205,46 @@ trait ShapePairVisitor
   // and field[F: Bound](f: FieldShape, a: F, b: F) -> Self
 ```
 
+A hook that passes a field's declared type on lets a codec see what a value does not keep, such as
+the names of a [named tuple](/spec/types/#named-tuples). The impl for tuples writes an object where
+the type it is given has names, and an array otherwise:
+
+```avin run
+trait Encode
+  encode(t: FieldType) -> string
+
+impl Encode for int
+  encode(t: FieldType) -> string = s"$self"
+
+impl[A: Encode, B: Encode] Encode for (A, B)
+  encode(t: FieldType) -> string =
+    val parts = [self.0.encode(t.arguments(0)), self.1.encode(t.arguments(1))]
+    if t.partNames.isEmpty then parts.mkString("[", ",", "]")
+    else t.partNames.zip(parts).map((n, p) -> s"\"$n\":$p").mkString("{", ",", "}")
+
+data Fields(out: Vector[string])
+
+impl ShapeVisitor for Fields
+  variant(v: VariantShape) -> Fields = self
+
+impl Fields
+  field[F: Encode](f: FieldShape, value: F) -> Fields =
+    Fields(out :+ s"\"${f.name}\":${value.encode(f.fieldType)}")
+
+derive Encode for T
+  encode(t: FieldType) -> string = T.walk(self, Fields([])).out.mkString("{", ",", "}")
+
+data Box(size: (width: int, height: int), at: (int, int)) derives Encode
+
+data Shelf(box: Box) derives Encode
+
+main() = println(Shelf(Box((3, 4), (0, 9))).encode(FieldType("", "", [], false)))
+```
+
+```text output
+{"box":{"size":{"width":3,"height":4},"at":[0,9]}}
+```
+
 ### Describing a type
 
 `T.walkShape(v)` walks the type with no value in hand: for every variant, in declaration order, it

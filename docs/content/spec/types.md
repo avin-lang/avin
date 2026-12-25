@@ -1182,6 +1182,10 @@ main()
   `(name: string, age: int)` is expected is one. A tuple already made is not, since nothing says its
   parts are those: the error shows the conversion, `(name = t.0, age = t.1)`. Names written in
   another order than the type expected has are an error naming both, never a rearrangement.
+- Names may be given a rule of their own: `type Range = (low: int, high: int) where self.low <=
+  self.high` is a [predicate type](/spec/contracts/#ranged-and-predicate-types), and an
+  [invariant](/spec/contracts/#invariants) or a `require` reads parts as `at.low`. The trap names
+  each part it read, with its value.
 - Two branches, or two elements of a collection, whose names differ agree on the tuple without them.
 - A part's name comes before a method of the same name, as a field's does, so `(swap = 1, x = 2).swap`
   is `1`. A part that is a function is called as `p.f(x)`.
