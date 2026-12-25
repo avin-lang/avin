@@ -2869,6 +2869,11 @@ private supertypes(l: *Lowering, t: &Type) -> Buf[&Type]
             if narrows_alias(l, id)
                 out.push(base)
                 for up in supertypes(l, base) do out.push(up)
+                // A literal type is each of the program's that hold its values.
+                if id < l.program.literals.len() && l.program.literals[id].0.len() > 0
+                    for j in 0..<l.program.literals.len()
+                        val wider: &Type = Opaque(j, l.program.opaques[j], buf(), base)
+                        if j != id && literal_subset(l.program, t, wider) then out.push(wider)
         _ -> ()
     out
 
@@ -3481,7 +3486,8 @@ private always_is_known(l: *Lowering, from: KnownType, to: KnownType) -> bool
 // laid out alike with no conversion, as the checker sees them; a method table, a record's ancestors
 // and a type test must agree with it.
 private narrow_always_is(l: *Lowering, from: &Type, to: &Type) -> bool
-    if !names_narrow(l, from) then return false
+    // A function's parameters vary the other way, so there the narrower type is `to`'s.
+    if !names_narrow(l, from) && !takes_narrow(l, to) then return false
     val f = lowering_conformances(l)
     val seen = narrow_widened(l, from, to).unwrap_or(from)
     if !same_type(seen, from) && value_always_is(f, seen, to) then return true
@@ -3497,7 +3503,22 @@ private names_narrow(l: *Lowering, t: &Type) -> bool = *t match
     Union(members) -> any_names_narrow(l, members)
     Data(_, _, args) -> any_names_narrow(l, args)
     Class(_, _, args) -> any_names_narrow(l, args)
+    Function(params, result, _) -> any_names_narrow(l, params) || names_narrow(l, result)
     _ -> false
+
+/** Whether `t` is, or holds, a function type with a ranged or predicate type among its parameters. */
+private takes_narrow(l: *Lowering, t: &Type) -> bool = *t match
+    Function(params, result, _) -> any_names_narrow(l, params) || takes_narrow(l, result)
+    Tuple(items) -> any_takes_narrow(l, items)
+    Union(members) -> any_takes_narrow(l, members)
+    Data(_, _, args) -> any_takes_narrow(l, args)
+    Class(_, _, args) -> any_takes_narrow(l, args)
+    _ -> false
+
+private any_takes_narrow(l: *Lowering, items: Buf[&Type]) -> bool
+    for item in items
+        if takes_narrow(l, item) then return true
+    false
 
 private any_names_narrow(l: *Lowering, items: Buf[&Type]) -> bool
     for item in items
@@ -3522,7 +3543,7 @@ private narrow_root_of(l: *Lowering, t: &Type) -> &Type = narrow_base_of(l, t) m
 
 /** Whether `t` is on the chain of bases of `from`, `from` itself included. */
 private on_narrow_chain(l: *Lowering, from: &Type, t: &Type) -> bool
-    if same_type(from, t) then return true
+    if same_type(from, t) || literal_subset(l.program, from, t) then return true
     *from match
         Opaque(id, _, _, base) -> narrows_alias(l, id) && on_narrow_chain(l, base, t)
         _ -> false
@@ -3535,7 +3556,7 @@ private on_narrow_chain(l: *Lowering, from: &Type, t: &Type) -> bool
 private narrow_widened(l: *Lowering, from: &Type, to: &Type) -> Option[&Type]
     if same_type(from, to) then return None
     if *from is Opaque(id, _, _, base)
-        if narrows_alias(l, id) && on_narrow_chain(l, base, to) then return Some(to)
+        if narrows_alias(l, id) && on_narrow_chain(l, from, to) then return Some(to)
         return None
     *from match
         Tuple(xs) -> *to match
@@ -3568,7 +3589,27 @@ private narrow_widened(l: *Lowering, from: &Type, to: &Type) -> Option[&Type]
                     if !found then return None
                 if unions_laid_alike(from, to) then Some(to) else None
             _ -> None
+        // A function varies by the literal types it takes and answers.
+        Function(ps, result, sendable) -> *to match
+            Function(qs, wanted, _) ->
+                if ps.len() != qs.len() then return None
+                var changed = false
+                var params: Buf[&Type] = buf()
+                for i in 0..<ps.len()
+                    val widens = literal_widens(l, qs[i], ps[i])
+                    if widens then changed = true
+                    params.push(if widens then qs[i] else ps[i])
+                val widens = literal_widens(l, result, wanted)
+                if changed || widens then Some(Function(params, if widens then wanted else result, sendable)) else None
+            _ -> None
         _ -> None
+
+/** Whether `a` is a literal type and `b` another holding its values, or its root. */
+private literal_widens(l: *Lowering, a: &Type, b: &Type) -> bool
+    val literal = *a match
+        Opaque(id, _, _, _) -> id < l.program.literals.len() && l.program.literals[id].0.len() > 0
+        _ -> false
+    literal && !same_type(a, b) && on_narrow_chain(l, a, b)
 
 // The type arguments `xs` with each covariant one taken as its `ys` counterpart as `narrow_widened`
 // takes it; `None` where none is.

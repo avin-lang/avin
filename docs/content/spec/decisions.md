@@ -20995,6 +20995,47 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls nested very deeply can overflow a profiled program's stack where the plain program's does not.
   ALTERNATIVE: counting the library's functions too, unshown, at a cost to every call.
   **Review with the user**: it is the one way a profiled program can behave differently.
+- Proposed (branch `literal-types`; [union types](/spec/unions/#literal-types)): **a literal written as a
+  type is the type of its one value, and the literals of one root in a union are one type, a set of
+  values laid out as the root.** The set is a predicate type the checker declares, so it has what those
+  have: its root's traits and members, a test at run time, checked fields in `build`.
+  - **Which**: strings, `int`, `long` where too large for `int`, `char`, `bool`. ALTERNATIVES: reals
+    (`NaN` and `-0.0` make "the same value" unclear); a suffix for other integer widths.
+  - **A literal keeps a literal type only where one is expected**; `val m = "GET"` is a `string`. WHY:
+    inference stays as it is, and no program without literal types changes. ALTERNATIVE: a literal type
+    for every literal, widened at a `var` or a type argument, which puts such types in every message.
+  - **A call written where a literal type is expected is checked as yielding that type**, so a type
+    parameter its result names is the literal type and its literal arguments are held to it:
+    `send(o.getOrElse("POST"))`. A ranged type is expected of a call as its root, and the result checked
+    as it enters. WHY: no value of the root enters a literal type, so the call would be refused.
+    ALTERNATIVE: writing the type argument at each such call.
+  - **Function types vary by literal types**, a `() -> "a"` being a `() -> string`, with no conversion.
+    ALTERNATIVE: as for a ranged type, whose functions vary by it nowhere; a lambda around each.
+  - **Inside another type a literal type over `string` stands for its root and for a wider set, not for a
+    union with a class nor for `Any`**, as a predicate type over `string` does. ALTERNATIVE: seeing it so,
+    since both are laid out alike, for every type over `string` together.
+  - **A value of the root never enters unproved**: it is an error, not a check at run time as for a
+    ranged type. WHY: the point of the type is that a wrong value is found while compiling.
+    ALTERNATIVE: the trap a ranged type has. `Method(s)` asks for it where it is wanted.
+  - **`match` and `is` with a type pattern narrow; `==` does not**, as nothing in the language narrows
+    by flow. `==` with a literal outside the set is an error.
+  - **An alias of one answers `values`, `from`, `contains`, `admit` and converts**, though another
+    alias of a union names no members. ALTERNATIVE: a declaration form of its own.
+  - **Beside a ranged or predicate type in a union, a literal is the literal type that names it**: `0`
+    is the `0` of `0 | Percent`, and `50` the `Percent`. WHY: a type that names one value is nearer it
+    than one that admits a hundred. ALTERNATIVE: the error two ranged members that admit it give.
+  - **Among overloads a string, `char` or `bool` literal enters a predicate or literal type, alone or in
+    a union, where no candidate takes it as its root**, as a number literal enters a ranged type.
+    ALTERNATIVE: refusing the call, though one function taking the type accepts the literal.
+  - **An editor offers the literals where one is expected**, `"GET"` and `"POST"` among the names in
+    scope. Inside a string being typed nothing is offered, as before.
+  - **A derive template cannot yet list a field's values.** Its field hook takes `F` at the type's
+    root, and `f.fieldType.name` is their spelling, `"GET" | "POST"`, as text alone. PROPOSED, not
+    built: `FieldType.literals`, a `Vector[string | long | char | bool]` of the values in order, empty
+    for any other type, so a schema can write them as an enumeration. The decoders need nothing of
+    it: the reason `build` hands them names the values. ALTERNATIVE: a hook of its own, `literal[F]`,
+    which every visitor written so far would lack.
+  Review with the user: the rule that a `string` is refused rather than checked as it enters.
 - Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
   a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
   itself.** `40` is the `Percent` of `Percent | string`, and an `int` in a variable, or folded from
