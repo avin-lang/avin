@@ -64,8 +64,19 @@ program, as `Array.tabulate` calls the function it is given, a trap the program'
 the library again reports that inner call, the nearest one the program wrote.
 
 **Running out of stack is a trap.** Recursion that never reaches a base case stops the program with
-`avin: trap: stack overflow`, after the output it had already written. The message names no place, and no exit hook runs: the report comes from a handler on a stack of
-its own, where no Avin code can run.
+`avin: trap: stack overflow`, after the output it had already written. Under it the report names the function the thread was in, without its place, and no exit hook runs: the
+report comes from a handler on a stack of its own, where no Avin code can run.
+
+```text
+avin: trap: stack overflow
+  in Tree.depth
+```
+
+The name is read from the program's own symbols, as a [profile](/getting-started/profiling/#what-a-row-is)
+shows it, after its module where it has one: `lambda in main`, `geometry.area`. Where the stack ran out
+inside the runtime, it is that of the function that called it, which may be one of the standard library's. In
+functions that call each other it is the one that was running, any of them. A program whose symbols were
+stripped, or a stack that ran out where the caller cannot be told, has no such line.
 It holds on the main thread, whose stack is the operating system's to size, and on every thread
 `spawn` starts, whose stack is 8 MiB unless `spawn` is asked for another size.
 
