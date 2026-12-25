@@ -7747,7 +7747,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Map` needs no change), and each concrete map overrides it with its own kind, so a call through
   `Map` answers maps of the receiver's kind. Sets keep `Iterable`'s `(Vector, Vector)` through
   `Set`, since a set is not a vector and `Set` cannot narrow it; the own-kind set `partition`
-  stays on the concrete types. Alternatives weighed: a `Set.partition` answering `(Set, Set)`
+  stays on the concrete types (amended below, branch `tour-wishes`: `Set` declares it too).
+  Alternatives weighed: a `Set.partition` answering `(Set, Set)`
   (conflicts with `Iterable`'s result, which is not a supertype of it). Alternatives weighed
   originally: trait methods answering `(Map, Map)` (the concrete type then could not
   narrow the result); two `filter` calls (calls `p` twice, which a predicate with an effect
@@ -21787,6 +21788,40 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: a new member of `Seq` that says whether a sequence can change (one more thing to write,
   and wrong answers where it is forgotten); a binary search that steps through a list to each element
   it looks at (no copy, but about as much time, and a second loop to keep right).
+- Proposed 2026-12-24 (branch `tour-wishes`): **`partition` of a set or a map answers the receiver's own
+  kind, wherever its `filter` does** ([collections](/spec/collections/)). `Set`, `SortedSet` and
+  `SeqSet` declare it, so a set literal's or a `Set`'s parts are sets, as a `TreeSet`'s already were;
+  every map has the form that takes the entry as one pair beside the one that takes a key and a
+  value, as `filter` has both; and the mutable sets and maps have it, a map's parts keeping its
+  default. This replaces "a set's partition through a trait is `Iterable`'s" above. A trait's method
+  hides one `Iterable` adds, whatever each answers, as `Set.map` does, so nothing stood in the way.
+  WHY: `s.partition(p)` is `(s.filter(p), s.filter(x -> not p(x)))` with one pass, and what it answers
+  should not depend on whether the set's static type is `Set` or `TreeSet`. BREAKS: a program that
+  used the parts of a `Set`, of a mutable set or map, or of a map split by a function of one pair, as
+  vectors: indexing one, `sortBy`, `old.map(e -> e.0).sorted` on a map's part (now `old.keys.sorted`),
+  comparing it with a vector, or a `map` that relied on keeping equal
+  results. `s.toVector.partition(p)` is the old meaning. ALTERNATIVES: leaving vectors through the
+  trait (the inconsistency reported); vectors everywhere (loses the own kinds that exist). Left as they
+  are: `List`, `Array`, `ArraySeq`, `Buffer`, `Deque` and `Queue`, whose `filter` keeps their kind and
+  whose `partition` answers vectors by the user's decision of 2026-11-04 on `Iterable`'s methods.
+  Review with the user: whether they should follow.
+- Proposed 2026-12-24 (branch `tour-wishes`): **`minFrom(k)` and `maxTo(k)` are the nearest entries that
+  may be `k` itself**, on `SortedMap`, `SortedSet` and the mutable tree and bit collections. The
+  slices already say it: `From` is at least, `To` at most, `Until` less than. So `minFrom(k)` is the
+  first of `rangeFrom(k)` and `maxTo(k)` the last of `rangeTo(k)`, which had no name. `maxBefore`
+  leaves its key out, as its name says, and stays. `minAfter` includes its key, which its name denies;
+  it stays as another name for `minFrom`, unchanged, since Avin has no way to mark a name deprecated.
+  In both traits `minFrom` is written on `minAfter` and `maxTo` on `rangeTo`, so a class implementing
+  one needs no change. ALTERNATIVES: `minAfter` made strict (a silent change of answers); `minAfter`
+  removed (breaks programs for a name); `maxUntil` for `maxBefore` (a second name for one that is
+  not wrong).
+- Proposed 2026-12-24 (branch `tour-wishes`): **A `mutable.PriorityQueue` displays its elements greatest
+  first**, `[9, 5, 3]`, the order of `dequeue` and `toSortedVector()`, from a sorted copy. WHY: that is
+  the order the queue is for, and the same elements always show alike where no two compare equal.
+  ALTERNATIVE: the order it iterates in, as every other collection displays: O(n) and in step with
+  `mkString`, but heap order reads as a mistake and depends on the history of the queue.
+- Proposed 2026-12-24 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
+  and written with parentheses as it is, a new mutable object each time.
 
 ## Open
 

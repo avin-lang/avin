@@ -38,6 +38,23 @@ a parameter, the other operand, the other branches of an `if` or elements of a c
 Where a `real` is expected, an integer literal is that real (`x * 2`), provided it is exact: its
 magnitude is at most 2^53.
 
+**Writing a number.** An integer literal is decimal, or in the base its prefix names, wherever an
+integer literal may stand, a pattern included:
+
+| Written | Base |
+|---|---|
+| `42`, `1_000_000` | decimal; a leading zero changes nothing, so `010` is ten |
+| `0xff`, `0xFFFF_0000` | hexadecimal |
+| `0o755` | octal |
+| `0b1010`, `0b1111_0000` | binary |
+
+The prefix's letter and the hexadecimal digits may be in either case. A literal in any base is the
+number it writes, not a pattern of bits: `0xffff_ffff` is 4294967295 and does not fit an `int`. A
+decimal literal has a fraction, an exponent or both (`1.5`, `1e3`, `2.5E-3`), is always in base ten,
+and is a `real` unless the context makes it [another type](#decimals-meet-a-type-that-takes-them). A
+point has a digit on each side, so one half is `0.5`. In any number an `_` may stand between two
+digits, and nowhere else. A sign is no part of the literal: `-5` is the operator `-` and `5`.
+
 Conversions: widening sign-extends; narrowing traps when the value does not fit the narrower width
 (`i8(300)` traps, `i8(127)` is `127`), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
 bits (`44`); real-to-integer

@@ -12,9 +12,9 @@ signature, and the caller must deal with it.
 
 **A bug is a trap.** An index out of bounds, division by zero, an invalid conversion, `next()` on an
 exhausted iterator or a failed assertion stops the program with a message and the source location.
-A trap is not a value and cannot be caught. What the program needs put back however it ends, a
+A trap is not a value and cannot be caught. What the program needs put back as it ends, a
 terminal's mode, goes in an [exit hook](/spec/system-library/#exit-hooks), which runs after the
-trap's report.
+trap's report, for every trap but running out of stack.
 
 **`fail(message)` is how a program says "this cannot happen".** It is in the prelude, stops the
 program with `message` at the place it is called, and has type `Nothing`, so it stands where a value
@@ -268,9 +268,32 @@ trait Error: Display
   file or directory`. A message that is empty is left out with its `: `. A data type implementing
   `Error` takes this display in place of the one it would have by its fields; one with a `Display`
   of its own keeps it, and its cause, if any, is then its own to show.
-- **Every error type of the standard library is an `Error`**: `IoError`, `CommandError`,
-  `HttpError`, `UrlError`, `TlsError`, `TimeParseError`, `ZoneError`, `PatternError`,
-  `MatchError`, `AskError`, `SendError` and `Utf8Error`, and the json package's `JsonError`.
+- **Every error type of the standard library is an `Error`**, as the json package's `JsonError`
+  is. By module they are:
+
+  | Module | Error types |
+  |---|---|
+  | the prelude | `ContextError`, `NumberError`, `Utf8Error` |
+  | `avin.actors` | `AskError`, `SendError` |
+  | `avin.binary`, `avin.cbor`, `avin.msgpack`, `avin.toml` | `BinaryError`, `CborError`, `MsgpackError`, `TomlError` |
+  | `avin.c` | `Errno` |
+  | `avin.cli` | `ArgsError` |
+  | `avin.compress` | `CompressError` |
+  | `avin.crypto` | `CryptoError`, `OtpError`; `PasswordHashError` in `avin.crypto.password`, `X509Error` in `avin.crypto.x509` |
+  | `avin.encoding` | `DecodeError` |
+  | `avin.io` | `IoError` |
+  | `avin.net` | `UrlError` |
+  | `avin.net.http` | `HttpError`, `WebSocketError`, `CookieError`, `FormError`, `ParamError` |
+  | `avin.net.idna` | `IdnaError`, `PunycodeError` |
+  | `avin.net.mail`, `avin.net.smtp` | `MailError`, `SmtpError` |
+  | `avin.net.redis` | `RedisError`, `RespError` |
+  | `avin.net.tls` | `TlsError` |
+  | `avin.process` | `CommandError` |
+  | `avin.regex` | `PatternError`, `MatchError` |
+  | `avin.resilience`, `avin.threads` | `BreakerError[E]` and `PoolError[E]`, where `E` is an `Error`; `DeadlineExceeded` |
+  | `avin.sqlite` | `SqliteError` |
+  | `avin.time` | `TimeParseError`, `ZoneError`, `ZoneTimeError` |
+
   An error that only wraps another one, as `CommandError.Io(e)` does, has `e`'s message and no
   cause of its own, so it shows once.
 - **A type of the program's own becomes one** by giving it a message:
