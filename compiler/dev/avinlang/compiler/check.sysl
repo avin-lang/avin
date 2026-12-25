@@ -7319,17 +7319,30 @@ private trait_overridden(c: *Checker, m: usize) -> Option[usize]
             return required_matching(c, t, own_class_type(c.classes[t], t), m, 0)
     None
 
-/** Whether trait method `n` overrides `m`, directly or through the overrides between them. */
+/** Whether trait method `n` overrides `m`: `n` is an override in a trait that requires `m`'s, directly
+ * or not, and the two are one method there. An override replaces the method of every trait its own
+ * requires, not only of the one whose position it takes. */
 private replaces(c: *Checker, n: usize, m: usize) -> bool
-    var x = n
-    var steps = 0usize
-    while steps <= c.classes.len()
-        x = trait_overridden(c, x) match
-            Some(o) -> o
-            None -> return false
-        if x == m then return true
-        steps += 1
-    false
+    val t = c.symbols[n].owner_class match
+        Some(t) -> t
+        None -> return false
+    val k = c.symbols[m].owner_class match
+        Some(k) -> k
+        None -> return false
+    if !is_trait(c, t) || !is_trait(c, k) || !requires_trait(c, k, t, 0) then return false
+    if !is_trait_override(c, n) then return false
+    own_matching(c, k, own_class_type(c.classes[t], t), n) == Some(m)
+
+/** The methods override `m` of trait `id` replaces, each the nearest of the traits it requires: more
+ * than one where unrelated required traits each have the method. */
+private nearest_overridden(c: *Checker, id: usize, m: usize) -> Buf[usize]
+    val self_type = own_class_type(c.classes[id], id)
+    var found: Buf[usize] = buf()
+    for k in trait_ids(c, self_type)
+        if k == id then continue
+        if own_matching(c, k, self_type, m) is Some(o)
+            if !contains_id(found, o) then found.push(o)
+    unreplaced(c, found)
 
 /** The methods a type may inherit under one name, without those another of them overrides: a
  * trait's override replaces the method of the trait it requires, and one without a body makes the
@@ -7508,7 +7521,12 @@ private link_methods(c: *Checker, id: usize, linked: *Buf[bool])
             if k.overriding[i]
                 if target is Some(other)
                     if !override_static_matches(c, id, trait_type, m, other) then continue
-                    if overrides_matches(c, id, m, other) then inherit_defaults(c, m, other)
+                    if overrides_matches(c, id, m, other)
+                        inherit_defaults(c, m, other)
+                        // Another required trait's method of the same parameters is overridden too.
+                        for o in nearest_overridden(c, id, m)
+                            if o == other || !override_static_matches(c, id, trait_type, m, o) then continue
+                            if overrides_matches(c, id, m, o) then inherit_defaults(c, m, o)
                 elif trait_method(c, id, name) is Some(other)
                     overrides_matches(c, id, m, other)
                 elif !failed_parent(c, id) then c.note(unit, c.symbols[m].decl.name_span, s"`$name` overrides nothing; no trait `${k.name}` requires has a method `$name`")
@@ -7744,8 +7762,18 @@ private overriding_default(c: *Checker, base: usize, conformed: Buf[usize], exce
         if contains_id(except, k) then continue
         for x in c.classes[k].methods
             if is_abstract_method(c.symbols[x]) || !is_trait_override(c, x) then continue
-            if trait_slot(c, x) == trait_slot(c, base) then return Some(k)
+            if trait_slot(c, x) == trait_slot(c, base) || replaces(c, x, base) then return Some(k)
     None
+
+/** The overrides the traits of `conformed` declare of trait method `base`, without those another of
+ * them overrides: more than one with a body is a choice only the type can make, and one with none
+ * makes the method abstract. */
+private overrides_among(c: *Checker, base: usize, conformed: Buf[usize]) -> Buf[usize]
+    var found: Buf[usize] = buf()
+    for k in conformed
+        for x in c.classes[k].methods
+            if replaces(c, x, base) then found.push(x)
+    unreplaced(c, found)
 
 /** The trait whose default body a class's method `m` would take the place of, at the position of
  * trait method `base` of a trait its superclass conforms to: the default the superclass's table holds
@@ -7867,9 +7895,18 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             if several && own is None then continue
+            // The body of a trait the type conforms to that overrides this method serves in its
+            // place, whether the method has a default of its own or is abstract.
+            val overrides = if own is None then overrides_among(c, methods[j], conformed) else buf()
+            val found = with_bodies(c, overrides)
+            if found.len() > 0
+                table[c.classes[t].base + j] = Some(found[0])
+                if found.len() > 1
+                    c.note(c.builtins[b].unit, c.builtins[b].span, s"`$name_of` inherits two implementations of `$name`, `${c.symbols[found[0]].name}` and `${c.symbols[found[1]].name}`; implement it in an impl")
+                continue
             // An opaque type takes the trait's default bodies, which run on its value boxed; every other
             // built-in type takes them too, each compiled for the type with `self` the value.
-            if own is None && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
+            if own is None && overrides.len() == 0 && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             own match
@@ -9469,6 +9506,12 @@ private check_override_results(c: *Checker, id: usize)
             if trait_overridden(c, m) is Some(base)
                 if result_mismatch(c, own_class_type(k, id), m, base) is Some(text)
                     c.note(k.unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].decl.name}` overrides `${c.symbols[base].name}`, $text")
+                    continue
+                for o in nearest_overridden(c, id, m)
+                    if o == base then continue
+                    if result_mismatch(c, own_class_type(k, id), m, o) is Some(text)
+                        c.note(k.unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].decl.name}` overrides `${c.symbols[o].name}`, $text")
+                        break
         return
     if k.superclass is Some(sup)
         if *sup is Class(sid, _, _)
