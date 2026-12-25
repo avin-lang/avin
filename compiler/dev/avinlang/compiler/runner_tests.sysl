@@ -1196,6 +1196,61 @@ trap_report_read_back()
     assert_eq(nothing, "at a.avin:1:2")
     assert_eq(end, 2)
 
+private lines_of(text: string) -> Buf[string]
+    var lines: Buf[string] = buf()
+    for line in text.lines() do lines.push(line)
+    lines
+
+// The report of the trap that ended a process whose standard error is `text`, or "none".
+private ended_with(text: string) -> string
+    val lines = lines_of(text)
+    if ending_report(lines) is Some(at) then report_text(lines, at) else "none"
+
+@test("the report of the trap that ended a process is told from what the program printed and from the traps that did not end it")
+ending_reports()
+    assert_eq(ended_with(""), "none")
+    assert_eq(ended_with("index out of range\n"), "none")
+    assert_eq(ended_with("said\navin: trap: one,\n            two\n\n            three\n  at a.avin:1:2\n  called at a.avin:3:4\nhook\n"), "avin: trap: one,\n            two\n            three\n  at a.avin:1:2\n  called at a.avin:3:4")
+    // Output indented less than a reason is the program's, and so is an empty line.
+    assert_eq(ended_with("avin: trap: one\n  at a.avin:1:2\n\n  indented\n"), "avin: trap: one\n  at a.avin:1:2")
+    assert_eq(ended_with("avin: trap:\n  at a.avin:1:2\n"), "avin: trap:\n  at a.avin:1:2")
+    // A line the program printed in a report's likeness comes before the report.
+    assert_eq(ended_with("avin: trap: printed\navin: trap: real\n"), "avin: trap: real")
+    assert_eq(ended_with("avin: trap in A#1: contained\navin: trap: real\navin: trap in an exit hook: late\n"), "avin: trap: real")
+    assert_eq(ended_with("avin: trap in A#1: first\navin: trap in B#2: last\n  at a.avin:1:2\navin: trap in an exit hook: late\n"), "avin: trap in B#2: last\n  at a.avin:1:2")
+    assert_eq(ended_with("avin: trap in an exit hook: late\n  at a.avin:1:2\n"), "avin: trap in an exit hook: late\n  at a.avin:1:2")
+    assert_eq(ended_with("avin: out of memory: the heap limit is 9 bytes\n"), "avin: out of memory: the heap limit is 9 bytes")
+    assert_eq(ended_with("avin: trap: deadlock: all threads are waiting\n  main: waiting for a lock\n    at a.avin:1:2\nhook\n"), "avin: trap: deadlock: all threads are waiting\n  main: waiting for a lock\n    at a.avin:1:2")
+
+@test("should_trap looks for its text in the report of the trap that stopped the test, and not in what the test printed")
+should_trap_reads_the_report()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    make_dir_all(root).unwrap()
+    var text = "import avin.actors.{Stop, spawn}\nimport avin.process\nimport avin.threads.Channel\n\n"
+    text = text + "actor Leaf() receives int\n  receive\n    n -> println(Vector(1, 2, 3)(n))\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedOut()\n  println(\"wanted\")\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedErr()\n  eprintln(\"wanted\")\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedLikeAReport()\n  eprintln(\"avin: trap: wanted\")\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedByAHook()\n  process.onExit(() -> eprintln(\"wanted\"))\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"index out of range\")\nactorStopped()\n  val leaf = spawn(Leaf(), onFailure = Stop)\n  leaf.tell(9)\n  leaf.ended().await()\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nboth()\n  println(\"wanted\")\n  fail(\"the wanted one\")\n\n"
+    text = text + "@test(should_trap: \"index out of range\")\nactorEscalated()\n  val leaf = spawn(Leaf())\n  leaf.tell(9)\n  leaf.ended().await()\n\n"
+    text = text + "@test(should_trap: \"trap in Leaf#1\")\nactorNamed()\n  val leaf = spawn(Leaf())\n  leaf.tell(9)\n  leaf.ended().await()\n\n"
+    text = text + "@test(should_trap: \"receive from a channel\")\ndeadlocked()\n  println(Channel[int]().receive())\n\n"
+    text = text + "@test(should_trap: \"stack overflow\")\noverflows()\n  println(deep(1))\n\ndeep(n: int) -> int = 1 + deep(n + 1) rem 7\n"
+    write_text(root + "/hall.avin", text).unwrap()
+    for level in ["-O0", "-O2"]
+        val run = session(dir, ["avin", "test", root, level, "--no-times"])
+        assert_eq(run.noted, "")
+        for name in ["printedOut", "printedErr", "printedLikeAReport", "printedByAHook"]
+            assert(run.said.contains(s"  FAIL  $name\n        trapped without printing \"wanted\": other\n"), run.said)
+        assert(run.said.contains("  FAIL  actorStopped\n        trapped without printing \"index out of range\": other\n"), run.said)
+        for name in ["both", "actorEscalated", "actorNamed", "deadlocked", "overflows"]
+            assert(run.said.contains(s"  ok    $name\n"), run.said)
+        assert(run.said.contains("\n5 passed, 5 failed"), run.said)
+
 @test("a failure's line exactly 76 columns wide is kept whole; one a column wider breaks at its last space")
 wrap_detail_at_the_width()
     val fits = "x".repeat(30) + " " + "y".repeat(37)

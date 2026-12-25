@@ -21709,6 +21709,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
+- Proposed (branch `tour-checks`; [declarations](/spec/declarations/#tests)): **`should_trap: "text"`
+  looks for its text in the report of the trap that stopped the test**, and no longer in everything
+  the test printed. The report is whole: how it begins, an actor's name with it, the reason, the places
+  and a deadlock's threads. WHY: a test that prints the text it waits for passed on any trap at all, so
+  it proved nothing. ALTERNATIVES: standard error only (a test may print there too); the reason alone
+  (an escalated failure's actor and a deadlock's threads are worth expecting); counting a trap that
+  failed only an actor (the test did not stop by it: such a test reads the actor's end instead).
 
 ## Open
 
