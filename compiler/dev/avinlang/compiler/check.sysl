@@ -4,6 +4,7 @@ import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.math.Float
+import sysl.slices.sort
 import sysl.text.{chars_of, from_utf8_unchecked, parse_int, str_builder, to_lower}
 
 /** A source file in a program, with the report its diagnostics go to. */
@@ -106,6 +107,8 @@ struct FunctionSymbol
      * up with the trait's member it implements, and it is given no value: a call names a type, and
      * nothing is passed for it. */
     static_member: bool
+    /** For the function of a generic function value, the class whose object the value is. */
+    made_class: Option[usize] = None
 
 /** A class. Its fields are its parameters, in order, then the fields its body declares; their types
  * name the class's own type parameters as `TypeVar(class_owner(id), i)`. */
@@ -180,6 +183,12 @@ struct ClassSymbol
      * there, and every position of the trait such a method implements (`mark_static_impl_methods`).
      * No subclass overrides them. */
     static_slots: Buf[usize]
+    /** For the trait the compiler makes for a generic function type, how many of its type parameters
+     * stand for the parts of the type that name none of its own (`shape_type`). It is declared whole
+     * when it is made. */
+    shape_parts: Option[usize] = None
+    /** For the class of a generic function value, the function its `apply` runs (`value_class`). */
+    made_for: Option[usize] = None
     /** The function checking the `invariant` clauses it declares, where it has any
      * (`declare_class_invariants`). */
     invariant: Option[usize] = None
@@ -1115,6 +1124,15 @@ struct Checker
     untyped: Option[UntypedValue] = None
     /** The call whose arguments are being checked, for the advice a refused one gives. */
     advised: Option[AdvisedCall] = None
+    /** The trait made for each shape of generic function type, by the shape's spelling. */
+    generic_shapes: Map[string, usize] = map()
+    /** The `apply` of each such trait, until it can be given a number (`settle_applies`): not while
+     * `signing` signatures are being read, and not before every signature is `declared`. */
+    waiting_applies: Buf[FunctionSymbol] = buf()
+    signing: usize = 0
+    declared: bool = false
+    /** How many generic function values each function has made so far, by its name. */
+    generic_values: Map[string, usize] = map()
     /** The call asked which of its arguments decide its type, while it is (`open_values`). */
     asked_call: Option[AskedCall] = None
     /** The answers `open_values` was given, by the call's `span_key`. */
@@ -1823,6 +1841,8 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for i in 0..<c.impls.len()
         declare_type_values(&c, i)
     refuse_unkept_type_values(&c)
+    c.declared = true
+    settle_applies(&c)
     register_derived_symbols(&c)
     find_core_traits(&c)
     var linked: Buf[bool] = buf()
@@ -1881,7 +1901,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         check_exports(&c, u)
     for u in 0..<c.units.len()
         check_imports(&c, u)
-    for _ in c.classes
+    while c.building.len() < c.classes.len()
         c.building.push(0)
         c.constructions.push(None)
     // Class bodies first: a function a body calls then finds each field the body declared before
@@ -1899,6 +1919,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         check_class_variance(&c, id)
         check_static_overrides(&c, id)
     settle_unknowns(&c, 0)
+    drop_tried_values(&c)
     check_inferred_unions(&c)
     check_sendable_declarations(&c)
     check_late_sendables(&c)
@@ -4122,6 +4143,9 @@ private refuse_impl_trait(c: *Checker, unit: usize, at: Span, t: &Type) -> bool
     val k = *t match
         Class(k, _, _) -> k
         _ -> return false
+    if c.classes[k].shape_parts is Some(_)
+        c.note(unit, at, s"${type_name_quoted(t)} is the type of a generic function, which no impl makes another type conform to; write a generic lambda that calls the type's method")
+        return true
     if !is_sysl_trait(c.classes[k].decl) then return false
     c.note(unit, at, s"`${c.classes[k].name}` is a Sysl trait, which an impl does not implement: a Sysl handle whose Sysl type implements it names it after `:`, as in `class Editor: ${c.classes[k].name}`, and an Avin type implementing it needs the adapter the shim generates for it, which is not built yet")
     true
@@ -4827,7 +4851,7 @@ shown_class_name(k: ClassSymbol) -> string = if k.module_name == MutableModule t
 private declare_fields(c: *Checker, unit: usize)
     for id in 0..<c.classes.len()
         val k = c.classes[id]
-        if k.unit != unit then continue
+        if k.unit != unit || k.shape_parts is Some(_) then continue
         val d = k.decl
         // `@sysl` and `@c` on a class are checked where the class is declared. `@keeps_owners` is
         // the standard library's mark on a class whose objects are shared between owners, so that
@@ -5815,7 +5839,7 @@ private declare_methods(c: *Checker, unit: usize)
     val module_name = c.units[unit].file.module_name
     for id in 0..<c.classes.len()
         val k = c.classes[id]
-        if k.unit != unit then continue
+        if k.unit != unit || k.shape_parts is Some(_) then continue
         val d = k.decl
         // A function of the same name was reported when it was declared, unless the object is a data
         // type's companion. A data type's own variant of its name stays its constructor in call
@@ -7490,6 +7514,7 @@ private unmatched_override(c: *Checker, id: usize, sid: Option[usize], conformed
 // shares an inherited method's name without `override` is an error. A class that is not abstract
 // implements every abstract method it inherits.
 private link_methods(c: *Checker, id: usize, linked: *Buf[bool])
+    if c.classes[id].shape_parts is Some(_) then return
     if linked[id] then return
     linked[id] = true
     val k = c.classes[id]
@@ -9090,6 +9115,9 @@ private check_inferred_unions(c: *Checker)
         for u in c.laid.of_class(id)
             if union_among(before, u) then continue
             val k = c.classes[id]
+            // A generic function type's own unions are written in it, and one it is laid out by through
+            // another type is reported at that type.
+            if k.shape_parts is Some(_) then continue
             for f in k.fields
                 if f.owner != id then continue
                 if f.ty is Some(t)
@@ -9099,6 +9127,30 @@ private check_inferred_unions(c: *Checker)
                 if s.decl.result is Some(_) || s.static_member then continue
                 if s.result is Some(t)
                     if names_union(zonk(c, t), u) then c.note(s.unit, s.decl.name_span, inferred_union_message(s"the result of `${s.decl.name}`", zonk(c, t), k.name, u))
+
+/** Finds the unions of the classes made since `c.laid` was: the traits of generic function types first
+ * written, and the classes of generic function values made, in a body. */
+private lay_new_classes(c: *Checker)
+    if c.laid.classes.len() == 0 then return
+    for id in c.laid.classes.len()..<c.classes.len()
+        var found: Buf[LaidUnion] = buf()
+        if c.classes[id].shape_parts is Some(_)
+            val owner = class_owner(id)
+            for t in shape_types(c, id) do laid_through(c.laid, zonk(c, t), owner, &found)
+        c.laid.classes.push(found)
+
+/** What the `apply` of the trait `id`, made for a generic function type, takes and yields. */
+private shape_types(c: *Checker, id: usize) -> Buf[&Type]
+    var symbol: Option[FunctionSymbol] = None
+    if c.classes[id].methods.len() > 0 then symbol = Some(c.symbols[c.classes[id].methods[0]])
+    else
+        for s in c.waiting_applies
+            if s.owner_class == Some(id) then symbol = Some(s)
+    var out: Buf[&Type] = buf()
+    if symbol is Some(s)
+        for i in 1..<s.params.len() do out.push(s.params[i])
+        if s.result is Some(t) then out.push(t)
+    out
 
 private inferred_union_message(what: string, t: &Type, owner: string, u: LaidUnion) -> string =
     s"write $what, `${type_name(t)}`: `$owner` is laid out by its `${type_name(u.written)}`, which has to be known before any value of one is used"
@@ -9988,6 +10040,12 @@ private contains_name(names: Buf[string], name: string) -> bool
 // for a method its class's and its own. `receiver` is the type an impl adds the method to, which an
 // intrinsic's declared type takes as its first parameter.
 private signature(c: *Checker, unit: usize, module_name: string, f: &Function, owner: usize, type_params: Buf[TypeParam], bodyless: bool, receiver: Option[&Type]) -> FunctionSymbol
+    c.signing += 1
+    val symbol = signature_read(c, unit, module_name, f, owner, type_params, bodyless, receiver)
+    c.signing -= 1
+    symbol
+
+private signature_read(c: *Checker, unit: usize, module_name: string, f: &Function, owner: usize, type_params: Buf[TypeParam], bodyless: bool, receiver: Option[&Type]) -> FunctionSymbol
     var params: Buf[&Type] = buf()
     var names: Buf[string] = buf()
     // A generic function's own type parameters are in scope in its signature.
@@ -11601,6 +11659,7 @@ private structural_sendability(f: Conformances, x: &Type, k: usize, a: SendAssum
                 val copy = if cls.name == "Buffer" || cls.name == "Array" || cls.name == "Deque" then "; an immutable copy (`toVector`) is sendable" elif cls.name == "Map" then "; an immutable copy (`toMap`) is sendable" elif cls.name == "Set" then "; an immutable copy (`toSet`) is sendable" else ""
                 // A collection's companion object, which makes collections, holds none itself.
                 if copy != "" && !cls.decl.object then return CannotSend(s"it is mutable$copy")
+            if cls.shape_parts is Some(_) then return CannotSend("it is a generic function value, and what its copies capture and call is not known where it is sent")
             if cls.decl.modifier == "trait"
                 return CannotSend(s"it is a trait that does not promise to be sendable; declare it `trait ${cls.name}: Sendable`, and every type implementing it is checked to be")
             if !top && (cls.decl.modifier == "open" || cls.decl.modifier == "abstract")
@@ -15223,6 +15282,13 @@ private names_self(t: &TypeExpr) -> bool
         Union(members) ->
             for m in members
                 if names_self(m) then return true
+        Generic(type_params, function) ->
+            for tp in type_params
+                for b in tp.bounds
+                    if names_self(b) then return true
+                if tp.lower is Some(l)
+                    if names_self(l) then return true
+            return names_self(function)
         InvalidType -> ()
         Hole -> ()
         ResolvedType(_) -> ()
@@ -18829,6 +18895,7 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
             else types.push(ty)
         Function(types, resolve_type(c, unit, result), sendable)
     Union(members) -> resolve_union(c, unit, t, members)
+    Generic(type_params, function) -> generic_function_type(c, unit, t.span, type_params, function)
     Hole ->
         c.note(unit, t.span, "`_` leaves a type argument open, making a constructor, so it is written only where a constructor is taken, as in `Result[_, E]` for a parameter `F[_]`")
         ErrorType
@@ -19755,6 +19822,7 @@ private contract_parts(e: &Expr) -> Buf[&Expr]
         Binding(_, _, value, _) -> out.push(value)
         Destructure(_, _, value, _) -> out.push(value)
         Lambda(_, body) -> out.push(body)
+        GenericLambda(_, lambda) -> out.push(lambda)
         If(condition, yes, no) ->
             out.push(condition)
             out.push(yes)
@@ -20484,6 +20552,7 @@ private declare_local_functions(c: *Checker, items: Buf[&Expr])
     val start = c.body.functions.len()
     for item in items
         if item.kind is LocalFunction(decl)
+            settle_applies(c)
             val enclosing = c.symbols[c.current]
             var set: Buf[usize] = buf()
             for i in start..<c.body.functions.len()
@@ -20526,6 +20595,7 @@ private declare_local_functions(c: *Checker, items: Buf[&Expr])
             declare_defaults(c, id)
             set.push(id)
             if set.len() > 1 then mark_overloads(c, set)
+    settle_applies(c)
 
 // The functions a name refers to: the local functions of that name in the innermost block that
 // declares any, or else the top-level ones. A block's functions of a name hide every outer one of the
@@ -20876,7 +20946,7 @@ private check_ignored(c: *Checker, e: &Expr) -> &TExpr
     val first_var = c.vars.len()
     val mark = c.unknowns.len()
     c.body.quiet_discards += 1
-    c.orphan_lambda = e.kind is Lambda(_, _)
+    c.orphan_lambda = e.kind is Lambda(_, _) || e.kind is GenericLambda(_, _)
     val t = check_value(c, e, None, false)
     c.orphan_lambda = false
     c.body.quiet_discards -= 1
@@ -20915,7 +20985,7 @@ private check_value(c: *Checker, e: &Expr, wanted: Option[&Type], used: bool) ->
         return narrowed(c, check_value(c, e, Some(narrow_root(c, zonk(c, want))), used), zonk(c, want))
     if *zonk(c, want) is Union(_) then return union_value(c, e, zonk(c, want), used)
     if contextual_block_wanted(c, e, zonk(c, want)) then return lambda_expr(c, e, buf(), e, Some(zonk(c, want)), false)
-    if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, check_form(c, e, expected, used), want), want), want), zonk(c, want))
+    if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, to_plain(c, check_form(c, e, expected, used), want), want), want), want), zonk(c, want))
     to_any(c, check_form(c, e, if yields_a_part(e) then expected else None, used))
 
 // Whether `e`, expected as `want`, is the body of a lambda made at that type: `want` is a function type
@@ -21612,7 +21682,7 @@ private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
     if c.body.quiet_discards > 0 || c.suggesting || c.derived_context is Some(_) then return
     val ty = zonk(c, t.ty)
     if holds_error(ty) then return
-    *ty match
+    *called_type(c, ty) match
         Function(params, result, _) ->
             val unit = unit_of(c)
             val key = lost_function_key(unit, e.span)
@@ -21628,6 +21698,12 @@ private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
                     c.lost_function_at.put(key, c.lost_functions.len())
                     c.lost_functions.push(found)
         _ -> ()
+
+/** The function type `t` is or, for a generic function type, the one that follows its type parameters;
+ * any other type as it is. */
+private called_type(c: *Checker, t: &Type) -> &Type
+    if generic_wanted(c, Some(t)) is Some((k, args)) then return function_wanted(c, k, args, shape_own(), 0)
+    t
 
 // As `judge_lost_function`, for the body `e` of a function that yields `unit`: each branch of an `if`
 // and each arm of a `match` that gives the body's value is judged where it is written.
@@ -21678,7 +21754,10 @@ private lost_function_message(c: *Checker, e: &Expr, declared: Buf[&Type], resul
     var params: Buf[&Type] = buf()
     for p in declared
         if !(*p is Contextual(_)) then params.push(p)
-    if e.kind is Lambda(ps, _)
+    val lambda = e.kind match
+        GenericLambda(_, inner) -> inner
+        _ -> e
+    if lambda.kind is Lambda(ps, _)
         if !placeholder_lambda(ps)
             val instead = if ps.len() == 0 then "write its body alone, or" else "pass it where a function is wanted, or write"
             return s"this lambda is not called, so its body never runs; $instead `_ = …` to drop it on purpose"
@@ -21844,8 +21923,13 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         TExpr(e.span, ErrorType, UnitConst)
     Match(subject, arms) -> match_expr(c, e, subject, arms, expected, used)
     Is(_, _, _) -> check_condition(c, e).expr
-    Lambda(params, body) -> lambda_expr(c, e, params, body, expected, false)
-    MatchFunction(arms) -> match_function_expr(c, e, arms, expected)
+    Lambda(params, body) ->
+        if generic_wanted(c, expected) is Some(_) then return refuse_plain_lambda(c, e.span, zonk(c, expected.unwrap()))
+        lambda_expr(c, e, params, body, expected, false)
+    GenericLambda(type_params, lambda) -> generic_lambda_expr(c, e.span, type_params, lambda, expected)
+    MatchFunction(arms) ->
+        if generic_wanted(c, expected) is Some(_) then return refuse_plain_lambda(c, e.span, zonk(c, expected.unwrap()))
+        match_function_expr(c, e, arms, expected)
     LocalFunction(decl) ->
         check_local_function(c, decl)
         TExpr(e.span, Unit, UnitConst)
@@ -22508,6 +22592,7 @@ private rendering_methods(c: *Checker, t: &Type, name: string) -> Buf[usize]
 // function type, as a function's does: of the overloads whose parameters accept that type's, the
 // most specific.
 private overloaded_method_value(c: *Checker, at: Span, receiver: &TExpr, name: string, every: Buf[usize], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
+    if explicit is None && generic_wanted(c, expected) is Some(_) then return generic_method_named(c, at, receiver, name, expected.unwrap())
     if every.len() == 1 || *receiver.ty is Nothing then return method_value(c, at, receiver, every[0], explicit, expected)
     val ms = held_methods(c, receiver.ty, every)
     if ms.len() == 1 then return method_value(c, at, receiver, ms[0], explicit, expected)
@@ -22701,6 +22786,7 @@ private member_method_value(c: *Checker, at: Span, object: &TExpr, m: usize, exp
 private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
     if *receiver.ty is Nothing then return receiver
+    if explicit is None && !is_parameterless(c, m) && generic_wanted(c, expected) is Some(_) then return generic_method_named(c, at, receiver, c.symbols[m].decl.name, expected.unwrap())
     // A method declared without a parameter list has no value: naming it calls it.
     // Where a function is expected, what the call yields is read with the receiver's type arguments
     // in place, so a method of a generic class or trait, `xs.head` on a `Vector[int]`, is judged by
@@ -23215,6 +23301,10 @@ private type_apply(c: *Checker, e: &Expr, target: &Expr, types: Buf[&TypeExpr], 
 private bracketed_value(c: *Checker, e: &Expr, target: &Expr, value: &TExpr, types: Buf[&TypeExpr]) -> &TExpr
     val ty = zonk(c, value.ty)
     if *ty is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
+    // A value whose `apply` is generic is a function at the type arguments written.
+    val applies = generic_applies(c, ty)
+    if applies.len() == 1 then return method_value(c, e.span, value, applies[0], Some(types), None)
+    if applies.len() > 1 then return overloaded_method_value(c, e.span, value, "apply", applies, Some(types), None)
     var hint = ""
     if types.len() == 1 && names_value(c, types[0])
         val written = from_utf8_unchecked(c.units[unit_of(c)].src.text(types[0].span))
@@ -25451,6 +25541,7 @@ private unassignable_kind(target: &Expr) -> string
         Tuple(_) -> "a tuple"
         TupleIndex(_, _) -> "a part of a tuple, which is immutable"
         Lambda(_, _) -> "a function"
+        GenericLambda(_, _) -> "a function"
         Unary(_, _) -> "an operator's result"
         Binary(_, _, _, _) -> "an operator's result"
         Compare(_, _) -> "an operator's result"
@@ -25917,6 +26008,7 @@ private made_type(c: *Checker, expected: Option[&Type]) -> Option[&Type]
 // the variant's own, `(text: string) -> Msg` taken as `(string) -> Msg`.
 private variant_function(c: *Checker, at: Span, callee: &Expr, written: string, v: VariantRef, explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
+    if explicit is None && generic_wanted(c, expected) is Some(_) then return generic_wrapper(c, at, callee, written, expected.unwrap())
     // Where a value of the variant's own type is expected, the call was meant.
     if expected is Some(t)
         if *zonk(c, t) is Data(id, _, _) && id == v.data
@@ -31246,11 +31338,26 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
         return called
     val name = named.kind match
         Name(n) -> n
-        _ -> return value_call(c, at, callee, args)
+        _ ->
+            if explicit is Some(types)
+                val value = check_expr(c, named, None)
+                val applies = generic_applies(c, value.ty)
+                if generic_wanted(c, Some(value.ty)) is Some(_) && refuse_value_arguments(c, at, value.ty, args) then return TExpr(at, ErrorType, UnitConst)
+                if applies.len() > 0 then return call_method(c, at, named.span, value, "apply", applies, args, Some(types), expected, false)
+            return value_call(c, at, callee, args)
     if name == MachineStop then return check_expr(c, stop_value(c, args[0].value), expected)
     // A local or a parameter hides a function of the same name, as it does where it is not called.
     if explicit is None && (lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_))
         return value_call(c, at, callee, args)
+    // Type arguments written on a value called are those of its generic `apply`.
+    if explicit is Some(types) && names_value_of_scope(c, name)
+        val value = check_expr(c, named, None)
+        val applies = generic_applies(c, value.ty)
+        val refused = generic_wanted(c, Some(value.ty)) is Some(_) && refuse_value_arguments(c, at, value.ty, args)
+        if applies.len() > 0 && !refused then return call_method(c, at, named.span, value, "apply", applies, args, Some(types), expected, false)
+        for a in args
+            check_ignored(c, a.value)
+        return if refused then TExpr(at, ErrorType, UnitConst) else bracketed_value(c, callee, named, value, types)
     // A `static lazy val` of the impl is a value, which the call applies.
     if explicit is None && type_value_named(c, name) is Some(_) then return value_call(c, at, callee, args)
     class_member(c, name) match
@@ -31890,9 +31997,11 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     if !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         var retried = false
         for j in 0..<args.len()
-            // So is a function's name, which may take apart the tuple a candidate's function is given.
+            // So is a function's name, which may take apart the tuple a candidate's function is given,
+            // and a generic function value, which is a plain function at the type arguments a
+            // candidate's asks for.
             if typed[j] is Some(t)
-                if collection_literal(argument_value(args[j])) || (names_function(argument_value(args[j])) && apart_offered(c, t.ty, views, bound_signatures, bindings, args, j))
+                if collection_literal(argument_value(args[j])) || (names_function(argument_value(args[j])) && apart_offered(c, t.ty, views, bound_signatures, bindings, args, j)) || is_generic_function_type(zonk(c, t.ty))
                     typed[j] = None
                     trials.push(j)
                     retried = true
@@ -36320,6 +36429,7 @@ private exits_lambda(e: &Expr) -> bool = e.kind match
     Name(_) -> false
     Continue -> false
     Lambda(_, _) -> false
+    GenericLambda(_, _) -> false
     MatchFunction(_) -> false
     LocalFunction(_) -> false
     Return(_) -> true
@@ -36636,6 +36746,7 @@ private local_use(c: *Checker, id: usize, at: Span)
 // A function used as a value by name. An overloaded name takes its overload from the expected
 // function type: of the overloads whose parameters accept that type's, the most specific.
 private named_function_value(c: *Checker, at: Span, name: string, explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
+    if explicit is None && generic_wanted(c, expected) is Some(_) then return generic_function_named(c, at, name, expected.unwrap())
     var ids = lookup_functions(c, name)
     if parameterless_function(c, name) is Some(f)
         if explicit is Some(_)
@@ -37104,6 +37215,11 @@ private call_checked(c: *Checker, at: Span, callee_span: Span, f: &TExpr, args: 
                 if *t.ty is Nothing then r = Nothing
             TExpr(at, r, CallValue(f, typed))
         _ ->
+            if generic_wanted(c, Some(ty)) is Some(_)
+                if refuse_value_arguments(c, at, ty, args)
+                    for a in args
+                        check_ignored(c, a.value)
+                    return TExpr(at, ErrorType, UnitConst)
             // A sequence is a function from index to element: calling one calls its `apply`.
             val applies = apply_methods(c, ty)
             if applies.len() > 0 then return call_method(c, at, callee_span, f, "apply", applies, args, None, None, false)
@@ -38178,6 +38294,8 @@ private expected_found(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -
 private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr, open: bool) -> string
     val (w, f) = names_apart(c, wanted, found)
     val text = s"expected $w$place, found $f${mismatch_hint(c, wanted, found, value, open)}"
+    // A generic function value holds nothing to go over one by one.
+    if is_generic_function_type(zonk(c, wanted)) then return text
     if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a collection is not narrowed; write `v.map(n -> $name(n))`"
     if boxed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a value of a value type becomes `$name` only by boxing, one value at a time, never inside a container; write `v.map(x -> (x: $name))`"
     text
@@ -38388,6 +38506,7 @@ private laid_apart_hint(c: *Checker, wanted: &Type, found: &Type, at: Span) -> s
     c.laid = no_union_layouts()
     val otherwise = fits(c, found, wanted)
     c.laid = laid
+    lay_new_classes(c)
     c.views = views
     restore_vars(c, saved)
     if !otherwise then return ""
@@ -42600,7 +42719,7 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
             home = c.data[id].module_name
             parts = xs
         Class(k, _, xs) ->
-            name = c.classes[k].name
+            name = if c.classes[k].shape_parts is Some(_) then "generic function" else c.classes[k].name
             home = c.classes[k].module_name
             parts = xs
         Opaque(a, n, xs, _) ->
@@ -42656,6 +42775,709 @@ private interval_code(c: *Checker, at: Span, root: &Type, v: Interval) -> &Expr
     args.push(checked_slot(c, TExpr(at, Int(64), IntConst(v.low.to_string()))))
     args.push(checked_slot(c, TExpr(at, Int(64), IntConst(v.high.to_string()))))
     plain_call(at, core_path("IntegerInterval"), args)
+
+// --- generic function values -----------------------------------------------------------------------
+//
+// A generic function type, `[T: Ord] -> (T, Animal) -> Dog`, is a trait with one generic method,
+// `apply`. The compiler makes one trait for each shape: the type with its own parameters numbered and
+// each largest part that names none of them taken out as a type parameter of the trait, with the
+// variance of its place. A generic function value is an object of a class made for its function.
+
+/** The owner of a generic function type's own parameters in the text of its shape. */
+private shape_own() -> usize = 1usize << 40
+
+/** The owner of the parts taken out of a generic function type in the text of its shape. */
+private shape_part() -> usize = (1usize << 40) + 1
+
+/** The owner of a generic function type's own parameters while it is read where no declaration's
+ * type parameters are in scope. */
+private shape_scope() -> usize = (1usize << 40) + 2
+
+/** A part of a generic function type that names none of the type's own parameters: the type argument
+ * of the type's trait, how it varies, and, for a constructor, its holes. */
+private struct ShapePart
+    ty: &Type
+    variance: Variance
+    holes: usize
+
+/** A generic function type being taken apart: its own parameters are `names.len()` of those of
+ * `owner`, from position `from` on. */
+private struct ShapeMaker
+    owner: usize
+    from: usize
+    names: Buf[string]
+    parts: Buf[ShapePart]
+
+private names_own(s: *ShapeMaker, t: &Type) -> bool
+    for j in 0..<s.names.len()
+        if names_type_var(t, s.owner, s.from + j) then return true
+    false
+
+private names_hole(t: &Type, arity: usize) -> bool
+    for j in 0..<arity
+        if names_type_var(t, hole_owner(), j) then return true
+    false
+
+private taken_part(s: *ShapeMaker, t: &Type, v: Variance, holes: usize) -> &Type
+    s.parts.push(ShapePart(t, v, holes))
+    val mark = shape_mark(s.parts.len() - 1)
+    TypeVar(shape_part(), s.parts.len() - 1, if *t is Function(_, _, _) && v is Invariant then s"($mark)" else mark)
+
+private flipped(v: Variance) -> Variance = v match
+    Covariant -> Contravariant
+    Contravariant -> Covariant
+    Invariant -> Invariant
+
+/** How a part varies in a place of variance `inner` within one of variance `outer`. */
+private nested_variance(outer: Variance, inner: Variance) -> Variance = inner match
+    Covariant -> outer
+    Contravariant -> flipped(outer)
+    Invariant -> Invariant
+
+// `t`, standing at a place of variance `v`, with the type's own parameters numbered and its other
+// parts taken out. `arity` is how many holes the constructor around it has, which are not parts.
+private shape_of(c: *Checker, s: *ShapeMaker, t: &Type, v: Variance, arity: usize) -> &Type
+    // A by-name or a contextual parameter is a way of passing one, and no type argument.
+    *t match
+        ByName(inner) -> return ByName(shape_of(c, s, inner, v, arity))
+        Contextual(inner) -> return Contextual(shape_of(c, s, inner, v, arity))
+        _ -> ()
+    if !names_own(s, t) && !names_hole(t, arity) then return taken_part(s, t, v, 0)
+    *t match
+        TypeVar(o, i, name) -> if o == s.owner && i >= s.from then TypeVar(shape_own(), i - s.from, name) else t
+        Tuple(items) ->
+            var out: Buf[&Type] = buf()
+            for item in items
+                out.push(shape_of(c, s, item, v, arity))
+            Tuple(out)
+        Function(params, result, sendable) ->
+            var out: Buf[&Type] = buf()
+            for p in params
+                out.push(shape_of(c, s, p, flipped(v), arity))
+            Function(out, shape_of(c, s, result, v, arity), sendable)
+        Data(id, name, args) -> Data(id, name, shape_args(c, s, args, c.data[id].decl.type_params, v, arity))
+        Class(id, name, args) -> Class(id, name, shape_args(c, s, args, c.classes[id].decl.type_params, v, arity))
+        Opaque(id, name, args, _) ->
+            var none: Buf[TypeParam] = buf()
+            val taken = shape_args(c, s, args, none, v, arity)
+            Opaque(id, name, taken, substitute(c.aliases[id].body, alias_owner(id), taken))
+        // The members naming none of the type's own parameters are one part, since a union has no order.
+        Union(members) ->
+            var out: Buf[&Type] = buf()
+            var rest: Buf[&Type] = buf()
+            for m in members
+                if names_own(s, m) || names_hole(m, arity) then out.push(shape_of(c, s, m, Invariant, arity))
+                else rest.push(m)
+            if rest.len() > 0 then out.push(taken_part(s, union_of(rest), Invariant, 0))
+            Union(out)
+        Constructor(body, n) -> Constructor(shape_of(c, s, body, Invariant, n), n)
+        Applied(head, args) ->
+            var none: Buf[TypeParam] = buf()
+            val h: &Type = if names_own(s, head) then shape_of(c, s, head, Invariant, 0) else taken_part(s, parameter_constructor(head, args.len()), Invariant, args.len())
+            Applied(h, shape_args(c, s, args, none, Invariant, arity))
+        _ -> t
+
+private shape_args(c: *Checker, s: *ShapeMaker, args: Buf[&Type], params: Buf[TypeParam], v: Variance, arity: usize) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for i in 0..<args.len()
+        val within = if i < params.len() then nested_variance(v, params[i].variance) else Invariant
+        val holes = if i < params.len() then params[i].holes.len() else 0
+        if holes > 0 && !names_own(s, args[i]) && !names_hole(args[i], arity) then out.push(taken_part(s, args[i], Invariant, holes))
+        else out.push(shape_of(c, s, args[i], within, arity))
+    out
+
+// The shape `t` as a text that is the same for the same shape in every compile: each type by its
+// module and name, the type's own parameters and its parts by number.
+private shape_text(c: *Checker, t: &Type) -> string = *t match
+    TypeVar(o, i, name) ->
+        if o == shape_own() then s"T$i"
+        elif o == shape_part() then s"P$i"
+        elif o == hole_owner() then s"_$i"
+        else s"$name $o $i"
+    Tuple(items) -> "(" + shape_texts(c, items) + ")"
+    Function(params, result, sendable) -> (if sendable then "@sendable (" else "(") + shape_texts(c, params) + ") -> " + shape_text(c, result)
+    ByName(inner) -> "-> " + shape_text(c, inner)
+    Contextual(inner) -> "using " + shape_text(c, inner)
+    Data(id, _, args) -> s"data ${c.data[id].module_name}.${c.data[id].name}[${shape_texts(c, args)}]"
+    Class(id, _, args) -> s"${if c.classes[id].decl.object then "object" else "class"} ${c.classes[id].module_name}.${c.classes[id].name}[${shape_texts(c, args)}]"
+    Opaque(id, name, args, _) -> s"opaque ${c.aliases[id].module_name}.$name[${shape_texts(c, args)}]"
+    Union(members) ->
+        var texts: Buf[string] = buf()
+        for m in members
+            texts.push(shape_text(c, m))
+        sort(texts.view_mut())
+        var out = "union("
+        for text in texts
+            out = out + text + " | "
+        out + ")"
+    Constructor(body, n) -> s"constructor $n " + shape_text(c, body)
+    Applied(head, args) -> s"${shape_text(c, head)}[${shape_texts(c, args)}]"
+    _ -> type_key(t)
+
+private shape_texts(c: *Checker, items: Buf[&Type]) -> string
+    var out = str_builder()
+    for i in 0..<items.len()
+        if i > 0 then out.push(", ")
+        out.push(shape_text(c, items[i]))
+    out.finish()
+
+/** What bounds one of a generic function type's own parameters, each bound's own parts taken out. */
+private struct ShapeBounds
+    bounds: Buf[&Type]
+    upper: Buf[&Type]
+    lower: Option[&Type]
+    holes: Buf[Buf[&Type]]
+
+private shape_bounds(c: *Checker, s: *ShapeMaker, written: Buf[&Type]) -> Buf[&Type]
+    // Bounds hold together, so their order says nothing.
+    var ordered: Buf[&Type] = buf()
+    var left = written
+    while left.len() > 0
+        var least = 0usize
+        for i in 1..<left.len()
+            if type_key(left[i]) < type_key(left[least]) then least = i
+        var rest: Buf[&Type] = buf()
+        for i in 0..<left.len()
+            if i == least then ordered.push(left[i]) else rest.push(left[i])
+        left = rest
+    var out: Buf[&Type] = buf()
+    for b in ordered
+        // A bound is a trait or a class whatever its arguments are, and so is never a part itself.
+        out.push(*b match
+            Class(id, name, args) -> Class(id, name, shape_args(c, s, args, c.classes[id].decl.type_params, Invariant, 0))
+            _ -> shape_of(c, s, b, Invariant, 0))
+    out
+
+/** The generic function type whose own parameters are `own`, those of `owner` from position `from`
+ * on, and whose function type is `function`: the trait of its shape at its parts. */
+private shape_type(c: *Checker, unit: usize, at: Span, owner: usize, from: usize, own: Buf[TypeParam], function: &Type) -> &Type
+    var names: Buf[string] = buf()
+    for tp in own
+        names.push(tp.name)
+    var s = ShapeMaker(owner, from, names, buf())
+    val shape: &Type = *function match
+        Function(params, result, _) ->
+            var taken: Buf[&Type] = buf()
+            for p in params
+                taken.push(shape_of(c, &s, p, Contravariant, 0))
+            val yields = shape_of(c, &s, result, Covariant, 0)
+            Function(taken, yields, false)
+        _ -> return ErrorType
+    var limits: Buf[ShapeBounds] = buf()
+    var spelled = "["
+    var shown = "["
+    for j in 0..<own.len()
+        val tp = own[j]
+        val key = bound_key(owner, from + j, tp)
+        val bounds = shape_bounds(c, &s, c.bounds.get(key).unwrap_or(buf()))
+        val upper = shape_bounds(c, &s, c.bounds.get(upper_key(owner, from + j, tp)).unwrap_or(buf()))
+        val lower: Option[&Type] = c.lowers.get(key) match
+            Some(l) -> Some(shape_of(c, &s, l, Invariant, 0))
+            None -> None
+        var holes: Buf[Buf[&Type]] = buf()
+        for h in 0..<tp.holes.len()
+            holes.push(shape_bounds(c, &s, hole_bounds(c, tp, h)))
+        if j > 0
+            spelled = spelled + ", "
+            shown = shown + ", "
+        shown = shown + tp.name
+        for h in 0..<tp.holes.len()
+            val mark = tp.holes[h].variance match
+                Covariant -> "+_"
+                Contravariant -> "-_"
+                Invariant -> "_"
+            val separator = if h == 0 then "[" else ", "
+            spelled = spelled + separator + mark + ": " + shape_texts(c, holes[h])
+            shown = shown + separator + mark
+            for b in 0..<holes[h].len()
+                shown = shown + (if b == 0 then ": " else " & ") + type_name(holes[h][b])
+        if tp.holes.len() > 0
+            spelled = spelled + "]"
+            shown = shown + "]"
+        spelled = spelled + s": ${shape_texts(c, bounds)} < ${shape_texts(c, upper)}"
+        var first = true
+        for group in [bounds, upper]
+            for b in group
+                shown = shown + (if first then ": " else " & ") + type_name(b)
+                first = false
+        if lower is Some(l)
+            spelled = spelled + " > " + shape_text(c, l)
+            shown = shown + " >: " + type_name(l)
+        limits.push(ShapeBounds(bounds, upper, lower, holes))
+    spelled = spelled + "] -> " + shape_text(c, shape)
+    shown = shown + "] -> " + type_name(shape)
+    var args: Buf[&Type] = buf()
+    for p in s.parts
+        args.push(p.ty)
+    val id = c.generic_shapes.get(spelled) match
+        Some(id) -> id
+        None -> shape_trait(c, unit, at, spelled, s.parts, own, limits, shape)
+    Class(id, shown, args)
+
+// Declares the trait of a shape not met before. It is complete here, whenever that is: only the
+// classes of generic function values conform to it, each to it alone, so its one method takes the
+// first position of their tables.
+private shape_trait(c: *Checker, unit: usize, at: Span, spelled: string, parts: Buf[ShapePart], own: Buf[TypeParam], limits: Buf[ShapeBounds], shape: &Type) -> usize
+    val id = c.classes.len()
+    val owner = class_owner(id)
+    c.generic_shapes.put(spelled, id)
+    var trait_params: Buf[TypeParam] = buf()
+    var all: Buf[TypeParam] = buf()
+    var part_vars: Buf[&Type] = buf()
+    for i in 0..<parts.len()
+        val tp = TypeParam(at, s"P$i", parts[i].variance, buf(), s"generic function type $id part $i", None, open_holes(at, parts[i].holes))
+        trait_params.push(tp)
+        all.push(tp)
+        val v: &Type = TypeVar(owner, i, tp.name)
+        part_vars.push(if parts[i].holes > 0 then parameter_constructor(v, parts[i].holes) else v)
+    var own_params: Buf[TypeParam] = buf()
+    var own_vars: Buf[&Type] = buf()
+    for j in 0..<own.len()
+        val tp = TypeParam(at, own[j].name, Invariant, buf(), s"generic function type $id parameter $j", None, own[j].holes)
+        own_params.push(tp)
+        all.push(tp)
+        own_vars.push(TypeVar(owner, parts.len() + j, tp.name))
+    for j in 0..<own.len()
+        val index = parts.len() + j
+        val b = limits[j]
+        if b.bounds.len() > 0 then c.bounds.put(bound_key(owner, index, own_params[j]), shape_filled(b.bounds, part_vars, own_vars))
+        if b.upper.len() > 0 then c.bounds.put(upper_key(owner, index, own_params[j]), shape_filled(b.upper, part_vars, own_vars))
+        if b.lower is Some(l) then c.lowers.put(bound_key(owner, index, own_params[j]), shape_filled_one(l, part_vars, own_vars))
+        for h in 0..<b.holes.len()
+            c.bounds.put(hole_bound_key(own_params[j], h), shape_filled(b.holes[h], part_vars, own_vars))
+    var types: Buf[&Type] = buf()
+    var names: Buf[string] = buf()
+    var defaults: Buf[Option[usize]] = buf()
+    var params: Buf[Param] = buf()
+    types.push(Class(id, spelled, part_vars))
+    names.push("self")
+    defaults.push(None)
+    var result: &Type = Unit
+    if *shape is Function(taken, yields, _)
+        for i in 0..<taken.len()
+            types.push(shape_filled_one(taken[i], part_vars, own_vars))
+            names.push(s"x$i")
+            defaults.push(None)
+            params.push(Param(at, Pattern(at, Name(s"x$i")), TypeExpr(at, InvalidType), None, *taken[i] is ByName(_), false, buf(), false))
+        result = shape_filled_one(yields, part_vars, own_vars)
+    val decl = Function(buf(), at, at, "apply", own_params, params, None, None, buf(), false, buf())
+    val class_decl = ClassDecl(buf(), at, at, spelled, "trait", at, trait_params, buf(), buf(), buf(), buf(), false, false)
+    var k = ClassSymbol(unit, "", spelled, class_decl, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 2, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false, None, buf())
+    k.overriding.push(false)
+    k.shape_parts = Some(parts.len())
+    c.classes.push(k)
+    c.waiting_applies.push(FunctionSymbol(unit, "", spelled + ".apply", decl, types, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, owner, all, Some(id), false, true, "", None, false))
+    lay_new_classes(c)
+    // A signature is read for a symbol whose number is already taken, so no other is made meanwhile.
+    if c.declared && c.signing == 0 then settle_applies(c)
+    c.building.push(0)
+    c.constructions.push(None)
+    id
+
+/** Gives each trait of a generic function type made since the last time its `apply`. */
+private settle_applies(c: *Checker)
+    for symbol in c.waiting_applies
+        val id = symbol.owner_class.unwrap()
+        val m = c.symbols.len()
+        c.classes[id].methods.push(m)
+        c.classes[id].constructor = m
+        c.classes[id].initializer = m
+        c.symbols.push(symbol)
+        c.states.push(2)
+        c.bodies.push(None)
+        c.locals.push(buf())
+    c.waiting_applies = buf()
+
+private open_holes(at: Span, n: usize) -> Buf[TypeHole]
+    var out: Buf[TypeHole] = buf()
+    for _ in 0..<n
+        out.push(TypeHole(at, Invariant, buf()))
+    out
+
+private shape_filled_one(t: &Type, parts: Buf[&Type], own: Buf[&Type]) -> &Type = substitute(substitute(t, shape_part(), parts), shape_own(), own)
+
+private shape_filled(items: Buf[&Type], parts: Buf[&Type], own: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for t in items
+        out.push(shape_filled_one(t, parts, own))
+    out
+
+/** The scope of a generic function type's or lambda's own parameters: those in scope around it and
+ * then its own. None where one of its own has a name already in scope, which is reported. */
+private generic_function_scope(c: *Checker, unit: usize, type_params: Buf[TypeParam], outer_owner: usize, what: string) -> Option[GenericScope]
+    var owner = outer_owner
+    var all: Buf[TypeParam] = buf()
+    if c.generic is Some(scope)
+        owner = scope.owner
+        for tp in scope.params
+            all.push(tp)
+    var clash = false
+    for tp in type_params
+        if names_type_param(all, tp.name)
+            c.note(unit, tp.span, s"`${tp.name}` is already a type parameter where this generic function $what is written; name this one differently")
+            clash = true
+        all.push(tp)
+    if clash then None else Some(GenericScope(owner, all))
+
+// `[T: Ord] -> (T, T) -> T`, resolved.
+private generic_function_type(c: *Checker, unit: usize, at: Span, type_params: Buf[TypeParam], function: &TypeExpr) -> &Type
+    if function.kind is Function(params, _, _)
+        for p in params
+            if p.contextual
+                c.note(unit, p.ty.span, "a generic function type takes no `using` section: a given is found at a call by its type, which a call at types its maker never saw may not know")
+                return ErrorType
+    val scope = generic_function_scope(c, unit, type_params, shape_scope(), "type") match
+        Some(s) -> s
+        None -> return ErrorType
+    val from = scope.params.len() - type_params.len()
+    val outer = c.generic
+    val as_bound = c.bound_context
+    c.generic = Some(scope)
+    c.bound_context = false
+    declare_bounds(c, unit, scope.owner, scope.params, from, from)
+    val resolved_type = resolve_type(c, unit, function)
+    c.bound_context = as_bound
+    c.generic = outer
+    if holds_error(resolved_type) then return ErrorType
+    shape_type(c, unit, at, scope.owner, from, type_params, resolved_type)
+
+/** The generic function type expected, where one is: its trait and the trait's type arguments. */
+private generic_wanted(c: *Checker, expected: Option[&Type]) -> Option[(usize, Buf[&Type])]
+    val want = expected match
+        Some(t) -> zonk(c, t)
+        None -> return None
+    if *want is Class(k, _, args)
+        if c.classes[k].shape_parts is Some(_) then return Some((k, args))
+    None
+
+/** The type parameters of trait `k`'s own function, declared again after those in scope, for code
+ * checked at the generic function type `k` at `args`; and the function type in those parameters. */
+private function_wanted(c: *Checker, k: usize, args: Buf[&Type], owner: usize, from: usize) -> &Type
+    val m = c.symbols[c.classes[k].methods[0]]
+    var all: Buf[&Type] = buf()
+    for a in args
+        all.push(a)
+    for j in 0..<m.decl.type_params.len()
+        all.push(TypeVar(owner, from + j, m.decl.type_params[j].name))
+    var params: Buf[&Type] = buf()
+    for i in 1..<m.params.len()
+        params.push(substitute(m.params[i], m.type_owner, all))
+    Function(params, substitute(m.result.unwrap(), m.type_owner, all), false)
+
+// `[T: Ord] -> (x: T, y: T) -> …`, checked as a lambda whose code has type parameters of its own after
+// those of the code around it.
+private generic_lambda_expr(c: *Checker, at: Span, type_params: Buf[TypeParam], lambda: &Expr, expected: Option[&Type]) -> &TExpr
+    val unit = unit_of(c)
+    if lambda.kind is Lambda(params, _)
+        for p in params
+            if p.contextual
+                c.note(unit, p.span, "a generic lambda takes no `using` section: a given is found at a call by its type, which a call at types its maker never saw may not know")
+                return TExpr(at, ErrorType, UnitConst)
+    val scope = generic_function_scope(c, unit, type_params, c.symbols[c.body.root].type_owner, "value") match
+        Some(s) -> s
+        None -> return TExpr(at, ErrorType, UnitConst)
+    val from = scope.params.len() - type_params.len()
+    val outer = c.generic
+    c.generic = Some(scope)
+    declare_bounds(c, unit, scope.owner, scope.params, from, from)
+    c.generic = outer
+    var wanted: Option[&Type] = None
+    if generic_wanted(c, expected) is Some((k, args))
+        val n = c.symbols[c.classes[k].methods[0]].decl.type_params.len()
+        if n != type_params.len()
+            c.note(unit, at, s"expected ${type_name_quoted(zonk(c, expected.unwrap()))}, which has ${count(n, "type parameter")}, but this generic lambda has ${type_params.len()}")
+            return TExpr(at, ErrorType, UnitConst)
+        wanted = Some(function_wanted(c, k, args, scope.owner, from))
+    generic_value(c, at, scope, type_params, lambda, wanted)
+
+// The value of `lambda` with the type parameters `own`, the last of `scope`, left open.
+private generic_value(c: *Checker, at: Span, scope: GenericScope, own: Buf[TypeParam], lambda: &Expr, wanted: Option[&Type]) -> &TExpr
+    val unit = unit_of(c)
+    val from = scope.params.len() - own.len()
+    val outer = c.generic
+    c.generic = Some(scope)
+    val made = check_expr(c, lambda, wanted)
+    c.generic = outer
+    val function = zonk(c, made.ty)
+    if holds_error(function) then return TExpr(at, ErrorType, UnitConst)
+    val f = made.kind match
+        FunctionValue(f, _) -> f
+        _ -> return TExpr(at, ErrorType, UnitConst)
+    if has_unknowns(function)
+        cannot_infer(c, unit, at, s"cannot infer the whole type of this generic function value, ${type_name_quoted(function)}; write the type it yields, as in `(…: T)` around its body")
+        give_up_unknowns(c, function)
+        return TExpr(at, ErrorType, UnitConst)
+    if names_pattern_type(function)
+        c.note(unit, at, s"this generic function value is ${type_article_quoted(function)}, which names a type hidden by a variant: such a type is known only in the arm that takes the variant apart, and a generic function type is known everywhere; have it yield a type that does not name it")
+        return TExpr(at, ErrorType, UnitConst)
+    val ty = shape_type(c, unit, at, scope.owner, from, own, function)
+    var symbol = c.symbols[f]
+    val d = symbol.decl
+    symbol.decl = Function(d.annotations, d.span, d.name_span, d.name, own, d.params, d.result, d.body, d.clauses, d.parameterless, d.contract)
+    symbol.type_owner = scope.owner
+    symbol.type_params = scope.params
+    symbol.made_class = Some(value_class(c, unit, at, f, scope, own, function, ty))
+    c.symbols[f] = symbol
+    var enclosing: Buf[&Type] = buf()
+    for i in 0..<from
+        enclosing.push(TypeVar(scope.owner, i, scope.params[i].name))
+    TExpr(at, ty, FunctionValue(f, enclosing))
+
+// The class of a generic function value: final, generic in the type parameters of the code the value
+// is written in, conforming to the trait of its type, with an `apply` that calls the value's function.
+// That method is what the checks that follow calls see; lowering enters the function itself, with the
+// object as what it captures (`generic_value_shape`).
+private value_class(c: *Checker, unit: usize, at: Span, f: usize, scope: GenericScope, own: Buf[TypeParam], function: &Type, ty: &Type) -> usize
+    val id = c.classes.len()
+    val owner = class_owner(id)
+    val root = c.symbols[c.body.root]
+    val within = s"${if root.module_name == "" then "" else root.module_name + "."}${root.name}${root.overload}"
+    val number = c.generic_values.get(within).unwrap_or(0) + 1
+    c.generic_values.put(within, number)
+    val name = s"generic function $number of $within"
+    val from = scope.params.len() - own.len()
+    var class_params: Buf[TypeParam] = buf()
+    var vars: Buf[&Type] = buf()
+    for i in 0..<scope.params.len()
+        val tp = scope.params[i]
+        if i < from then class_params.push(TypeParam(tp.span, tp.name, Invariant, buf(), tp.site, None, tp.holes))
+        val v: &Type = TypeVar(owner, i, tp.name)
+        vars.push(if tp.holes.len() > 0 && i < from then parameter_constructor(v, tp.holes.len()) else v)
+    var own_args: Buf[&Type] = buf()
+    for i in 0..<from
+        own_args.push(vars[i])
+    val m = c.symbols.len()
+    var types: Buf[&Type] = buf()
+    var names: Buf[string] = buf()
+    var defaults: Buf[Option[usize]] = buf()
+    var args: Buf[&TExpr] = buf()
+    types.push(Class(id, name, own_args))
+    names.push("self")
+    defaults.push(None)
+    var result: &Type = Unit
+    if *function is Function(params, yields, _)
+        for i in 0..<params.len()
+            val p = substitute(params[i], scope.owner, vars)
+            types.push(p)
+            names.push(s"x$i")
+            defaults.push(None)
+            args.push(TExpr(at, p, Param(i + 1)))
+        result = substitute(yields, scope.owner, vars)
+    // Its body is made here, checked; the one declared only says that it has one.
+    val decl = Function(buf(), at, at, "apply", own, buf(), None, Some(Expr(at, UnitLit)), buf(), false, buf())
+    val class_decl = ClassDecl(buf(), at, at, name, "", at, class_params, buf(), buf(), buf(), buf(), false, false)
+    var k = ClassSymbol(unit, "", name, class_decl, buf(), buf(), m, 0, None, 0, m, buf(), buf(), 2, None, None, buf(), buf(), 0, None, buf(), None, buf(), buf(), false, None, buf())
+    k.methods.push(m)
+    k.overriding.push(true)
+    k.traits.push(substitute(ty, scope.owner, vars))
+    k.table.push(Some(m))
+    k.made_for = Some(f)
+    c.classes.push(k)
+    c.symbols.push(FunctionSymbol(unit, "", name + ".apply", decl, types, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, owner, scope.params, Some(id), false, true, "", None, false))
+    c.states.push(2)
+    c.bodies.push(Some(TExpr(at, result, Call(f, args, vars))))
+    c.locals.push(buf())
+    c.building.push(0)
+    c.constructions.push(None)
+    id
+
+/** Takes out of the program each generic function value that only an expression checked on trial made.
+ * Its class would be one more a call through its trait may reach, with a body whose types name
+ * variables the end of the trial put back. */
+private drop_tried_values(c: *Checker)
+    var any = false
+    for k in c.classes
+        if k.made_for is Some(_) then any = true
+    if !any then return
+    // A lambda is in the program where code in it makes one.
+    var live: Buf[bool] = buf()
+    var pending: Buf[usize] = buf()
+    for id in 0..<c.symbols.len()
+        val made = c.symbols[id].owner_class match
+            Some(k) -> c.classes[k].made_for is Some(_)
+            None -> false
+        live.push(!made && !c.symbols[id].lambda)
+        if live[id] then pending.push(id)
+    var next = 0usize
+    while next < pending.len()
+        val id = pending[next]
+        next += 1
+        if c.bodies[id] is Some(body)
+            for site in function_uses(body, c.contracts.get(id)).sites
+                if !live[site.function]
+                    live[site.function] = true
+                    pending.push(site.function)
+    for id in 0..<c.classes.len()
+        if c.classes[id].made_for is Some(f)
+            if live[f] then continue
+            c.classes[id].traits = buf()
+            c.bodies[c.classes[id].methods[0]] = None
+            c.bodies[f] = None
+
+/** The type parameters of the generic function type of trait `k` at `args`, declared again after those
+ * in scope, with its bounds: the scope the wrapper of a named function is checked in. */
+private wrapper_scope(c: *Checker, k: usize, args: Buf[&Type], at: Span) -> (GenericScope, Buf[TypeParam])
+    val m = c.symbols[c.classes[k].methods[0]]
+    var owner = c.symbols[c.body.root].type_owner
+    var all: Buf[TypeParam] = buf()
+    if c.generic is Some(scope)
+        owner = scope.owner
+        for tp in scope.params
+            all.push(tp)
+    val from = all.len()
+    var filled: Buf[&Type] = buf()
+    for a in args
+        filled.push(a)
+    var own: Buf[TypeParam] = buf()
+    for j in 0..<m.decl.type_params.len()
+        val tp = m.decl.type_params[j]
+        val copy = TypeParam(at, tp.name, Invariant, buf(), s"function value ${c.symbols.len()} parameter $j", None, tp.holes)
+        own.push(copy)
+        all.push(copy)
+        filled.push(TypeVar(owner, from + j, tp.name))
+    for j in 0..<own.len()
+        val tp = m.decl.type_params[j]
+        val key = bound_key(m.type_owner, args.len() + j, tp)
+        if c.bounds.get(key) is Some(bs) then c.bounds.put(bound_key(owner, from + j, own[j]), substitute_all(bs, m.type_owner, filled))
+        if c.bounds.get(upper_key(m.type_owner, args.len() + j, tp)) is Some(bs) then c.bounds.put(upper_key(owner, from + j, own[j]), substitute_all(bs, m.type_owner, filled))
+        if c.lowers.get(key) is Some(l) then c.lowers.put(bound_key(owner, from + j, own[j]), substitute(l, m.type_owner, filled))
+        for h in 0..<tp.holes.len()
+            c.bounds.put(hole_bound_key(own[j], h), substitute_all(hole_bounds(c, tp, h), m.type_owner, filled))
+    (GenericScope(owner, all), own)
+
+// A function given where a generic function type is expected: the generic lambda calling `callee` with
+// its parameters. The call is checked with the type's own parameters standing for unknown types, so a
+// function that cannot be called as the type says is an error, and of overloaded ones it chooses.
+private generic_wrapper(c: *Checker, at: Span, callee: &Expr, name: string, expected: &Type) -> &TExpr
+    val want = zonk(c, expected)
+    val (k, args) = generic_wanted(c, Some(want)).unwrap()
+    val (scope, own) = wrapper_scope(c, k, args, at)
+    val wanted = function_wanted(c, k, args, scope.owner, scope.params.len() - own.len())
+    var params: Buf[LambdaParam] = buf()
+    var passed: Buf[Argument] = buf()
+    if *wanted is Function(ps, _, _)
+        for i in 0..<ps.len()
+            params.push(LambdaParam(at, s"<argument $i>", None, false, None))
+            passed.push(Argument(at, None, Expr(at, Name(s"<argument $i>")), false))
+    val lambda = Expr(at, Lambda(params, Expr(at, Call(callee, passed))))
+    // What is wrong with the call is wrong with the function named, for the type expected.
+    val saved = save_vars(c)
+    val outer = c.generic
+    c.generic = Some(scope)
+    val fits_type = muted_check(c, lambda, Some(wanted)) is Some(_)
+    c.generic = outer
+    restore_vars(c, saved)
+    if !fits_type
+        c.note(unit_of(c), at, s"`$name` is not a function that can be called as ${type_name_quoted(want)} says")
+        return TExpr(at, ErrorType, UnitConst)
+    val value = generic_value(c, at, scope, own, lambda, Some(wanted))
+    if value.kind is FunctionValue(f, _)
+        if c.bodies[f] is Some(body)
+            if called_function(body) is Some(g)
+                val d = c.symbols[g].decl
+                if declares_variadic(d)
+                    c.note(unit_of(c), at, s"`$name` has a repeated parameter, so a call of it does more than pass its arguments: for a value of type ${type_name_quoted(want)}, write a generic lambda that calls it")
+                    return TExpr(at, ErrorType, UnitConst)
+    value
+
+/** The function a wrapper's body calls. */
+private called_function(e: &TExpr) -> Option[usize] = e.kind match
+    Call(g, _, _) -> Some(g)
+    Dispatch(g, _, _, _) -> Some(g)
+    BoundCall(g, _, _, _) -> Some(g)
+    Box(value) -> called_function(value)
+    Block(items) -> if items.len() == 0 then None else called_function(items[items.len() - 1])
+    _ -> None
+
+private generic_function_named(c: *Checker, at: Span, name: string, expected: &Type) -> &TExpr
+    for id in lookup_functions(c, name)
+        for p in c.symbols[id].decl.params
+            if is_threaded_param(p)
+                c.note(unit_of(c), at, s"`$name` has a `@threaded` parameter, so it is called by name, where the function it is given is checked, and is not a value")
+                return TExpr(at, ErrorType, UnitConst)
+    generic_wrapper(c, at, Expr(at, Name(name)), name, expected)
+
+// `receiver.name` where a generic function type is expected: the receiver is evaluated once, where the
+// value is made, and held in a local the value captures.
+private generic_method_named(c: *Checker, at: Span, receiver: &TExpr, name: string, expected: &Type) -> &TExpr
+    val mark = c.body.visible.len()
+    val held_name = s"<receiver ${c.body.locals.len()}>"
+    if receiver.kind is TypeReceiver
+        c.note(unit_of(c), at, s"`$name` is a member of a type; for a value of type ${type_name_quoted(zonk(c, expected))}, write a generic lambda that calls it")
+        return TExpr(at, ErrorType, UnitConst)
+    val held = declare_local(c, at, held_name, receiver.ty, false)
+    val value = generic_wrapper(c, at, Expr(at, Member(Expr(at, Name(held_name)), name)), name, expected)
+    c.body.visible.truncate(mark)
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(receiver.span, Unit, Let(held, receiver)))
+    items.push(value)
+    TExpr(at, value.ty, Block(items))
+
+/** `t` where a plain function type is expected: a generic function value is taken at the type
+ * arguments that make it one, as a named generic function is. */
+private to_plain(c: *Checker, t: &TExpr, want: &Type) -> &TExpr
+    if generic_wanted(c, Some(t.ty)) is Some((k, _))
+        val m = c.classes[k].methods[0]
+        // One of another number of parameters is reported as the value it is.
+        if *zonk(c, want) is Function(ps, _, _)
+            if ps.len() - contextual_count(ps) == c.symbols[m].decl.params.len() then return method_value(c, t.span, t, m, None, Some(want))
+    t
+
+/** Reports arguments that a value of the generic function type `ty`, called at `at`, does not take:
+ * one not given by position, or another number of them. */
+private refuse_value_arguments(c: *Checker, at: Span, ty: &Type, args: Buf[Argument]) -> bool
+    for a in args
+        if is_contextual_argument(a)
+            c.note(unit_of(c), a.span, "a generic function value has no `using` section, so this argument passes nothing")
+            return true
+        if a.name is Some(n)
+            c.note(unit_of(c), a.span, s"a function value takes its arguments by position, so `$n` cannot be named")
+            return true
+    val (k, _) = generic_wanted(c, Some(ty)).unwrap()
+    val wanted = c.symbols[c.classes[k].methods[0]].decl.params.len()
+    if args.len() == wanted then return false
+    c.note(unit_of(c), at, s"this function takes ${count(wanted, "argument")}, not ${args.len()}")
+    true
+
+/** The type parameter list to write before a lambda expected as the generic function type `t`. */
+private written_list(t: &Type) -> string
+    val name = type_name(t)
+    var depth = 0
+    for i in 0..<name.bytes.len
+        if name.bytes[i] == u8('[') then depth += 1
+        elif name.bytes[i] == u8(']')
+            depth -= 1
+            if depth == 0 then return name[0..<i + 1]
+    name
+
+/** Reports a lambda without a type parameter list where the generic function type `want` is expected:
+ * no list is inferred. */
+private refuse_plain_lambda(c: *Checker, at: Span, want: &Type) -> &TExpr
+    val shown = from_utf8_unchecked(c.units[unit_of(c)].src.text(at))
+    val lambda = if shown.contains("\n") || shown.bytes.len > 40 || shown.contains("_") then "…" else shown
+    c.note(unit_of(c), at, s"expected ${type_name_quoted(want)}, whose type parameters a lambda writes: `${written_list(want)} -> $lambda`")
+    TExpr(at, ErrorType, UnitConst)
+
+/** The `apply` methods with type parameters of their own that a value of type `t` is called through. */
+private generic_applies(c: *Checker, t: &Type) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for m in apply_methods(c, zonk(c, t))
+        if c.symbols[m].decl.type_params.len() > 0 then out.push(m)
+    out
+
+/** Whether `name`, called with type arguments written, is a value and no function: a local, a
+ * parameter, a field of the object or a module-level value. */
+private names_value_of_scope(c: *Checker, name: string) -> bool
+    if lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_) then return true
+    class_member(c, name) match
+        Some(MethodOf(_)) -> return false
+        Some(_) -> return true
+        None -> ()
+    if type_value_named(c, name) is Some(_) then return true
+    // An object's name is its type's too, and a call of it is one of a constructor or of the object.
+    val key = resolve_name(c, unit_of(c), name)
+    if lookup_functions(c, name).len() > 0 || c.class_types.get(key) is Some(_) || c.types.get(key) is Some(_) then return false
+    global_named(c, name) is Some(_)
 
 /** A type already resolved, written where code expects a type expression. */
 private resolved(c: *Checker, at: Span, t: &Type) -> &TypeExpr

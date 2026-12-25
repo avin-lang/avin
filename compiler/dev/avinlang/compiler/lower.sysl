@@ -1366,6 +1366,19 @@ private table_entry(l: *Lowering, t: &Type, m: usize, given_args: Buf[&Type], po
     // A built-in value's copy of a trait's default body is compiled for its type, and a boxed value's
     // table reaches it through an entry that takes the value out of its box.
     var type_args = given_args
+    if generic_value_function(l, m) is Some(f)
+        // The object's packs are written after the type arguments of the code it was made in, and its
+        // function's copies take them last (`pack_args`).
+        val shared = l.program.classes[l.program.symbols[m].owner_class.unwrap()].decl.type_params.len()
+        val held = given_args.len() - l.program.symbols[m].decl.type_params.len()
+        var args: Buf[&Type] = buf()
+        for i in 0..<shared
+            args.push(given_args[i])
+        for i in held..<given_args.len()
+            args.push(given_args[i])
+        for i in shared..<held
+            args.push(given_args[i])
+        return entry_instance(l, f, args)
     val own_copy = builtin_default(l, l.program.symbols[m], t) && type_args.len() == l.program.symbols[m].type_params.len()
     if own_copy then type_args = with_static_self(l, l.program.symbols[m], t, type_args)
     // A constructor trait's default body is compiled for the constructor `t` is an application of.
@@ -2058,7 +2071,7 @@ private type_description(l: *Lowering, t: &Type) -> Option[Operand]
             home = l.program.data[id].module_name
             parts = xs
         Class(k, _, xs) ->
-            name = l.program.classes[k].name
+            name = if l.program.classes[k].shape_parts is Some(_) then "generic function" else l.program.classes[k].name
             home = l.program.classes[k].module_name
             parts = xs
         Opaque(a, n, xs, _) ->
@@ -2663,6 +2676,8 @@ private holds_handles(l: *Lowering, t: &Type, seen: *Buf[string], hidden: bool =
             val k = l.program.classes[id]
             if handle_target(k.decl) is Some(_) || c_handle_type(k.decl) is Some(_) then return true
             if keeps_owners(l, t) then return false
+            // What a generic function value captures its class does not show.
+            if k.made_for is Some(_) then return hidden
             val key = type_key(t)
             for s in *seen
                 if s == key then return false
@@ -3606,29 +3621,93 @@ private closure_shape(l: *Lowering, function: usize, type_args: Buf[&Type], entr
 private closure_shape_made(l: *Lowering, function: usize, type_args: Buf[&Type], entry: usize) -> ClosureShape
     val key = instance_key(function, type_args, false)
     if l.shapes.get(key) is Some(shape) then return shape
+    var refs: Buf[usize] = buf()
+    val (fields, size) = captured_fields(l, function, &refs)
+    val record = object_record(l, closure_type(l, function, type_args))
+    val shape = ClosureShape(l.descriptors.len(), fields)
+    l.descriptors.push(Descriptor("closure of " + function_symbol(l, function, type_args), 0, size, refs, false, buf(), record, Fields, Some(entry)))
+    l.shapes.put(key, shape)
+    shape
+
+/** The function the `apply` method `m` of a generic function value's class runs. */
+private generic_value_function(l: *Lowering, m: usize) -> Option[usize] = l.program.symbols[m].owner_class match
+    Some(k) -> l.program.classes[k].made_for
+    None -> None
+
+// The object a generic function value is: what its function captures, laid out as a closure's, under
+// the method table of the class made for it at the type arguments `type_args` of the code it is
+// written in. Each slot of its generic `apply` holds the function's closure entry at the slot's type
+// arguments, which takes the object first, as a method takes its receiver.
+private generic_value_shape(l: *Lowering, function: usize, class_id: usize, type_args: Buf[&Type]) -> ClosureShape
+    if begin_request(l, "H")
+        record_function(l, function)
+        record_types(l, type_args)
+    val made = generic_value_shape_made(l, function, class_id, type_args)
+    l.depth -= 1
+    made
+
+private generic_value_shape_made(l: *Lowering, function: usize, class_id: usize, type_args: Buf[&Type]) -> ClosureShape
+    val key = "generic " + instance_key(function, type_args, false)
+    if l.shapes.get(key) is Some(shape) then return shape
+    var refs: Buf[usize] = buf()
+    val (fields, size) = captured_fields(l, function, &refs)
+    val t: &Type = Class(class_id, l.program.classes[class_id].name, type_args)
+    val table = method_table(l, t)
+    val record = object_record(l, t)
+    val shape = ClosureShape(l.descriptors.len(), fields)
+    l.descriptors.push(Descriptor("generic function " + stable_type_key(l.program, t), 0, size, refs, size == 0, table, record, Fields, None))
+    l.shapes.put(key, shape)
+    hold_generic_slots(l, shape.descriptor, t)
+    shape
+
+/** What the object of the generic function value whose entry `inst` is holds. The object was laid out
+ * where the value is made, before any slot of its table was filled with an entry. */
+private value_entry_shape(l: *Lowering, inst: Instance, class_id: usize) -> ClosureShape
+    val shared = l.program.classes[class_id].decl.type_params.len()
+    val own = l.program.symbols[inst.function].decl.type_params.len()
+    var made_at: Buf[&Type] = buf()
+    for i in 0..<inst.type_args.len()
+        if i < shared || i >= shared + own then made_at.push(inst.type_args[i])
+    l.shapes.get("generic " + instance_key(inst.function, made_at, false)).unwrap()
+
+// A generic lambda, or a function named where a generic function type is expected, as a value.
+private generic_function_value(l: *Lowering, function: usize, class_id: usize) -> Operand
+    val count = l.program.classes[class_id].decl.type_params.len()
+    var type_args: Buf[&Type] = buf()
+    for i in 0..<count
+        type_args.push(l.subst[i])
+    type_args = pack_args(l, function, type_args)
+    val shape = generic_value_shape(l, function, class_id, type_args)
+    if shape.fields.len() == 0 then return ConstObject(shape.descriptor)
+    val values = captured_values(l, l.program.symbols[function])
+    val object = fresh(l, MRef)
+    l.insts.push(Alloc(object, shape.descriptor))
+    for i in 0..<values.len()
+        store_field(l, Value(object), shape.fields[i], values[i])
+    l.insts.push(Publish)
+    Value(object)
+
+/** Where a closure of `function` keeps each value it captures, and its size in bytes; the places of
+ * the references among them are added to `refs`. */
+private captured_fields(l: *Lowering, function: usize, refs: *Buf[usize]) -> (Buf[FieldSlot], usize)
     val symbol = l.program.symbols[function]
     var fields: Buf[FieldSlot] = buf()
-    var refs: Buf[usize] = buf()
     var size = 0usize
     symbol.root match
         Some(root) ->
             for x in symbol.captured_locals
                 if stored(l, l.locals[x].ty) is Some(t)
                     val m = if l.boxed[x] then MRef else t
-                    push_reference_words(&refs, m, size)
+                    push_reference_words(refs, m, size)
                     fields.push(FieldSlot(size, m))
                     size += field_size(m)
             for x in symbol.captured_params
                 if stored(l, l.program.symbols[root].params[x]) is Some(m)
-                    push_reference_words(&refs, m, size)
+                    push_reference_words(refs, m, size)
                     fields.push(FieldSlot(size, m))
                     size += field_size(m)
         None -> ()
-    val record = object_record(l, closure_type(l, function, type_args))
-    val shape = ClosureShape(l.descriptors.len(), fields)
-    l.descriptors.push(Descriptor("closure of " + function_symbol(l, function, type_args), 0, size, refs, false, buf(), record, Fields, Some(entry)))
-    l.shapes.put(key, shape)
-    shape
+    (fields, size)
 
 // The exact type of a closure of `function`'s copy at `type_args`: the function type its own
 // parameters and result make, in that copy. A type pattern on a function type tests it.
@@ -3687,6 +3766,7 @@ private shared_type_params(program: TProgram, root: usize, symbol: FunctionSymbo
 // each of them as a root.
 private function_value(l: *Lowering, function: usize, type_args: Buf[&Type]) -> Operand
     val symbol = l.program.symbols[function]
+    if symbol.made_class is Some(k) then return generic_function_value(l, function, k)
     val concrete_args = instance_args(l, function, symbol, type_args)
     val entry = entry_instance(l, function, concrete_args)
     val shape = closure_shape(l, function, concrete_args, entry)
@@ -5110,7 +5190,9 @@ private lower_entry(l: *Lowering, inst: Instance) -> MirFunction
     l.returns_value = direct.result is Some(_)
     l.current = new_block(l)
     val symbol = l.program.symbols[inst.function]
-    val shape = closure_shape(l, inst.function, inst.type_args, entry_instance(l, inst.function, inst.type_args))
+    // A generic function value's object is no closure: its descriptor is its class's.
+    val shape = if symbol.made_class is Some(k) then value_entry_shape(l, inst, k)
+    else closure_shape(l, inst.function, inst.type_args, entry_instance(l, inst.function, inst.type_args))
     var i = 0usize
     for x in symbol.captured_locals
         if machine(l, l.locals[x].ty) is Some(_)
@@ -10771,7 +10853,9 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, index, args, None)
         None if withdrawn_rendering(l, t, name) -> render_fields(l, t, name, operands)
         None ->
-            val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
+            var function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
+            if *t is Class(k, _, _)
+                if l.program.classes[k].made_for is Some(_) then function = true
             val shown = if function then "<function>" else type_name(in_key_order(l.program, library_iterator(l, t).unwrap_or(t)))
             var args: Buf[Operand] = buf()
             args.push(string_constant(l, shown))
@@ -11465,6 +11549,11 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
         elif tag == "V"
             val t = read_type(r, l.type_names)?
             if apply then _ = value_box(l, t)
+        elif tag == "H"
+            val function = function_named(l, r.text())?
+            val args = read_types(r, l.type_names)?
+            val class_id = l.program.symbols[function].made_class?
+            if apply then _ = generic_value_shape(l, function, class_id, args)
         elif tag == "C" || tag == "K"
             val function = function_named(l, r.text())?
             val args = read_types(r, l.type_names)?

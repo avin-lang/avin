@@ -648,6 +648,9 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         return inner.kind match
             Function(params, result, _) -> TypeExpr(start.to(inner.span), Function(params, result, true))
             InvalidType -> inner
+            Generic(_, _) ->
+                p.report.add(error(start.to(inner.span), generic_not_sendable()))
+                TypeExpr(inner.span, InvalidType)
             _ ->
                 p.report.add(error(start.to(inner.span), "only a function type can be `@sendable`, as in `@sendable (int) -> int`; a value of any other type is sendable by its structure"))
                 inner
@@ -679,12 +682,41 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         if items.len() == 1 then return type_tail(p, start, items[0])
         saw_tuple(p, items.len())
         return type_tail(p, start, TypeExpr(start.to(p.ended()), Tuple(items)))
+    // `[` and a name, or a variance mark to refuse, begins a generic function type; `[]T` is a vector.
+    if p.at("[") && p.ahead(1) != "]" && (p.toks.peek_at(1) match
+        Some(t) -> t.value == Word || p.ahead(1) == "+" || p.ahead(1) == "-"
+        None -> false) then return generic_type(p, start)
     if !p.at("[") && !p.at_kind(Word)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
         p.toks.advance()
         return TypeExpr(start, InvalidType)
     type_tail(p, start, if p.at("[") then slice_type(p, start) else named_type(p, start))
 end parse_type_operand
+
+private generic_not_sendable() -> string = "a generic function type cannot be `@sendable`: what each copy of its value calls is not known where the value is sent"
+
+/** `[T: Ord] -> (T, T) -> T`, the type of a generic function value: type parameters, `->` and a function
+ * type with its parameters in parentheses. */
+private generic_type(p: *Parser, start: Span) -> &TypeExpr
+    val type_params = parse_type_params(p)
+    refuse_variance(p, type_params, "a generic function type")
+    if !p.accept("->")
+        val at = p.toks.here()
+        p.report.add(expected(at, "`->` and a function type after its type parameters, as in `[T] -> (T) -> T`", found_at(p.src, at)))
+        return TypeExpr(start.to(p.ended()), InvalidType)
+    val parenthesized = p.at("(")
+    val function = parse_type(p)
+    val span = start.to(function.span)
+    function.kind match
+        InvalidType -> TypeExpr(span, InvalidType)
+        Function(_, _, sendable) ->
+            if sendable then p.report.add(error(function.span, generic_not_sendable()))
+            elif !parenthesized then p.report.add(error(function.span, "a generic function type's parameters are written in parentheses, as in `[T] -> (T) -> T`"))
+            else return TypeExpr(span, Generic(type_params, function))
+            TypeExpr(span, InvalidType)
+        _ ->
+            p.report.add(error(function.span, "a function type follows a generic function type's type parameters, as in `[T] -> (T) -> T`"))
+            TypeExpr(span, InvalidType)
 
 // What may follow a type's first operand: more members of a union, `A | B`, which binds more
 // tightly than `->`, and then `->` and a result, making a function taking the type so far.
@@ -1182,9 +1214,17 @@ parse_params(p: *Parser, function: bool) -> Buf[Param]
     params
 
 // `[T, U: Ord & Hash]`, on a type `[+T, -U]`, and on a function `[W >: T]` or `[W >: T: Display]`
-parse_type_params(p: *Parser) -> Buf[TypeParam]
+parse_type_params(p: *Parser) -> Buf[TypeParam] = if p.accept("[") then type_param_list(p) else buf()
+
+/** Refuses a variance mark on the type parameters of `what`, a function value: a parameter of a function
+ * is chosen by each call, so no two types differ in it. */
+refuse_variance(p: *Parser, params: Buf[TypeParam], what: string)
+    for tp in params
+        if !(tp.variance is Invariant) then p.report.add(error(tp.span, s"variance is written on the parameters of a data type, a class or a trait, not of $what"))
+
+/** Type parameters whose `[` has been consumed, and the `]` after them. */
+type_param_list(p: *Parser) -> Buf[TypeParam]
     var params: Buf[TypeParam] = buf()
-    if !p.accept("[") then return params
     if p.at("]") then p.report.add(error(p.toks.here(), "expected at least one type parameter"))
     else
         loop
