@@ -20925,7 +20925,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     not offered; the error names the import.
   - *What it breaks*: a call of a trait's method in a file that imports nothing of the module its impl
     is in. None of the 55 packages of the avin-lang repositories, texish and turbine, checked with
-    their tests, has such a call. Texish had 19, in ten files, each `abs` on a `real`, which was
+    their tests, has such a call. Texish had 22, in eleven files, each `abs` on a `real`, which was
     `avin.math`'s `Float`'s alone and is now `real`'s own (branch `real-methods`, below). An impl
     that leaned on an unrelated trait's method is refused too, and none was found.
   - *Compile time*: a type's methods are read comparing names, those of all built-in types for one of
