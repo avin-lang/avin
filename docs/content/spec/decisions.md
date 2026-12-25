@@ -7887,6 +7887,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   converts, and such a call read the one layout as the other. *Alternatives*: refusing the value
   itself too (a number at the head of a `List[Any]` is what `::` is for); rebuilding the collection (an
   allocation and a copy nothing in the source shows).
+- Proposed 2026-12-24 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
+  **an instance of a generic type is seen as another only where every union the type makes with its
+  parameter keeps its layout.** With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a
+  `D[string]` is no `D[Any]`; the unions counted are those of the fields, the parents, the methods in the
+  method table and the generic types these name. The error names the union and the value to build. *Why*:
+  a view passes the value unchanged, so an `int` was read as a `long`, and a tag as a pointer.
+  *Alternatives*: rebuilding the value where it is passed (an allocation and a new identity nothing in
+  the source shows, and impossible inside a collection or behind a trait); refusing `T | X` in a
+  covariant type (refuses the many views that are sound); one layout for every instance of such a union
+  (every scalar in it boxed).
+- Proposed 2026-12-24 (built on branch `covariant-unions`): **the scalar members of a union are numbered by
+  what each is laid out as, then by its own type**, so `Percent | long` and `int | long` have one layout
+  and a `Vector[Percent | string]` is a `Vector[int | string]`. *Why*: a ranged type is laid out as its
+  base everywhere else, and the order of two type names decided whether a view was sound.
+  *Alternatives*: refusing every such view (a rebuild for no change of a bit).
+- Proposed 2026-12-24 (built on branch `covariant-unions`): **a union of ranged or predicate types over one
+  type is that type where it is expected**, `val n: int = u` with `u: Percent | Score`. *Why*: the
+  chapter's rule that a union converts where each member does; it was refused.
+- Proposed 2026-12-24 (built on branch `covariant-unions`): **a class whose field or table method has an
+  inferred type holding a union with the class's parameter, which no written type of it has, must write
+  that type.** *Why*: how the class's instances are laid out must be known before any body using them is
+  checked, and an inferred result is known only after. *Alternatives*: checking every view again at the
+  end (each would have to keep its place, for a case this rare).
 
 - Settled on the user's delegation 2026-11-11 (built on branch `incremental-default`): **The instance cache is on by default** for
   every command that builds: `avin build`, `run`, `test` and `emit-llvm`. `AVIN_INCREMENTAL=off`
