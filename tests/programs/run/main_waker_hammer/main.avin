@@ -1,0 +1,53 @@
+// expect: exit 0
+// No wake is lost on the way to sleep: a worker makes a pinned thread ready at a moment swept across
+// the end of a loop's turn, before the loop asks whether a thread is ready, between the question and
+// the sleep, and in the sleep. A sleep nothing ends lasts five seconds and is counted as missed.
+import avin.threads.{
+  Channel, clearMainWaker, mainThreadsReady, runMainThreads, setMainWaker, spawn, spawnOnMain
+}
+
+@sysl("avintest.naps.wake")
+wake()
+
+@sysl("avintest.naps.doze", blocking)
+doze(ms: long) -> bool
+
+// Computes for a time in proportion to `n`, and answers something of it.
+spin(n: int) -> int
+  var x = n
+  for i in 0..<n * 20 do x = (x * 31 + i) & 0xffff
+  x
+
+main()
+  val rounds = 6000
+  val requests = Channel[int]()
+  val replies = Channel[int]()
+  val worker = spawn(() ->
+    var spun = 0
+    for n in requests
+      spun = spun | spin(n rem 101)
+      replies.send(n)
+    spun >= 0)
+  setMainWaker(wake)
+  var ended = false
+  val pinned = spawnOnMain(() ->
+    var sum: long = 0
+    for n in 0..<rounds
+      requests.send(n)
+      sum += long(replies.receive().getOrElse(-1))
+    requests.close()
+    ended = true
+    sum)
+  var missed = 0
+  var turn = 0
+  while not ended and missed == 0
+    runMainThreads()
+    if not ended and not mainThreadsReady()
+      // The gap between the question and the sleep, as long as anything the loop may do there.
+      _ = spin(turn rem 37)
+      if not doze(5000) then missed += 1
+    turn += 1
+  clearMainWaker()
+  println(s"missed $missed")
+  println(pinned.join())
+  println(worker.join())

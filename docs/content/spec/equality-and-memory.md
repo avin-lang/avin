@@ -42,9 +42,11 @@ beside an `Eq` by the same fields. A data type derives from each variant's field
 compares and hashes by them, so `derives Eq, Hash` on it changes nothing. Each field's type must
 implement what is derived from it: `class Ranked(p: Plain) derives Eq, Hash, Ord` is an error naming
 `p` when `Plain` has no `Ord`. A generic type's derived `Ord`, `Display` and `Debug`, a data type's
-or a class's, hold for the type arguments that implement the trait: `data Pair[A, B](a: A, b: B)
+or a class's, hold where the fields have the trait at the type arguments: `data Pair[A, B](a: A, b: B)
 derives Display` displays a `Pair[int, string]`, and a `Pair[Plain, int]` is still made but does not
-display.
+display. A type parameter no field needs the trait of [is not asked for
+it](/spec/derivation/#derives-with-a-library-trait): `data Id[S](n: long) derives Ord` orders an
+`Id[Plain]`.
 
 **`compare` is a total order, `real`'s too.** The operators on reals are IEEE 754's, so `<`, `<=`,
 `>`, `>=` and `==` are false where either side is NaN, and `!=` is true; the methods they are written
@@ -134,8 +136,12 @@ A derived `Display` writes the type's or variant's name and its fields in parent
 fields is its bare name, `Empty`, and so is a class without constructor parameters. A derived `Debug` has the same shape with each field's `Debug`
 form, so strings and chars inside are quoted and escaped: `Named("ada", Point(1, 2))`. A field width
 in the `FormatSpec` pads the whole rendering; the fields themselves are written without one. Derived
-on a generic type, either holds for the type arguments that implement the trait: `data Box[T](item:
-T)` displays a `Box[int]`, and a `Box` of a type without `Display` does not display.
+on a generic type, either holds where the fields have the trait at the type arguments: `data Box[T](item:
+T)` displays a `Box[int]`, and a `Box` of a type without `Display` does not display. A parameter
+that no field's `Display` needs is not asked for one: with `data Door[S](name: string)`, where `S`
+only says what state a door is in, every `Door[S]` displays, `Door(front)`, inside a function
+generic over `S` too, and so does a `data House[S](doors: List[Door[S]])`. The parameter is no part
+of what is shown, nor of what `==` compares, though doors of two states are two types.
 
 A collection displays as its elements in brackets, separated by `, `, each in its own `Display` form:
 an `Array[int]` or a `List[int]` as `[1, 2, 3]`, an empty one as `[]`, nested ones as `[[1], [2,

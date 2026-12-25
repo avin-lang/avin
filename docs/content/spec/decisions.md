@@ -4913,7 +4913,8 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   stays in `avin.process` beside the process ids it takes. Alternatives: the POSIX short names
   (`TERM`), against Avin's naming; a `data Signal` (a closed set, while numbers are open, and
   `ExitStatus.Signalled` speaks `int`); a wake from the handler through the scheduler, which needs a
-  runtime handler that is async-signal-safe, for a latency no program has needed yet.
+  runtime handler that is async-signal-safe, for a latency no program has needed yet. **Replaced**
+  (branch `signal-wait`, [proposed](#proposed)): a signal wakes its waiter, with no look in between.
 
 - Settled on the user's delegation 2026-11-06 (branch `nested-literal-typing`): **A number literal nested in an argument takes the
   numbers the other arguments decide** ([generics](/spec/generics/#inference)). An argument that is
@@ -20809,6 +20810,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **the fields decide which
+  type parameters a derived trait is conditional on**, for the automatic `Display` and `Debug`, for
+  `derives Ord`, `Display` and `Debug` on a class or a data type, and for every trait a template
+  derives. A parameter is bounded only where a field has the trait only if the parameter does, so
+  `data Door[S](name: string)` displays at every `S`. The answer is the least set of bounds under
+  which every field conforms, worked out over all derived impls together, so recursive and mutually
+  recursive types ask nothing by holding each other. `Eq` and `Hash` hold of every type and are
+  unchanged, as are `Sendable` and `Boundary`, which already follow the structure. WHY: the chapter
+  said a data type displays wherever its fields do, and a parameter that only marks a state could not
+  be shown in generic code. A value of such an instance held as an `Any` now meets a `Display` test
+  it failed before, and prints as its fields do. ALTERNATIVES: bound every parameter, as before (refuses
+  what the fields allow); drop only a parameter no field names (`data House[S](doors: List[Door[S]])`
+  would still ask); have the program mark the parameter (a second way to say what the fields say).
+  Review with the user: adding a field that needs the trait of a parameter now narrows where the type
+  has it, seen at the uses.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **a type that derives a trait and also implements it
+  for one instance of itself keeps every parameter bounded.** WHY: the two are written together only
+  because the instance's argument lacks the trait; without the bound both would hold of it, and a
+  program that compiles would be refused. ALTERNATIVE: report the overlap and have the program drop
+  one.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **the fields are asked for the derived trait, also under
+  a template whose hook asks another trait of them, and where a field lacks it at any arguments each
+  parameter a field names stays bounded.** WHY: the hook's bound is known only from the template's
+  body, checked after every conformance is known. So `data Labelled[A: FromText](value: A) derives
+  FromPairs` still holds only where `A` is a `FromPairs` too, as before. ALTERNATIVE: have a template
+  state its hook's bound in its header, which would free such a parameter and is a syntax of its own.
+  Review with the user.
 - Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
   the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
   module of a package that only a dependency names is refused, the error naming the package and the
@@ -21172,6 +21200,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
   reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
   steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
+- Settled on the user's delegation 2026-12-24 (branch `fmt-one-pass`): **one run of `avin fmt` is enough**: each link of a
+  chain broken at its dots, each operand on a line of its own and each statement of a block form is
+  laid out for itself, so a lambda's body goes under its `->` in one link whatever the others hold.
+  WHY: a second run reads these lines one by one. ALTERNATIVES: one choice for the whole statement
+  (the second run then changed what the first wrote).
 - Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
   the `=`, whole where it fits a line there and in block form where not**, as a definition's body
   does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
@@ -21617,6 +21650,108 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call.** The record holds the check only in a program that asks for it, so a program whose classes have no
   invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
   for by every program).
+- Settled on the user's delegation 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
+  structure as an LLVM parameter, and `-O0` keeps clang's own choice of instruction selector.** On
+  64-bit ARM, clang at `-O0` uses one selector and falls back to another for a function the first
+  cannot translate, and on macOS the two place a structure's narrow fields differently where it is
+  passed on the stack, so a caller and a callee of different selectors read different values. Avin
+  passes a data value by reference, a tuple as its object and a union as its words, so every
+  parameter is one word, which both place alike. Evidence: no structure among the parameters in the
+  LLVM text of 283 programs of `tests/run`, though functions of some of them do fall back; no wrong
+  value in 900 random signatures under each of two clangs (integers of 1 to 129 bits, results of up
+  to 16 words) across the selectors and `-O2`, where structures as parameters went wrong at once. The
+  compiler's tests hold the rule. The runtime's own bool and byte parameters are now declared
+  `zeroext`, as the C convention asks of a caller. ALTERNATIVE: `-fno-global-isel` at `-O0`. In cold
+  builds of five programs, the runtime's build included, by turns on a loaded machine, the median
+  processor time changed by -3% to +1%, and the three executables measured grew by at most 0.8%. It would guard against nothing Avin does today, needs
+  a clang that knows it, and would have to join the key of the cached unit objects, which does not
+  hold clang's flags. It is the way out if a structure ever becomes a parameter.
+
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal),
+  [deadlock](/spec/threads/#deadlock)): **a signal wakes its waiter through the runtime's poller, a wait
+  for one is no deadlock, and a watch made with `background = true` is left out of the check.** This
+  replaces the look every 20 milliseconds, which kept an idle program awake, and whose timer hid every
+  deadlock whoever waited. A `Watch` holds a descriptor that a signal makes readable, waited on as a
+  socket is, so it is a `Readiness` and works in a `select`. WHY the rule: the runtime cannot tell a
+  server that lives until `Terminate` from a library's thread that only listens for it; whoever makes the
+  watch can. The time limit of a wait on such a watch is left out with it, so a library can hear a signal
+  and give the program two seconds to answer without hiding anything. The main thread's own wait counts
+  whichever watch it is for, since a program whose main thread waits for a signal means to. ALTERNATIVES:
+  no wait for a signal counts, which reports a server waiting for `Terminate`; every one counts, by which
+  any library with a watch hides the program's deadlocks; only the main thread's counts, which reports a
+  server whose main thread joins the thread that waits; a background thread (`spawnBackground`) rather
+  than a watch, which would leave out its waits on channels and sockets too, and those are the program's;
+  a native thread calling back, which runs the program's code where none expects it.
+
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)): **a
+  signal ignored as a watch starts stays ignored, unless `evenIfIgnored = true`.** Until now a watch took
+  it over, so Ctrl-C at a terminal ended what a script had started with `&` to be left alone.
+  `log.reopenOnSignal` passes `true`: a log is reopened on `Hangup` under `nohup` too. ALTERNATIVES: the
+  watch takes it, and `isIgnored(sig)` lets a program ask first, which most will not; `Err` from `watch`,
+  which makes a program fail for having been started in the background; for `Interrupt` and `Hangup`
+  alone, a list to remember.
+
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)):
+  **`w.defaultAction()` has the signal act as on a program that does not watch it, `isWatched(sig)` says
+  whether the program itself watches it, and `w.close()` ends a watch.** A watch in the background does
+  not act while the program watches the signal, checked under one lock with the act, so a library cannot
+  end a program that has the signal in hand. ALTERNATIVES: `process.exit(128 + sig)`, which a shell does
+  not take for a signal and which runs the exit hooks, on a thread that is not the main one; restoring
+  the default and leaving the program to send the signal, two steps between which the program may begin
+  a watch, refused while any other watch is open.
+
+- Settled on the user's delegation 2026-12-24 (branch `main-waker`; [Threads](/spec/threads/#pinned-to-the-main-thread)): **a
+  loop that owns the main thread is told when a pinned thread is ready, by a function it gives
+  `setMainWaker(wake)`, takes away with `clearMainWaker()`, and pairs with the question
+  `mainThreadsReady()`.** WHY: a window at rest sleeps in the window system's wait, which nothing of
+  Avin's ends, so it drew every frame while any pinned thread was alive. The parts:
+  - **`wake` runs on a thread of the runtime's own, started with the first waker, and never where the
+    pinned thread was made ready.** That place holds the guard of the lock, channel or future the
+    thread waited on, or the timers' lock: pushing an event there takes the window system's lock and
+    may run a watcher of the program's, which would wait for that guard, or for the main thread holding
+    the one lock and wanting the other. On a thread of its own it needs no rule: any function `spawn`
+    would take, checked where the program is compiled. The price is one more switch of threads on the
+    way out of a sleep.
+  - **No wake is lost.** The runtime notes the call owed in the same step that queues the thread, and
+    takes the note back before it looks at the queue. The loop's part is to ask `mainThreadsReady()`
+    last, and to sleep in a wait that a wake sent before it ends.
+  - **Calls are one at a time and shared** by the threads made ready before one begins; none is made
+    for threads the main thread has run already, or while it is in a wait of Avin's own, which runs
+    them. A wait that ends with one ready and not run has `wake` called.
+  - **Setting and clearing wait for a call under way**, so a loop may close what `wake` uses.
+  - **A program that sets none** reads one number as a pinned thread is made ready, and starts no thread.
+  - **The look for a deadlock** leaves the waker out, but for a call owed or under way.
+
+  ALTERNATIVES: calling `wake` where the thread is made ready, for bindings only (the locks above, and
+  no type says that a binding takes none); calling it there once the last guard is let go (every
+  unlock in the runtime would ask); the monitor calling it (a slow `wake` would hold up every timer
+  and slice); a lightweight thread that parks until one is ready (it waits its turn behind threads
+  that compute, when the window most needs waking); a descriptor to wait on (a window system's wait
+  takes none); a call for every thread (an event each, for one frame); a form that sets the waker
+  around a body, `withMainWaker(wake, body)` (a loop that a binding runs is as well served by the
+  pair, and it may be written over the pair). Review with the user: the names.
+- Settled on the user's delegation 2026-12-24 (branch `view-to-sysl`; [bytes lent for a
+  call](/spec/sysl-bindings/#bytes-lent-for-a-call)): **an `avin.c.ByteView` is a Sysl binding's own
+  parameter, and arrives as a `[]const u8` over the same bytes.** WHY: showing a page a C library drew
+  copied it into an array, which was all an array was for. The bytes are not on Avin's heap, so the rule
+  that Avin's heap never enters Sysl is kept.
+  - **A use of the lender during the call stops the program.** Only a callback can make one, and it could
+    free the bytes Sysl is reading. ALTERNATIVES: closing the view and leaving Sysl the slice (reads
+    freed memory); putting the use off until the call returns (a `close()` that has not closed, and a
+    method whose answer is wanted now cannot wait); copying whenever the binding also takes a callback
+    (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
+  - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
+    whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
+    It is not complete: what is stored through a shared, trait or callback-lent handle is not seen, nor
+    is what C code Sysl calls keeps without its declaration saying so.
+    ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
+    parameter saying it is borrowed (says what the type says already).
+  - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are
+    refused there, since a Sysl `[]u8` over C's memory would write past the view's own checks of who may
+    write (an embedded resource's block is read-only). ALTERNATIVE: a `MutByteView` parameter as a
+    `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
+  - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
+    mirrors' fields and collections are refused too: each may outlive the call.
 
 ## Open
 

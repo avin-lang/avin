@@ -650,7 +650,11 @@ binding is **not** a shim: it is a direct call from the program's own code.
   `view:`) is glued like `array:`, the glue writing its `length:`; lowering allocates the view, fills it
   and stores it in the lender's fifth word, which every bound method, field accessor and `close()` of
   the lender clears after setting the view's closed flag. A block is passed as its address and length
-  after `avin_rt_c_memory_check`, never copied. With `attach:`, the C unit defines
+  after `avin_rt_c_memory_check`, never copied. The closed flag also counts the Sysl calls reading the
+  bytes: a `ByteView` parameter of a Sysl binding is checked the same way, and the shim adds to the count
+  (`view_lend`), roots the view, and takes from it after the call; `avin_rt_c_view_close`, which every
+  use of the lender calls for the view it lent, stops the program while the count is not zero. The shim
+  makes the call through a trait's method, whose parameters Sysl holds to be borrowed. With `attach:`, the C unit defines
   `avin_c_attach_i(pointer, record)` over a static `key:` object and `avin_rt_c_attach_destroy`;
   lowering makes the record at a handle's first keep (`avin_rt_c_attach_new`, kept in the sixth word),
   gives it to C, and after each keep hands it the head of the handle's kept list
@@ -1161,7 +1165,11 @@ body for the type (`derive_through_template`), declared in the template's file s
 names resolve as the template's do, and carrying a `DeriveSite` that names the type, its unit and
 the entry. The impl's type parameters are the type's, by position, each bounded by the trait and
 renamed to a name no source can spell, so the template's `T`, `Writer` or any other name it uses
-means what its author meant whatever the type calls its parameters. The type gains its shape, as
+means what its author meant whatever the type calls its parameters. Once every conformance is known,
+and before any type argument is held to a bound, the bounds the fields do not need are dropped
+(`settle_derived_bounds`): every such impl starts with none, and gains the ones its fields fall short
+without, until no impl gains any, which is the least set and settles types that hold each other. The
+type gains its shape, as
 private module values of its module. A template is checked once over its `T`; in each impl made
 from it, every call of a member of `Shaped` on `T` is replaced by code written for the type's
 variants and fields (`shaped_call`), checked in the type's file, and what goes wrong in the impl is
