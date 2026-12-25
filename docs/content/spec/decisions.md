@@ -21849,6 +21849,61 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   more of themselves); refusing every library type (a `Writer` or a `Logger` is what a given is for);
   leaving them allowed and saying so (the rule would then turn on how the library is written).
 
+- Proposed (branch `trap-details`; [maps](/spec/collections/)): **the trap for a key a map does not hold
+  shows the key: `key not found in the map: "Cy"`.** It is shown as `debug` does, so `"1"` and `1` differ,
+  in the first 60 characters and `…` where it is longer, for the immutable and the mutable maps alike.
+  Whether the key's type has a `Debug` is asked where the program is compiled for it, so `Map[K, V]` keeps
+  no bound on `K`, and a key without one is not shown. The text is made by a function of its own that is
+  called only where the key is missing, and each immutable map's `apply` looks the key up and traps in one
+  loop, since a caller that kept the key for the trap across `get` would pay for it on every lookup: a key
+  that is found is found in 12% to 50% less time than before. ALTERNATIVES: the key's `Display`, which shows no difference
+  between a text and a number; a bound on `K`, which a map of functions or handles would fail. Review with
+  the user: a key may be private, a session's token, and a contract's failure shows no string of its own
+  accord for that reason.
+
+- Proposed (branch `trap-details`; [contracts](/spec/contracts/#a-trap-in-a-clause)): **a trap in the code of
+  a contract clause says so, on a line between its places: ``checking `require n div k > 0` ``, then `called
+  at` or `returning at`, as the clause's own failure has.** The reason stays the trap's own. The clause is
+  part of the trap site, constant data of the size it had, so only an operation in a clause that may trap
+  costs anything: a store of the clause's second place before a call, and nothing before a check compiled
+  in line. ALTERNATIVES: naming the clause for a trap in any function it calls too, which needs the
+  context to say for the whole of every check that one is being made; the clause in the reason,
+  which would change what a `should_trap` and an actor's `Failed` hold.
+
+- Proposed (branch `trap-details`; [deadlock](/spec/threads/#deadlock)): **a deadlock's report says how many
+  futures and tasks given to a pool were never started**, on a line after the threads: `never started: 3
+  futures or tasks, every thread of their pool waiting`. They are counted by the pools as the report is
+  made, so nothing is counted before. A task may be a future's body, a function given to `map` or
+  `onComplete`, an actor's turn or an `execute`, which the pool does not tell apart. ALTERNATIVE: where
+  each was made, which every future would have to keep.
+
+- Proposed (branch `trap-details`; [running out of stack](/spec/errors/)): **the report of a stack
+  overflow names the function the thread was in: `in Tree.depth`.** The handler reads the name from the
+  program's symbol table, with loads and system calls a signal handler may make, on its own stack. Avin
+  functions keep no frame records, so the function that called one of the standard library's is not
+  found, and the library's is named; nothing is guessed from what else the stack holds. ALTERNATIVES: a table
+  of functions in the program, which keeps every function's code and grows every program; a frame record in
+  every function, which costs each call.
+
+- Proposed (branch `trap-details`; [profiling](/getting-started/profiling/#what-a-row-is)): **a function whose
+  name and line another function called has too is shown with its column, `lambda in main words.avin:9:38`**,
+  and no other is, so the reports there are stay as they were. ALTERNATIVE: the column always, one more
+  number on every line to tell apart what is rarely alike.
+
+- Proposed (branch `trap-details`; [`avin.cli`](/spec/system-library/#avincli)): **an option may hold a `Date`,
+  a `Time` or a `DateTime`: `Parser.date`, `time` and `dateTime`, read by `Args.date`, `dateOption` and
+  `dates`, and so for the others.** A bad one names the option and how a date is written, `` `--today` needs a
+  date written YYYY-MM-DD, not `x` ``, or the part out of its range; a TOML file gives one as its own date and
+  not as a string, as for a number. Asking for one neither given nor defaulted traps, since no date
+  stands for none, and `dateOption` is how a program asks. ALTERNATIVES: 1970-01-01 for none, as an int
+  reads 0, which would pass for a date the user gave; `Args.date` answering an `Option`, which every
+  required or defaulted option would have to open. An instant or a zoned time is left out: either needs an
+  offset, which few type.
+
+- Proposed (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
+  arguments without `--check`**: ``2 files are not formatted; `avin fmt --width 80 src` rewrites them``, each
+  argument quoted as a shell needs.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

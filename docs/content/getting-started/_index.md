@@ -495,7 +495,7 @@ error: `undefinedName` is not defined
 
 `avin fmt` rewrites every `.avin` and `.lavin` file under the paths it is given (the current
 directory when there are none) in Avin's one style, and `avin fmt --check` lists the files that are
-not in it and fails, for a build or a commit hook:
+not in it, names the command that rewrites them, and fails, for a build or a commit hook:
 
 ```sh
 ./compiler/avin fmt hello

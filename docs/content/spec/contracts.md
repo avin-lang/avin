@@ -264,7 +264,8 @@ expressions, and pass lambdas (`items.forall(x -> x >= 0)`). A call it makes sho
 its arguments and change nothing; a clause that calls a function with an effect has that effect
 each time the clause is checked, in the order the checks run, and a proof
 ([checking and proving](#checking-and-proving)) will not rest on it. A contract expression that traps
-(an index out of range, an overflow) stops the program there, as any expression does.
+(an index out of range, an overflow) stops the program there, as any expression does, and the report
+[names the clause](#a-trap-in-a-clause).
 
 ## Inheritance
 
@@ -977,6 +978,32 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 - A trap runs no deferred statement and no postcondition, and is never a `Result`; it reaches the
   thread's or actor's supervision as every trap does. A test expects one with
   `@test(should_trap: "requirement failed")`.
+
+### A trap in a clause
+
+A clause may trap before it has an answer: an index out of range in its condition, or a division by
+zero in its message. That is not the clause failing, so the reason is the trap's own, and the report says
+that a clause was being checked, which one, and its second place, as a failure of the clause would:
+
+```avin
+ratio(n: int, k: int) -> int
+  require n div k > 0
+  n
+
+main() = println(ratio(1, 0))
+```
+
+```text
+avin: trap: division by zero
+  at main.avin:2:11
+  checking `require n div k > 0`
+  called at main.avin:5:18
+```
+
+An `ensure` clause shows `returning at` and the way out that was taken. The clause is on one line, and cut
+where it is wider than the page. Only the clause's own code says so, calls of the standard library
+included: a trap inside a function of the program that the clause calls, or in a lambda it passes, is
+reported at its own place, as it is anywhere else. So is one in what `old(…)` holds.
 
 ## Display and derivation
 

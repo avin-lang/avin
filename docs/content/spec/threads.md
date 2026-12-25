@@ -1486,7 +1486,17 @@ Under each thread, a line each, comes where the program waits, `at`, the call in
 has not returned, and, but for `main`, `started at`, where the program started the thread. A wait
 inside a library function is placed at the program's call of that function.
 
-A channel only an actor could fill is a common cause, and an actor waiting for mail has no thread to
+Where every thread of a [pool](#futures) waits, what was given to the pool and never started is a likely
+cause, and no thread of the list shows it, so the report says how many futures and tasks that is:
+
+```text
+  never started: 3 futures or tasks, every thread of their pool waiting
+```
+
+A body waiting for a lock or a channel inside [`blocking`](#futures) leaves its place to another, and
+they start. With none left there is no such line.
+
+A channel only an actor could fill is a common cause too, and an actor waiting for mail has no thread to
 list, so the report ends with the live [actors](/spec/actors/) that are idle, by the names their
 references are shown by and in the order they started: `idle actors: Room#1, Person#2, Person#3`. After
 the first ten it says how many are left, `and 2 more`; with none idle there is no such line. An actor
