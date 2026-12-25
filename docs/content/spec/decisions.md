@@ -20202,8 +20202,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   shared field; not built.
 - Settled on the user's delegation 2026-12-22 (branch `tour-ch5`;
   [the interactive session](/getting-started/#the-interactive-session)): **the REPL echoes an instance of a class the session
-  declared with no `Debug` of its own as its debug form**, `Light(on = false)`: the class's name and
-  each `val`/`var` of its constructor in order, each field echoed the same way, `<function>` for a
+  declared with no `Debug` of its own as its debug form**: the class's name and
+  each `val`/`var` of its constructor in order (written as below), each field echoed the same way, `<function>` for a
   function, `…` for an instance already being echoed further out (a cycle); a class with no such
   field is its bare name, as a derived `Debug` writes one with no parameters. A value inside another
   type's `Debug` (an `Option`, a vector) is that type's to write, so a class there still shows by its
@@ -20214,6 +20214,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
   REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs
   from what `%?` writes.
+- Proposed (branch `tour-leftovers`): **the message for a missing bound shows the type parameter as
+  it is then written**, `` `+` on `T` needs `T` to have the bound `Add`; write `[T: Ord & Add]` ``,
+  the bounds and the variance it has kept, and only where the bound may be added: not on a method's
+  own parameter where the method may override or implement another, nor on one bounded by another
+  parameter. A trait's `Self` is told to have the trait require it. ALTERNATIVES: always show
+  `[T: Add]` (drops a bound the parameter has, and is refused on an override).
+- Proposed (branch `tour-leftovers`;
+  [the interactive session](/getting-started/#the-interactive-session)): **that echo has the shape of a derived `Debug`**,
+  `hall: Light = Light(false)`, no longer `Light(on = false)`, with `_` in the place of a
+  constructor parameter the session cannot read (one that is no `val` or `var`, or is private).
+  WHY: [Display and Debug](/spec/equality-and-memory/#display-and-debug) gives one shape for a
+  value written by its fields, and adding `derives Debug` to the class should not change how the
+  session writes it; the names made a third form. The `_` keeps each value in its parameter's place,
+  where leaving one out would put the next value there. ALTERNATIVES: name the fields in every
+  derived `Debug` (changes every data type's rendering, and each test that pins one); leave the
+  unreadable parameters out (reads as a constructor call of fewer arguments).
 - Proposed (branch `tour-ch5`): **clause coverage's message offers the call of wildcards for the
   rest in every form**, `missing `fee(Voucher(_))`; add a clause for it, or `fee(_)` for the rest`,
   as a `match` offers `_`; several parameters name one call, as a tuple's `match` names one value.

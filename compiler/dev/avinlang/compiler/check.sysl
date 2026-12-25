@@ -28414,8 +28414,51 @@ private operator_conforms(c: *Checker, at: Span, spelling: string, t: &Type, tra
             val key = s"${c.current} $owner $index $trait_name"
             if c.bound_reported.get(key) is Some(_) then return false
             c.bound_reported.put(key, true)
-        c.note(unit_of(c), at, s"`$spelling` on `$name` needs a bound that is `$trait_name` or requires it, as in `[$name: $trait_name]`")
+        if is_self_owner(owner)
+            val k = owner - self_owner(0)
+            val label = c.classes[k].name
+            val repair = if c.classes[k].decl.parents.len() == 0 && c.classes[k].decl.type_params.len() == 0 then s"; write `trait $label: $trait_name`" else ""
+            c.note(unit_of(c), at, s"`$spelling` on `$name` needs the trait `$label` to require `$trait_name`$repair")
+            return false
+        c.note(unit_of(c), at, s"`$spelling` on `$name` needs `$name` to have the bound `$trait_name`${bound_to_write(c, owner, index, trait_name)}")
     else c.note(unit_of(c), at, s"`$spelling` needs ${type_name_quoted(t)} to implement `$trait_name`")
+    false
+
+/** What the message for a missing bound adds where adding it is known to compile: the type parameter
+ * as it is then written, `; write `[T: Ord & Add]``, its other bounds kept. Empty where the parameter
+ * is no declared one of the code being checked, is bounded by another parameter, above or below, or
+ * is a method's own and the method may stand for another type's, whose bounds it may not add to. */
+private bound_to_write(c: *Checker, owner: usize, index: usize, trait_name: string) -> string
+    val scope = c.generic match
+        Some(g) -> g
+        None -> return ""
+    if scope.owner != owner || index >= scope.params.len() then return ""
+    val tp = scope.params[index]
+    if tp.lower is Some(_) || upper_at(c, owner, scope.params, index) is Some(_) then return ""
+    val m = c.symbols[c.current].root.unwrap_or(c.current)
+    val symbol = c.symbols[m]
+    val own = symbol.type_owner == owner && index + symbol.decl.type_params.len() >= symbol.type_params.len()
+    if own && may_stand_for_another(c, m) then return ""
+    var text = tp.variance match
+        Covariant -> "+"
+        Contravariant -> "-"
+        Invariant -> ""
+    text = s"$text${tp.name}: "
+    for b in declared_scope_bounds(conformances(c), owner, scope.params, index)
+        text = s"$text${type_name(b)} & "
+    s"; write `[$text$trait_name]`"
+
+/** Whether method `m` has the name of a method it may override or implement: one of a class or trait
+ * its class inherits from, or, for a method an impl adds to another type, one of any trait. */
+private may_stand_for_another(c: *Checker, m: usize) -> bool
+    val symbol = c.symbols[m]
+    if symbol.owner_class is None && symbol.receiver is None then return false
+    for k in 0..<c.classes.len()
+        symbol.owner_class match
+            Some(own) -> if k == own || ancestor_type(c.classes, c.data, own_class_type(c.classes[own], own), k) is None then continue
+            None -> if !is_trait(c, k) then continue
+        for other in c.classes[k].methods
+            if c.symbols[other].decl.name == symbol.decl.name then return true
     false
 
 // `p"a${x}b"` is the method call `StringContext(["a", "b"]).p(x)`, the parts as written. `s"…"` and
