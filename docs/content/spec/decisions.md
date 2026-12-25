@@ -21722,6 +21722,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
+- Proposed 2026-12-25 (branch `number-pairs`; [number types together](/spec/types/#number-types-together)): **a
+  `BigInt` beside a `Rational` is converted to it, and every pair of number types that stays refused
+  names its conversion.** WHY: an integer beside a `Rational` and a `BigInt` beside a `BigDecimal` were
+  converted already, and a whole number over 1 loses nothing.
+  - **The compiler knows `Rational` by name**, and converts by `Rational(n)`, as it knows `BigInt`.
+    ALTERNATIVES: `FromDecimal` for `Rational` (it takes no decimal literal, which stands); a trait of
+    `fromBigInt` alone which `FromDecimal` requires (a program's type that takes decimals would have to
+    split its impl in two, for one type of the library's); a `fromBigInt` in `FromInteger` (every type
+    that takes integers would owe one). The trait is the way if a program's own type asks for it.
+  - **`Rational` with `BigDecimal` stays refused**, and the message converts the `BigDecimal`,
+    `Rational(d.toString)`, which is exact. ALTERNATIVES: converting it unasked (`/` on a `BigDecimal`
+    rounds to 34 digits, and the reader should see which arithmetic is meant); a `Rational(d)` (an
+    overload taking a `BigDecimal` would make `Rational(0.5)` a decimal literal's taker).
+  - **`real` with `BigInt` or `Rational` stays refused**, and the message converts the exact number,
+    `b.toReal`, as an `int` beside a `real` is told `real(n)`. ALTERNATIVE: naming the exact fraction the
+    `real` holds (longer, and seldom what is meant).
+  - **A compound assignment names the conversion of its value to the target's type**, saying what is
+    lost where something is. A `real` target with a `BigDecimal` value was told to convert the target.
 
 ## Open
 

@@ -302,7 +302,7 @@ true
 - **Mixing.** An integer of any width and a `BigInt` meet a `BigDecimal` under the five operators,
   the comparisons and `==`, on either side and in chains, and in a compound assignment to a
   `BigDecimal`; a decimal literal beside one is one too (`price + 0.01`, `0 < price < 20.0`). A `real`
-  meets one nowhere. A decimal literal is no pattern for a `BigDecimal`; compare with `==`.
+  meets one nowhere, nor does a `Rational` ([number types together](#number-types-together)). A decimal literal is no pattern for a `BigDecimal`; compare with `==`.
 - **Parts and conversions.** `unscaled`, `scale`, `precision` (the unscaled value's digits, 1 for
   zero), `sign`, `isZero` and `abs`. `toBigInt`, `toLong` and `toInt` take the whole part, toward
   zero; `toLong` and `toInt` trap with `value out of range for long` (or `int`) where it does not fit,
@@ -341,7 +341,7 @@ trait FromDecimal: FromInteger
   `BigDecimal.parse(text, maxExponent = n)` reads a larger one.
 - **A `BigInt` operand beside one is converted to it**, as `T.fromBigInt(n)`, under the operators,
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
-  takes integers alone takes no `BigInt`.
+  takes integers alone takes no `BigInt`, except that a [`Rational`](#rational) does.
 - **A `real` value is never converted**, and a decimal literal is no pattern for such a type.
 
 ## Rational
@@ -376,6 +376,10 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   denominator traps with `division by zero`, as a zero divisor does for an integer. A `Rational`
   takes integers by [`FromInteger`](#integers-meet-a-type-that-takes-them): `val r: Rational = 5`,
   `r * 2`, `3 - r` and `r == 0` work, chains included.
+- **A `BigInt` beside one is converted to it**, as `Rational(n)`, on either side and with nothing lost:
+  under the operators, the comparisons and `==`, in chains, and in a compound assignment to a
+  `Rational`. A `real` or a `BigDecimal` beside one is an error naming the conversion, and it takes no
+  decimal literal: `r * 0.5` says to write `Rational("0.5")`.
 - **Arithmetic is exact.** `+`, `-`, `*`, `/` and unary `-` answer the exact fraction and never round;
   only a zero divisor traps. `rem` is the remainder of a division rounded towards zero, taking the
   dividend's sign, and `mod` that of one rounded down, taking the divisor's, as on the integer types. Ordering compares by cross-multiplication.
@@ -407,6 +411,46 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
 - **To a `real`.** `toReal` is the nearest `real` to the exact value, a tie going to the even one,
   however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
   A value too small for a normal `real` is rounded twice and may be one unit in the last place off.
+
+## Number types together
+
+Two operands of different number types meet under `+`, `-`, `*`, `/`, `rem`, `mod`, the comparisons and
+`==` where one type holds every value of the other exactly and is one of the library's, whichever side
+each is on. Every other pair is an error that names the conversion to write, on the operand it belongs
+to:
+
+| | `int`, `long` | `real` | `BigInt` | `BigDecimal` | `Rational` |
+|---|---|---|---|---|---|
+| `int`, `long` | `long(n)` | `real(n)` | a `BigInt` | a `BigDecimal` | a `Rational` |
+| `real` | `real(n)` | a `real` | `b.toReal` | `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)` | `q.toReal` |
+| `BigInt` | a `BigInt` | `b.toReal` | a `BigInt` | a `BigDecimal` | a `Rational` |
+| `BigDecimal` | a `BigDecimal` | `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)` | a `BigDecimal` | a `BigDecimal` | `Rational(d.toString)` |
+| `Rational` | a `Rational` | `q.toReal` | a `Rational` | `Rational(d.toString)` | a `Rational` |
+
+A `BigDecimal` becomes a `Rational` and not the other way round, since every decimal is a fraction and
+a fraction such as `1/3` is no decimal. A compound assignment's target keeps its type, so there the
+error names the conversion of the value: `total += d.toReal` for a `real` target.
+
+```avin run
+import avin.math.Rational
+
+main()
+  val b: BigInt = 4
+  val q = Rational(1, 3)
+  val d: BigDecimal = 0.25
+  val x = 1.5
+  println(b * q, q - b) // 4/3, -11/3
+  println(q < b, b == Rational(8, 2)) // true, true
+  println(q + Rational(d.toString)) // 7/12
+  println(x * b.toReal, x < q.toReal) // 6, false
+```
+
+```text output
+4/3, -11/3
+true, true
+7/12
+6, false
+```
 
 ## Complex
 
