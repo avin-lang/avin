@@ -794,7 +794,7 @@ through an update. A callback that sees a half-done update is a bug the trap nam
 Calls made while an invariant is being checked are not checked themselves, so an invariant may call
 the object's own methods: `invariant items.length <= capacity()`.
 
-```avin run
+```avin
 open class Tank(val capacity: int)
   private var level = 0
   invariant 0 <= level <= capacity
@@ -818,7 +818,7 @@ main()
   fill(tank)
 ```
 
-```text output
+```text
 60
 70
 avin: trap: invariant of Tank failed: `0 <= level <= capacity`; `level` was
