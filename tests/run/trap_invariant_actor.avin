@@ -1,0 +1,103 @@
+// expect: exit 0
+// An actor's invariants are checked when it has started and after every message it handles, never
+// part-way through one. A broken one fails the actor, which its supervision handles as any trap: the
+// report says which message left the state so, and `Failed` holds the reason. A restart's fresh state is
+// checked too.
+import avin.actors.{ActorRef, Behaviour, Ending, Restart, Stop, spawn}
+import avin.threads.{Atomic, Promise}
+import avin.time
+
+data AccountMsg
+  Withdraw(amount: int)
+  Move(out: int, back: int)
+  Early(amount: int)
+  Get(replyTo: ActorRef[int])
+  Take(amount: int, replyTo: ActorRef[int])
+  Silent(replyTo: ActorRef[int])
+  Divide(by: int)
+  Quit
+  Nothing_
+
+actor Account(owner: string, start: int, limit: int = 1000) receives AccountMsg
+  invariant balance >= 0, s"$owner is at $balance"
+  var balance = start
+  invariant balance <= limit
+  invariant sound(balance)
+
+  receive
+    Withdraw(n) -> balance -= n
+    // The state between the two changes is broken, and only this arm sees it.
+    Move(out, back) ->
+      change(-out)
+      change(back)
+    Early(n) ->
+      balance -= n
+      if n > 5 then return
+      balance += n
+    Get(r) -> r.tell(balance)
+    // The answer is made before the state is found broken.
+    Take(n, r) ->
+      balance -= n
+      r.tell(balance)
+    Silent(_) -> balance = -1
+    Divide(n) -> balance = -100 / n
+    Quit ->
+      balance = -7
+      stop()
+    Nothing_ -> ()
+  stopping
+    println(s"$owner stops at $balance")
+
+  change(n: int) = balance += n
+  sound(n: int) -> bool = n != 13 and self == self
+
+sent(make: Behaviour[AccountMsg], *messages: AccountMsg)
+  val a = spawn(make, onFailure = Stop)
+  for m in messages do a.tell(m)
+  println(a.ended().await())
+
+actor Fresh(starts: Atomic[int], seen: Promise[int]) receives int
+  val level = starts.add(1)
+  var extra = 0
+  invariant level != 2 and extra < 5
+
+  receive
+    n if n == 0 -> seen.complete(level)
+    n -> extra += n
+
+minute() = time.minutes(1)
+
+main()
+  println("messages")
+  sent(Account("ada", 10), Move(50, 45), Nothing_, Withdraw(9))
+  sent(Account("bob", 10), Early(3), Early(11), Withdraw(-500))
+  sent(Account("cyd", 10), Withdraw(-3))
+  sent(Account("dan", 10), Quit)
+
+  println("start")
+  sent(Account("eve", -1), Withdraw(1))
+  sent(Account("flo", 30, limit = 20))
+
+  println("a message that traps itself")
+  sent(Account("gil", 10), Divide(0))
+
+  println("asks")
+  val a = spawn(Account("hal", 10), onFailure = Stop)
+  println(a.ask(r -> Get(r), timeout = minute()).await())
+  println(a.ask(r -> Take(15, r), timeout = minute()).await())
+  println(a.ended().await())
+  println(a.ask(r -> Get(r), timeout = minute()).await())
+  val b = spawn(Account("ivy", 10), onFailure = Stop)
+  println(b.ask(r -> Silent(r), timeout = time.millis(200)).await())
+  println(b.ended().await())
+
+  println("restart")
+  val starts = Atomic[int](0)
+  val seen = Promise[int]()
+  val f = spawn(Fresh(starts, seen), onFailure = Restart(3, minute()))
+  f.tell(2)
+  f.tell(3)
+  f.tell(0)
+  println(seen.future.await())
+  println(starts.load())
+  println(f.ended().isCompleted())

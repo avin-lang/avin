@@ -16,6 +16,9 @@ import sysl.buf.{Buf, buf}
 // transition the current state's `leave` runs, then the new state is current and its `enter` runs.
 // A machine handling an event marks itself busy until it is done, so a `handle` from inside its own
 // arms, `enter` or `leave` traps.
+//
+// Its `invariant` clauses are the class's: checked as any class's are, and after every call of
+// `handle`, whoever makes it (`mark_invariants`).
 
 /** The two declarations a machine is read into, and its states' places for the coverage check. */
 struct Machine
@@ -44,6 +47,7 @@ machine_ahead(p: *Parser) -> bool
 
 // The hidden members a machine's class holds; no name a program writes has a `$`.
 const MachineCurrent: string = "machine$state"
+const MachineHandle: string = "handle"
 const MachineBusy: string = "machine$busy"
 const MachineStayed: string = "machine$stayed"
 const MachineEvent: string = "machine$event"
@@ -70,13 +74,14 @@ parse_machine(p: *Parser, start: Span, annotations: Buf[Annotation]) -> Machine
     var states: Buf[StateBlock] = buf()
     var shared: Buf[Arm] = buf()
     var shared_seen = false
+    var invariants: Buf[ContractClause] = buf()
     if p.accept_kind(Indent)
         loop
             if p.toks.at_end() || p.accept_kind(Dedent) then break
             if p.accept_kind(Newline) then continue
             val before = p.toks.position
             val reported = p.report.len()
-            if invariant_ahead(p, 0) then refuse_invariant(p)
+            if invariant_ahead(p, 0) then invariants.push(parse_contract_clause(p, false))
             elif state_member(p, name, &states) then ()
             elif p.at("receive") && next_is(p, Indent)
                 val at = p.toks.here()
@@ -99,7 +104,7 @@ parse_machine(p: *Parser, start: Span, annotations: Buf[Annotation]) -> Machine
     val span = start.to(p.ended())
     if states.len() == 0 then p.report.add(error(name_span, s"a machine declares its states: `$name` has no `state` block"))
     else first_state_plain(p, name, states)
-    machine_declarations(annotations, span, name_span, name, type_params, params, event, members, states, shared)
+    machine_declarations(annotations, span, name_span, name, type_params, params, event, members, states, shared, invariants)
 
 /** Reads a member of a machine's or an actor's body that belongs to its states, if one starts here:
  * a `state` block, added to `states` unless one of its name is there already, or an `enter` or
@@ -152,11 +157,16 @@ private parse_state(p: *Parser) -> StateBlock
     if p.at("(") then params = parse_params(p, false)
     var block = StateBlock(at.to(p.ended()), name, params, None, None, buf())
     if !p.accept_kind(Indent) then return block
+    val pattern = if params.len() == 0 then name else name + "(…)"
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
         if p.accept_kind(Newline) then continue
         val before = p.toks.position
-        if (p.at("enter") || p.at("leave")) && next_is(p, Indent)
+        if invariant_ahead(p, 0)
+            val clause = parse_contract_clause(p, false)
+            p.report.add(error(clause.span, s"an invariant holds in every state, so it stands beside the `state` blocks; for `$name` alone, write there what is true of it, as in `invariant if state() is $pattern then …condition… else true`"))
+            if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) then skip_line(p)
+        elif (p.at("enter") || p.at("leave")) && next_is(p, Indent)
             val word_at = p.toks.here()
             val word = p.ahead(0)
             p.toks.advance()
@@ -317,7 +327,7 @@ state_handling(at: Span, states: Buf[StateBlock], shared: Buf[Arm], state_type: 
     body.push(Expr(at, If(Expr(at, Unary(Not, name_expr(at, MachineStayed))), Expr(at, Block(transition, true)), None)))
     body
 
-private machine_declarations(annotations: Buf[Annotation], span: Span, name_span: Span, name: string, type_params: Buf[TypeParam], params: Buf[ClassParam], event: &TypeExpr, written: Buf[ClassMember], states: Buf[StateBlock], shared: Buf[Arm]) -> Machine
+private machine_declarations(annotations: Buf[Annotation], span: Span, name_span: Span, name: string, type_params: Buf[TypeParam], params: Buf[ClassParam], event: &TypeExpr, written: Buf[ClassMember], states: Buf[StateBlock], shared: Buf[Arm], invariants: Buf[ContractClause]) -> Machine
     val at = name_span
     val st = state_type(span, at, name, type_params, states)
     val state_type = st.ty
@@ -347,6 +357,6 @@ private machine_declarations(annotations: Buf[Annotation], span: Span, name_span
     body.push(name_expr(at, MachineCurrent))
     var handle_params: Buf[Param] = buf()
     handle_params.push(Param(at, Pattern(at, Name(MachineEvent)), event, None, false, false, buf(), false))
-    members.push(MethodMember(Function(buf(), at, at, "handle", buf(), handle_params, Some(state_type), Some(Expr(at, Block(body, false))), buf(), false, buf()), true, false, false))
-    val decl = ClassDecl(annotations, span, name_span, name, "", at, type_params, params, buf(), buf(), members, false, false)
+    members.push(MethodMember(Function(buf(), at, at, MachineHandle, buf(), handle_params, Some(state_type), Some(Expr(at, Block(body, false))), buf(), false, buf()), true, false, false))
+    val decl = ClassDecl(annotations, span, name_span, name, "", at, type_params, params, buf(), buf(), members, false, false, invariants)
     Machine(st.data, decl, st.sites)
