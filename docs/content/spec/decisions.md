@@ -19642,7 +19642,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   needs the functions as methods of `T`; it lives in `avin.math` beside the functions it names, so
   the core library does not depend on `avin.math`. ALTERNATIVES: `impl Complex[real]` only (no other
   float type could reuse it); putting the trait in the core module. `Float` requires `Field`, so
-  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. `real` gains these as methods where `avin.math` is imported.
+  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. The methods are also `real`'s own, seen with no import (branch `real-methods`, below).
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an inherited clause is checked again in the inheriting method, as written in its own
   declaration**: by the parameter names that declaration gave, in its module's scope, against the
@@ -20924,11 +20924,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     that form calls, the value first. It adds no import for any name, so an unseen trait's method is
     not offered; the error names the import.
   - *What it breaks*: a call of a trait's method in a file that imports nothing of the module its impl
-    is in. Of the 55 packages of the avin-lang repositories, texish and turbine, checked with their
-    tests, only texish has such calls: 19 in ten files, nine of them tests and one its page canvas,
-    each `abs` on a `real`, which is `avin.math`'s `Float`. `import avin.math` cures each, as the
-    error says. An impl that leaned on an
-    unrelated trait's method is refused too, and none was found.
+    is in. None of the 55 packages of the avin-lang repositories, texish and turbine, checked with
+    their tests, has such a call. Texish had 19, in ten files, each `abs` on a `real`, which was
+    `avin.math`'s `Float`'s alone and is now `real`'s own (branch `real-methods`, below). An impl
+    that leaned on an unrelated trait's method is refused too, and none was found.
   - *Compile time*: a type's methods are read comparing names, those of all built-in types for one of
     them; the methods that extensions and impls for one instance add, and the default bodies the latter
     take, are kept by name. The new test runs only on the methods whose name
@@ -20946,9 +20945,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     taken in silence; an extension already gives way to the type's own); *the ascription alone to
     pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
     **Review with the user**: a call can need an import it did
-    not need, and a type's new method takes over a call that found a trait's. The import most likely
-    to be missed is `avin.math`'s, for `abs`, `sqrt` and the like on a `real`, where `int`'s `abs`
-    needs none; making them `real`'s own methods, seen everywhere, is a change to the library alone.
+    not need, and a type's new method takes over a call that found a trait's.
 - Proposed (branch `impl-visibility`): **what the language calls by itself names its core trait
   everywhere**: beside the holes, comparisons, operators and `for` of the entry above, a collection
   literal's and a repeated parameter's builder (`Buildable`, `Builder`), a number literal of a type of
@@ -20976,6 +20973,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   another trait's. The default bodies the impl takes are methods of those values too, so
   `Box(1).describe` calls one, as `Show.describe(Box(1))` does. ALTERNATIVE: the instance's methods
   hiding all of the name (a comprehension over a `Box[int]` would take an unrelated trait's `map`).
+- Proposed (branch `real-methods`): **every method `Float` gives a `real` is one of `real`'s own**:
+  `abs`, `copySign`, `signBit`, `sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `hypot` and `pow`, beside `isNaN`, `isInfinite` and `isFinite`
+  ([the methods of a `real`](/spec/system-library/#the-methods-of-a-real)). They need no import.
+  - WHY: a call sees a trait's methods only where its file imports the module of the impl, so
+    `(-1.5).abs` needed `import avin.math` where `(-1).abs` needs nothing. All of them move, so there
+    is one rule and no list to remember.
+  - `impl Float for real` calls each by one line, so generic code gets the same bits. `Float`'s static
+    members (`pi`, `nan`, `infinity`, `fromReal`) stay the trait's, and `avin.math`'s functions stay.
+  - *What it breaks*: an extension that gives `real` a method of one of these names and parameter
+    types is an error where it is declared, as for any method a type has; and a trait of the program
+    that gives `real` an `abs` is reached by `Size.abs(x)` or a bound, `x.abs` being `real`'s. No
+    `avin.math` import that a program wrote for these methods is warned of, as no unused import is.
+  - The size of a program and the machine code of a loop of `abs` and `sqrt` at `-O2` are unchanged.
+  - ALTERNATIVES: `abs` and `sqrt` alone (a list to remember); `impl Float for real` in the core
+    library (the core library would depend on `avin.math`, and the static members would be seen
+    everywhere); leaving the import, which the error names. Whether `floor`, `ceil`, `rint`, `trunc`,
+    `round`, `cbrt`, `log2`, `log10`, `asin` and `acos`, which `Float` lacks, should be methods too is
+    open. **Review with the user.**
 - Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
   the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
   module of a package that only a dependency names is refused, the error naming the package and the

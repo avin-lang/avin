@@ -724,9 +724,10 @@ go by, puts NaN [after every other real](/spec/equality-and-memory/#equality). `
 value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `x.toLong` are
 `int(x)` and `long(x)`, truncating toward zero and trapping on NaN, an infinity and a value beyond
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
-those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, logarithms,
-trigonometry and the other elementary functions are in the module
-[`avin.math`](/spec/system-library/#avinmath): `math.sqrt(x)`.
+those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, the logarithm,
+trigonometry and [the like](/spec/system-library/#the-methods-of-a-real) are methods, `x.sqrt` and
+`x.abs`, which need no import. The module [`avin.math`](/spec/system-library/#avinmath) has them as
+functions, `math.sqrt(x)`, with others that are functions alone, such as `floor` and `round`.
 
 `x.toBits` is the IEEE 754 binary64 encoding of `x` as a `long`, sign bit highest, and
 `real.fromBits(bits)` the number of an encoding: `1.0.toBits` is `0x3FF0000000000000`, `(-0.0).toBits`
