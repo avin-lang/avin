@@ -61,7 +61,8 @@ Returning an `int` from `main` sets the status the same way without stopping ear
 ### Exit hooks
 
 A program that changes something outside itself, a terminal put into raw mode on the alternate
-screen, a lock file, puts it back in an exit hook, which runs however the program ends:
+screen, a lock file, puts it back in an exit hook, which runs when `main` returns, when the program
+calls `exit` and when it traps, but for the few endings listed below:
 
 ```avin
 import avin.process
@@ -82,11 +83,21 @@ trap an actor's failure contains does not end the program and runs none. A test'
 them as a program does. The program then ends as it was ending: with `main`'s status, with
 `exit`'s, or as a trap.
 
-**What does not run them.** Running out of stack stops the program from a handler on a stack of its
-own, where no Avin code can run, so no hook runs. A signal the program does not
-[watch](#avinsignal) ends it as the signal always has, with none run; a program that wants its hooks
-to run on `Terminate` or `Interrupt` watches the signal and calls `exit`. A program killed (`Kill`)
-runs nothing.
+**Endings that run no hook.** A program that must have its
+state put back after one of these leaves that to the program that started it:
+
+- **Running out of stack.** The trap is reported by a handler on a stack of its own, where no Avin
+  code can run. It is the one trap of the program's own code that runs no hook.
+- **A signal the program does not [watch](#avinsignal)**, which ends it as the signal always has, and
+  a watch's `defaultAction()`, which ends it by the signal. A program that wants its hooks to run on
+  `Terminate` or `Interrupt` watches the signal and calls `exit`. `Kill` cannot be watched, and a
+  fault in C code the program calls is a signal too.
+- **[`exec`](#becoming-another-program)**, which puts another program in this one's place.
+- **A thread the system refuses.** Where it will not give the runtime a thread it needs, or a new
+  thread its stack, the program stops with `avin: cannot start a thread: the system refused one`.
+- **A callback on a thread the program did not start**, where the binding does not say
+  `@threaded`: the trap has no thread of the program's to run a hook on.
+- **A hook that traps while it holds a lock**, which ends the program before the hooks left, as below.
 
 **A hook may run on another thread than the one that registered it**, while the program's other
 threads go on running, so its body is `@sendable`: it captures only sendable values, as a thread's
