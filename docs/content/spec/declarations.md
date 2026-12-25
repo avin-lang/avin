@@ -1141,7 +1141,7 @@ timed finished after 3 in 6 seconds
   [trait type](#impl) writes every method itself, so `super` is an error in both.
 - `super` cannot name an abstract method, a private method the code may not see, or a trait's `val`,
   and is no value of its own. A [static member](#static-members) has no `self`, so it has
-  no `super` either.
+  no `super` either, and neither has an actor or a machine, which names no parents.
 
 ### Exporting members
 
