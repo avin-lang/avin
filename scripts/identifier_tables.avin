@@ -1,0 +1,121 @@
+// Writes the two identifier tables at the end of `compiler/dev/avinlang/compiler/names.sysl`, the
+// code points from 0x80 on that start a name and those that only continue one, from a file of the
+// Unicode Character Database:
+//
+//     avin run scripts/identifier_tables.avin -- <ucd directory> compiler/dev/avinlang/compiler/names.sysl
+//
+// The directory holds `DerivedCoreProperties.txt` of the version `sysl.unicode` answers with,
+// 17.0.0, from `https://www.unicode.org/Public/17.0.0/ucd/`. Everything in `names.sysl` before the
+// first table stays as it is, but for the version its comment names.
+import avin.fs
+import avin.process
+
+val Limit: int = 0x110000
+
+val HexDigits: string = "0123456789abcdef"
+
+fail(message: string) -> Nothing
+  eprintln(message)
+  process.exit(1)
+
+readFile(name: string) -> string = fs.readText(name) match
+  Ok(text) -> text
+  Err(_) -> fail("cannot read " + name)
+
+hexValue(text: string) -> int
+  var n = 0
+  for ch in text.chars
+    val c = int(ch)
+    val d =
+      if '0' <= ch <= '9'
+        c - int('0')
+      elif 'A' <= ch <= 'F'
+        c - int('A') + 10
+      else
+        -1
+    if d < 0 then fail("not a hexadecimal number: " + text)
+    n = n * 16 + d
+  n
+
+// Marks the code points from 0x80 on that `text` gives the property `name`.
+property(text: string, name: string) -> Array[bool]
+  val found = Array.fill(Limit, false)
+  for line in text.lines
+    val hash = line.indexOf("#")
+    val content = (if hash >= 0 then line.slice(0, hash) else line).trim
+    val fields = content.split(";").map(f -> f.trim)
+    if content.nonEmpty and fields.length == 2 and fields(1) == name
+      val codes = fields(0)
+      val dots = codes.indexOf("..")
+      val first = hexValue(if dots >= 0 then codes.slice(0, dots) else codes)
+      val last = if dots >= 0 then hexValue(codes.slice(dots + 2, codes.byteLength)) else first
+      for c in first .. last
+        if c >= 0x80 then found(c) = true
+  found
+
+hex(n: int) -> string
+  var text = ""
+  var rest = n
+  for _ in 0..<5
+    text = HexDigits.slice(rest rem 16, rest rem 16 + 1) + text
+    rest = rest / 16
+  "0x" + text + "u32"
+
+// The declaration of a table: its runs, four to a line.
+table(name: string, values: Array[bool]) -> string
+  val runs = Buffer[string]()
+  var start = -1
+  for c in 0..Limit
+    val member = c < Limit and values(c)
+    if member and start < 0
+      start = c
+    elif not member and start >= 0
+      runs.addOne("(" + hex(start) + ", " + hex(c - 1) + ")")
+      start = -1
+  val found = runs.toVector
+  val out = StringWriter()
+  out.write(s"val $name: [${found.length}](u32, u32) = [\n")
+  var i = 0
+  while i < found.length
+    out.write("   ")
+    var k = i
+    while k < found.length and k < i + 4
+      out.write(" " + found(k) + ",")
+      k += 1
+    out.write("\n")
+    i += 4
+  out.write("]\n")
+  out.text
+
+// The version the file's first line names: `# DerivedCoreProperties-17.0.0.txt` is `17.0.0`.
+version(text: string) -> string
+  val first = text.lines(0)
+  val dash = first.indexOf("-")
+  val dot = first.indexOf(".txt")
+  if dash < 0 or dot < dash then fail("DerivedCoreProperties.txt does not name its version")
+  first.slice(dash + 1, dot)
+
+main(args: Vector[string]) -> int
+  if args.length != 2
+    eprintln("usage: identifier_tables <ucd directory> <names.sysl>")
+    return 2
+  val data = readFile(args(0) + "/DerivedCoreProperties.txt")
+  val source = readFile(args(1))
+  val begin = source.indexOf("val xid_start_ranges:")
+  val marker = "Character Database at **"
+  val named = source.indexOf(marker)
+  if begin < 0 or named < 0 then fail(args(1) + " does not hold the tables")
+  var head = source.slice(0, begin)
+  val from = named + marker.byteLength
+  val after = head.slice(from, head.byteLength)
+  head = head.slice(0, from) + version(data) + after.slice(after.indexOf("**"), after.byteLength)
+
+  val start = property(data, "XID_Start")
+  val more = property(data, "XID_Continue")
+  for c in 0..<Limit
+    if start(c) then more(c) = false
+  val written = head + table("xid_start_ranges", start) + "\n" + table("xid_continue_ranges", more)
+  fs.writeText(args(1), written) match
+    Ok(_) -> println("wrote " + args(1) + " from Unicode " + version(data))
+    Err(_) -> fail("cannot write " + args(1))
+  0
