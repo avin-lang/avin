@@ -158,12 +158,16 @@ None
 - **A literal type is a subtype of its root** (`string`, `int`, `long`, `char` or `bool`) and of every
   literal type that holds its values. It is laid out as its root, so a union of string literals costs
   what a string does, a `Vector[Method]` is a `Vector[string]` with no conversion, and `"GET" | string`
-  is `string`, an error naming the type to write. It has its root's members, traits and operators, and
+  is `string`, an error naming the type to write. A function varies by it too: a `() -> Method` is a
+  `() -> string`, and a `(string) -> int` a `(Method) -> int`. Inside another type it is rebuilt to
+  stand beside a class or as an `Any`: a `Vector[Method]` is no `Vector[Method | Dog]`. It has its root's members, traits and operators, and
   an operation yields the root, as on a [ranged or predicate
   type](/spec/contracts/#ranged-and-predicate-types).
 - **A literal has a literal type only where one is expected.** `val m = "GET"` is a `string`, and so is
   the element type of `["GET", "POST"]`; `val m: Method = "GET"` and `val ms: Vector[Method] = ["GET"]`
-  are checked against the set. A `var` of a literal type takes only its values. Where a value of a
+  are checked against the set. So is a call: with `o: Option[Method]`, `val m: Method =
+  o.getOrElse("POST")` checks `"POST"`, since the type expected of the call decides its type
+  parameters. A `var` of a literal type takes only its values. Where a value of a
   literal type and a literal agree on a type nothing declares, that type is the root.
 - **No other value enters without a test.** A `string` given where a `Method` is expected is an error,
   since nothing says which string it is. A `match` or `is` with a type pattern tests it, as `known`

@@ -18164,6 +18164,9 @@ private narrowed(c: *Checker, value: &TExpr, want: &Type) -> &TExpr
     val t = zonk(c, value.ty)
     if *t is ErrorType || *t is Nothing || admitted_by(c, t, id) then return value
     val root = narrow_root(c, want)
+    // A union each of whose members holds only values of a literal type, as `T | -1` is at a `T` of
+    // `0 | 1`, is taken out of it.
+    if c.aliases[id].literals.len() > 0 && all_down_to(c, t, want) then return TExpr(value.span, want, Reveal(TExpr(value.span, root, Box(value))))
     if !fits(c, t, root) then return value
     if c.aliases[id].literals.len() > 0
         // A literal type is entered by a literal or a value of a type holding only its values; any
@@ -21225,12 +21228,21 @@ private check_value(c: *Checker, e: &Expr, wanted: Option[&Type], used: bool) ->
     // form that yields one of its parts passes the type on to those parts instead, so each enters it
     // where it is written: a literal branch out of range is refused there, as the literal alone is.
     if narrow_id(c, zonk(c, want)) is Some(_)
-        if yields_a_part(e) then return narrowed(c, check_form(c, e, Some(zonk(c, want)), used), zonk(c, want))
+        // So is a call expected as a literal type: a type parameter its result names is the literal type,
+        // `o.getOrElse("POST")`, since no value of the root would enter it.
+        if yields_a_part(e) || (literal_values(c, want) is Some(_) && calls(e)) then return narrowed(c, check_form(c, e, Some(zonk(c, want)), used), zonk(c, want))
         return narrowed(c, check_value(c, e, Some(narrow_root(c, zonk(c, want))), used), zonk(c, want))
     if *zonk(c, want) is Union(_) then return union_value(c, e, zonk(c, want), used)
     if contextual_block_wanted(c, e, zonk(c, want)) then return lambda_expr(c, e, buf(), e, Some(zonk(c, want)), false)
     if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, check_form(c, e, expected, used), want), want), want), zonk(c, want))
     to_any(c, check_form(c, e, if yields_a_part(e) then expected else None, used))
+
+/** Whether `e` is a call, or a `?` on one. */
+private calls(e: &Expr) -> bool = e.kind match
+    Call(_, _) -> true
+    InfixCall(_, _, _, _) -> true
+    Propagate(value) -> calls(value)
+    _ -> false
 
 // Whether `e`, expected as `want`, is the body of a lambda made at that type: `want` is a function type
 // whose parameters are all contextual, and `e` is neither a lambda nor a function value already. A
@@ -30125,8 +30137,8 @@ private viewed(c: *Checker, x: &Type, to: &Type) -> &Type
     // A ranged or predicate value is a value of its base.
     val target = zonk(c, to)
     if literals_within(c, x, target) then return target
-    // A member of a union is a value of it as itself, not only as its base is.
-    if *target is Union(members) && narrow_id(c, x) is Some(_)
+    // A literal type is a value of a union holding it as itself, not only as its base is.
+    if *target is Union(members) && literal_values(c, x) is Some(_)
         for m in members
             if same_type(x, zonk(c, m)) || literals_within(c, x, zonk(c, m)) then return narrow_parts_widened(c, view_as(conformances(c), zonk(c, m), target), target)
     if narrow_base(c, x) is Some(b)
@@ -30173,7 +30185,23 @@ private narrow_parts_widened(c: *Checker, x: &Type, to: &Type) -> &Type
         Union(xs) -> *y match
             Union(ys) -> if narrow_members(c, xs, ys) && unions_laid_alike(zonk(c, x), y) then y else x
             _ -> x
+        // A function answering a value of a literal type answers one of a wider set and of the root, and
+        // one taking either takes the literal type.
+        Function(ps, result, sendable) -> *y match
+            Function(qs, wanted, _) ->
+                if ps.len() != qs.len() then return x
+                var params: Buf[&Type] = buf()
+                for i in 0..<ps.len()
+                    params.push(if literal_widens(c, qs[i], ps[i]) then qs[i] else ps[i])
+                Function(params, if literal_widens(c, result, wanted) then wanted else result, sendable)
+            _ -> x
         _ -> x
+
+/** Whether `a` is a literal type and `b` another holding its values, or its root. */
+private literal_widens(c: *Checker, a: &Type, b: &Type) -> bool
+    val x = zonk(c, a)
+    val y = zonk(c, b)
+    literal_values(c, x) is Some(_) && !same_type(x, y) && on_narrow_chain(c, x, y)
 
 // Whether each of the union members `xs` is one of `ys`, or of a ranged or predicate type with one of
 // them down its chain of bases.
@@ -38705,7 +38733,8 @@ private mismatch_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr, op
         val stored = assignment_hint(c, yielded_part(value), w)
         if stored != "" then return stored
     if scalar_union_inside(c, w, f) is Some(u)
-        val why = s"`${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
+        val why = if is_scalar_union(u) then s"`${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
+        else s"a value of a literal type inside another type becomes one of `${type_name(u)}` only when rebuilt"
         return rebuilding_call(c, w, f, yield_site(value), open) match
             Some(form) -> s"; write `$form`: $why"
             None -> s"; $why"

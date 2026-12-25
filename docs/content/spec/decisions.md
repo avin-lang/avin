@@ -20941,6 +20941,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **A literal keeps a literal type only where one is expected**; `val m = "GET"` is a `string`. WHY:
     inference stays as it is, and no program without literal types changes. ALTERNATIVE: a literal type
     for every literal, widened at a `var` or a type argument, which puts such types in every message.
+  - **A call written where a literal type is expected is checked as yielding that type**, so a type
+    parameter its result names is the literal type and its literal arguments are held to it:
+    `send(o.getOrElse("POST"))`. A ranged type is expected of a call as its root, and the result checked
+    as it enters. WHY: no value of the root enters a literal type, so the call would be refused.
+    ALTERNATIVE: writing the type argument at each such call.
+  - **Function types vary by literal types**, a `() -> "a"` being a `() -> string`, with no conversion.
+    ALTERNATIVE: as for a ranged type, whose functions vary by it nowhere; a lambda around each.
+  - **Inside another type a literal type over `string` stands for its root and for a wider set, not for a
+    union with a class nor for `Any`**, as a predicate type over `string` does. ALTERNATIVE: seeing it so,
+    since both are laid out alike, for every type over `string` together.
   - **A value of the root never enters unproved**: it is an error, not a check at run time as for a
     ranged type. WHY: the point of the type is that a wrong value is found while compiling.
     ALTERNATIVE: the trap a ranged type has. `Method(s)` asks for it where it is wanted.
