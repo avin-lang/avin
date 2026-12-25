@@ -72,7 +72,8 @@ a decision changes, this page and the chapter change together.
 - A class implementing a trait's method marks it `override`, whether the trait's method is abstract
   or has a default body, as an override of a superclass's method is marked. A trait's methods are
   public. A trait may override a default of a trait it requires, marked `override` and with a body;
-  in every type conforming to it, its body replaces the default. Redeclaring a required trait's
+  in every type conforming to it, its body replaces the default, of each required trait that has the
+  method. Redeclaring a required trait's
   method without `override` is an error.
 - A class conforms to a trait once: two different type argument lists for one trait, reached by any
   paths, are an error. A trait's own default bodies count as inherited implementations, so a

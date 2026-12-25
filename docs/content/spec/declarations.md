@@ -1274,9 +1274,12 @@ val n: Named = t
 - A trait's body declares methods and fields, all public, and no statements: it has no constructor.
   A trait cannot be instantiated.
 - **A trait may override a method of a trait it requires**, marked `override` and with a body:
-  `trait Square: Shape` with `override describe() -> string = …`. In every class and data type
-  conforming to the trait, its body replaces the required trait's default, or gives an abstract
-  method one, so a call through either trait's type reaches it. Like a class's override, it takes
+  `trait Square: Shape` with `override describe() -> string = …`. In every type conforming to the
+  trait, a built-in type included, its body replaces the required trait's default, or gives an
+  abstract method one, so a call through either trait's type reaches it. Where several required
+  traits have the method, the one override replaces it in each, and is checked against each: a type
+  conforming to `trait Merged: Loud, Polite` with `override hello() -> string = …` has that `hello`
+  alone, and `super[Loud].hello()` in it names one of the defaults. Like a class's override, it takes
   the defaults of the method it overrides. Declaring a required trait's method
   again without `override` is an error. Two traits overriding one default differently are two
   implementations, which a class conforming to both overrides.
@@ -2787,9 +2790,10 @@ passed by name, a method value), and it traps at that read rather than read what
 
   Up to and including the initializer of its last field, a body uses `self` only to read a field
   already set and to assign a field. Calling a method is an error however it is spelled — a bare
-  name, `self.describe()`, `super.describe()`, a trait's default included — and so are passing, storing or returning `self` and
-  making a lambda, a by-name argument or a local function that uses a field or `self`, or a method
-  value of `self` (`describe` named without a call), since each can read a field before it is set.
+  name, `self.describe()`, `super.describe()`, a trait's default included — and so are passing,
+  storing or returning `self` and making a lambda, a by-name argument or a local function that uses
+  a field or `self`, or a method value of `self` (`describe` named without a call), since each can
+  read a field before it is set.
   An object's body follows the same rule.
 
   *Why it is sound:* the body is straight-line code that sets the fields in the order written, so
