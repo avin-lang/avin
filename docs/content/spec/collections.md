@@ -160,7 +160,7 @@ sorted map's or set's `firstKey` and `lastKey`, a mutable tree map's `toTreeMap`
 `toBitMask`, and a queue's `front`, `frontOption`, `dequeue`, `dequeueOption` and `toQueue`, since
 dequeuing an immutable queue answers the element and the rest. Each answers from the
 collection without changing it. **What hands out something to change or to use up keeps its
-parentheses**: `iterator()`, `toArray()` and `toBuffer()`, each a fresh mutable object, and an
+parentheses**: `iterator()`, `toArray()`, `toBuffer()` and `toDeque()`, each a fresh mutable object, and an
 iterator's `next()` and `hasNext()`, a mutable collection's `clear()` and the rest of its changes. A
 collection of the program's own declares the accessors it implements the same way, `override length
 -> int = …`, since the shape is part of the signature; a public `val` field implements an abstract
@@ -195,7 +195,7 @@ parameterless accessors, and on an iterator they read from it: `it.head` takes o
 | `groupBy(key)` | `Map[K, Vector[T]]` | O(n) |
 | `groupMap(key, f)` | `Map[K, Vector[V]]` | O(n) |
 | `groupMapReduce(key, f, combine)` | `Map[K, V]` | O(n) |
-| `toList`, `toVector`, `toArray()`, `toBuffer()` | the collection, in order | O(n) |
+| `toList`, `toVector`, `toArray()`, `toBuffer()`, `toDeque()` | the collection, in order | O(n) |
 | `toSet` | `Set[T]` | O(n) |
 | `toMap`, on pairs | `Map[K, V]`, a later key's value replacing | O(n) |
 | `zipWithIndex` | `Vector[(T, int)]`, positions from 0 | O(n) |

@@ -21719,6 +21719,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   one needs no change. ALTERNATIVES: `minAfter` made strict (a silent change of answers); `minAfter`
   removed (breaks programs for a name); `maxUntil` for `maxBefore` (a second name for one that is
   not wrong).
+- Proposed 2026-12-24 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
+  and written with parentheses as it is, a new mutable object each time.
 
 ## Open
 
