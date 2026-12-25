@@ -7747,7 +7747,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Map` needs no change), and each concrete map overrides it with its own kind, so a call through
   `Map` answers maps of the receiver's kind. Sets keep `Iterable`'s `(Vector, Vector)` through
   `Set`, since a set is not a vector and `Set` cannot narrow it; the own-kind set `partition`
-  stays on the concrete types. Alternatives weighed: a `Set.partition` answering `(Set, Set)`
+  stays on the concrete types (amended below, branch `tour-wishes`: `Set` declares it too).
+  Alternatives weighed: a `Set.partition` answering `(Set, Set)`
   (conflicts with `Iterable`'s result, which is not a supertype of it). Alternatives weighed
   originally: trait methods answering `(Map, Map)` (the concrete type then could not
   narrow the result); two `filter` calls (calls `p` twice, which a predicate with an effect
@@ -21441,6 +21442,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
   a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
   own, a second meaning of "equal" that every key type would have to define.
+- Proposed 2026-12-24 (branch `real-order`): **on a type parameter `<`, `<=`, `>` and `>=` go by `Ord`'s
+  order whatever the type is, `real` included, and so do `real`'s `less`, `lessOrEqual`, `greater` and
+  `greaterOrEqual`; between two values written as `real`s, or as a distinct type of it, the operators
+  stay IEEE 754's** ([equality](/spec/equality-and-memory/#equality)). It replaces point (3) above. WHY:
+  `Ord` promises a total order and defines the four methods by `compare`, and generic code leans on it:
+  a heap's merge that swaps its arguments where `x <= y` fails never ended with a NaN in it, `<=` being
+  false both ways. ALTERNATIVES: point (3), one meaning for the operator everywhere, which leaves every
+  generic algorithm to remember `compare`; the total order on `real` too, which breaks with the numbers'
+  own standard. `==` through `T: Eq` stays false on NaN, as `equals` documents. `clamp` still leaves a
+  NaN as it is, and `max` and `min` still answer NaN: `real` has its own of each. In the library,
+  `Complex`'s `pow` asks for a NaN where it asked for a positive part, and zero raised to a NaN power
+  is now NaN, where it was infinite. **Review with the user**: one expression has two meanings by the
+  type it is written at.
 - Settled on the user's delegation 2026-12-24 (branch `regex-from`, asked for by texish's tokenizer): **[searching from a
   position](/spec/regex/#searching-from-a-position)** in `avin.regex`.
   - **A prepared text, `MatchInput(text)`**, is what a position is given in. It holds the characters
@@ -21623,6 +21637,58 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
   what a call answers (misses a call short of its last argument list). Review with the user: whether a
   call that answers a function should be exempt, for functions called for their effect.
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-data-types)): **how a data type's
+  invariants are read and checked, where the chapter was silent.** (1) A variant's clauses are checked
+  before the whole type's, which may rest on them; each list goes top to bottom. (2) One for the whole
+  type is checked for a variant with no fields too, so that it holds of every value. (3) A value made
+  while an invariant is being checked is checked itself: every value of the type then keeps the rule,
+  at the price that a clause making a value of its own type without end runs out of stack.
+  ALTERNATIVES: leaving values made in a clause unchecked (a clause could then hand out a broken one).
+  (4) The second place of a failure is `made at`, the expression that made the value.
+  ALTERNATIVES: `called at` (a `with` calls nothing). (5) A mirror of a Sysl or C type takes no
+  invariant. ALTERNATIVES: checking the values a binding answers with (those inside a collection or
+  passed to a callback would come through unchecked, as a ranged type's would).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` reports the first invariant broken, as an overload of the builder's `invalid` that takes the
+  variant's shape, and a builder without it cannot build a type with invariants**, an error at the
+  `derives` entry. The core library's decoders have it. WHY: it is the form the chapter gave, found as
+  the field's overload is; a builder written before still compiles until a type with invariants
+  derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
+  earlier); trapping where the hook is missing (a decoder its input could stop).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` makes a class's object with its whole constructor, unchecked, and then asks each clause the
+  object is held to, answering the first one broken; what the program's own code makes on the way still
+  traps.** The constructor of a class some `build` makes checks nothing, and every other call of it goes
+  through a function that calls it and then checks, so a class no `build` makes has the code it had. WHY:
+  a class's clauses may read what its body sets, so they can be asked only once it is over. ALTERNATIVES:
+  asking before the constructor runs (a clause on a field the body sets cannot be); telling the
+  constructor at run time (a word every construction would write and read); answering the trap of an
+  object the body or a default makes (it is the code's mistake, and says so where it is).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
+  read and checked, where the chapter was silent.** (1) Traits and objects take invariants as classes do.
+  A trait with one is implemented only by classes, and by every instance of a generic class or none, an
+  error at the impl. WHY: a data or built-in value is made with no call of the trait's check after it, so
+  it would be promised a rule nothing holds it to. ALTERNATIVES: checking a data type's values against
+  its traits' clauses as they are made (possible, since a data value never changes; worth adding once a
+  program wants it). (2) Clauses are checked the superclass's first, then those of the traits a class
+  adds, then its own, each once, and a failure names the type that declares the clause, which is where to
+  read it. (3) The second place is `made at` for construction, `after Account.lower at` for a call and
+  `after assigning Account.limit at` for a field; a method is named by the type the call sees.
+  ALTERNATIVES: naming the object's own class there (known only at run time). (4) A call the core library
+  makes on the object is a boundary, reported at the library's own line. (5) `val s = self; s.m()` and a
+  method value `other.m` are from outside, since the receiver as written decides, and reading a field
+  through a trait is not a call. (6) A multiple assignment is one assignment, so two related fields can be
+  changed together from outside. ALTERNATIVES: a check after each store (`(p.low, p.high) = (7, 9)` would
+  trap half-way). (7) A trap or a cancellation that leaves a check ends it: the deferred statements,
+  exit hooks and messages that follow are checked. (8) A handle on a Sysl or C type takes no invariant.
+  (9) An object called through a function type, `(int) -> int`, is not checked: the call names no method,
+  and every call of any function value would have to ask. ALTERNATIVES: checking inside the closure made
+  of the object (its own calls of itself would then be checked too).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
+  type record only where the type the call sees may have a subclass held to more; otherwise it is a direct
+  call.** The record holds the check only in a program that asks for it, so a program whose classes have no
+  invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
+  for by every program).
 - Settled on the user's delegation 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
   structure as an LLVM parameter, and `-O0` keeps clang's own choice of instruction selector.** On
   64-bit ARM, clang at `-O0` uses one selector and falls back to another for a function the first
@@ -21715,8 +21781,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
   - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
     whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
-    It is not complete: what is stored through a shared, trait or callback-lent handle is not seen, nor
-    is what C code Sysl calls keeps without its declaration saying so.
+    It is not complete: what is stored in a handle held in an `Option`, a collection or a mirror, or one a
+    callback is given or answers, is not seen, nor is what C code Sysl calls keeps without its declaration
+    saying so.
     ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
     parameter saying it is borrowed (says what the type says already).
   - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are
@@ -21725,6 +21792,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
+- Proposed 2026-12-24 (branch `lent-arrays`; [filled arrays](/spec/sysl-bindings/#filled-arrays)): **an
+  `Array[byte]` that is a binding's own parameter is lent for the call where Sysl's compiler finds that the
+  call keeps nothing of it, and copied in and back where it keeps the slice or the check cannot tell.** WHY:
+  the shims lent every such array in place, and a Sysl function that kept the slice read freed memory after
+  a collection. Lending is what makes reading a file or a socket cost no copy, and a copy is what the binding
+  promised, so a function that keeps its slice works as written, and only it pays.
+  ALTERNATIVES: refusing the binding, as a kept `ByteView` is (breaks bindings that are right by the
+  promise, and the cure it could name, a `Vector[byte]`, loses what the function writes); always copying
+  (slows every read and write). What it costs: whether a callback's writes to the array during the call are
+  seen depends on what the Sysl function does, which the chapter says.
+  - **The check sees every handle passed by itself**: a call lent bytes takes each handle's reference from a
+    parameter that is always empty where that holds one, so Sysl follows the value a `shared`, trait or
+    callback-lent handle holds too, and a `ByteView` gains the same. An array beside a handle in an
+    `Option`, a collection or a mirror, or one a callback is given or answers, is copied.
 
 - Proposed 2026-12-24 (branch `search-length`; [collections](/spec/collections/#methods-every-iterable-has)):
   **a method of `Seq` walks a sequence whose `knownSize` is `-1`, and a `Queue`, instead of reading it by
@@ -21736,6 +21817,121 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: a new member of `Seq` that says whether a sequence can change (one more thing to write,
   and wrong answers where it is forgotten); a binary search that steps through a list to each element
   it looks at (no copy, but about as much time, and a second loop to keep right).
+- Proposed 2026-12-24 (branch `tour-wishes`): **`partition` of a set or a map answers the receiver's own
+  kind, wherever its `filter` does** ([collections](/spec/collections/)). `Set`, `SortedSet` and
+  `SeqSet` declare it, so a set literal's or a `Set`'s parts are sets, as a `TreeSet`'s already were;
+  every map has the form that takes the entry as one pair beside the one that takes a key and a
+  value, as `filter` has both; and the mutable sets and maps have it, a map's parts keeping its
+  default. This replaces "a set's partition through a trait is `Iterable`'s" above. A trait's method
+  hides one `Iterable` adds, whatever each answers, as `Set.map` does, so nothing stood in the way.
+  WHY: `s.partition(p)` is `(s.filter(p), s.filter(x -> not p(x)))` with one pass, and what it answers
+  should not depend on whether the set's static type is `Set` or `TreeSet`. BREAKS: a program that
+  used the parts of a `Set`, of a mutable set or map, or of a map split by a function of one pair, as
+  vectors: indexing one, `sortBy`, `old.map(e -> e.0).sorted` on a map's part (now `old.keys.sorted`),
+  comparing it with a vector, or a `map` that relied on keeping equal
+  results. `s.toVector.partition(p)` is the old meaning. ALTERNATIVES: leaving vectors through the
+  trait (the inconsistency reported); vectors everywhere (loses the own kinds that exist). Left as they
+  are: `List`, `Array`, `ArraySeq`, `Buffer`, `Deque` and `Queue`, whose `filter` keeps their kind and
+  whose `partition` answers vectors by the user's decision of 2026-11-04 on `Iterable`'s methods.
+  Review with the user: whether they should follow.
+- Proposed 2026-12-24 (branch `tour-wishes`): **`minFrom(k)` and `maxTo(k)` are the nearest entries that
+  may be `k` itself**, on `SortedMap`, `SortedSet` and the mutable tree and bit collections. The
+  slices already say it: `From` is at least, `To` at most, `Until` less than. So `minFrom(k)` is the
+  first of `rangeFrom(k)` and `maxTo(k)` the last of `rangeTo(k)`, which had no name. `maxBefore`
+  leaves its key out, as its name says, and stays. `minAfter` includes its key, which its name denies;
+  it stays as another name for `minFrom`, unchanged, since Avin has no way to mark a name deprecated.
+  In both traits `minFrom` is written on `minAfter` and `maxTo` on `rangeTo`, so a class implementing
+  one needs no change. ALTERNATIVES: `minAfter` made strict (a silent change of answers); `minAfter`
+  removed (breaks programs for a name); `maxUntil` for `maxBefore` (a second name for one that is
+  not wrong).
+- Proposed 2026-12-24 (branch `tour-wishes`): **A `mutable.PriorityQueue` displays its elements greatest
+  first**, `[9, 5, 3]`, the order of `dequeue` and `toSortedVector()`, from a sorted copy. WHY: that is
+  the order the queue is for, and the same elements always show alike where no two compare equal.
+  ALTERNATIVE: the order it iterates in, as every other collection displays: O(n) and in step with
+  `mkString`, but heap order reads as a mistake and depends on the history of the queue.
+- Proposed 2026-12-24 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
+  and written with parentheses as it is, a new mutable object each time.
+- Proposed (branch `tour-checks`; [declarations](/spec/declarations/#tests)): **`should_trap: "text"`
+  looks for its text in the report of the trap that stopped the test**, and no longer in everything
+  the test printed. The report is whole: how it begins, an actor's name with it, the reason, the places
+  and a deadlock's threads. WHY: a test that prints the text it waits for passed on any trap at all, so
+  it proved nothing. ALTERNATIVES: standard error only (a test may print there too); the reason alone
+  (an escalated failure's actor and a deadlock's threads are worth expecting); counting a trap that
+  failed only an actor (the test did not stop by it: such a test reads the actor's end instead).
+- Proposed (branch `tour-checks`; [display](/spec/equality-and-memory/)): **a `data` type that a field
+  leaves without `Display` or `Debug` is shown, as an `Any`, with its fields all the same**, each by the
+  type it has: `Room(hall, 12, Light)`, where it was `Room`. The type still has no `Display`, so a hole of
+  an interpolated string and a `[T: Display]` bound refuse it, naming the field. WHY: one field hid all
+  the others, and `println` takes any value by a settled decision, so what it shows should lose nothing it
+  can show. ALTERNATIVES: refusing the value at `println`, as the chapter read (`print` and `println`
+  would be unlike every other `Any` parameter, a collection of such values or generic code would still
+  reach them, and a class with no `Display` prints today); showing a class's constructor parameters too
+  (they may be private, and a class says what it shows by declaring `Display`).
+- Proposed (branch `tour-checks`; [what givens are for](/spec/contextual-parameters/#what-givens-are-for)):
+  **the standard library's types that hold plain values are refused as a given's type and a contextual
+  parameter's, as built-in types are**: every type of the core library with type arguments (the
+  collections and their traits, `Option`, `Either`, `Result`), `Range`, `BitSet`, `BigInt`, `BigDecimal`,
+  `Rational`, `Complex`, `Quaternion` and the mutable collections. WHY: a given `Vector[int]` would be given
+  wherever a `Vector[int]` is asked for, the reason `int` is refused, and that these are declared as
+  classes is the library's own affair. No library module or package used one; two tests kept a log in a
+  `Buffer[string]`. ALTERNATIVES: refusing only what a literal makes (a `Buffer` and an `Option` say no
+  more of themselves); refusing every library type (a `Writer` or a `Logger` is what a given is for);
+  leaving them allowed and saying so (the rule would then turn on how the library is written).
+
+- Proposed (branch `trap-details`; [maps](/spec/collections/)): **the trap for a key a map does not hold
+  shows the key: `key not found in the map: "Cy"`.** It is shown as `debug` does, so `"1"` and `1` differ,
+  in the first 60 characters and `…` where it is longer, for the immutable and the mutable maps alike.
+  Whether the key's type has a `Debug` is asked where the program is compiled for it, so `Map[K, V]` keeps
+  no bound on `K`, and a key without one is not shown. The text is made by a function of its own that is
+  called only where the key is missing, and each immutable map's `apply` looks the key up and traps in one
+  loop, since a caller that kept the key for the trap across `get` would pay for it on every lookup: a key
+  that is found is found in 12% to 50% less time than before. ALTERNATIVES: the key's `Display`, which shows no difference
+  between a text and a number; a bound on `K`, which a map of functions or handles would fail. Review with
+  the user: a key may be private, a session's token, and a contract's failure shows no string of its own
+  accord for that reason.
+
+- Proposed (branch `trap-details`; [contracts](/spec/contracts/#a-trap-in-a-clause)): **a trap in the code of
+  a contract clause says so, on a line between its places: ``checking `require n div k > 0` ``, then `called
+  at` or `returning at`, as the clause's own failure has.** The reason stays the trap's own. The clause is
+  part of the trap site, constant data of the size it had, so only an operation in a clause that may trap
+  costs anything: a store of the clause's second place before a call, and nothing before a check compiled
+  in line. ALTERNATIVES: naming the clause for a trap in any function it calls too, which needs the
+  context to say for the whole of every check that one is being made; the clause in the reason,
+  which would change what a `should_trap` and an actor's `Failed` hold.
+
+- Proposed (branch `trap-details`; [deadlock](/spec/threads/#deadlock)): **a deadlock's report says how many
+  futures and tasks given to a pool were never started**, on a line after the threads: `never started: 3
+  futures or tasks, every thread of their pool waiting`. They are counted by the pools as the report is
+  made, so nothing is counted before. A task may be a future's body, a function given to `map` or
+  `onComplete`, an actor's turn or an `execute`, which the pool does not tell apart. ALTERNATIVE: where
+  each was made, which every future would have to keep.
+
+- Proposed (branch `trap-details`; [running out of stack](/spec/errors/)): **the report of a stack
+  overflow names the function the thread was in: `in Tree.depth`.** The handler reads the name from the
+  program's symbol table, with loads and system calls a signal handler may make, on its own stack. Avin
+  functions keep no frame records, so the function that called one of the standard library's is not
+  found, and the library's is named; nothing is guessed from what else the stack holds. ALTERNATIVES: a table
+  of functions in the program, which keeps every function's code and grows every program; a frame record in
+  every function, which costs each call.
+
+- Proposed (branch `trap-details`; [profiling](/getting-started/profiling/#what-a-row-is)): **a function whose
+  name and line another function called has too is shown with its column, `lambda in main words.avin:9:38`**,
+  and no other is, so the reports there are stay as they were. ALTERNATIVE: the column always, one more
+  number on every line to tell apart what is rarely alike.
+
+- Proposed (branch `trap-details`; [`avin.cli`](/spec/system-library/#avincli)): **an option may hold a `Date`,
+  a `Time` or a `DateTime`: `Parser.date`, `time` and `dateTime`, read by `Args.date`, `dateOption` and
+  `dates`, and so for the others.** A bad one names the option and how a date is written, `` `--today` needs a
+  date written YYYY-MM-DD, not `x` ``, or the part out of its range; a TOML file gives one as its own date and
+  not as a string, as for a number. Asking for one neither given nor defaulted traps, since no date
+  stands for none, and `dateOption` is how a program asks. ALTERNATIVES: 1970-01-01 for none, as an int
+  reads 0, which would pass for a date the user gave; `Args.date` answering an `Option`, which every
+  required or defaulted option would have to open. An instant or a zoned time is left out: either needs an
+  offset, which few type.
+
+- Proposed (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
+  arguments without `--check`**: ``2 files are not formatted; `avin fmt --width 80 src` rewrites them``, each
+  argument quoted as a shell needs.
 
 ## Open
 

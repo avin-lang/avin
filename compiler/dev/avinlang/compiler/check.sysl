@@ -180,6 +180,20 @@ struct ClassSymbol
      * there, and every position of the trait such a method implements (`mark_static_impl_methods`).
      * No subclass overrides them. */
     static_slots: Buf[usize]
+    /** The function checking the `invariant` clauses it declares, where it has any
+     * (`declare_class_invariants`). */
+    invariant: Option[usize] = None
+    /** The function answering what a failure of them would say. */
+    broken: Option[usize] = None
+    /** The function making an object with the constructor and then checking it, where a derived `build`
+     * makes one of the class: the constructor then checks nothing (`unproven_object`). */
+    proving: Option[usize] = None
+    /** Those functions of every clause its objects are held to: of its superclasses, the furthest
+     * first, of its traits, and its own. */
+    guards: Buf[usize] = buf()
+    /** Whether a type below it has an invariant, and whether one is held to more than it is. */
+    guarded_below: bool = false
+    varied: bool = false
 
 /** A field a trait declares with a value. The trait reads it through `getter`, the `val` the field
  * is to every type conforming to it, and assigns a `var` one through `setter`; `init` computes its
@@ -263,6 +277,14 @@ struct DataSymbol
     functions: Buf[&Type]
     /** For a type whose values are functions, the `apply` a call of one as a function runs. */
     call: Option[usize]
+    /** The functions of the invariants written for the whole type. */
+    invariants: InvariantFunctions = InvariantFunctions(None, None)
+
+/** The two functions made of a list of `invariant` clauses, where there are any (`declare_invariants`):
+ * `check` traps where one fails, and `broken` answers what that trap would say, "" where all hold. */
+struct InvariantFunctions
+    check: Option[usize]
+    broken: Option[usize]
 
 /** One constructor of a data type. */
 struct VariantSymbol
@@ -278,6 +300,8 @@ struct VariantSymbol
     /** The instance of its type a refined variant makes, in `params`; none for a variant that makes
      * the type at the type's own parameters. */
     result: Option[&Type]
+    /** The functions of the invariants written under the variant. */
+    invariants: InvariantFunctions = InvariantFunctions(None, None)
 
 /** A variant, by its data type's index and its own position among the type's variants. */
 struct VariantRef
@@ -1019,6 +1043,15 @@ struct Checker
     lambda_scopes: Map[usize, GenericScope] = map()
     /** Each function's checked contract, by symbol, for the functions that have one. */
     contracts: Map[usize, TContract] = map()
+    /** The name of the type each function made of `invariant` clauses is of, by its symbol, and of
+     * those the ones that answer what a failure would say (`InvariantFunctions.broken`). */
+    invariant_types: Map[usize, string] = map()
+    invariant_answers: Map[usize, bool] = map()
+    /** Whether the data value about to be made has its invariants left unchecked (`Unproven`): read,
+     * and cleared, where it is made. */
+    unproven: bool = false
+    /** The locals keeping an object made with its invariants left unchecked, as `root.local`. */
+    unproven_objects: Map[string, bool] = map()
     /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
      * clause, or the operand of an `old`, which decides what `result` and `old` mean. */
     contract_mode: u8 = 0
@@ -1771,6 +1804,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for id in 0..<c.classes.len()
         link_methods(&c, id, &linked)
     place_traits(&c)
+    declare_class_invariants(&c)
     mark_self_read_out(&c)
     refuse_restated_self_conformances(&c)
     for id in 0..<c.classes.len()
@@ -1849,6 +1883,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         settle_global(&c, g)
     check_tests_impls(&c)
     check_tests_files(&c)
+    mark_invariants(&c)
     check_expansion(&c)
     check_tailrec(&c)
     var reach = reach_graph(&c)
@@ -1991,7 +2026,7 @@ private check_tests(c: *Checker) -> Buf[TestCase]
     tests
 
 // What `@test`'s arguments say about a test: a description first, a string that is not empty; then
-// `should_trap`, alone or with the text the run must print; `timeout`, whole seconds from 0 to
+// `should_trap`, alone or with the text the trap's report must hold; `timeout`, whole seconds from 0 to
 // 2147483; and `ignore` with the reason the test is not run. Each at most once.
 private read_test_arguments(c: *Checker, unit: usize, a: Annotation, function: string, test: *TestCase)
     var timed = false
@@ -4431,6 +4466,60 @@ private declare_variants(c: *Checker, unit: usize)
             variants.push(VariantSymbol(v.name, v.span, names, fields, field_defaults(c, unit, id, v, params, names, fields), params, result))
         c.data[id].variants = variants
         c.generic = outer_generic
+        declare_data_invariants(c, id)
+
+// The functions of data type `id`'s invariants. A variant's take the value as `self` and then its
+// fields, each under its own name, so a clause reads them bare; the whole type's take `self` alone.
+private declare_data_invariants(c: *Checker, id: usize)
+    val d = c.data[id]
+    if mirror_target(d.decl) is Some(_) || c_struct_type(d.decl) is Some(_)
+        for clause in d.decl.invariants
+            c.note(d.unit, clause.span, MirrorInvariant)
+        for v in d.decl.variants
+            for clause in v.invariants
+                c.note(d.unit, clause.span, MirrorInvariant)
+        return
+    c.data[id].invariants = invariant_functions(c, id, "", own_type(d, id), d.decl.type_params, buf(), buf(), d.decl.invariants)
+    for i in 0..<d.variants.len()
+        val v = d.variants[i]
+        for written in d.decl.variants
+            // A variant declared again was reported and left out.
+            if written.span.start != v.span.start then continue
+            c.data[id].variants[i].invariants = invariant_functions(c, id, v.name, v.result.unwrap_or(own_type(d, id)), v.params, v.field_names, v.fields, written.invariants)
+
+private const MirrorInvariant: string = "a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one"
+
+/** The two functions of the invariants `clauses` of data type `id`, of its variant `variant` or, where
+ * that is "", of the whole type: over a value of `self_type` and the variant's fields. */
+private invariant_functions(c: *Checker, id: usize, variant: string, self_type: &Type, type_params: Buf[TypeParam], field_names: Buf[string], fields: Buf[&Type], clauses: Buf[ContractClause]) -> InvariantFunctions
+    if clauses.len() == 0 then return InvariantFunctions(None, None)
+    val d = c.data[id]
+    val at = clauses[0].span.to(clauses[clauses.len() - 1].span)
+    var params: Buf[&Type] = buf()
+    var names: Buf[string] = buf()
+    var defaults: Buf[Option[usize]] = buf()
+    params.push(self_type)
+    names.push("self")
+    defaults.push(None)
+    for i in 0..<fields.len()
+        params.push(fields[i])
+        names.push(field_names[i])
+        defaults.push(None)
+    val what = if variant == "" then d.name else d.name + "." + variant
+    var made: Buf[usize] = buf()
+    for answers in [false, true]
+        val body = if answers then Expr(at, StringLit("")) else Expr(at, UnitLit)
+        val decl = Function(buf(), at, at, d.name, type_params, buf(), None, Some(body), buf(), false, clauses)
+        val f = c.symbols.len()
+        val result: &Type = if answers then Str else Unit
+        c.symbols.push(FunctionSymbol(d.unit, d.module_name, what + (if answers then ".broken" else ".invariant"), decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, data_owner(id), type_params, None, false, false, "", None, false))
+        c.states.push(0)
+        c.bodies.push(None)
+        c.locals.push(buf())
+        c.invariant_types.put(f, d.name)
+        if answers then c.invariant_answers.put(f, true)
+        made.push(f)
+    InvariantFunctions(Some(made[0]), Some(made[1]))
 
 /** Whether variant `v` of `d` is refined: it declares type parameters of its own, or makes an
  * instance of its type other than the one at the type's own parameters, `-> Expr[T]` for
@@ -4836,7 +4925,7 @@ private declare_fields(c: *Checker, unit: usize)
 private is_open(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier != ""
 
 /** Whether a class is abstract, so it cannot be instantiated: an abstract class or a trait. */
-private is_abstract_class(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier == "abstract" || is_trait(c, k)
+is_abstract_class(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier == "abstract" || is_trait(c, k)
 
 /** Whether a class symbol is a trait. */
 is_trait(c: *Checker, k: usize) -> bool = c.classes[k].decl.modifier == "trait"
@@ -6771,7 +6860,7 @@ private owner_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class 
     None -> c.symbols[f].decl.name
 
 /** A member as its declaring type names it: `Shape.scale`. */
-private member_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class match
+member_label(c: *Checker, f: usize) -> string = c.symbols[f].owner_class match
     Some(k) -> s"${c.classes[k].name}.${c.symbols[f].decl.name}"
     None -> c.symbols[f].decl.name
 
@@ -7282,7 +7371,7 @@ private collect_traits(c: *Checker, t: &Type, out: *Buf[&Type])
     if c.classes[k].superclass is Some(sup) then collect_traits(c, substitute(sup, class_owner(k), args), out)
 
 /** The ids of the traits class `k` conforms to, each once. */
-private conformed_traits(c: *Checker, k: usize) -> Buf[usize] = trait_ids(c, own_class_type(c.classes[k], k))
+conformed_traits(c: *Checker, k: usize) -> Buf[usize] = trait_ids(c, own_class_type(c.classes[k], k))
 
 /** The ids of the traits data type `d` conforms to through its impls, each once. */
 private data_traits(c: *Checker, d: usize) -> Buf[usize] = trait_ids(c, own_type(c.data[d], d))
@@ -9803,6 +9892,11 @@ private signature(c: *Checker, unit: usize, module_name: string, f: &Function, o
         elif name == "field_unset"
             if module_name != CoreModule then c.note(unit, f.name_span, s"`$name` is an intrinsic of the core library")
             elif params.len() != 0 || type_params.len() != 1 || !(*result.unwrap_or(Unit) is TypeVar(_, _, _)) then c.note(unit, f.name_span, s"intrinsic `$name` takes no value and answers its type parameter")
+        // The trap for a key its map does not hold, `[K](key: K) -> Nothing`, the standard library's maps':
+        // it shows the key where the type it is compiled for has a `Debug`.
+        elif name == "missing_key"
+            if !(module_name == CoreModule || module_name.starts_with("avin.")) then c.note(unit, f.name_span, s"`$name` is an intrinsic of the standard library's maps")
+            elif params.len() != 1 || type_params.len() != 1 || !(*result.unwrap_or(Unit) is Nothing) then c.note(unit, f.name_span, s"intrinsic `$name` takes a key and answers `Nothing`")
         // Its type parameter's instance as a `FieldType`, made where the program is compiled for each
         // type, `[A]() -> FieldType`: what `Shaped`'s `typeOf` answers.
         elif name == "type_of"
@@ -10171,6 +10265,14 @@ intrinsic_entry(name: string) -> Option[(string, Buf[&Type], &Type)]
         // The closure that names the idle actors, which a deadlock's report runs, and the array of one
         // string it leaves the names in.
         entry = "avin_rt_idle_actors"
+        var none: Buf[&Type] = buf()
+        params.push(Function(none, Unit, false))
+        params.push(AnyType)
+        result = Unit
+    elif name == "unstarted_tasks"
+        // The closure that counts the tasks no thread of a pool has taken, which a deadlock's report
+        // runs, and the array of one string it leaves the line in.
+        entry = "avin_rt_unstarted_tasks"
         var none: Buf[&Type] = buf()
         params.push(Function(none, Unit, false))
         params.push(AnyType)
@@ -11471,7 +11573,7 @@ private same_declaration(a: &Type, b: &Type) -> bool = *a match
         _ -> false
     _ -> false
 
-private type_name_quoted(t: &Type) -> string = s"`${type_name(t)}`"
+type_name_quoted(t: &Type) -> string = s"`${type_name(t)}`"
 
 /** A type held to `Sendable` before the type of a field it holds was known. */
 struct LateSendable
@@ -12301,7 +12403,7 @@ private pattern_binds(p: &TPattern, bound: *Buf[usize])
 
 /** The expressions directly inside `e` that are evaluated where `e` is, in order: not the bodies of
  * the closures it makes, nor a lazy value's initializer. */
-private texpr_children(e: &TExpr) -> Buf[&TExpr]
+texpr_children(e: &TExpr) -> Buf[&TExpr]
     var out: Buf[&TExpr] = buf()
     e.kind match
         Call(_, args, _) -> push_all(&out, args)
@@ -12320,6 +12422,7 @@ private texpr_children(e: &TExpr) -> Buf[&TExpr]
         StoreField(object, _, value, _) ->
             out.push(object)
             out.push(value)
+        CheckInvariant(receiver, _, _) -> out.push(receiver)
         StoreGlobal(_, value, _) -> out.push(value)
         Block(items) -> push_all(&out, items)
         Let(_, value) -> out.push(value)
@@ -18921,7 +19024,14 @@ private check_function(c: *Checker, id: usize)
         if forwarding is Some(_) then c.muted += 1
         if symbol.constructor then check_constructor(c, id, None)
         else check_definition(c, id, subjects)
-        check_contract(c, id)
+        // A type's invariants are checked, and their mistakes reported, in the function that traps; the
+        // one that answers instead reads the same clauses again.
+        if c.invariant_answers.get(id) is Some(_)
+            c.muted += 1
+            check_contract(c, id)
+            c.bodies[id] = Some(broken_invariant_body(c, id))
+            c.muted -= 1
+        else check_contract(c, id)
         if forwarding is Some(w)
             c.muted -= 1
             if c.muted_notes > muted_before then report_forwarder_mismatch(c, w)
@@ -19026,7 +19136,8 @@ private check_contract(c: *Checker, id: usize)
             c.contract_names = Some(c.symbols[source].param_names)
             c.unit_override = Some(clause_unit)
             c.muted += 1
-        val form = if clause.guarantee then "an `ensure` clause" else "a `require` clause"
+        val word = if c.invariant_types.get(id) is Some(_) then "invariant" elif clause.guarantee then "ensure" else "require"
+        val form = if word == "require" then "a `require` clause" else s"an `$word` clause"
         refuse_effects(c, clause_unit, clause.condition, form)
         if clause.guarantee && result_local is None
             val x = c.body.locals.len()
@@ -19036,7 +19147,7 @@ private check_contract(c: *Checker, id: usize)
         c.contract_mode = if clause.guarantee then ContractEnsure else ContractRequire
         var condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
-            c.note(clause_unit, clause.condition.span, s"expected `bool` for the condition of this `${if clause.guarantee then "ensure" else "require"}` clause, found ${type_name_quoted(condition.ty)}")
+            c.note(clause_unit, clause.condition.span, s"expected `bool` for the condition of this `$word` clause, found ${type_name_quoted(condition.ty)}")
         var message: Option[&TExpr] = None
         if clause.message is Some(m)
             refuse_effects(c, clause_unit, m, form)
@@ -19058,10 +19169,114 @@ private check_contract(c: *Checker, id: usize)
         if clause.guarantee then ensures.push(checked) else requires.push(checked)
     c.contract_source = outer_source
     c.body.visible.truncate(mark)
-    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local))
+    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local, c.invariant_types.get(id).unwrap_or("")))
     c.contract_mode = outer_mode
     c.contract_olds = outer_olds
     c.contract_owner = outer_owner
+
+// The body of the function answering what a broken invariant would trap with, "" where every clause
+// holds: made of the clauses `check_contract` has just checked, which leave its contract. The text is
+// the trap's own, the message or the condition as written and the values it compared.
+private broken_invariant_body(c: *Checker, id: usize) -> &TExpr
+    val clauses = c.contracts.get(id).unwrap_or(no_contract()).requires
+    val of_object = c.symbols[id].owner_class is Some(_)
+    c.contracts.put(id, if of_object then TContract(buf(), buf(), buf(), None, c.invariant_types.get(id).unwrap_or("")) else no_contract())
+    val prefix = s"invariant of ${c.invariant_types.get(id).unwrap_or("")} failed: "
+    var rest: &TExpr = TExpr(c.symbols[id].decl.span, Str, StrConst(""))
+    for k in 0..<clauses.len()
+        val clause = clauses[clauses.len() - 1 - k]
+        val at = clause.condition.span
+        val said = clause.message match
+            Some(m) -> joined_text(TExpr(at, Str, StrConst(prefix)), m)
+            None ->
+                var shown: &TExpr = TExpr(at, Str, StrConst(""))
+                for j in 0..<clause.shown.len()
+                    shown = clause.shown[clause.shown.len() - 1 - j] match
+                        ShowValue(text, value) -> joined_text(TExpr(at, Str, StrConst(text)), joined_text(value_text(c, at, value), shown))
+                        ShowWhile(link) -> TExpr(at, Str, If(link, shown, Some(TExpr(at, Str, StrConst("")))))
+                joined_text(TExpr(at, Str, StrConst(prefix + s"`${clause.text}`")), shown)
+        rest = TExpr(at, Str, If(clause.condition, rest, Some(said)))
+    rest
+
+private joined_text(left: &TExpr, right: &TExpr) -> &TExpr = TExpr(left.span, Str, Arith(Add, left, right, left.span))
+
+// `value`, a number, a `char` or a `bool`, as a trap shows it: a `char` quoted.
+private value_text(c: *Checker, at: Span, value: &TExpr) -> &TExpr
+    val shown = if *zonk(c, value.ty) is Char then "quoteChar" else "displayString"
+    check_expr(c, plain_call(at, core_path(shown), one(checked_slot(c, value))), Some(Str))
+
+// A data value made as `kind` says, whose parts are `args`, by variant `v` with its type parameters at
+// `type_args`, and then held to its invariants: the variant's, then the whole type's. The parts are
+// kept in locals, since the check reads them too. A type with no invariant is made as `kind` alone.
+private proven(c: *Checker, at: Span, v: VariantRef, ty: &Type, type_args: Buf[&Type], args: Buf[&TExpr], hidden: Buf[&Type]) -> TExprKind
+    val of_variant = c.data[v.data].variants[v.index].invariants.check
+    val of_type = c.data[v.data].invariants.check
+    if of_variant is None && of_type is None then return Construct(v.index, args, hidden)
+    var items: Buf[&TExpr] = buf()
+    var parts: Buf[&TExpr] = buf()
+    for a in args
+        // An argument that never finishes ends the code there.
+        if *a.ty is Nothing then return Construct(v.index, args, hidden)
+        val held = hidden_local(c, a.ty)
+        items.push(TExpr(a.span, Unit, Let(held, a)))
+        parts.push(TExpr(a.span, a.ty, Local(held)))
+    val value = hidden_local(c, ty)
+    val read = TExpr(at, ty, Local(value))
+    items.push(TExpr(at, Unit, Let(value, TExpr(at, ty, Construct(v.index, parts, hidden)))))
+    if of_variant is Some(f)
+        var given: Buf[&TExpr] = buf()
+        given.push(read)
+        for p in parts
+            given.push(p)
+        items.push(TExpr(at, Unit, Call(f, given, type_args)))
+    if of_type is Some(f)
+        var given: Buf[&TExpr] = buf()
+        given.push(read)
+        items.push(TExpr(at, Unit, Call(f, given, data_args(c, v.data, ty, type_args))))
+    items.push(read)
+    Block(items)
+
+// The type arguments of data type `id` in `ty`, one of its instances, or, where `ty` is not settled to
+// be one, the first of a variant's, `type_args`, which begin with the type's own.
+private data_args(c: *Checker, id: usize, ty: &Type, type_args: Buf[&Type]) -> Buf[&Type]
+    if *zonk(c, ty) is Data(_, _, own) then return own
+    var out: Buf[&Type] = buf()
+    for i in 0..<c.data[id].decl.type_params.len()
+        out.push(if i < type_args.len() then type_args[i] else ErrorType)
+    out
+
+// What the invariants of variant `variant` of data type `id`, or with none those of the whole type,
+// say is wrong with `value`, made from `fields`: a string, "" where nothing is (`BrokenInvariant`).
+private broken_invariant(c: *Checker, at: Span, id: usize, variant: Option[usize], value: &Expr, fields: Buf[&Expr]) -> &TExpr
+    val made = check_expr(c, value, None)
+    val functions = variant match
+        Some(i) -> c.data[id].variants[i].invariants
+        None -> c.data[id].invariants
+    val f = functions.broken match
+        Some(f) -> f
+        None -> return TExpr(at, Str, StrConst(""))
+    var args: Buf[&TExpr] = buf()
+    args.push(made)
+    if variant is Some(_)
+        for x in fields
+            args.push(check_expr(c, x, None))
+    TExpr(at, Str, Call(f, args, data_args(c, id, made.ty, buf())))
+
+// The same of the object `value` and the clauses its class, or a class or trait it has, `holder`, declares
+// (`BrokenObject`).
+private broken_object(c: *Checker, at: Span, holder: usize, value: &Expr) -> &TExpr
+    val made = check_expr(c, value, None)
+    val f = c.classes[holder].broken match
+        Some(f) -> f
+        None -> return TExpr(at, Str, StrConst(""))
+    val type_args = trait_view(c, made.ty, holder) match
+        Some(t) -> *t match
+            Class(_, _, own) -> own
+            _ -> buf()
+        None -> buf()
+    var args: Buf[&TExpr] = buf()
+    args.push(made)
+    TExpr(at, Str, Call(f, args, type_args))
 
 // A clause of function `id` with no message whose condition is a comparison: the condition with each
 // operand whose value its failure shows kept in a local as it is evaluated, so none is evaluated
@@ -21149,6 +21364,13 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         narrow_id(c, want) match
             Some(id) -> narrow_answer_query(c, e.span, id, "admit", given)
             None -> TExpr(e.span, ErrorType, UnitConst)
+    Unproven(value) ->
+        c.unproven = true
+        val made = check_expr(c, value, expected)
+        c.unproven = false
+        unproven_object(c, made)
+    BrokenInvariant(data, variant, value, fields) -> broken_invariant(c, e.span, data, variant, value, fields)
+    BrokenObject(holder, value) -> broken_object(c, e.span, holder, value)
     DiscreteAttribute(alias, op, value) -> discrete_attribute(c, e.span, alias, op, value)
     Member(target, name) ->
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
@@ -23906,7 +24128,7 @@ private rebuilt_value(c: *Checker, at: Span, ty: &Type, held: usize, base_ty: &T
             var read: &TExpr = TExpr(at, base_ty, Local(held))
             for i in path do read = data_field_read(c, at, read, i)
             made.push(read)
-    TExpr(at, ty, Construct(0, made, buf()))
+    TExpr(at, ty, proven(c, at, VariantRef(id, 0), ty, args, made, buf()))
 
 /** Whether two field paths are the same. */
 private same_indices(a: Buf[usize], b: Buf[usize]) -> bool
@@ -24396,7 +24618,7 @@ private local_in_block(c: *Checker, index: usize) -> bool
 /** Why a value of type `ty` cannot be `what` (a given, or a contextual parameter), or "" where it can:
  * its type is a class, an object's type, a trait used as a type, a data type or an opaque type, and
  * names no type parameter. A type of any other kind would be given wherever any value of it is asked
- * for. */
+ * for, and so would one of the standard library's that holds plain values (`plain_value_type`). */
 given_type_problem(c: *Checker, ty: &Type, what: string) -> string
     val t = zonk(c, ty)
     val shown = type_name(t)
@@ -24415,7 +24637,30 @@ given_type_problem(c: *Checker, ty: &Type, what: string) -> string
         return s"$what is of a class, object, trait or data type: `$shown` would be given wherever ${article(shown)} `$shown` is asked for; give it a type of its own (`data Retries(count: int)`)"
     if type_parameter_named(t) is Some(p)
         return s"`$shown` names the type parameter `$p`, and $what's type is fixed where it is declared: what `$p` needs is a bound"
+    if plain_value_type(c, t)
+        return s"$what is of a type that says what it is for, and a collection, an option, a result or a number does not: `$shown` would be given wherever ${article(shown)} `$shown` is asked for; give it a type of its own (`data Named(value: $shown)`)"
     ""
+
+// Whether `t` is a class, trait or data type of the standard library's that holds plain values and so
+// says nothing of what they are for, as a built-in type does: a collection, an option, a result, a
+// range or a number. In the core library every type with type arguments is one.
+private plain_value_type(c: *Checker, t: &Type) -> bool
+    var module_name = ""
+    var name = ""
+    var generic = false
+    *t match
+        Class(k, _, args) ->
+            module_name = c.classes[k].module_name
+            name = c.classes[k].name
+            generic = args.len() > 0
+        Data(id, _, args) ->
+            module_name = c.data[id].module_name
+            name = c.data[id].name
+            generic = args.len() > 0
+        _ -> return false
+    if module_name == CoreModule then return generic || name == "BigInt" || name == "BigDecimal" || name == "Range" || name == "BitSet"
+    if module_name == "avin.math" then return name == "Rational" || name == "Complex" || name == "Quaternion"
+    module_name == "avin.collections.mutable"
 
 /** The first type parameter `t` names, if any: a bare one, or one among its arguments or parts. */
 type_parameter_named(t: &Type) -> Option[string]
@@ -33396,6 +33641,8 @@ private construct(c: *Checker, at: Span, name_span: Span, v: VariantRef, args: B
 private construct_checked(c: *Checker, at: Span, name_span: Span, v: VariantRef, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], typed: Buf[Option[&TExpr]]) -> &TExpr
     val unit = unit_of(c)
     val made_by = c.data[v.data].variants[v.index]
+    val unproven = c.unproven
+    c.unproven = false
     // A refined variant's fields, each with the argument it is given, so that a refined value given
     // to one at the wrong instance is reported as the field's.
     val outer_fields = c.refined_fields.len()
@@ -33412,7 +33659,8 @@ private construct_checked(c: *Checker, at: Span, name_span: Span, v: VariantRef,
     var hidden: Buf[&Type] = buf()
     for j in hidden_positions(c.data[v.data], v.data, v.index)
         hidden.push(if j < applied.type_args.len() then applied.type_args[j] else ErrorType)
-    val made = applied.wrap(at, Construct(v.index, applied.args, hidden))
+    val kind = if unproven then Construct(v.index, applied.args, hidden) else proven(c, at, v, applied.result, applied.type_args, applied.args, hidden)
+    val made = applied.wrap(at, kind)
     if refined_instance_refused(c, unit, at, v, made.ty, expected) then return TExpr(at, ErrorType, UnitConst)
     made
 
@@ -41116,12 +41364,12 @@ private build_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf
     if variants.len() == 1
         var items: Buf[&Expr] = buf()
         items.push(chosen)
-        items.push(variant_build(c, at, site, variants[0], 0, error_type))
+        items.push(variant_build(c, x, at, site, variants[0], 0, error_type))
         dispatch = block_of(at, items)
     else
         var arms: Buf[Arm] = buf()
         for i in 0..<variants.len()
-            arms.push(Arm(Pattern(at, Literal(Expr(at, IntLit(s"$i")))), None, variant_build(c, at, site, variants[i], i, error_type)))
+            arms.push(Arm(Pattern(at, Literal(Expr(at, IntLit(s"$i")))), None, variant_build(c, x, at, site, variants[i], i, error_type)))
         arms.push(Arm(Pattern(at, Wildcard), None, plain_call(at, "fail", one(Expr(at, StringLit(s"a builder chose a variant `${site.type_name}` does not have"))))))
         dispatch = Expr(at, Match(chosen, arms))
     val function = Function(buf(), at, at, "__shape_build", buf(), buf(), Some(resolved(c, at, result_type)), Some(dispatch), buf(), false, buf())
@@ -41153,12 +41401,20 @@ private narrowed_fields_reported(c: *Checker, x: usize, variants: Buf[ShapeVaria
         Data(_, _, _) -> receiver_methods(c, b, "invalid")
         Class(k, _, _) -> methods_named(c, k, "invalid")
         _ -> buf()
-    var found = false
-    for m in methods
-        if !c.symbols[m].static_member then found = true
-    if found then return true
     val site = c.derived[x].site
     var ok = true
+    // The hook a broken invariant is reported through takes the variant's shape.
+    var held = false
+    *zonk(c, c.derived[x].target) match
+        Data(id, _, _) ->
+            for i in 0..<c.data[id].variants.len()
+                if has_invariants(c, id, i) then held = true
+        Class(k, _, _) -> held = c.classes[k].guards.len() > 0
+        _ -> ()
+    if held && !invalid_hook(c, methods, "VariantShape")
+        ok = false
+        derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: it has invariants, which `build` checks, and the builder `${type_name(b)}` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one")
+    if invalid_hook(c, methods, "FieldShape") then return ok
     for v in variants
         for f in v.fields
             if narrow_id(c, zonk(c, f.ty)) is None then continue
@@ -41167,10 +41423,19 @@ private narrowed_fields_reported(c: *Checker, x: usize, variants: Buf[ShapeVaria
             derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: field `$named` has type `${type_name(zonk(c, f.ty))}`, which `build` checks, and the builder `${type_name(b)}` declares no method `invalid(f: FieldShape, reason: string) -> E` to report a value it refuses")
     ok
 
+// Whether one of a builder's methods named `invalid` takes the core library's `shape` first.
+private invalid_hook(c: *Checker, methods: Buf[usize], shape: string) -> bool
+    for m in methods
+        val s = c.symbols[m]
+        if s.static_member || s.params.len() < 2 then continue
+        if *zonk(c, s.params[1]) is Data(id, _, _)
+            if c.data[id].name == shape && c.data[id].module_name == CoreModule then return true
+    false
+
 // One variant's fields read from the builder, then the value made of them. A field of a ranged or
 // predicate type is read at its root and admitted; one it refuses is the builder's `invalid`, with the
-// reason the entry's trap would give.
-private variant_build(c: *Checker, at: Span, site: DeriveSite, v: ShapeVariant, i: usize, error_type: &Type) -> &Expr
+// reason the entry's trap would give. The value made is then held to its type's invariants the same way.
+private variant_build(c: *Checker, x: usize, at: Span, site: DeriveSite, v: ShapeVariant, i: usize, error_type: &Type) -> &Expr
     val builder_local = local(at, "__shape_builder")
     var items: Buf[&Expr] = buf()
     for j in 0..<v.fields.len()
@@ -41213,8 +41478,38 @@ private variant_build(c: *Checker, at: Span, site: DeriveSite, v: ShapeVariant, 
         if f.variadic then passed = Expr(at, Splice(local(at, f.name)))
         made.push(Argument(at, None, passed, false))
     val value = if v.fields.len() == 0 && site.data then Expr(at, Name(v.name)) else Expr(at, Call(Expr(at, Name(v.name)), made))
-    items.push(plain_call(at, "Ok", one(value)))
+    // What asks each list of clauses the value is held to what is broken, in the order they are checked.
+    var asked: Buf[&Expr] = buf()
+    val made_value = local(at, "__shape_made")
+    *zonk(c, c.derived[x].target) match
+        Data(id, _, _) ->
+            var parts: Buf[&Expr] = buf()
+            for f in v.fields
+                parts.push(local(at, f.name))
+            if c.data[id].variants[i].invariants.broken is Some(_) then asked.push(Expr(at, BrokenInvariant(id, Some(i), made_value, parts)))
+            if c.data[id].invariants.broken is Some(_) then asked.push(Expr(at, BrokenInvariant(id, None, made_value, parts)))
+        Class(k, _, _) ->
+            for guard in c.classes[k].guards
+                if c.symbols[guard].owner_class is Some(holder) then asked.push(Expr(at, BrokenObject(holder, made_value)))
+        _ -> ()
+    if asked.len() == 0
+        items.push(plain_call(at, "Ok", one(value)))
+        return block_of(at, items)
+    // The value is made with its invariants unchecked and then asked about: what comes from outside
+    // is refused as the builder's `invalid`, never a trap.
+    items.push(Expr(at, Binding("__shape_made", None, Expr(at, Unproven(value)), false)))
+    for j in 0..<asked.len()
+        val said = s"__shape_broken$j"
+        items.push(Expr(at, Binding(said, None, asked[j], false)))
+        val shape = shape_name_expr(at, site.type_name, Some(i), None)
+        val refused = method_call(at, builder_local, "invalid", two(shape, local(at, said)), None)
+        val holds = Expr(at, Member(local(at, said), "isEmpty"))
+        items.push(Expr(at, If(holds, Expr(at, UnitLit), Some(Expr(at, Return(Some(plain_call(at, "Err", one(refused)))))))))
+    items.push(plain_call(at, "Ok", one(made_value)))
     block_of(at, items)
+
+// Whether a value variant `i` of data type `id` makes is held to an invariant.
+private has_invariants(c: *Checker, id: usize, i: usize) -> bool = c.data[id].invariants.check is Some(_) || c.data[id].variants[i].invariants.check is Some(_)
 
 // The builder's hook `hook`, `field` or `missing`, asked for a field of type `t` with shape `shape`;
 // its error returns from the build. A ranged or predicate type is asked for at its root and the value

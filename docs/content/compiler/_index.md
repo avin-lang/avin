@@ -1292,7 +1292,7 @@ runtime flushes what the program has written to standard output first, so no out
 writes the message and stops.
 
 A thread that runs out of stack stops the program the same way, with `avin: trap: stack overflow`
-and no place. The runtime's C handler (`runtime/avin/rt/__posix__/stack_guard.c`) is installed by
+and the name of the function it was in, with no place. The runtime's C handler (`runtime/avin/rt/__posix__/stack_guard.c`) is installed by
 each thread before it runs Avin code, on the main thread when the runtime starts and on a started
 thread before its closure runs, and removed when that closure returns. Installing it records the
 lowest address of the thread's own stack, read from the operating system, and gives the thread an

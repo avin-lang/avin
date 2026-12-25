@@ -358,6 +358,11 @@ private struct Lowering
      * call that entered it, which a failed clause reports: the caller's site on entry, and each
      * self call's site where the function loops on itself. */
     contract_caller: Option[Place] = None
+    /** While the condition or the message of a contract clause of the program is lowered, the clause as
+     * written, `require n / k > 0`, which the trap sites made there keep, and the slot of its second
+     * place, the call that owes it or the way out taken; otherwise empty. */
+    clause: string = ""
+    clause_second: Option[Place] = None
     /** While an inherited contract clause is lowered, the function whose declaration it was written
      * in, which its places, and so its trap sites, belong to (`trap_site`). */
     site_owner: Option[usize] = None
@@ -373,6 +378,8 @@ private struct Lowering
     profile: int = NotProfiled
     profile_rows: Buf[usize] = buf()
     profile_index: Map[usize, usize] = map()
+    /** Whether a check finds an object's invariants by its type record (`AnyInvariants`). */
+    record_invariants: bool = false
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -531,7 +538,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if x.table.len() > generic_base then generic_base = x.table.len()
     val local = local_values(program)
     val plan = option_plan(program)
-    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}"
+    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}" + guarded_types(program)
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
@@ -648,7 +655,8 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         // such a value does the same with the rendering entries.
         val compared = l.runtime_equality && add_equality_entries(&l)
         val shown = l.runtime_rendering && add_rendering_entries(&l)
-        if compared || shown then continue
+        val checked = l.record_invariants && add_invariant_entries(&l)
+        if compared || shown || checked then continue
         // Code compiled for fewer packs than the program has made is compiled again for them all.
         if !relower_stale(&l, &functions) then break
     l.dispatches = dispatches_in_order(l.dispatches, functions.len())
@@ -681,8 +689,19 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.stored.push("")
         l.reused.push(false)
     val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer))
-    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows)
+    var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows, l.record_invariants)
     mir
+
+/** The classes and traits with invariants, and what each is held to, as an instance's key tells them: the
+ * code of any call may check one. Empty in a program without them. */
+private guarded_types(program: TProgram) -> string
+    var out = ""
+    for k in program.classes
+        if k.guards.len() == 0 && !k.guarded_below then continue
+        out = out + s" guarded ${module_prefix(k.module_name)}.${k.name} ${k.decl.modifier} ${k.guarded_below} ${k.varied}"
+        for f in k.guards
+            out = out + s" ${module_prefix(program.symbols[f].module_name)}.${program.symbols[f].name}"
+    out
 
 // Lowers again each instance whose code was compiled for fewer packs of a variant than the program
 // has made since, which may reach more code and make more packs in turn; the packs are finite, as the
@@ -796,6 +815,17 @@ private is_class_constructor(program: TProgram, id: usize) -> bool
     symbol.owner_class match
         Some(k) -> symbol.constructor && program.classes[k].constructor == id
         None -> false
+
+/** Whether function `id` makes an object and holds it to its invariants, which its caller's site is
+ * reported with: a class's constructor, or the function that does so for it (`ClassSymbol.proving`). */
+guarded_constructor(program: TProgram, id: usize) -> bool
+    val owner = program.symbols[id].owner_class match
+        Some(k) -> program.classes[k]
+        None -> return false
+    if owner.guards.len() == 0 then return false
+    owner.proving match
+        Some(f) -> f == id
+        None -> is_class_constructor(program, id)
 
 /** Whether a function has no code: an abstract method, or an abstract class's or a trait's constructor. */
 private never_compiled(program: TProgram, id: usize) -> bool
@@ -2344,6 +2374,7 @@ private generated_made(l: *Lowering, kind: u8, t: &Type) -> usize
     l.instance_index.put(key, index)
     if kind == AnyEquals || kind == AnyHash then l.runtime_equality = true
     if kind == AnyDisplay || kind == AnyDebug then l.runtime_rendering = true
+    if kind == AnyInvariants then l.record_invariants = true
     index
 
 private instance_key(function: usize, type_args: Buf[&Type], entry: bool) -> string
@@ -3259,7 +3290,7 @@ private add_variant_ancestors(l: *Lowering)
                 listed[target] = true
                 grew = true
         for a in ancestors do listed[a] = false
-        if grew then l.records[r] = TypeRecord(l.records[r].name, ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
+        if grew then l.records[r] = TypeRecord(l.records[r].name, ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, l.records[r].invariant)
 
 /** Whether a value of type `from` is one of `to`, as `always_is` or a view through `view_as` shows. */
 private seen_as(l: *Lowering, from: KnownType, target: KnownType) -> bool
@@ -4738,6 +4769,8 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
     l.contract_value = None
     l.contract_exit = None
     l.contract_caller = None
+    l.clause = ""
+    l.clause_second = None
     f.body match
         Some(body) ->
             // A function with postconditions has something left to do after every call it makes,
@@ -4749,9 +4782,16 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             val made = l.program.symbols[f.symbol].module_name == CoreModule && l.program.sources[l.unit].name == TupleImplsFile
             if l.locating && !made then declare_variables(l, symbol, f.symbol, f.locals)
             enter_contract(l, f.contract)
-            l.tail_calls = !guaranteed && !is_class_constructor(l.program, f.symbol)
+            // What the clauses of an object's invariants call is not checked, as in a check of them.
+            val answering = answers_for_object(f.contract)
+            val checking = fresh(l, MInt(32))
+            if answering
+                l.insts.push(Load(checking, CheckingWord))
+                l.insts.push(Store(CheckingWord, ConstInt(32, 1)))
+            l.tail_calls = !guaranteed && !answering && !is_class_constructor(l.program, f.symbol)
             val result = lower_at(l, body, true)
             l.tail_calls = false
+            if answering then l.insts.push(Store(CheckingWord, Value(checking)))
             // A class's object is made by its constructor and complete when the constructor is.
             if is_class_constructor(l.program, f.symbol) then l.insts.push(Publish)
             l.exit_span = last_part(body).span
@@ -5046,7 +5086,8 @@ private last_part(e: &TExpr) -> &TExpr = e.kind match
 // precondition is reported at that call, which owes it. In the core library a failed check is
 // reported at the program's call into the library, which the context keeps, so nothing is taken.
 private take_caller_site(l: *Lowering, contract: TContract)
-    if contract.requires.len() == 0 || l.library then return
+    val function = l.instances[l.function_index].function
+    if (contract.requires.len() == 0 && !guarded_constructor(l.program, function)) || l.library then return
     l.contract_caller = machine_slot(l, MPtr)
     val site = fresh(l, MPtr)
     l.insts.push(Load(site, CallerSite))
@@ -5056,7 +5097,7 @@ private take_caller_site(l: *Lowering, contract: TContract)
 // postconditions, makes the block every way out jumps to, which checks them.
 private enter_contract(l: *Lowering, contract: TContract)
     for clause in contract.requires
-        contract_check(l, clause, false)
+        contract_check(l, clause, false, contract.invariant_of)
     for old in contract.olds
         val outer = enter_declaration(l, old.unit, old.declared_in)
         val value = lower_expr(l, old.value)
@@ -5078,15 +5119,17 @@ private check_guarantees(l: *Lowering, contract: TContract)
     val value = load(l, l.contract_value)
     if contract.result_local is Some(x) then bind_local(l, x, value)
     for clause in contract.ensures
-        contract_check(l, clause, true)
+        contract_check(l, clause, true, "")
     finish(l, returning(l, if l.returns_value then value else None))
 
 // One clause: its condition, and where it is false, a trap reporting the clause's message, or its
 // text, at the condition, with the call that owed a precondition or the way out a postcondition was
-// broken at. The message is built only on the failing path.
-private contract_check(l: *Lowering, clause: TCondition, guarantee: bool)
+// broken at. The message is built only on the failing path. An invariant is checked as a precondition
+// is, by a function whose caller left the value; `invariant_of` names its type, and is "" for another
+// clause.
+private contract_check(l: *Lowering, clause: TCondition, guarantee: bool, invariant_of: string)
     val outer = enter_declaration(l, clause.unit, clause.declared_in)
-    check_clause(l, clause, guarantee)
+    check_clause(l, clause, guarantee, invariant_of)
     leave_declaration(l, outer)
 
 /** Where the function being lowered and the inherited contract clause or `old` about to be lowered,
@@ -5108,14 +5151,24 @@ struct ContractPlace
     unit: usize
     owner: Option[usize]
 
-private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
+private check_clause(l: *Lowering, clause: TCondition, guarantee: bool, invariant_of: string)
+    // A trap in the clause's own code says that the clause was being checked. In the core library it is
+    // reported at the program's call, as its other traps are.
+    if !l.library
+        l.clause = (if invariant_of != "" then "invariant " elif guarantee then "ensure " else "require ") + clause.text
+        l.clause_second = if guarantee then l.contract_exit else l.contract_caller
+    check_clause_code(l, clause, guarantee, invariant_of)
+    l.clause = ""
+    l.clause_second = None
+
+private check_clause_code(l: *Lowering, clause: TCondition, guarantee: bool, invariant_of: string)
     val holds = lower_expr(l, clause.condition) match
         Some(c) -> c
         None -> return
     val failing = new_block(l)
     val next = new_block(l)
     finish_into(l, Branch(holds, next, failing), failing)
-    val prefix = if guarantee then "guarantee failed: " else "requirement failed: "
+    val prefix = if invariant_of != "" then s"invariant of $invariant_of failed: " elif guarantee then "guarantee failed: " else "requirement failed: "
     val reason = clause.message match
         Some(m) ->
             val text = lower_expr(l, m) match
@@ -5126,6 +5179,8 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
             runtime_call(l, "avin_rt_string_concat", [MRef, MRef], MRef, [string_constant(l, prefix), text])
         None -> string_constant(l, prefix + s"`${clause.text}`")
     if clause.shown.len() > 0 then show_compared(l, reason, clause.shown)
+    // The clause's own failure names it in its reason.
+    l.clause = ""
     val site = trap_site(l, "", clause.condition.span)
     var types: Buf[MirType] = buf()
     var values: Buf[Operand] = buf()
@@ -5136,7 +5191,7 @@ private check_clause(l: *Lowering, clause: TCondition, guarantee: bool)
     values.push(if clause.shown.len() > 0 then NullAddress else reason)
     var entry = "avin_rt_caller_trap_message"
     if !l.library
-        entry = if guarantee then "avin_rt_guarantee_trap" else "avin_rt_requirement_trap"
+        entry = if invariant_of != "" then "avin_rt_invariant_trap" elif guarantee then "avin_rt_guarantee_trap" else "avin_rt_requirement_trap"
         types.push(MPtr)
         values.push(load(l, if guarantee then l.contract_exit else l.contract_caller).unwrap_or(NullAddress))
     l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
@@ -7937,6 +7992,17 @@ private intrinsic_body(l: *Lowering, symbol: FunctionSymbol)
             if l.param_values[i] is Some(v) then operands.push(Value(v))
         finish(l, Return(atomic_operation(l, name, concrete(l, symbol.params[0]), operands)))
         return
+    // A key of a type with no `Debug` is not shown.
+    if name == "missing_key"
+        val key = concrete(l, symbol.params[0])
+        if !meets_bound(lowering_conformances(l), key, Class(core_class(l, "Debug").unwrap(), "Debug", buf()))
+            finish(l, trap_at(l, "key not found in the map", symbol.decl.name_span))
+            return
+        var shown: Buf[Operand] = buf()
+        if l.param_values[0] is Some(v) then shown.push(Value(v))
+        _ = call_instance(l, library_instance(l, "missingKeyShown", key), shown, None)
+        finish(l, Unreachable)
+        return
     if name == "holds_handles" || name == "shows_handles"
         var seen: Buf[string] = buf()
         finish(l, Return(Some(ConstBool(holds_handles(l, concrete(l, symbol.params[0]), &seen, name == "holds_handles")))))
@@ -7988,7 +8054,7 @@ private intrinsic_body(l: *Lowering, symbol: FunctionSymbol)
     // through the program's closure runner, since it calls with the C convention and the closure's
     // entry has the program's own; a scope's body run so that a cancellation returns to it, too, and
     // a body holding what other threads wait for.
-    if name == "thread_start" || name == "thread_start_acting" || name == "acting_guarded" || name == "thread_start_main" || name == "actor_guarded" || name == "exit_hooks" || name == "idle_actors" || name == "cancel_guarded" || name == "cancel_guarded_held"
+    if name == "thread_start" || name == "thread_start_acting" || name == "acting_guarded" || name == "thread_start_main" || name == "actor_guarded" || name == "exit_hooks" || name == "idle_actors" || name == "unstarted_tasks" || name == "cancel_guarded" || name == "cancel_guarded_held"
         args.push(ClosureRunner)
         params.push(MPtr)
     val result = machine(l, found.2)
@@ -8442,18 +8508,33 @@ private load(l: *Lowering, place: Option[Place]) -> Option[Operand] = place matc
  * asked for, so every instance of a generic function shares its sites. A site names its file
  * without the directories it was compiled from, so a report reads the same wherever it was built. */
 private trap_site(l: *Lowering, reason: string, at: Span) -> usize
+    if l.clause != "" then hand_over_second_place(l, &l.insts)
+    named_trap_site(l, reason, at)
+
+// Adds to `insts`, code of a contract clause's condition about to do what may trap, the store that gives
+// the context the clause's second place, which the trap's report shows after the place of the trap.
+private hand_over_second_place(l: *Lowering, insts: *Buf[Inst])
+    if l.clause_second is Some(p)
+        val second = fresh(l, MPtr)
+        insts.push(Load(second, p.address))
+        insts.push(Store(ClauseWord, Value(second)))
+
+// `trap_site`, with no code added for it.
+private named_trap_site(l: *Lowering, reason: string, at: Span) -> usize
     // A place in an inherited contract clause is kept counted from the start of the declaration the
     // clause was written in, which is named, so the site is made again where that declaration is now.
     if l.site_owner is Some(owner)
         if begin_request(l, "Y")
             record_function(l, owner)
             l.requests.text(reason)
+            l.requests.text(l.clause)
             record_place(l, l.program.symbols[owner].decl.span, at)
         val made = trap_site_made(l, reason, at)
         l.depth -= 1
         return made
     if begin_request(l, "A")
         l.requests.text(reason)
+        l.requests.text(l.clause)
         record_place(l, instance_declaration(l, l.function_index), at)
     val made = trap_site_made(l, reason, at)
     l.depth -= 1
@@ -8501,11 +8582,20 @@ private instance_declaration(l: *Lowering, k: usize) -> Span
     val function = l.instances[k].function
     l.program.symbols[l.program.symbols[function].root.unwrap_or(function)].decl.span
 
+// Makes the trap site a stored instance asked for, which `clause` holds where it is not empty.
+private replay_trap_site(l: *Lowering, reason: string, clause: string, at: Span)
+    val outer = l.clause
+    l.clause = clause
+    _ = named_trap_site(l, reason, at)
+    l.clause = outer
+
 private trap_site_made(l: *Lowering, reason: string, at: Span) -> usize
     // An empty span is code the compiler wrote rather than the source, placed nowhere in it: its
     // site is the function being lowered's own.
     val made = if at.start == at.end then lowering_scope(l) else ""
-    val key = if made == "" then s"${l.unit}:${at.start}:$reason" else s"${l.unit}:made $made:$reason"
+    // Two clauses may hold one place: a member's, checked under each contract it is in.
+    val told = if l.clause == "" then reason else s"$reason\n${l.clause}"
+    val key = if made == "" then s"${l.unit}:${at.start}:$told" else s"${l.unit}:made $made:$told"
     if l.trap_index.get(key) is Some(index) then return index
     val src = l.program.sources[l.unit]
     // A site the compiler made is placed where its function is declared: it is one site however
@@ -8513,8 +8603,9 @@ private trap_site_made(l: *Lowering, reason: string, at: Span) -> usize
     val placed = if made != "" && l.function_index < l.instances.len() then instance_declaration(l, l.function_index).start else at.start
     val position = src.locate(placed)
     val file = file_name(src.name).unwrap_or(src.name)
-    val name = if made == "" then trap_name(l, reason, at, file) else s"$made+made:" + content_key(reason)[0..<12]
-    l.traps.push(TrapSite(name, intern(l, reason), intern(l, l.trap_files[l.unit]), position.line, position.col))
+    val name = if made == "" then trap_name(l, told, at, file) else s"$made+made:" + content_key(told)[0..<12]
+    val clause = if l.clause == "" then None else Some(intern(l, l.clause))
+    l.traps.push(TrapSite(name, intern(l, reason), intern(l, l.trap_files[l.unit]), position.line, position.col, clause))
     l.trap_index.put(key, l.traps.len() - 1)
     l.traps.len() - 1
 
@@ -8618,21 +8709,23 @@ private push_call(l: *Lowering, dest: Option[usize], callee: Callee, args: Buf[O
     if !(target is Some(false)) || owes_preconditions(l, callee) then l.insts.push(Store(CallerSite, TrapSiteAddress(trap_site(l, "", l.here))))
     l.insts.push(Call(dest, callee, args))
 
-/** Whether `callee` is an instance of a function of the program with `require` clauses. */
+/** Whether `callee` is an instance of a function of the program with `require` clauses, or of a
+ * constructor whose object is held to an invariant. */
 private owes_preconditions(l: *Lowering, callee: Callee) -> bool = callee match
     Direct(index) ->
         val inst = l.instances[index]
-        inst.generated == Written && !inst.entry && l.program.functions[inst.function].contract.requires.len() > 0
+        inst.generated == Written && !inst.entry && (l.program.functions[inst.function].contract.requires.len() > 0 || guarded_constructor(l.program, inst.function))
     _ -> false
 
 /** Continues only when `flag` is false; otherwise the program traps for `reason` at `at`. The
  * checks of one operation for one reason branch to one block, which is cold and ends the program. */
 private trap_if(l: *Lowering, flag: Operand, reason: string, at: Span)
-    val site = trap_site(l, reason, at)
+    val site = named_trap_site(l, reason, at)
     val block = l.trap_blocks.get(site) match
         Some(b) -> b
         None ->
             val b = new_block(l)
+            if l.clause != "" then hand_over_second_place(l, &l.blocks[b].insts)
             l.blocks[b].term = trap_terminator(l, site)
             l.trap_blocks.put(site, b)
             b
@@ -8816,6 +8909,9 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
             Some(field) -> if v is Some(x) then store_field(l, target, field, x)
             None -> ()
         if yields then v else None
+    CheckInvariant(receiver, left, _) ->
+        lower_invariant(l, receiver, left)
+        None
     Block(items) ->
         // A deferred statement runs after the block's last item, which is then not in tail
         // position; the block's value is kept in a slot while its deferred statements run.
@@ -9300,6 +9396,24 @@ private compare_values(l: *Lowering, op: CompareOp, t: &Type, a: Operand, b: Ope
         return compare(l, compare_op(op, Int(32)), order, ConstInt(32, 0))
     compare(l, compare_op(op, t), a, b)
 
+/** `a op b` by `Ord`'s order of the type `t`, a built-in one: the comparison of its values, but on a
+ * real, whose order has NaN after every other number and equal to itself where the machine's
+ * comparisons are false. Only `b` being NaN puts a number before it or level with it, and only `a`
+ * being NaN puts one after it, so each answer takes one more test. */
+private order_values(l: *Lowering, op: CompareOp, t: &Type, a: Operand, b: Operand) -> Operand
+    if !(*t is Real) then return compare_values(l, op, t, a, b)
+    op match
+        Less -> real_before(l, FGe, a, b, a)
+        LessEqual -> binary(l, MBool, OpOr, compare(l, FLe, a, b), compare(l, FNe, b, b))
+        Greater -> real_before(l, FLe, a, b, b)
+        GreaterEqual -> binary(l, MBool, OpOr, compare(l, FGe, a, b), compare(l, FNe, a, a))
+        _ -> compare_values(l, op, t, a, b)
+
+/** Whether `a opposite b` fails, with `first`, the one that would come first, not a NaN. */
+private real_before(l: *Lowering, opposite: MirCmp, a: Operand, b: Operand, first: Operand) -> Operand
+    val fails = binary(l, MBool, OpXor, compare(l, opposite, a, b), ConstBool(true))
+    binary(l, MBool, OpAnd, fails, compare(l, FEq, first, first))
+
 /** An operand of a comparison: its value, a placeholder for a unit value, which has none and is equal
  * to every other, or `None` in code no path reaches. */
 private link_operand(l: *Lowering, e: &TExpr) -> Option[Operand]
@@ -9309,7 +9423,8 @@ private link_operand(l: *Lowering, e: &TExpr) -> Option[Operand]
 
 // One link of a comparison chain between values of types `x` and `y`, which may name the instance's
 // type parameters. `==` and `!=` are equality of any type; `<` and the others are the machine's on a
-// built-in type and `Ord`'s methods on any other.
+// built-in type and `Ord`'s methods on any other. On a value whose type is written as a type parameter
+// they are `Ord`'s whatever type the instance has for it, which on a real differs over NaN.
 private compare_link(l: *Lowering, op: CompareOp, x: &Type, y: &Type, a: Operand, b: Operand) -> Operand
     val s = concrete(l, x)
     val t = concrete(l, y)
@@ -9350,9 +9465,25 @@ private compare_link(l: *Lowering, op: CompareOp, x: &Type, y: &Type, a: Operand
         val left = if is_scalar_union(s) then cell_as_any(l, s, a) else a
         val right = if is_scalar_union(t) then cell_as_any(l, t, b) else b
         return compare_values(l, op, s, left, right)
-    if is_machine_scalar(s) then return compare_values(l, op, s, a, b)
+    if is_machine_scalar(s)
+        val written = solve(l.program.vars, x)
+        return if *written is Real then compare_values(l, op, s, a, b) else order_values(l, op, s, a, b)
     val name = compare_operator_method(op).unwrap().method
+    // Two values written as a distinct type of `real` have the operators two `real`s have.
+    if *solve(l.program.vars, x) is Opaque(_, _, _, _) && orders_as_real(l, s, name) then return compare_values(l, op, Real, a, b)
     operator_call(l, s, name, [a, b], Some(MBool)).unwrap_or(ConstBool(false))
+
+/** Whether the opaque type `t` is a distinct type of `real`: laid out as one, with `real`'s own `Ord`
+ * method `name` in its table, where any other opaque type has only what its own impls give it. */
+private orders_as_real(l: *Lowering, t: &Type, name: string) -> bool
+    if !(*representation(t) is Real) then return false
+    val position = core_position(l, l.program.core.method_named(name).unwrap())
+    val own = checker_table(l, t)
+    val base = checker_table(l, Real)
+    if position >= own.len() || position >= base.len() then return false
+    if own[position] is Some(m)
+        if base[position] is Some(n) then return m == n
+    false
 
 /** A call of a runtime entry point that returns a value. */
 private runtime_call(l: *Lowering, symbol: string, params: []MirType, result: MirType, args: []Operand) -> Operand
@@ -10022,6 +10153,10 @@ private const RecordDebug: u8 = 9
 private const AnyDisplay: u8 = 10
 /** `debug` on a value of unknown type, through its record. */
 private const AnyDebug: u8 = 11
+/** The check of the invariants of an object of the type. */
+private const ObjectInvariants: u8 = 13
+/** The same for an object of unknown type, through its record. */
+private const AnyInvariants: u8 = 14
 
 /** Where a type record's entries are: after the ancestor count, `equals`, `hash`, `display` and
  * `debug`. */
@@ -10105,7 +10240,7 @@ private core_call(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr]) -
     if name == "hash" then return Some(hash_value(l, t, ops[0]))
     if is_machine_scalar(t)
         if name == "negate" then return Some(negate_value(l, t, ops[0], e.span))
-        if method_compare_op(name) is Some(op) then return Some(compare_values(l, op, t, ops[0], ops[1]))
+        if method_compare_op(name) is Some(op) then return Some(order_values(l, op, t, ops[0], ops[1]))
         if method_binary_op(name) is Some(op) then return Some(scalar_arith(l, t, op, ops[0], ops[1], e.span))
     operator_values(l, t, name, values, machine(l, e.ty))
 
@@ -10364,7 +10499,7 @@ private add_equality_entries(l: *Lowering) -> bool
             val compared = compared_as(l, t)
             val equals = generated(l, RecordEquals, compared)
             val hash = generated(l, RecordHash, compared)
-            l.records[r] = TypeRecord(record.name, l.records[r].ancestors, Some(equals), Some(hash), l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
+            l.records[r] = TypeRecord(record.name, l.records[r].ancestors, Some(equals), Some(hash), l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, l.records[r].invariant)
             added = true
         r += 1
     added
@@ -10390,10 +10525,100 @@ private add_rendering_entries(l: *Lowering) -> bool
             if displays && display is None then display = Some(generated(l, RecordDisplay, t))
             if debugs && debug is None then debug = Some(generated(l, RecordDebug, t))
             if !same_entry(display, record.display) || !same_entry(debug, record.debug)
-                l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, display, debug, record.apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as)
+                l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, display, debug, record.apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, l.records[r].invariant)
                 added = true
         r += 1
     added
+
+/** Gives the type record of every class some object is of, and that has an invariant, the check of its
+ * objects; whether it gave any. */
+private add_invariant_entries(l: *Lowering) -> bool
+    var added = false
+    var r = 1usize
+    while r < l.records.len()
+        val record = l.records[r]
+        val t = l.record_types[r]
+        if record.invariant is None && l.object_records[r]
+            if *t is Class(k, _, _)
+                val held = l.program.classes[k]
+                if held.guards.len() > 0 && held.decl.modifier != "trait" && held.decl.modifier != "abstract"
+                    val check = generated(l, ObjectInvariants, t)
+                    l.records[r] = TypeRecord(record.name, l.records[r].ancestors, l.records[r].equals, l.records[r].hash, l.records[r].display, l.records[r].debug, l.records[r].apart, l.records[r].parts, l.records[r].part_view, l.records[r].equal_as, Some(check))
+                    added = true
+        r += 1
+    added
+
+// The check of the invariants of the object `receiver`, after what `left` names, or with it empty, of the
+// object a constructor made, which its own caller's site then stands for. The type the object is seen as
+// decides the clauses, unless an object seen as it may be held to more: its own type's record then has
+// the check. The site is handed over as a call's is, in the context.
+private lower_invariant(l: *Lowering, receiver: &TExpr, left: string)
+    val t = concrete(l, receiver.ty)
+    val kind = *t match
+        Class(k, _, _) ->
+            val held = l.program.classes[k]
+            if held.guards.len() > 0 && (left == "" || !held.varied) then ObjectInvariants
+            elif held.guarded_below then AnyInvariants
+            else return
+        AnyType -> AnyInvariants
+        _ -> return
+    val object = lower_expr(l, receiver) match
+        Some(x) -> x
+        None -> return
+    var site: Operand = NullAddress
+    if left == ""
+        // The object is complete, and a clause may hand it to another thread.
+        l.insts.push(Publish)
+        site = load(l, l.contract_caller).unwrap_or(NullAddress)
+    else site = TrapSiteAddress(trap_site(l, left, l.here))
+    val check = generated(l, kind, if kind == AnyInvariants then AnyType else t)
+    val saved = fresh(l, MPtr)
+    if l.library then l.insts.push(Load(saved, CallerSite))
+    l.insts.push(Store(CallerSite, site))
+    var operands: Buf[Operand] = buf()
+    operands.push(object)
+    l.insts.push(Call(None, Direct(check), operands))
+    if l.library then l.insts.push(Store(CallerSite, Value(saved)))
+
+// Checks every clause an object of type `t` is held to, unless the thread is checking an invariant
+// already: a call a clause makes is not checked itself. Each clause's function takes the site the
+// check was given as its caller's.
+private object_invariants(l: *Lowering, t: &Type, key: string) -> MirFunction
+    val object = Value(fresh(l, MRef))
+    val site = fresh(l, MPtr)
+    l.insts.push(Load(site, CallerSite))
+    val busy = fresh(l, MInt(32))
+    l.insts.push(Load(busy, CheckingWord))
+    val check = new_block(l)
+    val done = new_block(l)
+    finish_into(l, Branch(compare(l, CmpEq, Value(busy), ConstInt(32, 0)), check, done), check)
+    l.insts.push(Store(CheckingWord, ConstInt(32, 1)))
+    if *t is Class(k, _, _)
+        for f in l.program.classes[k].guards
+            l.insts.push(Store(CallerSite, Value(site)))
+            var operands: Buf[Operand] = buf()
+            operands.push(object)
+            l.insts.push(Call(None, Direct(instance(l, f, implementation_args(l, t, f))), operands))
+    l.insts.push(Store(CheckingWord, ConstInt(32, 0)))
+    finish_into(l, Jump(done), done)
+    finish(l, Return(None))
+    MirFunction("avin.invariants." + key, mir_signature(single(MRef), None), l.values, l.slots, l.blocks)
+
+// Checks an object of any type by its type record, which has the check where the type has invariants.
+private any_invariants(l: *Lowering) -> MirFunction
+    val object = Value(fresh(l, MRef))
+    val code = runtime_call(l, "avin_rt_invariants_of", [MRef], MPtr, [object])
+    val check = new_block(l)
+    val done = new_block(l)
+    finish_into(l, Branch(compare(l, CmpEq, code, NullAddress), done, check), check)
+    var params: Buf[MirType] = buf()
+    params.push(MRef)
+    var operands: Buf[Operand] = buf()
+    operands.push(object)
+    l.insts.push(Call(None, Indirect(code, l.signatures.plain(params, None)), operands))
+    finish_into(l, Jump(done), done)
+    finish(l, Return(None))
+    MirFunction("avin.any.invariants", mir_signature(single(MRef), None), l.values, l.slots, l.blocks)
 
 private same_entry(a: Option[usize], b: Option[usize]) -> bool = a match
     Some(x) -> b match
@@ -10440,8 +10665,9 @@ private any_rendering(l: *Lowering, name: string, entry: usize) -> MirFunction
 // A record's `display` or `debug` entry for type `t`: the object rendered by the type's own
 // implementation of the trait that declares `name`; where that implementation asks of a type argument
 // what it lacks, by the implementation at `Any` in its place, which renders each element by its own
-// type; and otherwise as the type's name, or `<function>` for a function, a partial function among
-// them, or `Iterator[int]` for an iterator of the standard library's.
+// type; where it is a data type that a field left without the trait, as its variant with each field
+// rendered by the field's own type; and otherwise as the type's name, or `<function>` for a function,
+// a partial function among them, or `Iterator[int]` for an iterator of the standard library's.
 private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
     val params = rendering_params(l, name)
     var operands: Buf[Operand] = buf()
@@ -10458,6 +10684,7 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             for i in 1..<operands.len()
                 args.push(operands[i])
             call_instance(l, index, args, None)
+        None if withdrawn_rendering(l, t, name) -> render_fields(l, t, name, operands)
         None ->
             val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
             val shown = if function then "<function>" else type_name(in_key_order(l.program, library_iterator(l, t).unwrap_or(t)))
@@ -10468,6 +10695,65 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, library_function(l, "renderTypeName"), args, None)
     finish(l, Return(None))
     MirFunction(s"avin.record.$name.${stable_type_key(l.program, t)}",mir_signature(params, None), l.values, l.slots, l.blocks)
+
+/** Whether `t` is a data type the checker left without the automatic implementation of the rendering
+ * method `name`, one of its fields lacking the trait. */
+private withdrawn_rendering(l: *Lowering, t: &Type, name: string) -> bool
+    if *t is Data(id, _, _)
+        for m in l.program.data[id].withdrawn
+            if l.program.symbols[m].decl.name == name then return true
+    false
+
+// The body of a rendering of data type `t` with no implementation of its own, for the operands of its
+// record's entry: the variant's name and its fields as a derived one writes them, each field an `Any`
+// rendered by the type it has, so a field without the trait is its type's name and the others are
+// whole. A width pads the whole, which the core library renders apart and writes in the field.
+private render_fields(l: *Lowering, t: &Type, name: string, operands: Buf[Operand])
+    val object = operands[0]
+    val out = operands[1]
+    val wide = call_instance(l, library_function(l, if name == "display" then "displayPadded" else "debugPadded"), operands, Some(MBool)).unwrap()
+    val padded = new_block(l)
+    val plain = new_block(l)
+    finish_into(l, Branch(wide, padded, plain), padded)
+    finish_into(l, Return(None), plain)
+    if *t is Data(id, _, _)
+        val shape = layout(l, t)
+        val tag = if shape.variants.len() == 1 then ConstInt(64, 0) else variant_tag(l, object)
+        for v in 0..<shape.variants.len()
+            val body = new_block(l)
+            val other = new_block(l)
+            finish_into(l, Branch(compare(l, CmpEq, tag, ConstInt(64, long(v))), body, other), body)
+            if hides(l, id, v)
+                // Each pack of hidden types lays the variant's fields out for itself.
+                val at = fresh(l, MPtr)
+                l.insts.push(DescriptorOf(at, object))
+                for pack in packs_of(l, t, v)
+                    val packed = new_block(l)
+                    val next = new_block(l)
+                    finish_into(l, Branch(compare(l, CmpEq, Value(at), DescriptorAddress(pack.shape.descriptor)), packed, next), packed)
+                    render_variant(l, id, v, packed_fields_at(l.program.data[id], id, v, type_args_of(t), pack.types).unwrap(), pack.shape.fields, name, object, out)
+                    finish_into(l, Return(None), next)
+            else render_variant(l, id, v, field_types(l, t, v), shape.variants[v].fields, name, object, out)
+            finish_into(l, Return(None), other)
+
+// Writes variant `v` of data type `id`, whose fields have the types `types` and lie at `fields`.
+private render_variant(l: *Lowering, id: usize, v: usize, types: Buf[&Type], fields: Buf[Option[FieldSlot]], name: string, object: Operand, out: Operand)
+    var named: Buf[Operand] = buf()
+    named.push(string_constant(l, l.program.data[id].variants[v].name))
+    named.push(out)
+    call_instance(l, library_function(l, "writeRendered"), named, None)
+    for i in 0..<types.len()
+        val held = if fields[i] is Some(slot) then Some(load_field(l, object, slot)) else None
+        var args: Buf[Operand] = buf()
+        args.push(box_value(l, types[i], held).unwrap())
+        args.push(ConstInt(32, long(i)))
+        args.push(out)
+        call_instance(l, library_function(l, if name == "display" then "displayField" else "debugField"), args, None)
+    if types.len() > 0
+        var closed: Buf[Operand] = buf()
+        closed.push(string_constant(l, ")"))
+        closed.push(out)
+        call_instance(l, library_function(l, "writeRendered"), closed, None)
 
 /** `t` with the members of every union in it in the order of their keys. `int | string` and
  * `string | int` are one type, with one rendering, so its name may not follow whichever spelling the
@@ -10615,6 +10901,8 @@ private lower_generated(l: *Lowering, inst: Instance) -> MirFunction
     if kind == RecordDebug then return record_rendering(l, t, "debug")
     if kind == AnyDisplay then return any_rendering(l, "display", RecordDisplayEntry)
     if kind == AnyDebug then return any_rendering(l, "debug", RecordDebugEntry)
+    if kind == ObjectInvariants then return object_invariants(l, t, key)
+    if kind == AnyInvariants then return any_invariants(l)
     if kind == AnyEquals
         val a = Value(fresh(l, MRef))
         val b = Value(fresh(l, MRef))
@@ -11105,18 +11393,20 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
             if apply then note_calls_values(l)
         elif tag == "A"
             val reason = r.text()
+            val clause = r.text()
             // The instance is entered only once the requests are made.
             val at = read_place(l, r, if apply then instance_declaration(l, l.function_index).start else 0)?
-            if apply then _ = trap_site(l, reason, at)
+            if apply then replay_trap_site(l, reason, clause, at)
         elif tag == "Y"
             val owner = function_named(l, r.text())?
             val reason = r.text()
+            val clause = r.text()
             val at = read_place(l, r, l.program.symbols[owner].decl.span.start)?
             if apply
                 val outer = ContractPlace(l.unit, l.site_owner)
                 l.unit = l.program.symbols[owner].unit
                 l.site_owner = Some(owner)
-                _ = trap_site(l, reason, at)
+                replay_trap_site(l, reason, clause, at)
                 leave_declaration(l, outer)
         elif tag == "N"
             val text = r.text()
@@ -11258,6 +11548,8 @@ private write_operand(l: *Lowering, w: *EntryWriter, o: Operand) -> bool
             w.text(l.traps[site].name)
         CallerSite -> w.word("cs")
         OwnerWord -> w.word("ow")
+        CheckingWord -> w.word("cw")
+        ClauseWord -> w.word("lw")
         ClosureRunner -> w.word("cr")
         TrampolineAddress(_) -> return false
     true
@@ -11277,6 +11569,8 @@ private read_operand(l: *Lowering, r: *EntryReader, resolve: bool) -> Option[Ope
     if tag == "n" then return Some(NullAddress)
     if tag == "cs" then return Some(CallerSite)
     if tag == "ow" then return Some(OwnerWord)
+    if tag == "cw" then return Some(CheckingWord)
+    if tag == "lw" then return Some(ClauseWord)
     if tag == "cr" then return Some(ClosureRunner)
     if tag == "k" || tag == "f"
         if !resolve

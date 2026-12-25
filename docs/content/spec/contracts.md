@@ -264,7 +264,8 @@ expressions, and pass lambdas (`items.forall(x -> x >= 0)`). A call it makes sho
 its arguments and change nothing; a clause that calls a function with an effect has that effect
 each time the clause is checked, in the order the checks run, and a proof
 ([checking and proving](#checking-and-proving)) will not rest on it. A contract expression that traps
-(an index out of range, an overflow) stops the program there, as any expression does.
+(an index out of range, an overflow) stops the program there, as any expression does, and the report
+[names the clause](#a-trap-in-a-clause).
 
 ## Inheritance
 
@@ -739,8 +740,19 @@ impl Shape
 - Under the single-line form the indented block holds only invariants; it declares no variant.
 - A variant's invariant reads that variant's fields. One written among the variants holds for every
   variant and reads only `self`.
-- A variant with no fields takes no invariant, which would always hold or never.
+- A variant with no fields takes no invariant, which would always hold or never. One written for the
+  whole type is checked for such a variant too, wherever its name makes a value.
 - Matching never makes a value, so a pattern checks nothing.
+- The value's fields are evaluated once, in order, and the value made; its variant's invariants are
+  checked next, top to bottom, and then the whole type's. The value is given to no other code before
+  they hold, but for what a clause passes `self` to. A value inside another is made, and checked,
+  first.
+- A clause that makes a value of its own type checks that value too, so one that does so every time
+  never ends: it runs out of stack.
+- The fields are named as parameters are, so a field hides a declaration of the same name. What the
+  type's impls add is reached through `self`: `self.area()`.
+- A [mirror](/spec/sysl-bindings/) of a Sysl or C type takes no invariant, since its values are made by
+  the code it mirrors.
 
 ### On classes
 
@@ -780,6 +792,57 @@ through an update. A callback that sees a half-done update is a bug the trap nam
 
 Calls made while an invariant is being checked are not checked themselves, so an invariant may call
 the object's own methods: `invariant items.length <= capacity()`.
+
+```avin run
+open class Tank(val capacity: int)
+  private var level = 0
+  invariant 0 <= level <= capacity
+
+  // Passes through a level the tank cannot hold, which only the code inside sees.
+  move(taken: int, added: int) -> int
+    level += added
+    level -= taken
+    level
+
+class Heated(capacity: int, var degrees: int): Tank(capacity)
+  invariant degrees < 90, s"$degrees degrees is too hot"
+
+fill(tank: Tank) = println(tank.move(0, 60))
+
+main()
+  val tank = Heated(100, 20)
+  fill(tank)
+  println(tank.move(80, 90))
+  tank.degrees = 85
+  fill(tank)
+```
+
+```text output
+60
+70
+avin: trap: invariant of Tank failed: `0 <= level <= capacity`; `level` was
+            130, `capacity` was 100
+  at main.avin:3:13
+  after Tank.move at main.avin:14:28
+```
+
+- An `object` and a trait take invariants as a class does. A trait's reads the trait's own members, and
+  holds of the objects of every class with the trait. Its values must be objects, so a trait with
+  invariants is implemented by classes only, and for every instance of a generic class or none.
+- An object is held to its superclass's clauses first, then to those of the traits it adds, then to its
+  own, each list top to bottom and each clause once. A failure names the type that declares the clause.
+- The object's own type decides what is checked, whatever type the call sees it as: `fill` above checks
+  the clauses of `Heated`.
+- A read of a field is not a boundary, nor is `==`, nor a static member, which has no object. A call the
+  core library makes on the object is one, reported at the library's own line. An object that is a
+  function is checked where it is called as an object of its class, and not where it is called as a value
+  of a function type, which names no method.
+- `val s = self` gives the object another name, and a call on `s` is from outside. A lambda, a local
+  function or a by-name argument written in a method still calls on `self`.
+- A multiple assignment, `(a.low, a.high) = (3, 9)`, is one assignment: each object it writes is checked
+  once, after the last store.
+- A handle on a Sysl or C type takes no invariant, since its objects are made and changed by the code it
+  is a handle on.
 
 ### On actors
 
@@ -893,6 +956,7 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 | …with a message | `requirement failed: half of a negative number, -3` | `at main.avin:2:11`, `called at main.avin:9:3` |
 | A postcondition | ``guarantee failed: `result * 2 <= n`; `result * 2` was 8, `n` was 7`` | `at main.avin:3:10`, `returning at main.avin:5:3` |
 | An invariant | `invariant of Account failed: ada is over the limit` | `at bank.avin:2:13`, `after Account.lower at main.avin:14:3` |
+| …of a data type | ``invariant of Span failed: `lo <= hi`; `lo` was 3, `hi` was 2`` | `at main.avin:2:13`, `made at main.avin:9:3` |
 | A range | `110 is out of range for Percent (0..100)` | `at main.avin:3:45` |
 | A predicate | `7 is not an Even (self rem 2 == 0)` | `at main.avin:6:12` |
 
@@ -905,7 +969,7 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 - **The first place is the clause; the second is where it was broken.** A precondition's second place
   is the call that broke it, since the caller owes it; a postcondition's is the return taken, so an
   early `return` is told from falling off the end; an invariant's is the call or assignment that left
-  the object, with the method's name.
+  the object, with the method's name, or for a data value the place it was made.
 - A precondition of a core library function reports the program's call, as every trap in the library
   [does](/spec/errors/).
 - A range or predicate trap shows the value when it is a number, a `char` or a `bool`, and says
@@ -914,6 +978,33 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 - A trap runs no deferred statement and no postcondition, and is never a `Result`; it reaches the
   thread's or actor's supervision as every trap does. A test expects one with
   `@test(should_trap: "requirement failed")`.
+
+### A trap in a clause
+
+A clause may trap before it has an answer: an index out of range in its condition, or a division by
+zero in its message. That is not the clause failing, so the reason is the trap's own, and the report says
+that a clause was being checked, which one, and its second place, as a failure of the clause would:
+
+```avin
+ratio(n: int, k: int) -> int
+  require n div k > 0
+  n
+
+main() = println(ratio(1, 0))
+```
+
+```text
+avin: trap: division by zero
+  at main.avin:2:11
+  checking `require n div k > 0`
+  called at main.avin:5:18
+```
+
+An `ensure` clause shows `returning at` and the way out that was taken, and an `invariant` what left the
+value it was checking: `made at`, `after Account.withdraw at` or `after assigning Account.limit at`. The
+clause is on one line, and cut where it is wider than the page. Only the clause's own code says so, calls of the standard library
+included: a trap inside a function of the program that the clause calls, or in a lambda it passes, is
+reported at its own place, as it is anywhere else. So is one in what `old(…)` holds.
 
 ## Display and derivation
 
@@ -931,7 +1022,13 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   decodes to an error naming the field, and so does the same value in MessagePack, CBOR or a SQLite
   row: each of the core library's decoders has the hook. A builder with no `invalid` cannot build a
   type with such a field, an error at the `derives` entry naming the field. A data type's invariants,
-  once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`.
+  once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`, with the
+  first one broken as the reason. A builder without that hook cannot build a type with invariants, an
+  error at the `derives` entry.
+- **A class's object is built the same way.** Its constructor runs, its body included, and then every
+  clause the object is held to is asked, its superclass's and its traits' among them, in the order a
+  check has. What the program's own code makes on the way, in the class's body or for a default, is
+  checked as anywhere, and traps.
 
 ## Bindings
 
@@ -1069,4 +1166,10 @@ are [verification](/spec/verification/)'s.
 | An operator method on a ranged or predicate type | `` `Percent`'s operators are int's; an operator method belongs on a `distinct type` `` |
 | `within` or `where` on a distinct type | `` a distinct type narrows through a ranged type over it: `distinct type Celsius = real` and `type BodyTemp = Celsius within 30.0..45.0` `` |
 | An invariant on a variant with no fields | `` `Empty` has no fields, so an invariant on it says nothing `` |
+| An invariant on a mirror | `` a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one `` |
+| A derived `build` of a type with invariants, by a builder that cannot report one | `` `Span` cannot derive `Decode`: it has invariants, which `build` checks, and the builder `Reader` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one `` |
+| An invariant on a handle | `` a handle's objects are made by the code it is a handle on, which checks no invariant of Avin's; check the condition with `require` in the methods that rely on it `` |
+| An invariant in an impl | `` an impl declares no invariant: it stands in the body of the type itself, whose values it is true of `` |
+| A trait with invariants implemented for a type that is no class | `` `Sized` has invariants, which only the objects of a class are held to; `Point` cannot conform to it `` |
+| …or for some instances of a class | `` `Sized` has invariants, which every object of a class is held to, so an impl of it has no bounds of its own `` |
 | A lambda with a contract | `` a lambda takes no contract: declare a local function and pass it `` |
