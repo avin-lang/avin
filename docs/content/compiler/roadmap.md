@@ -699,7 +699,7 @@ is in the front end and tooling. Each step is one agent, gated on its own with t
    (`contextual_value_arguments`); `function_value` and `method_value` keep a section where one is
    expected (`keeps_section`); overload choice tries such an argument against each candidate.
    Lowering passes a contextual parameter as its type (`mir_type`). Tests:
-   `tests/run/context_fn_{blocks,values,words,stress,threads,adapters,members,overloads}.avin`, the
+   `tests/run/context_fn_{blocks,values,words,stress,threads,adapters,members,overloads,overload_values}.avin`, the
    builders `tests/run/context_fn_{html,config}.avin`,
    `tests/reject/context_fn_{types,syntax,calls,lambdas,sharing,kept,overloads,discarded}.avin`,
    `tests/programs/run/context_fn_modules`.

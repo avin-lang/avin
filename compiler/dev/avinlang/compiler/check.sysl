@@ -1029,9 +1029,6 @@ struct Checker
      * each in `lost_functions` by `"<unit>:<start>:<end>"`. */
     lost_functions: Buf[LostFunction] = buf()
     lost_function_at: Map[string, usize] = map()
-    /** The contextual function values refused as thrown away, by `"<unit>:<start>:<end>"`: a branch may be
-     * judged as a statement and again as the value of a body that yields `unit`. */
-    lost_sections: Map[string, bool] = map()
     /** The decimal literals refused by `refused_real`, by `"<unit>:<offset>"`. */
     refused_reals: Map[string, bool] = map()
     /** The bounds reported missing on a type parameter, by `"<definition> <owner> <index> <trait>"`, so
@@ -20185,7 +20182,7 @@ private check_body(c: *Checker, id: usize, body: &Expr, hint: Option[&Type])
             // passed where a `(T) -> unit` is wanted, most of all.
             if *declared is Unit
                 report_discarded(c, yielding(body), typed)
-                judge_yielded_function(c, body, typed)
+                judge_yielded_function(c, body, typed, false)
         None ->
             if symbol.name != "lambda" then warn_else_less(c, symbol.unit, yield_site(body), yielded(typed), s"`${symbol.name}` yields `unit`; add an `else` or declare the result type")
             c.symbols[id].result = Some(typed.ty)
@@ -21609,8 +21606,6 @@ private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
             val key = lost_function_key(unit, e.span)
             val section = contextual_count(params)
             if section > 0 && c.body.defer_floor is None
-                if c.lost_sections.get(key) is Some(_) then return
-                if c.muted == 0 then c.lost_sections.put(key, true)
                 val how = if section == params.len() then "call it with `()`" else "call it with its arguments"
                 c.note(unit, e.span, s"a `${type_name(ty)}` is discarded here, and never runs; $how, or write `_ = …` to drop it on purpose")
                 return
@@ -21624,24 +21619,30 @@ private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
 
 // As `judge_lost_function`, for the body `e` of a function that yields `unit`: each branch of an `if`
 // and each arm of a `match` that gives the body's value is judged where it is written.
-private judge_yielded_function(c: *Checker, e: &Expr, t: &TExpr)
+// Where a form they are parts of was `refused`, its branches agreeing on no type, a contextual function
+// among them is not reported again.
+private judge_yielded_function(c: *Checker, e: &Expr, t: &TExpr, refused: bool)
+    val failed = refused || holds_error(zonk(c, t.ty))
     e.kind match
         Block(items, false) ->
             if t.kind is Block(typed)
                 if items.len() > 0 && typed.len() == items.len()
-                    judge_yielded_function(c, items[items.len() - 1], typed[typed.len() - 1])
+                    judge_yielded_function(c, items[items.len() - 1], typed[typed.len() - 1], failed)
                     return
         If(_, yes, Some(no)) ->
             if t.kind is If(_, y, Some(n))
-                judge_yielded_function(c, yes, y)
-                judge_yielded_function(c, no, n)
+                judge_yielded_function(c, yes, y, failed)
+                judge_yielded_function(c, no, n, failed)
                 return
         Match(_, arms) ->
             if t.kind is Match(_, typed)
                 if arms.len() == typed.len()
-                    for i in 0..<arms.len() do judge_yielded_function(c, arms[i].body, typed[i].body)
+                    for i in 0..<arms.len() do judge_yielded_function(c, arms[i].body, typed[i].body, failed)
                     return
         _ -> ()
+    if refused
+        if *zonk(c, t.ty) is Function(params, _, _)
+            if contextual_count(params) > 0 then return
     judge_lost_function(c, yielding(e), t)
 
 // Forgets that the function `e` yields was thrown away, where this check uses its value and is no
@@ -31773,6 +31774,29 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // typed and reported as a call to one function is: an overload that cannot take the call, as
     // `assertEq`'s with a message cannot take two arguments, changes nothing about it.
     if bound.len() == 1 then return Choice(Some(bound[0]), typed)
+    // One that takes the arguments as they are written is chosen before one that would make one of them
+    // the body of a block, so an overload taking a block changes no call the others already took.
+    val blocks = judge_blocks(c, bound_signatures, views, bindings, args, written)
+    var refused: Buf[Option[usize]] = blocks.refused
+    if blocks.any_beaten
+        var kept: Buf[usize] = buf()
+        var kept_signatures: Buf[Signature] = buf()
+        var kept_views: Buf[Buf[&Type]] = buf()
+        var kept_bindings: Buf[Binding] = buf()
+        var kept_refused: Buf[Option[usize]] = buf()
+        for k in 0..<bound.len()
+            if blocks.beaten[k] then continue
+            kept.push(bound[k])
+            kept_signatures.push(bound_signatures[k])
+            kept_views.push(views[k])
+            kept_bindings.push(bindings[k])
+            kept_refused.push(refused[k])
+        bound = kept
+        bound_signatures = kept_signatures
+        views = kept_views
+        bindings = kept_bindings
+        refused = kept_refused
+        if bound.len() == 1 then return Choice(Some(bound[0]), typed)
     for j in 0..<args.len()
         val value = argument_value(args[j])
         var delayed = false
@@ -31821,10 +31845,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // to the types that take its kind of literal and no wider kind, then to every type that takes it.
     // `BigDecimal(2)` keeps `apply(n: long)`, `BigDecimal(4.50)` reaches
     // `apply(n: BigDecimal)` and reads the literal exactly, and an integer literal too large for a
-    // `long` reaches `apply(n: BigInt)` before `apply(n: BigDecimal)`. Last, it is the body of a block,
-    // where a candidate expects a function whose parameters are all contextual.
+    // `long` reaches `apply(n: BigInt)` before `apply(n: BigDecimal)`.
     var reach = 0
-    while reach < 4 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+    while reach < 3 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         reach += 1
     // A candidate with a repeated parameter is chosen only where no candidate without one fits.
     var fixed_fits = false
@@ -31912,7 +31935,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                         wanted_apart = Some(tuple)
         else
             for k in 0..<bound.len()
-                if considered[k] && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
+                if considered[k] && refused[k] != Some(j) && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
         val alone = survivors.len() == 1 && (only is None || only == Some(survivors[0]))
         if alone then only = Some(survivors[0])
         // What a name taking a tuple apart yields is left open, and chooses among the candidates that
@@ -32052,8 +32075,83 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     c.note(unit, name_span, s"this call to `$name` is ambiguous: ${joined_labels(fitting_labels)} each accept it, and none is more specific than the others")
                     Choice(None, typed)
 
+/** The result of `p` where it is a function type whose parameters are all contextual, of which most
+ * expressions given for it are the body. */
+private block_result(c: *Checker, p: &Type) -> Option[&Type] = *p match
+    Function(ps, r, _) -> if ps.len() > 0 && contextual_count(ps) == ps.len() then Some(zonk(c, r)) else None
+    _ -> None
+
+/** What a call's arguments say of its candidates that take blocks: whether another candidate takes as it
+ * is written an argument this one would make a block's body, which beats it, and the first argument a
+ * candidate was found not to take. */
+private struct BlocksJudged
+    any_beaten: bool
+    beaten: Buf[bool]
+    refused: Buf[Option[usize]]
+
+/** Judges the candidates `signatures` of a call by the arguments each would make the body of a block. One
+ * is beaten by another that takes the call and makes fewer of the same arguments a body; two that make
+ * different ones a body are left to the rest of the choice. */
+private judge_blocks(c: *Checker, signatures: Buf[Signature], views: Buf[Buf[&Type]], bindings: Buf[Binding], args: Buf[Argument], written: Buf[&Type]) -> BlocksJudged
+    var out = BlocksJudged(false, buf(), buf())
+    var bodies: Buf[Buf[bool]] = buf()
+    var any = false
+    for k in 0..<signatures.len()
+        out.beaten.push(false)
+        out.refused.push(None)
+        var made: Buf[bool] = buf()
+        for j in 0..<args.len()
+            val body = makes_body(c, signatures[k], views[k], bindings[k], args, j, written)
+            made.push(body)
+            if body then any = true
+        bodies.push(made)
+    if !any then return out
+    for k in 0..<signatures.len()
+        var beats: Buf[usize] = buf()
+        for o in 0..<signatures.len()
+            if fewer_bodies(bodies[k], bodies[o]) then beats.push(o)
+        if beats.len() == 0 then continue
+        for j in 0..<args.len()
+            if out.refused[k] is None && !takes_argument(c, signatures[k], views[k], bindings[k], args, j, written) then out.refused[k] = Some(j)
+        if out.refused[k] is Some(_) then continue
+        out.any_beaten = true
+        for o in beats
+            out.beaten[o] = true
+    out
+
+/** Whether `few` marks some of the arguments `many` marks, and no other, but not all. */
+private fewer_bodies(few: Buf[bool], many: Buf[bool]) -> bool
+    var fewer = false
+    for j in 0..<few.len()
+        if few[j] && !many[j] then return false
+        if many[j] && !few[j] then fewer = true
+    fewer
+
+/** Whether candidate `s` makes argument `j` the body of a block. */
+private makes_body(c: *Checker, s: Signature, view: Buf[&Type], binding: Binding, args: Buf[Argument], j: usize, written: Buf[&Type]) -> bool
+    val p = argument_type(c, s, view, binding, args, j) match
+        Some(t) -> zonk(c, strict(t))
+        None -> return false
+    if block_result(c, p) is None then return false
+    val saved = save_vars(c)
+    val body = contextual_block_wanted(c, argument_value(args[j]), zonk(c, trial_expected(c, s, binding, args, j, written)))
+    restore_vars(c, saved)
+    body
+
+/** Whether candidate `s` takes argument `j`, judged by that argument alone: a lambda by its shape, since
+ * the other arguments may decide its parameters' types, and any other by checking it. */
+private takes_argument(c: *Checker, s: Signature, view: Buf[&Type], binding: Binding, args: Buf[Argument], j: usize, written: Buf[&Type]) -> bool
+    if args[j].value.kind is Splice(_) then return true
+    val value = argument_value(args[j])
+    if takes_parameter_type(value)
+        return argument_type(c, s, view, binding, args, j) match
+            Some(t) -> *zonk(c, strict(t)) is TypeVar(_, _, _) || open_argument_fits(value, zonk(c, strict(t)))
+            None -> true
+    argument_trial(c, s, binding, args, j, written)
+
 // Where no overload is the most specific, the one that takes each argument of number literals alone as
 // its own type: `int`, `long` for an integer too large for `int`, or `real` with a decimal among them.
+// One that makes such an argument a block's body takes it as the body's result.
 // It must also be the most specific one by the arguments that are not literals alone, so the literals
 // break only the ties they cause. None when there is no such overload, or more than one.
 private literal_preferred(c: *Checker, owners: Buf[usize], counts: Buf[usize], compared: Buf[Buf[&Type]], args: Buf[Argument]) -> Option[usize]
@@ -32076,7 +32174,8 @@ private literal_preferred(c: *Checker, owners: Buf[usize], counts: Buf[usize], c
         var takes_own = true
         for j in 0..<args.len()
             if own[j] is Some(t)
-                if !same_type(strict(compared[k][j]), t) then takes_own = false
+                val p = zonk(c, strict(compared[k][j]))
+                if !same_type(block_result(c, p).unwrap_or(p), t) then takes_own = false
             else others.push(compared[k][j])
         rest.push(others)
         if takes_own then preferred.push(k)
@@ -32293,15 +32392,11 @@ private follower_expected(c: *Checker, value: &Expr, p: &Type, open: *Buf[usize]
 // where that one type is expected: an integer literal a type that takes integers but not decimals
 // (`BigInt`), a decimal literal a type that takes decimals (`BigDecimal`), and either an open type
 // argument whatever its bounds. At `reach` 3 an integer literal becomes a type that takes decimals too.
-// At `reach` 4 it is the body of a block: a function type whose parameters are all contextual takes it
-// where its result does.
+// A function type whose parameters are all contextual makes it the body of a block, and takes it where
+// its result does.
 private number_literal_fits(c: *Checker, s: Signature, type_args: Buf[&Type], open: *Buf[usize], value: &Expr, p: &Type, reach: int) -> bool
     if *p is ErrorType then return true
-    if reach > 3
-        if *p is Function(ps, r, _)
-            if ps.len() == 0 || contextual_count(ps) != ps.len() then return false
-            val result = zonk(c, r)
-            return *result is Unit || number_literal_fits(c, s, type_args, open, value, result, 3)
+    if block_result(c, p) is Some(result) then return *result is Unit || number_literal_fits(c, s, type_args, open, value, result, reach)
     val integer = is_literal(value)
     val own: &Type = if integer then literal_own_type(value) else Real
     if *p is Var(v)

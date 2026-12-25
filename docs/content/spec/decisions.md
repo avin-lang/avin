@@ -10399,8 +10399,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   missing). It is judged where that warning is, each branch and arm by itself, and is the only message;
   a deferred one, where a `Result` may be dropped, gets the warning.
 - Proposed (2026-12-22, branch `context-functions`): **a block among overloads.** An overload that takes
-  an argument as it is written is chosen before one that would make it a block's body, a number literal
-  included, which becomes a body only where no overload takes it as a value. A lambda's `using` chooses
+  an argument as it is written is chosen before one that would make it a block's body, whatever the
+  argument is: a number literal, `3 + 4`, `[1, 2]` where the value is a `Vector[long]`. It becomes a
+  body only where no overload takes it as a value. Of several arguments, the overload making fewer of
+  the same ones bodies is chosen; two making different ones bodies are not told apart by this. A lambda's `using` chooses
   the contextual parameter over the positional one, and its absence the positional. Why: adding a
   builder overload then changes no call already written, and the mode a lambda writes is the only thing
   that tells the two parameters apart. Alternatives weighed: reporting each as ambiguous (the lambda

@@ -265,7 +265,8 @@ saveAll(db: Db, rows: Vector[Row])
   `pick(body: (using B) -> int)`, a block that calls a function `using x: B` reaches the second, and so
   does `(using x: B) -> x.n`. An overload that takes an argument as it is written is chosen before one
   that would make it a block's body: with `value(n: int)` and `value(body: (using A) -> int)`,
-  `value(3)` calls the first. A lambda's `using` reaches the overload whose parameter is contextual,
+  `value(3)` and `value(3 + 4)` call the first, and `value(a())`, where `a` needs an `A` no given is
+  for, the second. A lambda's `using` reaches the overload whose parameter is contextual,
   and a parameter written without it one whose parameter is positional. A block each overload takes
   alike makes the call ambiguous.
 - **A value of the type is not thrown away.** `rule` written for `rule()` in a block makes nothing run,
