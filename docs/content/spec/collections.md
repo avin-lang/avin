@@ -291,6 +291,12 @@ or greater than `n` (`-1`, `0` or `1`), reading at most `n` elements of an itera
 known. A class that implements `Iterable` cannot have a member named `size`, `knownSize`,
 `sizeCompare` or `holdsElements` (below) of its own other than as an `override`.
 
+**A sequence whose `knownSize` is `-1` is walked, not read by index.** Its length takes a count of its
+elements and an element takes the steps to it, so a method of `Seq` that would read by index goes
+through its `iterator()` once, or copies the elements into a vector first, and asks for the length
+once at most. That is what a `List` gets, and a sequence of the program's own that counts its
+elements gets it by writing those two members. A `Queue`, which knows its length, is walked too.
+
 **A view is an iterator.** `xs.view()`, on every collection, is `xs.iterator()` taken as the start of
 a lazy pipeline: nothing is computed until the view is read, each element is computed once as it is
 read, and no intermediate collection is made. `toVector`, `toList` and the other conversions, or
@@ -1495,7 +1501,8 @@ first, with the second deciding where the first finds two values equal:
 `search(x)` answers a `SearchResult`: `Found(i)` where `i` is the index of the **first** element equal
 to `x`, or `InsertionPoint(i)` where `i` is the index `x` would have if put in, that of the first
 element ordering after it, or the length. It takes O(log n) comparisons, and an index read by
-position is O(log n) on a vector, an array or a range. `search(x, from, until)` looks only at that
+position is O(log n) on a vector, an array or a range; a list or a queue is copied once, in O(n),
+rather than walked to each element looked at. `search(x, from, until)` looks only at that
 window, the two held to the sequence as a count is, and answers indices of the whole sequence.
 `searchBy(key, wanted)` is the same for a sequence in ascending order of `key`, comparing `key` of
 an element with `wanted` (a `K: Ord`). A sequence that is not in order gives some answer but not a

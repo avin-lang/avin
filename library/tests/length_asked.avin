@@ -1,0 +1,203 @@
+// What a sequence is asked for by the methods every sequence has: one that counts its elements to
+// know its length is asked for it once at most, however long it is, and is walked rather than read
+// by index. One that can change is still asked, so that a function that takes elements out does not
+// make a search read what is gone.
+
+private val Many = 1000
+
+// How often a sequence was asked for its length, and how many elements were stepped over.
+private class Tally(var lengths: int = 0, var steps: int = 0)
+
+// The numbers from 0 up to `count`, as a sequence that steps to each element and counts them to know
+// its length, as a list does.
+private class Linked(count: int, tally: Tally): Seq[int]
+  override length -> int
+    tally.lengths += 1
+    tally.steps += count
+    count
+
+  override knownSize -> int = -1
+
+  override lift(index: int) -> Option[int]
+    tally.steps += index
+    if 0 <= index < count then Some(index) else None
+
+  override apply(index: int) -> int = lift(index) match
+    Some(x) -> x
+    None -> fail("index out of range")
+
+  override iterator() -> Iterator[int] = (0..<count).iterator().map(x ->
+    tally.steps += 1
+    x)
+
+// A view of a buffer: as many elements as the buffer has now, each ten times the buffer's.
+private class Tenfold(source: Buffer[int]): Seq[int]
+  override length -> int = source.length
+  override apply(index: int) -> int = source(index) * 10
+
+// Asks `f` of a long sequence that counts, and holds it to one count of the elements and to
+// `walks` walks over them.
+private held[R](walks: int, f: (Seq[int]) -> R) -> R
+  val tally = Tally()
+  val answer = f(Linked(Many, tally))
+  assert(tally.lengths <= 1, s"asked for its length ${tally.lengths} times")
+  assert(tally.steps <= walks * Many, s"${tally.steps} steps")
+  answer
+
+@test("a binary search asks a sequence for its length once")
+searchAsksOnce()
+  for wanted in [-1, 0, 1, 499, 500, 998, 999, 1000]
+    val answer = if 0 <= wanted < Many then Found(wanted) else InsertionPoint(wanted max 0)
+    assertEq(held(2, xs -> xs.search(wanted)), answer)
+    assertEq(held(2, xs -> xs.searchBy(x -> x * 2, wanted * 2)), answer)
+    assertEq(held(2, xs -> xs.search(wanted, 0, Many)), answer)
+  assertEq(held(2, xs -> xs.search(5, 10, 20)), InsertionPoint(10))
+  assertEq(held(2, xs -> xs.search(50, 10, 20)), InsertionPoint(20))
+  assertEq(held(2, xs -> xs.search(5, 7, 7)), InsertionPoint(7))
+
+@test("a search of an empty sequence and of one element")
+searchSmall()
+  for wanted in [-1, 0, 1]
+    val none = Tally()
+    assertEq(Linked(0, none).search(wanted), InsertionPoint(0))
+    assertEq(none.lengths, 1)
+    val one = Tally()
+    val answer = if wanted == 0 then Found(0) else InsertionPoint(wanted max 0)
+    assertEq(Linked(1, one).search(wanted), answer)
+    assertEq(one.lengths, 1)
+
+@test("a search finds the first of equal elements in every kind of sequence")
+searchKinds()
+  val v = [1, 3, 3, 3, 5, 7]
+  val kinds: Vector[Seq[int]] = [
+    v,
+    v.toList,
+    v.toArraySeq,
+    v.toArray(),
+    v.toBuffer(),
+    Deque.from(v),
+    Queue.from(v),
+    Queue(1, 3).enqueueAll([3, 3, 5, 7]),
+  ]
+  for xs in kinds
+    assertEq(xs.search(3), Found(1))
+    assertEq(xs.search(0), InsertionPoint(0))
+    assertEq(xs.search(4), InsertionPoint(4))
+    assertEq(xs.search(7), Found(5))
+    assertEq(xs.search(8), InsertionPoint(6))
+    assertEq(xs.search(3, 2, 4), Found(2))
+
+@test("a search of a sequence that its key shrinks reads nothing that is gone")
+searchShrinks()
+  // Every key read leaves `left` elements.
+  for left in [0, 1, 5, 11, 39]
+    for wanted in [-1, 0, 4, 11, 39, 50]
+      check(xs: Seq[int], shrink: () -> unit)
+        key(x: int) -> int
+          shrink()
+          x
+        xs.searchBy(key, wanted) match
+          Found(i) -> assertEq(xs(i), wanted)
+          InsertionPoint(i) -> assert(0 <= i <= 40)
+      val b = Buffer.from(0..<40)
+      check(b, () -> if b.length > left then b.trimEnd(b.length - left))
+      val d = Deque.from(0..<40)
+      check(d, () -> if d.length > left then d.trimEnd(d.length - left))
+      val under = Buffer.from(0..<40)
+      check(Tenfold(under), () -> if under.length > left then under.trimEnd(under.length - left))
+
+@test("a search of an array whose key writes to it reads the array as it is")
+searchArrayWritten()
+  val a = Array(1, 2, 3, 4, 5)
+  assertEq(a.searchBy(x ->
+    a(4) = 9
+    x, 9), Found(4))
+
+@test("the methods that look for a place ask a sequence for its length once")
+placesAskOnce()
+  assertEq(held(1, xs -> xs.indexWhere(x -> x == 999)), 999)
+  assertEq(held(1, xs -> xs.indexWhere(x -> x < 0)), -1)
+  assertEq(held(1, xs -> xs.indexWhere(x -> x < 700, 600)), 600)
+  assertEq(held(1, xs -> xs.indexWhere(x -> x >= 0, 1000)), -1)
+  assertEq(held(1, xs -> xs.indexWhere(x -> x >= 0, 5000)), -1)
+  assertEq(held(1, xs -> xs.indexWhere(x -> x >= 0, -5)), 0)
+  assertEq(held(1, xs -> xs.segmentLength(x -> x >= 0)), 1000)
+  assertEq(held(1, xs -> xs.segmentLength(x -> x < 10, 4)), 6)
+  assertEq(held(1, xs -> xs.segmentLength(x -> x < 10, -4)), 10)
+  assertEq(held(1, xs -> xs.segmentLength(x -> x >= 0, 1000)), 0)
+  assertEq(held(2, xs -> xs.lastIndexWhere(x -> x >= 0, 700)), 700)
+  assertEq(held(2, xs -> xs.lastIndexWhere(x -> x >= 0, 7000)), 999)
+  assertEq(held(2, xs -> xs.lastIndexWhere(x -> x < 0, 700)), -1)
+  assertEq(held(2, xs -> xs.lastIndexWhere(x -> x >= 0, -1)), -1)
+  assertEq(held(2, xs -> xs.lastIndexOf(3, 700)), 3)
+
+@test("the conversions and the folds from the right ask a sequence for its length once")
+conversionsAskOnce()
+  val v = (0..<Many).toVector
+  assertEq(held(1, xs -> xs.toVector), v)
+  assertEq(held(2, xs -> xs.toArraySeq), v.toArraySeq)
+  assertEq(held(1, xs -> xs.reverseIterator().toVector), v.reverse)
+  assertEq(held(1, xs -> xs.foldRight(0, (x, a) -> x - a)), v.foldRight(0, (x, a) -> x - a))
+  assertEq(held(1, xs -> xs.reduceRight((x, a) -> x - a)), v.reduceRight((x, a) -> x - a))
+
+@test("the methods over slices ask a sequence for its length once")
+slicesAskOnce()
+  assertEq(held(1, xs -> xs.indexOfSlice([998, 999])), 998)
+  assertEq(held(1, xs -> xs.indexOfSlice([999, 1000])), -1)
+  assertEq(held(1, xs -> xs.indexOfSlice([], 1000)), 1000)
+  assertEq(held(1, xs -> xs.indexOfSlice([], 1001)), -1)
+  assertEq(held(1, xs -> xs.lastIndexOfSlice([0, 1], 500)), 0)
+  assertEq(held(2, xs -> xs.lastIndexOfSlice([999])), 999)
+  assertEq(held(1, xs -> (0..<1000).indexOfSlice(xs)), 0)
+  assertEq(held(1, xs -> [1, 2].indexOfSlice(xs)), -1)
+  assertEq(held(2, xs -> xs.patch(500, [-1], 2)), (0..<500).toVector ++ [-1] ++ (502..<1000))
+
+@test("a place past every slice is found to have none")
+sliceFromTheGreatest()
+  assertEq([1, 2, 3].indexOfSlice([1], 2147483647), -1)
+  assertEq(List(1, 2, 3).indexOfSlice([1], 2147483647), -1)
+
+@test("two sequences held as values of any type are compared by one walk")
+anyAsksOnce()
+  val answer = held(2, xs ->
+    val a: Any = xs
+    val b: Any = (0..<Many).toList
+    a == b)
+  assert(answer)
+  val list: Any = List(1, 2, 3)
+  val vector: Any = [1, 2, 3]
+  val other: Any = Buffer(1, 2, 4)
+  assert(list == vector)
+  assert(list != other)
+
+@test("patch, flatten, transpose and unzip answer alike on every kind of sequence")
+kindsAgree()
+  val v = [1, 2, 3, 4, 5]
+  val kinds: Vector[Seq[int]] = [
+    v,
+    v.toList,
+    v.toBuffer(),
+    Queue(1, 2).enqueueAll([3, 4, 5]),
+    Deque.from(v),
+  ]
+  for xs in kinds
+    assertEq(xs.patch(1, [9, 9], 2), [1, 9, 9, 4, 5])
+    assertEq(xs.patch(-3, [9], -1), [9, 1, 2, 3, 4, 5])
+    assertEq(xs.patch(9, [9], 9), [1, 2, 3, 4, 5, 9])
+    assertEq(xs.patch(3, [], 9), [1, 2, 3])
+    assertEq(List(xs, xs).flatten, v ++ v)
+    assertEq(List(xs, xs).transpose, v.map(x -> [x, x]))
+    assertEq(xs.map(x -> (x, x * 2)).unzip, (v, v.map(x -> x * 2)))
+    assertEq(xs.map(x -> (x, x * 2, s"$x")).unzip3(), (v, v.map(x -> x * 2), v.map(x -> s"$x")))
+    assertEq(xs.toArraySeq, ArraySeq(1, 2, 3, 4, 5))
+  assertEq(List.empty[List[int]]().transpose, Vector.empty[Vector[int]]())
+  assertEq(List(List.empty[int](), Nil).transpose, Vector.empty[Vector[int]]())
+  assertEq(List(List.empty[int](), Nil).flatten, Vector.empty[int]())
+
+@test("a buffer whose patch takes elements out of it gives those that are left")
+patchShrinks()
+  val b = Buffer.from(0..<10)
+  val shrinking = [0].view().map(x ->
+    b.trimEnd(6)
+    -1)
+  assertEq(b.patch(1, shrinking, 1), [0, -1, 2, 3])
