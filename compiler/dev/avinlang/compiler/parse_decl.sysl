@@ -819,14 +819,20 @@ private parse_range_pattern(p: *Parser) -> &Pattern
     val inclusive = p.accept("..")
     if !inclusive then p.expect("..<")
     val upper = parse_pattern_atom(p)
+    val held = p.named_bounds.len()
     val low = literal_of(p, lower)
     val high = literal_of(p, upper)
+    val between = if inclusive then " <= " else " < "
+    bounds_in(p, held, lower.span.to(upper.span), "", pattern_text(p, lower.span) + " <= ", between + pattern_text(p, upper.span))
     Pattern(lower.span.to(upper.span), Range(low, high, inclusive))
 
 private literal_of(p: *Parser, pattern: &Pattern) -> &Expr = bound_of(p, pattern, "a range pattern's bounds are literals")
 
 private bound_of(p: *Parser, pattern: &Pattern, message: string) -> &Expr = pattern.kind match
     Literal(value) -> value
+    Name(name) if p.holds_bounds ->
+        p.named_bounds.push(NamedBound(pattern.span, message, name, pattern.span, "", "", ""))
+        Expr(pattern.span, Invalid)
     _ ->
         p.report.add(error(pattern.span, message))
         Expr(pattern.span, Invalid)
@@ -844,6 +850,96 @@ private bound_builtin(p: *Parser, pattern: &Pattern) -> &Pattern = builtin_name_
     None -> pattern
 
 builtin_bound(name: string) -> string = s"`$name` is a built-in type, so a pattern cannot bind it: alone it tests for the type, and `n: $name` binds the value as one"
+
+/** A name written as a bound of a range or comparison pattern, where a literal belongs, and what is
+ * said of it. `shape` is that pattern, which tests the value `bound` names between `before` and
+ * `after`; `bound` is empty where it binds none. */
+struct NamedBound
+    at: Span
+    message: string
+    name: string
+    shape: Span
+    bound: string
+    before: string
+    after: string
+
+/** A pattern as it is written with a name in place of the bounds it may not have, and the test of that
+ * name that says what they meant. */
+struct BoundsTest
+    pattern: string
+    test: string
+
+private pattern_text(p: *Parser, at: Span) -> string = from_utf8_unchecked(p.src.text(at))
+
+// Gives the bounds held since `from` the pattern `shape` they are written in.
+private bounds_in(p: *Parser, from: usize, shape: Span, bound: string, before: string, after: string)
+    for i in from..<p.named_bounds.len()
+        val b = p.named_bounds[i]
+        p.named_bounds[i] = NamedBound(b.at, b.message, b.name, shape, bound, before, after)
+
+/** Reports the names held as bounds, the first with `hint`. */
+report_bounds(p: *Parser, hint: string)
+    for i in 0..<p.named_bounds.len()
+        val b = p.named_bounds[i]
+        p.report.add(error(b.at, b.message + (if i == 0 then hint else "")))
+    p.named_bounds = buf()
+
+/** The pattern or patterns at `whole` with a test in place of the bounds held: `Some(n)` and `n < limit`
+ * for `Some(n < limit)`. `None` where bounds of several patterns are held, where the test would hold
+ * for one alternative only, or where the file declares no value of a bound's name. */
+bounds_test(p: *Parser, whole: Span) -> Option[BoundsTest]
+    if p.named_bounds.len() == 0 then return None
+    val first = p.named_bounds[0]
+    val text = pattern_text(p, whole)
+    if text.bytes.len > 60 || text.contains("\n") || text.contains("|") then return None
+    for b in p.named_bounds
+        if b.shape.start != first.shape.start || b.name == first.bound || !declares_value(p, b.name, true) then return None
+    // `limit < n` reads as a new name `limit` below `n`, which is not what it means where `limit` is
+    // a value.
+    if first.bound != "" && declares_value(p, first.bound, false) then return None
+    var bound = first.bound
+    if bound == ""
+        for fresh in ["x", "y", "z", "v", "w"]
+            if bound == "" && !names_word(text, fresh) then bound = fresh
+    if bound == "" then return None
+    val pattern = pattern_text(p, Span(whole.start, first.shape.start)) + bound + pattern_text(p, Span(first.shape.end, whole.end))
+    Some(BoundsTest(pattern, first.before + bound + first.after))
+
+// Whether the file declares a value `name` with `val` or `var`, or, with `typed`, a parameter or a
+// field, `name: T`.
+private declares_value(p: *Parser, name: string, typed: bool) -> bool
+    val items = p.toks.items
+    for i in 0..<items.len()
+        if p.spelling(items[i]) != name then continue
+        if i > 0
+            val before = p.spelling(items[i - 1])
+            if before == "val" || before == "var" then return true
+        if typed && i + 1 < items.len() && p.spelling(items[i + 1]) == ":" then return true
+    false
+
+/** Whether `word` stands in `text` with no letter, digit or `_` beside it. */
+names_word(text: string, word: string) -> bool
+    val n = word.bytes.len
+    for i in 0..<text.bytes.len
+        if i + n > text.bytes.len then return false
+        if text[i..<i + n] != word then continue
+        val before = i > 0 && ascii_word_byte(text.bytes[i - 1])
+        val after = i + n < text.bytes.len && ascii_word_byte(text.bytes[i + n])
+        if !before && !after then return true
+    false
+
+/** Whether `b` may stand inside a name. */
+ascii_word_byte(b: u8) -> bool =
+    u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || u8('0') <= b <= u8('9') || b == u8('_')
+
+/** Whether a `not` or `!` stands before `left`, the value an `is` tests. */
+follows_negation(p: *Parser, left: &Expr) -> bool
+    var i = p.toks.position
+    while i > 0
+        i -= 1
+        val t = p.toks.items[i]
+        if t.span.end <= left.span.start then return p.spelling(t) == "not" || p.spelling(t) == "!"
+    false
 
 // `n + k` and the comparison patterns: `n < k`, `n <= k`, `n > k`, `n >= k`, and a bound before
 // the name, `lo <= n` or `lo <= n < hi`, with `<` or `<=` on either side. The name may be `_`.
@@ -870,7 +966,20 @@ private parse_comparison_pattern(p: *Parser) -> &Pattern
     p.toks.advance()
     if binder(first)
         val limit = parse_pattern_atom(p)
+        // `low <= n < high`: the name is the one between, and what stands before it is a bound.
+        if first.kind is Name(_) && limit.kind is Name(between) && (p.at("<") || p.at("<=")) && (op == "<" || op == "<=")
+            val held = p.named_bounds.len()
+            val low = bound_of(p, first, "a comparison pattern compares a name with a literal")
+            val upper_op = p.ahead(0)
+            p.toks.advance()
+            val top = parse_pattern_atom(p)
+            val high = bound_of(p, top, "a comparison pattern compares with a literal")
+            val span = first.span.to(top.span)
+            bounds_in(p, held, span, between, pattern_text(p, Span(first.span.start, limit.span.start)), pattern_text(p, Span(limit.span.end, top.span.end)))
+            return Pattern(span, Bounded(limit, Some(PatternBound(low, op == "<=")), Some(PatternBound(high, upper_op == "<="))))
+        val held = p.named_bounds.len()
         val value = bound_of(p, limit, "a comparison pattern compares with a literal")
+        bounds_in(p, held, first.span.to(limit.span), if first.kind is Name(n) then n else "", "", pattern_text(p, Span(first.span.end, limit.span.end)))
         val bound = PatternBound(value, op == "<=" || op == ">=")
         val span = first.span.to(limit.span)
         if at_comparison(p)
@@ -890,7 +999,9 @@ private parse_comparison_pattern(p: *Parser) -> &Pattern
     val upper_op = p.ahead(0)
     p.toks.advance()
     val limit = parse_pattern_atom(p)
+    val held = p.named_bounds.len()
     val high = bound_of(p, limit, "a comparison pattern compares with a literal")
+    bounds_in(p, held, first.span.to(limit.span), if name.kind is Name(n) then n else "", pattern_text(p, Span(first.span.start, name.span.start)), pattern_text(p, Span(name.span.end, limit.span.end)))
     Pattern(first.span.to(limit.span), Bounded(name, lower, Some(PatternBound(high, upper_op == "<="))))
 
 private at_comparison(p: *Parser) -> bool = p.at("<") || p.at("<=") || p.at(">") || p.at(">=")
@@ -1481,11 +1592,17 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
     p.toks.advance()
     p.expect("(")
     var patterns: Buf[&Pattern] = buf()
+    p.holds_bounds = true
     if !p.at(")")
         loop
             patterns.push(parse_pattern(p))
             if !p.accept(",") || p.at(")") then break
+    p.holds_bounds = false
     p.expect(")")
+    val test = if p.at("=") then bounds_test(p, start.to(p.ended())) else None
+    report_bounds(p, test match
+        Some(t) -> s"; to compare with a value, write `${t.pattern} | ${t.test} =`"
+        None -> "")
     var bodies: Buf[GuardedBody] = buf()
     if p.accept("|")
         val guard = expression(p, 3)

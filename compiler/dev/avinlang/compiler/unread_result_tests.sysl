@@ -1,0 +1,45 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// The message of each warning the program `text` gives; it must check.
+private unread_warnings(text: string) -> Buf[string]
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), true, buf(), "")
+    if !report.clean() then panic(report.render())
+    var out: Buf[string] = buf()
+    for line in unwrapped(report.warnings).split("\n")
+        if line.starts_with("warning: ") then out.push(line["warning: ".len..])
+    out
+
+private const Saves: string = "save(n: int) -> Result[int, string] = if n > 0 then Ok(n) else Err(\"no\")\n\n"
+
+// The warnings of `body`, the statements of `main`, with a function `save` that answers a `Result`.
+private saving(body: string) -> Buf[string] = unread_warnings(Saves + "main()\n" + body)
+
+private unread(name: string) -> string =
+    s"`$name` holds a `Result` that is never read, so a failure goes unseen; handle it (`?`, `match`, `getOrElse`), or write `_ = …` to drop it on purpose"
+
+@test("a `val` holding a `Result` that nothing reads is warned of, its type inferred or written, in a function, a lambda or a method")
+unread_result_warned()
+    for body in ["  val r = save(1)\n", "  val r: Result[int, string] = save(1)\n", "  val r = save(1).map(_ + 1)\n", "  val f = () ->\n    val r = save(1)\n    2\n  println(f())\n", "  if save(2).isOk\n    val r = save(1)\n    println(\"x\")\n"]
+        val w = saving(body)
+        assert_eq(w.len(), 1usize, body)
+        assert_eq(w[0], unread("r"))
+    val m = unread_warnings(Saves + "class Box(n: int)\n  put() -> int\n    val kept = save(n)\n    n\n\nmain() = println(Box(1).put())\n")
+    assert_eq(m.len(), 1usize)
+    assert_eq(m[0], unread("kept"))
+    // One of the name that is read does not read another.
+    assert_eq(saving("  val r = save(1)\n  val g = () ->\n    val r = save(2)\n    r.isOk\n  println(g())\n").len(), 1usize)
+
+@test("no warning for a `Result` read in any way, dropped by `_ =`, or for a `val` of another type")
+unread_result_not_warned()
+    for body in ["  val r = save(1)\n  println(r.isOk)\n", "  val r = save(1)\n  if r is Ok(n) then println(n)\n", "  val r = save(1)\n  println(s\"$r\")\n", "  val r = save(1)\n  val f = () -> r.isOk\n  println(f())\n", "  val r = save(1)\n  val s = r\n  println(s.isOk)\n", "  val r = save(1)\n  r match\n    Ok(_) -> println(1)\n    Err(_) -> println(2)\n", "  _ = save(1)\n", "  val n = 3\n", "  val o = save(1).toOption\n"]
+        assert_eq(saving(body).len(), 0usize, body)
+
+@test("what the warning says to write is warned of no more")
+unread_result_repairs()
+    for body in ["  _ = save(1)\n", "  val r = save(1)\n  println(r.getOrElse(0))\n", "  val r = save(1)\n  val n = r match\n    Ok(n) -> n\n    Err(_) -> 0\n  println(n)\n"]
+        assert_eq(saving(body).len(), 0usize, body)
+    assert_eq(unread_warnings(Saves + "twice(n: int) -> Result[int, string]\n  val r = save(n)\n  Ok(r? * 2)\n\nmain() = println(twice(2))\n").len(), 0usize)

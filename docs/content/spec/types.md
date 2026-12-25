@@ -39,12 +39,13 @@ Where a `real` is expected, an integer literal is that real (`x * 2`), provided 
 magnitude is at most 2^53.
 
 Conversions: widening sign-extends; narrowing traps when the value does not fit the narrower width
-(`i8(300)` traps, `i8(127)` is `127`), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
+(with `n` as `300`, `i8(n)` traps), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
 bits (`44`); real-to-integer
 truncates toward zero and traps on NaN, on an infinity and on a value whose truncation the width does
-not hold (`int(2147483647.9)` is `2147483647`, `int(2147483648.0)` and `i8(-129.0)` trap), and a real
+not hold (`int(2147483647.9)` is `2147483647`), and a real
 has no `wrap` form; `char(n)` traps on a value that
-is not a Unicode scalar. Conversions are written as a call of the target type, and these exist: between
+is not a Unicode scalar. **A conversion of a literal that could only trap is a compile error**, as a
+literal out of its type's range is: `i8(300)`, `byte(-1)`, `int(2147483648.0)`, `char(0xd800)`. Conversions are written as a call of the target type, and these exist: between
 any two integer types; integers and `real` in both directions; an integer or `byte` to `byte` and
 `char`; `byte` and `char` to any integer type; `byte` to `real`. A conversion to the same type is
 allowed and does nothing. Named without a call where a function is expected, a conversion is the

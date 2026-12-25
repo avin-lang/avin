@@ -294,7 +294,7 @@ actor is made and held to the rules of any actor parameter.
 Each error is at the place a reader would change, and says what to write:
 
 - *no given*: "`insert` needs a `Transaction` for `tx`, and no given of that type is in scope:
-  declare one (`given tx = …`), take one as `using`, import one, or pass `tx = …`". Where a module
+  declare one (`given tx = …`), take one as `using tx: Transaction`, import one, or pass `tx = …`". Where a module
   the file imports whole declares one, it adds: "`app.db` declares the given `current`, which this
   file does not import: `import app.db.{current}`". Otherwise it names up to three givens in scope of
   a near type, a supertype of the one needed or one sharing a superclass or a trait of the program's

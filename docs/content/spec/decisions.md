@@ -21709,6 +21709,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
+- Proposed 2026-12-24 (branch `messages-say-more`; [a `Result` kept and never
+  read](/spec/errors/#a-result-kept-and-never-read-is-warned-of)): **a `val` holding a `Result` that no
+  code reads is a warning.** WHY: `val r = save()` hides a failure as well as `save()` alone, which is
+  an error. ALTERNATIVES: an error as for a dropped one (a value half used while a program is being
+  written would stop it compiling); every unread `val` (most hide nothing); a `Future` too (one is
+  often started and left to run, and its failure is reported where it is awaited).
+- Proposed 2026-12-24 (branch `messages-say-more`; [Numbers](/spec/types/)): **a conversion of a literal
+  its type does not hold is a compile error**: `i8(300)`, `byte(-1)`, `int(3e10)`, `char(0xd800)`. WHY:
+  it could only trap, and `val x: i8 = 300` is refused already. `wrap` takes any. ALTERNATIVES: leaving
+  it to trap as the program runs; refusing a sum of literals too, `i8(100 + 100)` (nothing else in the
+  language computes one while compiling, so `val x: i8 = 100 + 100` would be the odd one out).
+- Proposed 2026-12-24 (branch `messages-say-more`): **a message writes a repair only where it is known to
+  check and to mean the same**, and says nothing more otherwise: the guard for an arm that binds the name
+  of a value in scope, only where the two have one type and the arms left cover every value;
+  `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
+  `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
+  ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
 
 ## Open
 
