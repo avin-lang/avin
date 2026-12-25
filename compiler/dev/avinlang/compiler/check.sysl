@@ -1058,7 +1058,7 @@ struct Checker
      * the innermost of them alone, and none takes an `else`. */
     inner_generators: Map[string, bool] = map()
     /** The collections whose element a compound assignment, `xs(i) += v`, reads before it writes, by
-     * `span_key`. */
+     * `span_key`, and whether it adds or subtracts, so that `0` or `""` is what an element starts from. */
     compound_elements: Map[string, bool] = map()
     /** Set while a lambda is checked only for its own errors, as an argument of a call that already
      * failed (a method its receiver does not have): nothing gives its parameters types, which follows
@@ -12297,6 +12297,12 @@ private collect_send_uses(c: *Checker, e: &TExpr, uses: *Buf[SendUse], bound: *B
                 for i in c.symbols[f].captured_params
                     uses.push(SendUse(i, true, true, changes_capture(c, f, i, true)))
         Let(x, _) -> bound.push(x)
+        // A method value, `b.clear`: its receiver held, and the closure that calls the method on it. A
+        // method that changes its receiver changes the local the receiver is.
+        Block(items) ->
+            if items.len() == 2
+                if items[0].kind is Let(h, receiver) && items[1].kind is FunctionValue(f, _)
+                    if receiver.kind is Local(x) && changes_capture(c, f, h, false) then uses.push(SendUse(x, false, false, true))
         LetPattern(p, _) -> pattern_binds(p, bound)
         Match(_, arms) ->
             for arm in arms
@@ -22880,13 +22886,14 @@ private mutable_import(c: *Checker) -> string =
 
 /** The note for `m(k) += v` on an immutable map of type `ty`, `m` being `receiver`. The entry is read
  * before it is written, so a `mutable.Map` alone would trap at the first use of a key: one with a
- * default value is made, `0` or `""` where that is what the entries start from. */
-private compound_entry_note(c: *Checker, ty: &Type, receiver: string) -> string
+ * default value is made, `0` or `""` where the assignment adds to it (`adds`). */
+private compound_entry_note(c: *Checker, ty: &Type, receiver: string, adds: bool) -> string
     val args = *zonk(c, ty) match
         Class(_, _, args) -> args
+        Data(_, _, args) -> args
         _ -> buf()
     var start = ""
-    if args.len() == 2 && !has_unknowns(args[0])
+    if adds && args.len() == 2 && !has_unknowns(args[0])
         *zonk(c, args[1]) match
             Int(_) -> start = "0"
             Real -> start = "0.0"
@@ -22914,7 +22921,7 @@ private no_member(c: *Checker, at: Span, object: Span, ty: &Type, name: string, 
                     c.note_with(unit, at, s"$refused elements cannot be assigned", copy + "an `Array` or a `Buffer` is changed in place")
                 ImmutableMap ->
                     val m = receiver_shown(c, object, "m")
-                    val note = if c.compound_elements.get(span_key(unit, at)) is Some(_) then compound_entry_note(c, ty, m) else s"`$m.updated(k, v)` makes a copy with `v` at `k`; ${changed_in_place(c, "Map")}"
+                    val note = if c.compound_elements.get(span_key(unit, at)) is Some(adds) then compound_entry_note(c, ty, m, adds) else s"`$m.updated(k, v)` makes a copy with `v` at `k`; ${changed_in_place(c, "Map")}"
                     c.note_with(unit, at, s"$refused entries cannot be assigned", note)
                 ImmutableSet ->
                     val s = receiver_shown(c, object, "s")
@@ -25917,7 +25924,7 @@ private element_assignment(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argum
         for a in args do all.push(a)
         all.push(Argument(value.span, None, value, false))
         return Expr(e.span, Call(Expr(callee.span, Member(callee, "update")), all))
-    if op is Some(_) then c.compound_elements.put(span_key(unit_of(c), callee.span), true)
+    if op is Some(o) then c.compound_elements.put(span_key(unit_of(c), callee.span), o is Add || o is Subtract)
     var items: Buf[&Expr] = buf()
     val held = held_element(c, e, callee, args, &items)
     val current = Expr(held.callee.span, Call(held.callee, held.args))
@@ -35677,7 +35684,28 @@ private called_text(c: *Checker, at: Span, receiver: &TExpr, name: string) -> st
     val text = from_utf8_unchecked(c.units[unit_of(c)].src.text(receiver.span))
     if text == "" || text.bytes.len > 40 || text.contains("\n") then return s"x$shown"
     if text.contains("_") && holds_placeholder(text) then return ""
-    if simple_operand(text) || quoted_text(text) then s"$text$shown" else s"($text)$shown"
+    if simple_operand(text) || quoted_text(text) || call_text(text) then s"$text$shown" else s"($text)$shown"
+
+// Whether `text` is one call of a name, `time.date(2024, 1, 1)`: the parenthesis after the name closes
+// at the text's end.
+private call_text(text: string) -> bool
+    val b = text.bytes
+    var at = 0usize
+    while at < b.len && (name_byte(b[at]) || b[at] == u8('.')) do at += 1
+    if at == 0 || at == b.len || b[at] != u8('(') then return false
+    var depth = 0
+    var quoted = false
+    while at < b.len
+        if quoted
+            if b[at] == u8('\\') then at += 1
+            elif b[at] == u8('"') then quoted = false
+        elif b[at] == u8('"') then quoted = true
+        elif b[at] == u8('(') then depth += 1
+        elif b[at] == u8(')')
+            depth -= 1
+            if depth == 0 then return at + 1 == b.len
+        at += 1
+    false
 
 // Whether `text` is one string literal, from its first quote to its last.
 private quoted_text(text: string) -> bool
