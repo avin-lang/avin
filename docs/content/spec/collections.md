@@ -1416,7 +1416,8 @@ builder. A queue is `Iterable`: `iterator()` and `toVector` give the elements in
 greatest first and the rest in no promised order, and a queue may be
 [changed while a loop reads it](#changing-a-collection-while-a-loop-reads-it): the loop goes over the
 elements the queue had when it began, without those taken out since. `toSortedVector()` gives the elements in the order `dequeue` would,
-leaving the queue as it is. Elements the comparison finds equal come out in no promised order; the
+leaving the queue as it is, and a queue displays its elements in that order: `PriorityQueue(3, 9, 1)`
+shows as `[9, 3, 1]`. Elements the comparison finds equal come out in no promised order; the
 queue is not stable.
 
 ## Queue

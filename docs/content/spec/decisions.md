@@ -21721,6 +21721,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   not wrong).
 - Proposed 2026-12-24 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
   and written with parentheses as it is, a new mutable object each time.
+- Proposed 2026-12-24 (branch `tour-wishes`): **A `mutable.PriorityQueue` displays its elements greatest
+  first**, `[9, 5, 3]`, the order of `dequeue` and `toSortedVector()`, from a sorted copy. WHY: that is
+  the order the queue is for, and the same elements always show alike where no two compare equal.
+  ALTERNATIVE: the order it iterates in, as every other collection displays: O(n) and in step with
+  `mkString`, but heap order reads as a mistake and depends on the history of the queue.
 
 ## Open
 
