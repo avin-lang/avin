@@ -23,7 +23,9 @@ module avin
 //
 // An index is quick on every kind but two: a `List` and a `Queue` step from one element to the next
 // to reach it, so visit theirs with a `for` rather than by index. A type of your own is a sequence
-// when it writes `length` and `apply(index)`.
+// when it writes `length` and `apply(index)`. One that counts its elements to know its length, as a
+// list does, also writes a `knownSize` of -1 and an `iterator()` of its own: the methods here
+// then walk it, and do not ask it for its length at every element.
 trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   // The number of elements.
   length -> int
@@ -41,6 +43,8 @@ trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   override erasedLength() -> int = length
 
   override erasedAt(index: int) -> Any = apply(index)
+
+  override erasedElements() -> Iterator[Any] = ErasedElements(iterator())
 
   // The element at `index`, or `None` when there is none.
   lift(index: int) -> Option[T] = if 0 <= index < length then Some(apply(index)) else None
@@ -83,6 +87,15 @@ trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   // `from` below 0 starts at 0.
   indexWhere(p: (T) -> bool, from: int) -> int
     var i = if from < 0 then 0 else from
+    if stepsToElements(self)
+      val it = iterator()
+      for _ in 0..<i
+        if not it.hasNext() then return -1
+        it.next()
+      for x in it
+        if p(x) then return i
+        i += 1
+      return -1
     while i < length
       if p(apply(i)) then return i
       i += 1
@@ -92,11 +105,15 @@ trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   // vector can share, or copy at once, overrides it.
   toVector -> Vector[T]
     val b = Vector.newBuilder[T]()
+    if stepsToElements(self)
+      for x in self do b.addOne(x)
+      return b.result()
     for i in 0..<length do b.addOne(apply(i))
     b.result()
 
   // An `ArraySeq` of the elements as they are now.
   toArraySeq -> ArraySeq[T]
+    if stepsToElements(self) then return ArraySeq(freeze(elementArray(self)))
     val n = length
     val a = newArray[T](n)
     for i in 0..<n do a(i) = apply(i)
@@ -106,8 +123,12 @@ trait Seq[+T]: Iterable[T], (int) -> T, ErasedSeq
   override iterator() -> Iterator[T] = SeqIterator(self, 0)
 
   // Steps through the elements from the last to the first, reading each by its index when it is
-  // reached.
-  reverseIterator() -> Iterator[T] = ReverseSeqIterator(self, length - 1)
+  // reached. One that steps to its elements is copied first.
+  reverseIterator() -> Iterator[T] =
+    if stepsToElements(self)
+      toVector.reverseIterator()
+    else
+      ReverseSeqIterator(self, length - 1)
 
 // Every sequence has these, written once here for all of them. They reach the elements only through
 // the trait's own methods, so `T` may appear in a parameter: on a `Seq[Dog]` seen as a `Seq[Animal]`,
@@ -333,6 +354,12 @@ impl[T] Seq[T]
   // The index of the last element at or before `end` that satisfies `p`, or -1 when none does. An
   // `end` past the last index starts at the last.
   lastIndexWhere(p: (T) -> bool, end: int) -> int
+    if stepsToElements(self)
+      var at = length - 1
+      for x in reverseIterator()
+        if at <= end and p(x) then return at
+        at -= 1
+      return -1
     var i = end
     loop
       if i >= length then i = length - 1
@@ -370,11 +397,13 @@ impl[T] Seq[T]
   // `slice`, in order, or -1 when there is none. A `from` below 0 starts at 0; an empty `slice`
   // is found at `from` while that is no further than the end.
   indexOfSlice(slice: Seq[T], from: int = 0) -> int
-    val total = length
-    val wanted = slice.length
+    val items = readByIndex(self)
+    val wanted = readByIndex(slice)
+    val total = items.length
+    val size = wanted.length
     var i = if from < 0 then 0 else from
-    while i + wanted <= total
-      if matchesAt(self, slice, i) then return i
+    while i <= total - size
+      if matchesAt(items, wanted, i) then return i
       i += 1
     -1
 
@@ -382,10 +411,12 @@ impl[T] Seq[T]
   // `slice`, in order, or -1 when there is none. An `end` past the last place a match could start
   // starts there, and one below 0 finds nothing.
   lastIndexOfSlice(slice: Seq[T], end: int) -> int
-    val wanted = slice.length
-    var i = if end > length - wanted then length - wanted else end
+    val items = readByIndex(self)
+    val wanted = readByIndex(slice)
+    val latest = items.length - wanted.length
+    var i = if end > latest then latest else end
     while i >= 0
-      if matchesAt(self, slice, i) then return i
+      if matchesAt(items, wanted, i) then return i
       i -= 1
     -1
 
@@ -406,11 +437,14 @@ impl[T] Seq[T]
     val resume = if replaced >= total - start then total elif replaced < 0 then start else start
       + replaced
     val b = Vector.newBuilder[W]()
-    for i in 0..<start do b.addOne(apply(i))
+    val mine = iterator()
+    for _ in 0..<start do b.addOne(mine.next())
     b.addAll(other)
-    var i = resume
-    while i < total and i < length
-      b.addOne(apply(i))
+    // Making the elements of `other` may have taken some out here, or put some in.
+    var i = start
+    while i < total and mine.hasNext()
+      val x = mine.next()
+      if i >= resume then b.addOne(x)
       i += 1
     b.result()
 
@@ -426,10 +460,12 @@ impl[T] Seq[T]
   // How many elements in a row satisfy `p`, from the first at or after `from`. A `from` below 0
   // starts at 0.
   segmentLength(p: (T) -> bool, from: int = 0) -> int
-    val start = if from < 0 then 0 else from
-    var i = start
-    while i < length and p(apply(i)) do i += 1
-    i - start
+    var n = 0
+    indexWhere(x ->
+      val holds = p(x)
+      if holds then n += 1
+      not holds, from)
+    n
 
   // The last element that satisfies `p`, or `None` when none does, found by `reverseIterator()`.
   findLast(p: (T) -> bool) -> Option[T]
@@ -512,8 +548,9 @@ impl[T: Ord] Seq[T]
   // Where `element` is in the sequence, which must be in ascending order, by halving the range
   // searched: `Found(i)` with the index of the first element equal to it, or `InsertionPoint(i)`
   // with the index it would have if put in, the first element that orders after it, or the length.
-  // Costs O(log n) comparisons and, on a sequence read by index, O(log n) time. A sequence not in
-  // ascending order gives an answer, but not a meaningful one.
+  // Costs O(log n) comparisons and, on a sequence read by index, O(log n) time; a list or a queue
+  // is walked once, which takes O(n). A sequence not in ascending order gives an answer, but not a
+  // meaningful one.
   search(element: T) -> SearchResult = searchedIn(self, 0, length, x -> x.compare(element))
 
   // As `search(element)`, looking only at the elements from `from` up to `until`; the indices are
@@ -547,8 +584,10 @@ data SearchResult
 
 // The first index in `lo ..< hi` whose element `order` places at or after the one searched for
 // (`order` is negative, zero or positive as the element before, equals or follows it), found by
-// halving; `Found` when that element equals it.
-private searchedIn[T](items: Seq[T], lo: int, hi: int, order: (T) -> int) -> SearchResult
+// halving; `Found` when that element equals it. A list is copied once rather than walked to each
+// element looked at.
+private searchedIn[T](sorted: Seq[T], lo: int, hi: int, order: (T) -> int) -> SearchResult
+  val items = readByIndex(sorted)
   var low = lo
   var high = hi
   while low < high
@@ -564,6 +603,14 @@ private searchedIn[T](items: Seq[T], lo: int, hi: int, order: (T) -> int) -> Sea
     Found(low)
   else
     InsertionPoint(low)
+
+// Whether `items` reaches an element by its index only by stepping from one to the next, as a list
+// and a queue do, so that a walk of it reads no element by index.
+private stepsToElements[T](items: Seq[T]) -> bool = items.knownSize < 0 or items is _: Queue[T]
+
+// `items`, or a vector of its elements where it steps to an element.
+private readByIndex[T](items: Seq[T]) -> Seq[T] =
+  if stepsToElements(items) then items.toVector else items
 
 // Whether the `wanted.length` elements of `items` from `at` equal those of `wanted`; the caller has
 // seen to it that they are there.
@@ -743,9 +790,7 @@ impl[T] Seq[Seq[T]]
   // The elements of the sequences in one vector, one sequence after another.
   flatten -> Vector[T]
     val b = Vector.newBuilder[T]()
-    for i in 0..<length
-      val xs = apply(i)
-      for j in 0..<xs.length do b.addOne(xs(j))
+    for xs in self do b.addAll(xs)
     b.result()
 
   // The rows made the columns: the vector of the first elements of the rows, then of the second,
@@ -756,15 +801,17 @@ impl[T] Seq[Seq[T]]
   // println([[1, 2, 3], [4, 5, 6]].transpose) // prints [[1, 4], [2, 5], [3, 6]]
   // ```
   transpose -> Vector[Vector[T]]
-    val rows = length
-    if rows == 0 then return Vector.empty[Vector[T]]()
-    val width = apply(0).length
-    for i in 1..<rows
-      if apply(i).length != width then fail("transpose of rows of different lengths")
+    val rows = Buffer[Iterator[T]]()
+    var width = -1
+    for row in self
+      val n = row.length
+      if width >= 0 and n != width then fail("transpose of rows of different lengths")
+      width = n
+      rows.addOne(row.iterator())
     val columns = Vector.newBuilder[Vector[T]]()
-    for j in 0..<width
+    for _ in 0..<width
       val column = Vector.newBuilder[T]()
-      for i in 0..<rows do column.addOne(apply(i)(j))
+      for i in 0..<rows.length do column.addOne(rows(i).next())
       columns.addOne(column.result())
     columns.result()
 
@@ -774,8 +821,7 @@ impl[A, B] Seq[(A, B)]
   unzip -> (Vector[A], Vector[B])
     val firsts = Vector.newBuilder[A]()
     val seconds = Vector.newBuilder[B]()
-    for i in 0..<length
-      val (a, b) = apply(i)
+    for (a, b) in self
       firsts.addOne(a)
       seconds.addOne(b)
     (firsts.result(), seconds.result())
@@ -787,8 +833,7 @@ impl[A, B, C] Seq[(A, B, C)]
     val firsts = Vector.newBuilder[A]()
     val seconds = Vector.newBuilder[B]()
     val thirds = Vector.newBuilder[C]()
-    for i in 0..<length
-      val (a, b, c) = apply(i)
+    for (a, b, c) in self
       firsts.addOne(a)
       seconds.addOne(b)
       thirds.addOne(c)
@@ -814,6 +859,9 @@ trait ErasedSeq
   // The element at `index`; traps when there is none.
   erasedAt(index: int) -> Any
 
+  // Steps through the elements in order.
+  erasedElements() -> Iterator[Any]
+
 // Two values held as `Any` of different types: equal when both are sequences with equal elements in
 // order, both maps with equal keys bound to equal values, both sets with equal elements, or both lazy
 // lists with equal elements in order, whatever their kinds, each pair of elements compared as `Any` values are.
@@ -821,10 +869,10 @@ private anyCollectionEquals(a: Any, b: Any) -> bool
   if a is x: ErasedSeq
     if b is y: ErasedSeq
       if x.erasedLength() != y.erasedLength() then return false
-      var i = 0
-      while i < x.erasedLength() and i < y.erasedLength()
-        if x.erasedAt(i) != y.erasedAt(i) then return false
-        i += 1
+      val xs = x.erasedElements()
+      val ys = y.erasedElements()
+      while xs.hasNext() and ys.hasNext()
+        if xs.next() != ys.next() then return false
       return true
   if a is x: ErasedMap
     if b is y: ErasedMap then return erasedMapEquals(x, y)

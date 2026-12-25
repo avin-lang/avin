@@ -1,0 +1,150 @@
+// `T.build(b)` makes an object of a class with invariants, and holds it to them once its body is over: a
+// value from outside that breaks one is the builder's `invalid(v: VariantShape, reason)`, with the reason
+// the trap would have given, never a trap. The clauses are asked in the order a check has: the
+// superclass's, the added traits', then the class's own, and the first broken one is reported.
+trait FromText
+  static fromText(text: string) -> Option[Self]
+
+impl FromText for int
+  static fromText(text: string) -> Option[int] = text.toIntOption
+
+impl FromText for string
+  static fromText(text: string) -> Option[string] = Some(text)
+
+trait FromPairs
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[Self, string]
+
+derive FromPairs for T
+  static fromPairs(
+      pairs: Vector[(string, string)]
+  ) -> Result[T, string] = T.build(PairReader(pairs))
+
+class PairReader(pairs: Vector[(string, string)])
+  var at = 0
+  var current = ""
+
+impl ShapeBuilder[string] for PairReader
+  variant(t: TypeShape) -> Result[int, string] = Ok(0)
+  next(v: VariantShape) -> Result[Option[int], string] =
+    while at < pairs.length
+      val (key, text) = pairs(at)
+      at += 1
+      v.fields.find(f -> f.name == key) match
+        Some(f) ->
+          current = text
+          return Ok(Some(f.index))
+        None -> ()
+    Ok(None)
+  duplicate(f: FieldShape) -> string = s"duplicate field ${f.name}"
+
+impl PairReader
+  field[F: FromText](f: FieldShape) -> Result[F, string] = F.fromText(current) match
+    Some(v) -> Ok(v)
+    None -> Err(s"bad ${f.name}: $current")
+  missing[F: FromText](f: FieldShape) -> Result[F, string] = Err(s"missing ${f.name}")
+  invalid(v: VariantShape, reason: string) -> string = s"${v.name}: $reason"
+
+// A message, values compared, a default, and a `val` the class's body computes.
+class Account(val owner: string, var balance: int, val limit: int = 10) derives FromPairs
+  invariant balance >= -limit, s"$owner is over the limit"
+  invariant 0 <= limit < 100
+  val room = balance + limit
+  invariant room != 13
+
+  spend(n: int) = balance -= n
+
+trait Sized
+  def size -> int
+  invariant size >= 0
+
+trait Named[T]
+  def name -> T
+  invariant accepted(name)
+  accepted(x: T) -> bool
+
+open class Shape(val side: int)
+  invariant side < 50, s"$side is too long"
+
+// Clauses of a superclass, of a trait, of a trait at a type argument and of its own.
+class Square(
+    side: int,
+    val depth: int,
+    val called: string,
+): Shape(side), Sized, Named[string] derives FromPairs
+  override def size -> int = side
+  override def name -> string = called
+  override accepted(x: string) -> bool = x != "nobody"
+  invariant depth <= side, "too deep"
+
+// Held only to what it inherits.
+class Plain(side: int): Shape(side) derives FromPairs
+
+// A generic type's derived impl asks the trait of its arguments too.
+impl FromPairs for int
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[int, string] = Ok(0)
+
+impl FromPairs for string
+  static fromPairs(pairs: Vector[(string, string)]) -> Result[string, string] = Ok("")
+
+class Pair[T: Ord & FromText](val low: T, val high: T) derives FromPairs
+  invariant low <= high
+
+// The clause's own calls are not checked, the ones made from outside the object included.
+class Counted(var count: int) derives FromPairs
+  invariant agreed(self)
+
+  total() -> int = count
+
+agreed(c: Counted) -> bool = c.total() > 0
+
+// Another object made by a clause.
+class Outer(val n: int) derives FromPairs
+  invariant Counted(n + 1).count > 1
+
+// No constructor parameters, so nothing from outside.
+class Empty() derives FromPairs
+  private var seen = 0
+  invariant seen == 0
+
+  def shown -> int = seen
+
+// `build` makes one in a generic function, from a type argument.
+read[T: FromPairs](pairs: Vector[(string, string)]) -> Result[T, string] = T.fromPairs(pairs)
+
+show[T](r: Result[T, string], shown: T -> string) = r match
+  Ok(made) -> println(shown(made))
+  Err(e) -> println(s"refused: $e")
+
+account(pairs: (string, string)*) =
+  show(Account.fromPairs(pairs), a -> s"${a.owner} ${a.balance} ${a.limit} ${a.room}")
+
+square(side: string, depth: string, called: string) =
+  val pairs = [("side", side), ("depth", depth), ("called", called)]
+  show(read[Square](pairs), s -> s"${s.side} ${s.depth} ${s.called}")
+
+main()
+  account(("owner", "ada"), ("balance", "5"))
+  account(("owner", "ada"), ("balance", "-10"))
+  account(("owner", "bob"), ("balance", "-11"))
+  account(("owner", "bob"), ("balance", "-11"), ("limit", "20"))
+  account(("owner", "bob"), ("balance", "1"), ("limit", "100"))
+  account(("owner", "bob"), ("balance", "3"))
+  account(("owner", "bob"))
+  account(("owner", "bob"), ("balance", "x"))
+  square("4", "3", "box")
+  square("60", "70", "nobody")
+  square("-1", "3", "nobody")
+  square("4", "5", "nobody")
+  square("4", "5", "box")
+  show(Plain.fromPairs([("side", "49")]), p -> s"${p.side}")
+  show(Plain.fromPairs([("side", "50")]), p -> s"${p.side}")
+  show(Pair[int].fromPairs([("low", "1"), ("high", "2")]), p -> s"${p.low} ${p.high}")
+  show(Pair[int].fromPairs([("low", "3"), ("high", "2")]), p -> s"${p.low} ${p.high}")
+  show(Pair[string].fromPairs([("low", "b"), ("high", "a")]), p -> s"${p.low} ${p.high}")
+  show(Counted.fromPairs([("count", "1")]), c -> s"${c.total()}")
+  show(Counted.fromPairs([("count", "0")]), c -> s"${c.total()}")
+  show(Outer.fromPairs([("n", "1")]), o -> s"${o.n}")
+  show(Outer.fromPairs([("n", "0")]), o -> s"${o.n}")
+  show(Empty.fromPairs([]), e -> s"${e.shown}")
+  // The same classes made in the program.
+  println(Account("cy", 1).room, Pair(1, 1).low, [1, 2].map(Counted(_)).length)

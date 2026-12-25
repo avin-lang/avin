@@ -61,7 +61,8 @@ Returning an `int` from `main` sets the status the same way without stopping ear
 ### Exit hooks
 
 A program that changes something outside itself, a terminal put into raw mode on the alternate
-screen, a lock file, puts it back in an exit hook, which runs however the program ends:
+screen, a lock file, puts it back in an exit hook, which runs when `main` returns, when the program
+calls `exit` and when it traps, but for the few endings listed below:
 
 ```avin
 import avin.process
@@ -82,11 +83,21 @@ trap an actor's failure contains does not end the program and runs none. A test'
 them as a program does. The program then ends as it was ending: with `main`'s status, with
 `exit`'s, or as a trap.
 
-**What does not run them.** Running out of stack stops the program from a handler on a stack of its
-own, where no Avin code can run, so no hook runs. A signal the program does not
-[watch](#avinsignal) ends it as the signal always has, with none run; a program that wants its hooks
-to run on `Terminate` or `Interrupt` watches the signal and calls `exit`. A program killed (`Kill`)
-runs nothing.
+**Endings that run no hook.** A program that must have its
+state put back after one of these leaves that to the program that started it:
+
+- **Running out of stack.** The trap is reported by a handler on a stack of its own, where no Avin
+  code can run. It is the one trap of the program's own code that runs no hook.
+- **A signal the program does not [watch](#avinsignal)**, which ends it as the signal always has, and
+  a watch's `defaultAction()`, which ends it by the signal. A program that wants its hooks to run on
+  `Terminate` or `Interrupt` watches the signal and calls `exit`. `Kill` cannot be watched, and a
+  fault in C code the program calls is a signal too.
+- **[`exec`](#becoming-another-program)**, which puts another program in this one's place.
+- **A thread the system refuses.** Where it will not give the runtime a thread it needs, or a new
+  thread its stack, the program stops with `avin: cannot start a thread: the system refused one`.
+- **A callback on a thread the program did not start**, where the binding does not say
+  `@threaded`: the trap has no thread of the program's to run a hook on.
+- **A hook that traps while it holds a lock**, which ends the program before the hooks left, as below.
 
 **A hook may run on another thread than the one that registered it**, while the program's other
 threads go on running, so its body is `@sendable`: it captures only sendable values, as a thread's
@@ -560,6 +571,7 @@ Run `wc --help` for the options.
 | `flag(name, short, help)` | `--name`, given or not, any number of times. |
 | `string(name, short, help, default = "", required = false, repeated = false, value = "")` | `--name` with a text value. `value` names the value in the help (`--out <file>`), the option's name when empty. |
 | `int(…)`, `real(…)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. The parameters are `string`'s. `default` may be any number, 0 included; an option declared without one reads as 0 where it is not given, or as no values where it is repeated. |
+| `date(…)`, `time(…)`, `dateTime(…)` | `--name` with a [`Date`, `Time` or `DateTime`](#avintime) value, written as each displays: `2026-05-18`, `09:30`, `2026-05-18T09:30`. The parameters are `int`'s, `default` being a value of the type. The help shows how one is written, `--since <YYYY-MM-DD>`, unless `value` names it. |
 | `choice(name, choices, short, help, default = "", required = false, repeated = false)` | `--name` whose value is one of `choices` exactly as written; the help shows them, `<text\|json>`. |
 | `positional(name, help = "", required = true)` | One positional argument, after those declared before it. |
 | `positionals(name, help = "", required = false)` | Every argument left, none or more, or one or more where `required`. It is the last declared. |
@@ -576,7 +588,9 @@ an ordinary value: built once at the top of a module, or in a function.
 | `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where one is written, 0 included, and whether it is required or may be repeated. |
 | `a.flag(name) -> bool`, `a.count(name) -> int` | Whether the flag was given, and how many times: 3 for `-vvv`. |
 | `a.string(name)`, `a.int(name)`, `a.real(name)` | The option's last value, else its default; the text of a choice or of a positional argument (empty where an optional one was left off). |
-| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
+| `a.date(name)`, `a.time(name)`, `a.dateTime(name)` | The option's last value, else its default. There is no date to stand for none, as 0 does for a number, so it traps where the option has neither; declare it `required` or with a `default`, or ask with the next. |
+| `a.dateOption(name)`, `a.timeOption(name)`, `a.dateTimeOption(name)` | The same as an `Option`: `None` where the option was not given and has no default. |
+| `a.strings(name)`, `a.ints(name)`, `a.reals(name)`, `a.dates(name)`, `a.times(name)`, `a.dateTimes(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
 | `a.given(name) -> bool` | Whether the option or argument was on the command line, rather than taking its default. |
 | `a.command -> string`, `a.commandArgs -> Args` | The command given, empty where the parser has none, and the arguments after it as the command's parser read them. |
 
@@ -621,6 +635,8 @@ The reasons name what the user wrote, as they wrote it:
 | `--out` at the end | `` `--out` needs a value `` |
 | `--count abc`, `--count 2147483648` | `` `--count` needs an int, not `abc` `` |
 | `--scale fast` | `` `--scale` needs a number, not `fast` `` |
+| `--since x`, `--at 9:30` | `` `--since` needs a date written YYYY-MM-DD, not `x` ``, `` `--at` needs a time written hh:mm, not `9:30` `` |
+| `--since 2026-02-30` | `` `--since` needs a date, and the day of `2026-02-30` is out of range `` |
 | `--format xml` | `` `--format` must be one of `text`, `json`, not `xml` `` |
 | a required option left off | ``missing required option `--to` `` |
 | a required argument left off | ``missing argument `<file>` `` |
@@ -773,7 +789,7 @@ Some(the environment variable `SRV_PORT` needs an int, not `eighty`)
 `url` of the table `[db]`, or the dotted key `db.url`. A flag's value is `true` or `false`, a
 repeated option's an array of values or a single one, and every other value is of the option's
 type: a string for a string or a choice, an integer that fits for an int, an integer or a finite
-float for a real. **A key that is no option is an error**, naming the option it was most likely
+float for a real, a local date, time or date-time (`since = 2026-05-18`) for one of those. **A key that is no option is an error**, naming the option it was most likely
 meant to be, so a misspelt setting is never silently ignored.
 
 **An option's environment variable is the prefix and its name in upper case**, each `-` and `.` an
@@ -3480,7 +3496,7 @@ true
 ### Character properties
 
 What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
-out in both directions and breaking it into lines.
+out in both directions, breaking it into lines and forming the syllables of the Indic scripts.
 
 | Function | Answers | Its name in the database |
 | --- | --- | --- |
@@ -3493,9 +3509,15 @@ out in both directions and breaking it into lines.
 | `combiningClass(c)` | an `int` from 0 to 254 | `Canonical_Combining_Class` |
 | `lineBreakClass(c)` | a `LineBreakClass`: `Alphabetic`, `Glue`, `Ideographic` … | `Line_Break` |
 | `joiningType(c)` | a `JoiningType`: `DualJoining`, `RightJoining`, `Transparent` … | `Joining_Type` |
+| `indicSyllabicCategory(c)` | an `IndicSyllabicCategory`: `Consonant`, `Virama`, `VowelDependent`, `Other` … | `Indic_Syllabic_Category` |
+| `indicPositionalCategory(c)` | an `IndicPositionalCategory`: `Left`, `Top`, `BottomAndRight`, `NotApplicable` … | `Indic_Positional_Category` |
+| `c.isModifierCombiningMark` | a `bool`, of a `char` | `Modifier_Combining_Mark` |
 
 ```avin run
-import avin.unicode.{Script, bidiClass, generalCategory, mirrored, script, scriptExtensions}
+import avin.unicode.{
+  Script, bidiClass, generalCategory, indicPositionalCategory, indicSyllabicCategory, mirrored,
+  script, scriptExtensions
+}
 
 main()
   println(script('ب'))
@@ -3505,6 +3527,9 @@ main()
   println(mirrored('('))
   println(generalCategory('\u{301}').isMark)
   println(Script.named("Grek").map(s -> s.longName))
+  println(indicSyllabicCategory('\u{94d}'))
+  println(indicPositionalCategory('\u{93f}'))
+  println('\u{654}'.isModifierCombiningMark)
 ```
 
 ```text output
@@ -3515,22 +3540,36 @@ AL
 Some())
 true
 Some(Greek)
+Virama
+Left
+true
 ```
 
-- **Each takes a `char` or a code point as an `int`**, so code points kept in an array need no
+- **Each function takes a `char` or a code point as an `int`**, so code points kept in an array need no
   conversion. Every number has an answer. A surrogate is a `Surrogate` of the script `Unknown`. An
   unassigned code point has the values the database gives it, which for some ranges are not the
   usual ones: one set aside for a script written right to left has that direction. A number that is
   not a code point is answered as an unassigned one in no such range.
-- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass` and `JoiningType` are
+- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass`, `JoiningType`,
+  `IndicSyllabicCategory` and `IndicPositionalCategory` are
   [enumerations](/spec/derivation/#enumerations)**. A variant's name is the value's long name in the
   database without its underscores: `Old_Italic` is `Script.OldItalic`.
 - **`shortName` and `longName` are the database's own names** of a value, `Ital` and `Old_Italic`,
-  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other four
+  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other six
   enumerations have the same three.
 - **A `GeneralCategory` says which group it is in**: exactly one of `isLetter`, `isMark`,
   `isNumber`, `isPunctuation`, `isSymbol`, `isSeparator` and `isOther` is true of it, and
   `isCasedLetter` is true of upper, lower and title case letters.
+- **A character the database lists no Indic category for is `IndicSyllabicCategory.Other` and
+  `IndicPositionalCategory.NotApplicable`**, whose short name is `NA`, and so is an unassigned code
+  point. A few characters of other scripts are listed, the digits `0` to `9` as `Number` among them.
+- **`indicPositionalCategory(c)` is where the database says a sign is drawn**, not what a font does:
+  a sign to the `Left` follows its consonant in the text, and `VisualOrderLeft` one, as in Thai,
+  precedes it.
+- **`c.isModifierCombiningMark` is true of the Arabic marks that UTR #53 moves ahead**, the hamza
+  above U+0654 among them, when it orders the marks of a letter to be drawn. It is a method of
+  `char`, seen where the file imports `avin.unicode` or any name of it, and `avin.regex` names it
+  `\p{IsModifier_Combining_Mark}`.
 - **`scriptExtensions(c)` is in the order of `Script.values`**, and is `script(c)` alone for a
   character no scripts share.
 - **`mirrored(c)` is `None` for a character no other is the mirror image of**, which includes some

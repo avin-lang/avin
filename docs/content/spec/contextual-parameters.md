@@ -47,7 +47,11 @@ everywhere. Givens do not take part in that:
   a type, a `data` type or an [opaque type](/spec/declarations/#opaque-types), with closed type
   arguments (`Pool[Connection]`). A built-in type, a
   tuple, a function type and a union are refused: a given `int` would be given wherever any `int`
-  is asked for. A trait that mentions `Self` or has static members is a bound and not a type, so it
+  is asked for. So are the standard library's types that hold plain values, which say no more of what
+  they are for: a collection, mutable or not (`Vector[int]`, `Map[string, int]`, `Buffer[string]`,
+  `Seq[int]`), a range, an `Option`, an `Either`, a `Result`, and a `BigInt`, `BigDecimal`, `Rational`,
+  `Complex` or `Quaternion`. A type of its own says it: `data Limits(values: Vector[int])`. The
+  library's other types, a `Writer` or a `Logger`, are givens as the program's are. A trait that mentions `Self` or has static members is a bound and not a type, so it
   is no given's type either.
 
 An ordering other than a type's natural one is an argument of the one call it belongs to
