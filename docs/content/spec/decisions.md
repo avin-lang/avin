@@ -21426,6 +21426,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
   a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
   own, a second meaning of "equal" that every key type would have to define.
+- Proposed 2026-12-24 (branch `real-order`): **on a type parameter `<`, `<=`, `>` and `>=` go by `Ord`'s
+  order whatever the type is, `real` included, and so do `real`'s `less`, `lessOrEqual`, `greater` and
+  `greaterOrEqual`; between two values written as `real`s, or as a distinct type of it, the operators
+  stay IEEE 754's** ([equality](/spec/equality-and-memory/#equality)). It replaces point (3) above. WHY:
+  `Ord` promises a total order and defines the four methods by `compare`, and generic code leans on it:
+  a heap's merge that swaps its arguments where `x <= y` fails never ended with a NaN in it, `<=` being
+  false both ways. ALTERNATIVES: point (3), one meaning for the operator everywhere, which leaves every
+  generic algorithm to remember `compare`; the total order on `real` too, which breaks with the numbers'
+  own standard. `==` through `T: Eq` stays false on NaN, as `equals` documents. `clamp` still leaves a
+  NaN as it is, and `max` and `min` still answer NaN: `real` has its own of each. In the library,
+  `Complex`'s `pow` asks for a NaN where it asked for a positive part, and zero raised to a NaN power
+  is now NaN, where it was infinite. **Review with the user**: one expression has two meanings by the
+  type it is written at.
 - Settled on the user's delegation 2026-12-24 (branch `regex-from`, asked for by texish's tokenizer): **[searching from a
   position](/spec/regex/#searching-from-a-position)** in `avin.regex`.
   - **A prepared text, `MatchInput(text)`**, is what a position is given in. It holds the characters

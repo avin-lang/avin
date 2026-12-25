@@ -674,8 +674,8 @@ letter
 ## real and char
 
 `real` arithmetic follows IEEE 754, including NaN and signed zero; comparisons with NaN are false
-except `!=`, while `compare`, which the sorts and the sorted collections go by, puts NaN
-[after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
+except `!=`, while `compare`, which the sorts, the sorted collections and the operators of generic code
+go by, puts NaN [after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
 value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `x.toLong` are
 `int(x)` and `long(x)`, truncating toward zero and trapping on NaN, an infinity and a value beyond
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
