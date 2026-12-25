@@ -1,0 +1,435 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+
+// The invariants of classes, traits and objects.
+//
+// The clauses a class or trait declares are checked by one function of its object, `K.<invariant>`,
+// whose preconditions they are. A class is held to its own clauses and to those of every superclass
+// and trait it has: `ClassSymbol.guards` lists their functions, a superclass's first. Lowering makes the
+// check of one type of these functions, and where the object's own type may have more than the type it
+// is seen as, asks its type record for the check (`lower_invariant`).
+//
+// What is checked, and where, is written into the typed bodies here: a `CheckInvariant` after each call
+// of a public method and each assignment to a field that is made from outside the object, and one at the
+// end of each constructor. A program without such a type is left as it was.
+//
+// A derived `build` makes an object of what comes from outside, and answers a broken invariant instead
+// of trapping. So the constructor of a class it builds checks nothing, every other call of it goes to
+// `K.<proven>`, which calls it and then checks, and `build` asks `K.<broken>` of each type with clauses,
+// which answers what the check would trap with.
+
+/** Declares the function checking the clauses of each class and trait that has any, and finds which
+ * functions each class is held to. Every conformance is linked. */
+declare_class_invariants(c: *Checker)
+    var any = false
+    for id in 0..<c.classes.len()
+        val decl = c.classes[id].decl
+        if decl.invariants.len() == 0 then continue
+        if made_elsewhere(decl)
+            for clause in decl.invariants
+                c.note(c.classes[id].unit, clause.span, "a handle's objects are made by the code it is a handle on, which checks no invariant of Avin's; check the condition with `require` in the methods that rely on it")
+            continue
+        any = true
+        c.classes[id].invariant = Some(invariant_function(c, id, false))
+        c.classes[id].broken = Some(invariant_function(c, id, true))
+    if !any then return
+    for id in 0..<c.classes.len()
+        for a in ancestors_furthest_first(c, id)
+            if c.classes[a].invariant is Some(f) then c.classes[id].guards.push(f)
+    for id in 0..<c.classes.len()
+        val held = c.classes[id].guards.len()
+        if held == 0 then continue
+        for a in ancestors_furthest_first(c, id)
+            if a == id then continue
+            c.classes[a].guarded_below = true
+            if held > c.classes[a].guards.len() then c.classes[a].varied = true
+    refuse_guarded_impls(c)
+
+private made_elsewhere(decl: &ClassDecl) -> bool
+    for a in decl.annotations
+        if a.name == "sysl" || a.name == "c" then return true
+    false
+
+/** What class `id` descends from, and `id` last: all its superclass does, in the superclass's own order,
+ * and then the traits it adds. */
+private ancestors_furthest_first(c: *Checker, id: usize) -> Buf[usize]
+    var line: Buf[usize] = buf()
+    line.push(id)
+    while c.classes[line[line.len() - 1]].superclass is Some(s) && line.len() <= c.classes.len()
+        if *s is Class(k, _, _) then line.push(k) else break
+    var out: Buf[usize] = buf()
+    for i in 0..<line.len()
+        val k = line[line.len() - 1 - i]
+        for t in conformed_traits(c, k)
+            if t != k && !contains_id(out, t) then out.push(t)
+        if !contains_id(out, k) then out.push(k)
+    out
+
+// The function of the clauses class `id` declares, which takes the object and yields nothing, or, if it
+// `answers`, a string: what a failure would say, and "" where every clause holds.
+private invariant_function(c: *Checker, id: usize, answers: bool) -> usize
+    val k = c.classes[id]
+    val clauses = k.decl.invariants
+    val at = clauses[0].span.to(clauses[clauses.len() - 1].span)
+    val body = if answers then Expr(at, StringLit("")) else Expr(at, UnitLit)
+    val decl = Function(buf(), at, at, "invariant", buf(), buf(), None, Some(body), buf(), false, clauses)
+    val result: &Type = if answers then Str else Unit
+    var params: Buf[&Type] = buf()
+    params.push(own_class_type(k, id))
+    var names: Buf[string] = buf()
+    names.push("self")
+    var defaults: Buf[Option[usize]] = buf()
+    defaults.push(None)
+    val f = c.symbols.len()
+    c.symbols.push(FunctionSymbol(k.unit, k.module_name, k.name + (if answers then ".<broken>" else ".<invariant>"), decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, class_owner(id), k.decl.type_params, Some(id), false, false, "", None, false))
+    c.states.push(0)
+    c.bodies.push(None)
+    c.locals.push(buf())
+    c.invariant_types.put(f, k.name)
+    if answers then c.invariant_answers.put(f, true)
+    f
+
+/** `value`, which makes an object for a derived `build`, with its invariants not checked: the local it is
+ * kept in says so to `mark_invariants`. An object held to none is made as any other. */
+unproven_object(c: *Checker, value: &TExpr) -> &TExpr
+    val k = *zonk(c, value.ty) match
+        Class(k, _, _) -> k
+        _ -> return value
+    if c.classes[k].guards.len() == 0 then return value
+    if c.classes[k].proving is None then c.classes[k].proving = Some(proving_function(c, k))
+    val made = c.body.locals.len()
+    c.body.locals.push(TLocal("", value.ty, false, c.current))
+    c.unproven_objects.put(s"${c.body.root}.$made", true)
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(value.span, Unit, Let(made, value)))
+    items.push(TExpr(value.span, value.ty, Local(made)))
+    TExpr(value.span, value.ty, Block(items))
+
+// The function that makes an object of class `id` with its constructor, which checks nothing, and then
+// checks it.
+private proving_function(c: *Checker, id: usize) -> usize
+    val k = c.classes[id]
+    val made = c.symbols[k.constructor]
+    val at = made.decl.name_span
+    val decl = Function(buf(), made.decl.span, at, k.name, buf(), buf(), None, Some(Expr(at, UnitLit)), buf(), false, buf())
+    var defaults: Buf[Option[usize]] = buf()
+    for _ in made.params do defaults.push(None)
+    val object_type = own_class_type(k, id)
+    val f = c.symbols.len()
+    c.symbols.push(FunctionSymbol(k.unit, k.module_name, k.name + ".<proven>", decl, made.params, made.param_names, Some(object_type), None, None, buf(), buf(), buf(), false, false, false, defaults, None, class_owner(id), k.decl.type_params, Some(id), false, false, "", None, false))
+    // Its body is written here, so it is never checked from source.
+    c.states.push(2)
+    var locals: Buf[TLocal] = buf()
+    locals.push(TLocal("", object_type, false, f))
+    c.locals.push(locals)
+    var args: Buf[&TExpr] = buf()
+    for i in 0..<made.params.len()
+        args.push(TExpr(at, made.params[i], Param(i)))
+    val type_args = *object_type match
+        Class(_, _, own) -> own
+        _ -> buf()
+    val object = TExpr(at, object_type, Local(0))
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(at, Unit, Let(0, TExpr(at, object_type, Call(k.constructor, args, type_args)))))
+    items.push(TExpr(at, Unit, CheckInvariant(object, "", k.guards)))
+    items.push(object)
+    c.bodies.push(Some(TExpr(at, object_type, Block(items))))
+    f
+
+// A data type's or a built-in type's values are made with no object to hold to a trait's invariant, and
+// a conformance only some instances of a class have would hold only those, so neither takes one.
+private refuse_guarded_impls(c: *Checker)
+    for block in c.impls
+        val t = block.trait_type match
+            Some(x) -> *x match
+                Class(t, _, _) -> t
+                _ -> continue
+            None -> continue
+        if c.classes[t].guards.len() == 0 || *block.target is ErrorType then continue
+        val name = c.classes[t].name
+        if !(*block.target is Class(_, _, _))
+            c.note(block.unit, block.decl.target.span, s"`$name` has invariants, which only the objects of a class are held to; ${type_name_quoted(block.target)} cannot conform to it")
+        elif block.conditions.len() > 0
+            c.note(block.unit, block.decl.target.span, s"`$name` has invariants, which every object of a class is held to, so an impl of it has no bounds of its own")
+
+/** Whether a call on, or an assignment to, an object seen as `t` may have to check an invariant. An
+ * instance of a generic function knows its own types, so a type parameter may. */
+private may_be_guarded(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Class(k, _, _) -> c.classes[k].guards.len() > 0 || c.classes[k].guarded_below
+    TypeVar(_, _, _) -> true
+    AnyType -> true
+    Union(_) -> true
+    _ -> false
+
+/** The function whose body is being marked: `function`, whose locals are those of `root`, and how `self`
+ * is written in it. */
+private struct Marking
+    function: usize
+    root: usize
+    self_param: bool
+    self_local: bool
+    /** Whether its calls and assignments owe a check: those of the code checking an invariant do not. */
+    owing: bool
+
+/** Writes the checks of invariants into every checked body and contract. */
+mark_invariants(c: *Checker)
+    var any = false
+    for k in c.classes
+        if k.guards.len() > 0 then any = true
+    if !any then return
+    for u in c.units
+        if u.report.has_errors() then return
+    for i in 0..<c.symbols.len()
+        if is_proving(c, i) then continue
+        // A call made while an invariant is checked is not checked itself.
+        val owing = c.invariant_types.get(i) is None
+        val root = c.symbols[i].root.unwrap_or(i)
+        val s = c.symbols[root]
+        val m = Marking(i, root, s.param_names.len() > 0 && s.param_names[0] == "self", s.constructor, owing)
+        if c.bodies[i] is Some(body) then mark(c, m, body)
+        if c.contracts.get(i) is Some(contract) then mark_contract(c, m, contract)
+        if c.bodies[i] is Some(body) && s.constructor && root == i
+            val k = s.owner_class.unwrap()
+            if c.classes[k].constructor == i && c.classes[k].guards.len() > 0 && c.classes[k].proving is None && !is_abstract_class(c, k)
+                c.bodies[i] = Some(checked_construction(c, m, body))
+    for i in 0..<c.symbols.len()
+        if c.symbols[i].root is Some(root) then c.locals[i] = c.locals[root]
+
+private is_proving(c: *Checker, f: usize) -> bool = c.symbols[f].owner_class match
+    Some(k) -> c.classes[k].proving == Some(f)
+    None -> false
+
+// The function that makes a checked object where `f` is the constructor of a class whose constructor
+// checks nothing.
+private proving_in_place_of(c: *Checker, f: usize) -> Option[usize]
+    if !c.symbols[f].constructor then return None
+    val k = c.symbols[f].owner_class?
+    if c.classes[k].constructor == f then c.classes[k].proving else None
+
+private mark_contract(c: *Checker, m: Marking, contract: TContract)
+    for clauses in [contract.requires, contract.ensures]
+        for clause in clauses
+            mark(c, m, clause.condition)
+            if clause.message is Some(text) then mark(c, m, text)
+            for step in clause.shown
+                step match
+                    ShowValue(_, value) -> mark(c, m, value)
+                    ShowWhile(link) -> mark(c, m, link)
+    for old in contract.olds
+        mark(c, m, old.value)
+
+// The object a constructor's body makes, checked once the body of the class made is over.
+private checked_construction(c: *Checker, m: Marking, body: &TExpr) -> &TExpr
+    val made = marking_local(c, m, body.ty)
+    val object = TExpr(body.span, body.ty, Local(made))
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(body.span, Unit, Let(made, body)))
+    items.push(TExpr(body.span, Unit, CheckInvariant(object, "", guards_of(c, body.ty))))
+    items.push(object)
+    TExpr(body.span, body.ty, Block(items))
+
+private marking_local(c: *Checker, m: Marking, t: &Type) -> usize
+    val x = c.locals[m.root].len()
+    c.locals[m.root].push(TLocal("", zonk(c, t), false, m.function))
+    x
+
+/** The functions a check of an object seen as `t` may call. */
+private guards_of(c: *Checker, t: &Type) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    val seen = *zonk(c, t) match
+        Class(k, _, _) -> Some(k)
+        _ -> None
+    for id in 0..<c.classes.len()
+        val reached = seen match
+            Some(k) -> id == k || contains_id(ancestors_furthest_first(c, id), k)
+            None -> true
+        if !reached then continue
+        for f in c.classes[id].guards
+            if !contains_id(out, f) then out.push(f)
+    out
+
+private mark(c: *Checker, m: Marking, e: &TExpr)
+    // Already marked, where two places share the expression.
+    if e.kind is Block(items)
+        for x in items
+            if x.kind is CheckInvariant(_, _, _) then return
+        if mark_stores(c, m, e, items) then return
+    if e.kind is Let(x, value)
+        if c.unproven_objects.get(s"${m.root}.$x") is Some(_)
+            mark_unproven(c, m, value)
+            return
+    for x in texpr_children(e)
+        mark(c, m, x)
+    if owed_check(c, m, e) is Some(owed)
+        check_after(c, m, e, owed.receiver, owed.left)
+        return
+    e.kind match
+        LetPattern(p, _) -> mark_pattern(c, m, p)
+        Match(_, arms) ->
+            for arm in arms do mark_pattern(c, m, arm.pattern)
+        Is(_, p, _) -> mark_pattern(c, m, p)
+        Clauses(_, clauses) ->
+            for clause in clauses
+                for p in clause.patterns do mark_pattern(c, m, p)
+        Call(f, args, type_args) ->
+            if proving_in_place_of(c, f) is Some(g) then e.kind = Call(g, args, type_args)
+        FunctionValue(f, type_args) ->
+            if proving_in_place_of(c, f) is Some(g) then e.kind = FunctionValue(g, type_args)
+        _ -> ()
+
+// Marks what an object left unchecked is made from, and leaves the call that makes it (`unproven_object`).
+private mark_unproven(c: *Checker, m: Marking, e: &TExpr)
+    if e.kind is Block(items)
+        for i in 0..<items.len()
+            if i + 1 < items.len() then mark(c, m, items[i]) else mark_unproven(c, m, items[i])
+        return
+    for x in texpr_children(e)
+        mark(c, m, x)
+
+/** A check owed after a call or an assignment: of the object it was made on, and what a failure says left
+ * the object so. */
+private struct Owed
+    receiver: &TExpr
+    left: string
+
+// Marks `e`, the block a multiple assignment makes, if it is one: its stores follow the `MultiStore` that
+// holds what they store, and are one assignment, so each object they write is checked once, after the
+// last of them.
+private mark_stores(c: *Checker, m: Marking, e: &TExpr, items: Buf[&TExpr]) -> bool
+    var several = false
+    for x in items
+        if x.kind is MultiStore(_, _) then several = true
+    if !several then return false
+    var storing = false
+    var out: Buf[&TExpr] = buf()
+    var checks: Buf[&TExpr] = buf()
+    for x in items
+        out.push(x)
+        if !storing
+            mark(c, m, x)
+            if x.kind is MultiStore(_, _) then storing = true
+            continue
+        val owed = owed_check(c, m, x) match
+            Some(owed) -> owed
+            None ->
+                mark(c, m, x)
+                continue
+        for child in texpr_children(x)
+            mark(c, m, child)
+        var seen = false
+        for check in checks
+            if check.kind is CheckInvariant(r, _, _)
+                if same_place(r, owed.receiver) then seen = true
+        if !seen then checks.push(TExpr(e.span, Unit, CheckInvariant(owed.receiver, owed.left, guards_of(c, owed.receiver.ty))))
+    for check in checks
+        out.push(check)
+    e.kind = Block(out)
+    true
+
+private same_place(a: &TExpr, b: &TExpr) -> bool = a.kind match
+    Local(x) -> b.kind match
+        Local(y) -> x == y
+        _ -> false
+    Param(x) -> b.kind match
+        Param(y) -> x == y
+        _ -> false
+    _ -> false
+
+private mark_pattern(c: *Checker, m: Marking, p: &TPattern)
+    p.kind match
+        PAlternatives(options) ->
+            for x in options do mark_pattern(c, m, x)
+        PNamed(_, inner) -> mark_pattern(c, m, inner)
+        PVariant(_, fields, _) ->
+            for x in fields do mark_pattern(c, m, x)
+        PSequence(_, test, elements, items, _) ->
+            mark(c, m, test)
+            for x in elements do mark(c, m, x)
+            for x in items do mark_pattern(c, m, x)
+        PView(_, view, inner) ->
+            mark(c, m, view)
+            mark_pattern(c, m, inner)
+        PAdmits(inner, test) ->
+            mark_pattern(c, m, inner)
+            mark(c, m, test)
+        PUnion(parts) ->
+            for x in parts do mark_pattern(c, m, x)
+        _ -> ()
+
+/** Whether `e` is `self`, written or implicit: the receiver of a method, or the object a class's body is
+ * making, which is the first local of its constructor. */
+private written_self(m: Marking, e: &TExpr) -> bool = e.kind match
+    Param(i) -> i == 0 && m.self_param
+    Local(i) -> i == 0 && m.self_local
+    _ -> false
+
+// The check `e` owes, where it is a call of a public method or an assignment to a field, made from
+// outside the object.
+private owed_check(c: *Checker, m: Marking, e: &TExpr) -> Option[Owed]
+    if !m.owing then return None
+    e.kind match
+        Call(f, args, _) -> owed_by_call(c, m, f, args)
+        Dispatch(f, _, args, _) -> owed_by_call(c, m, f, args)
+        BoundCall(f, _, args, _) -> owed_by_call(c, m, f, args)
+        StoreField(object, index, _, _) ->
+            if written_self(m, object) || !may_be_guarded(c, object.ty) then return None
+            *zonk(c, object.ty) match
+                Class(k, _, _) ->
+                    val field = c.classes[k].fields[index]
+                    Some(Owed(object, s"after assigning ${c.classes[field.owner].name}.${field.name}"))
+                _ -> None
+        _ -> None
+
+private owed_by_call(c: *Checker, m: Marking, f: usize, args: Buf[&TExpr]) -> Option[Owed]
+    val s = c.symbols[f]
+    if s.constructor || !s.public || s.static_member || s.default_param is Some(_) || args.len() == 0 then return None
+    val k = s.owner_class?
+    if c.classes[k].guards.len() == 0 && !c.classes[k].guarded_below then return None
+    if written_self(m, args[0]) || !may_be_guarded(c, args[0].ty) then return None
+    // Reading a field changes nothing, whether the object's own or through the trait that declares it.
+    if contains_id(c.field_getters, f) || contains_id(c.trait_fields, f) then return None
+    for x in c.classes[k].state
+        if x.setter is Some(setter) && setter == f then return Some(Owed(args[0], s"after assigning ${c.classes[k].name}.${x.field.name}"))
+    Some(Owed(args[0], "after " + member_label(c, f)))
+
+// Makes `e`, a call on `receiver` or an assignment to a field of it, the same with a check after it. The
+// receiver is kept where the check could not read it again.
+private check_after(c: *Checker, m: Marking, e: &TExpr, receiver: &TExpr, left: string)
+    val yielded = zonk(c, e.ty)
+    if *yielded is Nothing then return
+    var items: Buf[&TExpr] = buf()
+    var object = receiver
+    val kept = receiver.kind match
+        Param(_) -> true
+        Local(x) -> !c.locals[m.root][x].mutable
+        _ -> false
+    if !kept
+        val held = marking_local(c, m, receiver.ty)
+        items.push(TExpr(receiver.span, Unit, Let(held, receiver)))
+        object = TExpr(receiver.span, receiver.ty, Local(held))
+    val made = TExpr(e.span, e.ty, with_receiver(e.kind, object))
+    val check = TExpr(e.span, Unit, CheckInvariant(object, left, guards_of(c, receiver.ty)))
+    if *yielded is Unit
+        items.push(made)
+        items.push(check)
+    else
+        val answer = marking_local(c, m, e.ty)
+        items.push(TExpr(e.span, Unit, Let(answer, made)))
+        items.push(check)
+        items.push(TExpr(e.span, e.ty, Local(answer)))
+    e.kind = Block(items)
+
+private with_receiver(kind: TExprKind, object: &TExpr) -> TExprKind = kind match
+    Call(f, args, type_args) -> Call(f, first_replaced(args, object), type_args)
+    Dispatch(f, slot, args, type_args) -> Dispatch(f, slot, first_replaced(args, object), type_args)
+    BoundCall(f, slot, args, type_args) -> BoundCall(f, slot, first_replaced(args, object), type_args)
+    StoreField(_, index, value, yields) -> StoreField(object, index, value, yields)
+    _ -> kind
+
+private first_replaced(args: Buf[&TExpr], first: &TExpr) -> Buf[&TExpr]
+    var out: Buf[&TExpr] = buf()
+    out.push(first)
+    for i in 1..<args.len()
+        out.push(args[i])
+    out

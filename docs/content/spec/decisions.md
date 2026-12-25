@@ -21607,6 +21607,58 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
   what a call answers (misses a call short of its last argument list). Review with the user: whether a
   call that answers a function should be exempt, for functions called for their effect.
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-data-types)): **how a data type's
+  invariants are read and checked, where the chapter was silent.** (1) A variant's clauses are checked
+  before the whole type's, which may rest on them; each list goes top to bottom. (2) One for the whole
+  type is checked for a variant with no fields too, so that it holds of every value. (3) A value made
+  while an invariant is being checked is checked itself: every value of the type then keeps the rule,
+  at the price that a clause making a value of its own type without end runs out of stack.
+  ALTERNATIVES: leaving values made in a clause unchecked (a clause could then hand out a broken one).
+  (4) The second place of a failure is `made at`, the expression that made the value.
+  ALTERNATIVES: `called at` (a `with` calls nothing). (5) A mirror of a Sysl or C type takes no
+  invariant. ALTERNATIVES: checking the values a binding answers with (those inside a collection or
+  passed to a callback would come through unchecked, as a ranged type's would).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` reports the first invariant broken, as an overload of the builder's `invalid` that takes the
+  variant's shape, and a builder without it cannot build a type with invariants**, an error at the
+  `derives` entry. The core library's decoders have it. WHY: it is the form the chapter gave, found as
+  the field's overload is; a builder written before still compiles until a type with invariants
+  derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
+  earlier); trapping where the hook is missing (a decoder its input could stop).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` makes a class's object with its whole constructor, unchecked, and then asks each clause the
+  object is held to, answering the first one broken; what the program's own code makes on the way still
+  traps.** The constructor of a class some `build` makes checks nothing, and every other call of it goes
+  through a function that calls it and then checks, so a class no `build` makes has the code it had. WHY:
+  a class's clauses may read what its body sets, so they can be asked only once it is over. ALTERNATIVES:
+  asking before the constructor runs (a clause on a field the body sets cannot be); telling the
+  constructor at run time (a word every construction would write and read); answering the trap of an
+  object the body or a default makes (it is the code's mistake, and says so where it is).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
+  read and checked, where the chapter was silent.** (1) Traits and objects take invariants as classes do.
+  A trait with one is implemented only by classes, and by every instance of a generic class or none, an
+  error at the impl. WHY: a data or built-in value is made with no call of the trait's check after it, so
+  it would be promised a rule nothing holds it to. ALTERNATIVES: checking a data type's values against
+  its traits' clauses as they are made (possible, since a data value never changes; worth adding once a
+  program wants it). (2) Clauses are checked the superclass's first, then those of the traits a class
+  adds, then its own, each once, and a failure names the type that declares the clause, which is where to
+  read it. (3) The second place is `made at` for construction, `after Account.lower at` for a call and
+  `after assigning Account.limit at` for a field; a method is named by the type the call sees.
+  ALTERNATIVES: naming the object's own class there (known only at run time). (4) A call the core library
+  makes on the object is a boundary, reported at the library's own line. (5) `val s = self; s.m()` and a
+  method value `other.m` are from outside, since the receiver as written decides, and reading a field
+  through a trait is not a call. (6) A multiple assignment is one assignment, so two related fields can be
+  changed together from outside. ALTERNATIVES: a check after each store (`(p.low, p.high) = (7, 9)` would
+  trap half-way). (7) A trap or a cancellation that leaves a check ends it: the deferred statements,
+  exit hooks and messages that follow are checked. (8) A handle on a Sysl or C type takes no invariant.
+  (9) An object called through a function type, `(int) -> int`, is not checked: the call names no method,
+  and every call of any function value would have to ask. ALTERNATIVES: checking inside the closure made
+  of the object (its own calls of itself would then be checked too).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
+  type record only where the type the call sees may have a subclass held to more; otherwise it is a direct
+  call.** The record holds the check only in a program that asks for it, so a program whose classes have no
+  invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
+  for by every program).
 - Settled on the user's delegation 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
   structure as an LLVM parameter, and `-O0` keeps clang's own choice of instruction selector.** On
   64-bit ARM, clang at `-O0` uses one selector and falls back to another for a function the first
