@@ -63,10 +63,28 @@ data FieldShape(
     fieldType: FieldType
 )
 
-data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], parameter: bool)
+data FieldType(
+    name: string,
+    moduleName: string,
+    arguments: Vector[FieldType],
+    parameter: bool,
+    narrowing: Option[TypeNarrowing] = None
+)
+
+data TypeNarrowing(base: FieldType, interval: Option[TypeInterval], hasPredicate: bool)
+
+data TypeInterval
+  IntegerInterval(low: long, high: long)
+  RealInterval(low: real, high: real, highExcluded: bool)
+  CharInterval(low: char, high: char)
+
+typeOf[A]() -> FieldType // any type, in generic code the instance's
 
 impl FieldType
   isOption() -> bool // whether it is the core library's Option
+  root() -> FieldType // the type at the end of the chain of bases, or itself
+  interval() -> Option[TypeInterval] // what every value lies in: its own, or the nearest base's
+  hasPredicate() -> bool // whether it or a base has a `where`
   text() -> string // as source writes it: Map[string, Vector[int]]
   qualifiedText() -> string // each named type after its module: avin.Map[string, app.Item]
 
@@ -94,6 +112,8 @@ impl FieldShape // and the same on TypeShape and VariantShape
   - `parameter` is set where the type is one of its own type's parameters, `A` in `data Box[A](value:
     A)`: a shape is one for every instance of the type, so it names the parameter, not what an
     instance puts there. The walk below reaches the instance's type.
+  - `narrowing` says [what a ranged or predicate type admits](#what-a-ranged-type-admits), wherever in
+    the field's type it stands: an `Option[Pages]`'s argument has it.
 - **A shape is constant data.** The shapes of a type, its variants and its fields are module values
   private to the type's module, built only of literals, so the compiler makes them itself and writes
   them as read-only data: nothing runs before `main` to make them, and code reading a field of one
@@ -101,8 +121,8 @@ impl FieldShape // and the same on TypeShape and VariantShape
   has them where it derives a trait through a template or carries annotations, and no other does;
   every data type derives `Display` and `Debug` through the core library's templates unless it
   implements both itself, so every other data type has its shape.
-- The core library declares `TypeShape`, `VariantShape`, `FieldShape`, `Annotation`, `Shaped`, and
-  the visitor and builder traits below, in the prelude's module.
+- The core library declares `TypeShape`, `VariantShape`, `FieldShape`, `FieldType`, `TypeNarrowing`,
+  `TypeInterval`, `typeOf`, `Annotation`, `Shaped`, and the visitor and builder traits below, in the prelude's module.
 
 ## Derive templates
 
@@ -275,6 +295,83 @@ Box[int].id() == Box[string].id()  // false
 - **It costs a read.** The description is made at compile time for each instance, as read-only
   data, and equal descriptions are one object; nothing runs to make it. A template keeping
   something per instance in a `static lazy val` keeps one for each instance, as above.
+
+Any other code asks the same of a type with the core library's function `typeOf[A]()`, which describes
+the type written, or in generic code the type `A` is in the instance compiled:
+
+```avin run
+describe[A](value: A) -> string = typeOf[A]().text()
+
+main()
+  println(describe([1, 2]))
+  println(describe(Some("a")))
+  println(typeOf[Map[string, int]]().arguments.length)
+```
+
+```text output
+Vector[int]
+Option[string]
+2
+```
+
+It is the type the program was compiled with, not a test of the value: at an `Any` it is `Any`.
+
+### What a ranged type admits
+
+A [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) describes itself by what its
+declaration narrows, in `narrowing`: its `base`, the `interval` after `within` if there is one, and
+whether there is a `where`. So a library that writes a schema, a form or a database column reads the
+limits a program has already declared:
+
+```avin run
+type Percent = int within 0..100
+type Teen = Percent within 13..19
+type Even = Teen where self rem 2 == 0
+
+trait Limits
+  static limits() -> string
+
+derive Limits for T
+  static limits() -> string = T.shape.variants(0).fields.map(shown).mkString(", ")
+
+shown(f: FieldShape) -> string
+  val range = f.fieldType.interval() match
+    Some(IntegerInterval(low, high)) -> s"from $low to $high"
+    Some(i) -> i.text()
+    None -> "any"
+  s"${f.name}: ${f.fieldType.root().text()}, $range"
+
+data Form(score: Percent, age: Teen, seats: Even, count: int) derives Limits
+
+main()
+  println(Form.limits())
+  println(typeOf[Even]().hasPredicate())
+  println(typeOf[Even]().narrowing.map(n -> n.base.text()))
+```
+
+```text output
+score: int, from 0 to 100, age: int, from 13 to 19, seats: int, from 13 to 19, count: int, any
+true
+Some(Teen)
+```
+
+- **`narrowing` is the declaration's own.** `Teen`'s has the base `Percent` and the interval 13 to 19;
+  `Even`'s has the base `Teen`, no interval, and a predicate. `Percent`'s limits are found in `Teen`'s
+  `base`, so following `base` reaches the root.
+- **`interval()` is the interval a value lies in**: the type's own, or the nearest one down its bases,
+  which is the narrowest since each lies inside the next. `hasPredicate()` says whether any `where` on the
+  way must hold too, and `root()` names the type whose operations and encoding the values have.
+- **The ends are exact values** of the number type or `char` the interval orders: a `long` for every
+  integer type, a `real`, a `char`. Both are always there, `long.MaxValue` where the declaration says so. An
+  interval of integers or characters written `lo..<hi` is given by the last value it admits, `0..<8` as 0
+  to 7; only a `real` one keeps `highExcluded`, as no `real` is the last below another worth naming.
+- **Of a predicate it says only that there is one.** The rule is code, asked of a value with
+  `T.contains` or `T.admit`.
+- A distinct type narrows nothing, and is the root of a range over it. An [opaque
+  type](/spec/declarations/#opaque-types)'s `within` and `where` belong to its module, as its
+  representation does, and its description says nothing of them.
+- It is part of the description, so it costs what the description does: read-only data, and nothing runs to
+  make it.
 
 ### Building a value
 
@@ -770,7 +867,7 @@ reported as any such pair is.
 - **No code is generated from a library's text.** A template is ordinary Avin, checked once; the
   compiler writes only the walk and the build, whose shape it already knows.
 - **No reading of types at run time.** A shape is constant data about one type; nothing looks a type
-  up by name or enumerates the program's types. A `FieldType` names a field's type and leads to no
+  up by name or enumerates the program's types. A `FieldType` describes a type and leads to no
   shape: a nested type is described through the walk, at its own type.
 - **No compile-time evaluation of library code.** A template cannot reject a misuse of its
   annotations while compiling, such as `@JsonOmit` on a field with no default; that failure shows

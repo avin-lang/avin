@@ -22011,6 +22011,37 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
   `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
   ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
+- Proposed 2026-12-25 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
+  **a type's description says what a ranged or predicate type narrows, in a new last member of
+  `FieldType`, `narrowing: Option[TypeNarrowing] = None`**: the base's description, the declaration's own
+  interval and whether it has a `where`; `root()`, `interval()` and `hasPredicate()` read down the chain.
+  WHY: a library writing a schema could not see the limits a program had declared. As a member it stands
+  wherever the type does, inside an `Option` or a `Map` too, and its default keeps every `FieldType(…)` of
+  four arguments compiling; no code in the organization's repositories matches one by position. An equality
+  with a `FieldType` built by hand for a ranged type now needs its `narrowing`. ALTERNATIVES: a value
+  apart from the description (`narrowingOf[A]()`, and a member of `FieldShape` for fields), which says
+  nothing of a type's arguments; the interval of the whole chain only, which hides that a `Teen` is a
+  `Percent`; the predicate's source text beside the flag (a reader can show it and not test it).
+
+- Proposed 2026-12-25 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
+  **an interval is a `TypeInterval` of one of three variants, for integers with `long` ends, for `real` and
+  for `char`, with both ends always there; an integer or `char` one written `lo..<hi` is given by its last
+  value.** WHY: the ends are exact and of one type, a reader compares them with no parsing, and one
+  interval has one description; a range is written with both ends, so none is missing. ALTERNATIVES: an
+  absent end where the declaration names the root's own limit, which a reader sees by comparing;
+  `highExcluded` on every variant, which makes `0..<8` and `0..7` two descriptions of one type of values;
+  one variant whose ends are `real`, which loses a `long`.
+
+- Proposed 2026-12-25 (branch `type-bounds`; [which instance](/spec/derivation/#which-instance-typeof)):
+  **`typeOf[A]()` is a public function of the core library, describing any type; in generic code, the
+  instance's, a ranged type as itself.** *Replaces* the rejection of it settled 2026-12-16, that it was more
+  than templates needed. WHY: a decoder's `A` may be a ranged type with no derived impl of its own, so no
+  `T.typeOf()` reaches it. ALTERNATIVES: a function answering only the interval (a second description of a
+  type beside `FieldType`); keeping it to templates.
+
+- Proposed 2026-12-25 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
+  description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
+  them, since the declaration is public in the module's page.
 
 ## Open
 

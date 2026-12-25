@@ -1996,14 +1996,16 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var opaques: Buf[string] = buf()
     var narrow_entries: Buf[Option[usize]] = buf()
     var narrow_tests: Buf[Option[usize]] = buf()
+    var narrow_rules: Buf[NarrowRule] = buf()
     for a in c.aliases
         opaques.push(qualified(a.module_name, a.decl.name))
         narrow_entries.push(a.entry)
         narrow_tests.push(a.test)
+        narrow_rules.push(NarrowRule(a.interval, a.predicate is Some(_)))
     var sites: Buf[RefineSite] = buf()
     for s in c.sites
         sites.push(RefineSite(s.matched, s.data, s.variant))
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests, c.laid)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, entry_answer, init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.static_impl_trait, narrow_entries, narrow_tests, narrow_rules, c.laid)), references, overrides, completions)
 
 /** Each view with its unknowns solved, each distinct one once. */
 private solved_views(vars: Buf[Option[&Type]], views: Buf[TypeView]) -> Buf[TypeView]
@@ -17954,7 +17956,9 @@ private narrowing_declared(c: *Checker, id: usize, base: &Type) -> bool
             c.note(a.unit, upper.span, constant)
             return false
     val written = from_utf8_unchecked(c.units[a.unit].src.text(range.span))
-    val high = if !inclusive && !real_root then hi.0 - 1 else hi.0
+    var high = if !inclusive && !real_root then hi.0 - 1 else hi.0
+    // The character before U+E000 is U+D7FF: the surrogates between them are no characters.
+    if *root is Char && 0xD800 <= high && high <= 0xDFFF then high = 0xD7FF
     val empty = if real_root then lo.1 > hi.1 || !inclusive && lo.1 >= hi.1 else lo.0 > high
     if empty
         c.note(a.unit, range.span, s"`within $written` admits no value")
@@ -42173,7 +42177,7 @@ private shaped_call(c: *Checker, at: Span, name_span: Span, name: string, args: 
 // impl's, so each instance the program is compiled for answers its own type with its arguments.
 private type_of_call(c: *Checker, at: Span, target: &Type) -> &TExpr
     var function: Option[usize] = None
-    if c.scope.get(qualified(CoreModule, "typeOfType")) is Some(ids)
+    if c.scope.get(qualified(CoreModule, "typeOf")) is Some(ids)
         for id in ids
             if c.symbols[id].intrinsic.unwrap_or("") == "type_of" then function = Some(id)
     val described = c.types.get(qualified(CoreModule, "FieldType"))
@@ -42402,7 +42406,8 @@ private field_type_value(c: *Checker, at: Span, owner: string, variant: usize, f
 
 // A type as a `FieldType` value: a named type by its name and the module declaring it, a built-in one
 // with no module, a type parameter marked as one, and a tuple, a function type or a union named for
-// its form with its parts as arguments.
+// its form with its parts as arguments. A ranged or predicate type says what it narrows
+// (`narrowing_code`).
 private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     var name = type_name(t)
     var home = ""
@@ -42446,7 +42451,41 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     args.push(Expr(at, StringLit(home)))
     args.push(Expr(at, ListLit(described)))
     args.push(Expr(at, BoolLit(parameter)))
+    args.push(narrowing_code(c, at, t))
     plain_call(at, core_path("FieldType"), args)
+
+/** The `Option[TypeNarrowing]` of the `FieldType` value describing `t`: a ranged or predicate type's
+ * base, its own interval and whether it has a predicate, and `None` for any other type. */
+private narrowing_code(c: *Checker, at: Span, t: &Type) -> &Expr
+    val none = Expr(at, Name(core_path("None")))
+    val id = narrow_id(c, t) match
+        Some(id) -> id
+        None -> return none
+    val interval = c.aliases[id].interval match
+        Some(v) -> plain_call(at, core_path("Some"), one(interval_code(c, at, ordered_root(c, t), v)))
+        None -> none
+    var args: Buf[&Expr] = buf()
+    args.push(field_type_code(c, at, zonk(c, narrow_base(c, t).unwrap())))
+    args.push(interval)
+    args.push(Expr(at, BoolLit(c.aliases[id].predicate is Some(_))))
+    plain_call(at, core_path("Some"), one(plain_call(at, core_path("TypeNarrowing"), args)))
+
+/** Interval `v` over `root` as a `TypeInterval` value. An end is a constant already, a negative one
+ * included, so the value is made at compile time. */
+private interval_code(c: *Checker, at: Span, root: &Type, v: Interval) -> &Expr
+    var args: Buf[&Expr] = buf()
+    if v.real_root
+        args.push(checked_slot(c, TExpr(at, Real, RealConst(v.low_real))))
+        args.push(checked_slot(c, TExpr(at, Real, RealConst(v.high_real))))
+        args.push(Expr(at, BoolLit(v.open)))
+        return plain_call(at, core_path("RealInterval"), args)
+    if *root is Char
+        args.push(checked_slot(c, TExpr(at, Char, CharConst(u32(v.low)))))
+        args.push(checked_slot(c, TExpr(at, Char, CharConst(u32(v.high)))))
+        return plain_call(at, core_path("CharInterval"), args)
+    args.push(checked_slot(c, TExpr(at, Int(64), IntConst(v.low.to_string()))))
+    args.push(checked_slot(c, TExpr(at, Int(64), IntConst(v.high.to_string()))))
+    plain_call(at, core_path("IntegerInterval"), args)
 
 /** A type already resolved, written where code expects a type expression. */
 private resolved(c: *Checker, at: Span, t: &Type) -> &TypeExpr

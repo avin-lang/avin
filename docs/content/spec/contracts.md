@@ -1015,6 +1015,8 @@ reported at its own place, as it is anywhere else. So is one in what `old(…)` 
   `40`, a `Meters` `4200`, and a format specifier applies to it as to its base (`f"${run}%.2f"` is
   `4200.00`). A derived `Display` or `Debug` of a data type shows such a field as its
   base would.
+- A ranged or predicate type's description, a field's `fieldType` or [`typeOf[Percent]()`](/spec/derivation/#what-a-ranged-type-admits),
+  says what it narrows: its base, its interval and whether it has a `where`.
 - A derive template's walk sees a field's declared type: a `FieldType` names `Percent`, and a template
   bounded by a trait reaches the field through its base's impl. `T.walkShape`, which has no value to
   pass, gives its hook the declared type where that meets the hook's bound, and the root where it does
