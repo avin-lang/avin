@@ -769,6 +769,8 @@ private parenthesized(p: *Parser, start: Span) -> &Expr
     val owed = p.owed_dedents
     p.owed_dedents = 0
     var reported = p.report.len()
+    var labels: Buf[Option[PartLabel]] = buf()
+    labels.push(label_ahead(p, "="))
     val first = ascribed(p, expression(p, 0))
     if !p.at(",")
         if !p.at(")") && !p.toks.at_end() then misread_item(p, None, first, reported)
@@ -779,13 +781,16 @@ private parenthesized(p: *Parser, start: Span) -> &Expr
         p.brackets.push(start.to(p.ended()))
         return first
     var items: Buf[&Expr] = buf()
-    items.push(first)
+    items.push(if labels[0] is Some(_) then part_value(first) else first)
+    val comma = p.toks.here()
     while p.accept(",")
         settle(p)
         if p.at(")") then break
         reported = p.report.len()
+        val label = label_ahead(p, "=")
+        labels.push(label)
         val item = ascribed(p, expression(p, 0))
-        items.push(item)
+        items.push(if label is Some(_) then part_value(item) else item)
         settle(p)
         if !p.at(",") && !p.at(")") && !p.toks.at_end()
             misread_item(p, None, item, reported)
@@ -795,8 +800,54 @@ private parenthesized(p: *Parser, start: Span) -> &Expr
     p.owed_dedents = owed
     val end = p.toks.here()
     p.expect(")")
+    if items.len() == 1
+        lone_part(p, comma)
+        p.grouped.push(first.span)
+        p.brackets.push(start.to(end))
+        return first
     saw_tuple(p, items.len())
-    Expr(start.to(end), Tuple(items))
+    val tuple = Expr(start.to(end), Tuple(items))
+    part_labels(p, labels, start.to(end)) match
+        Some(names) -> Expr(tuple.span, Labeled(names, tuple))
+        None -> tuple
+
+/** The name of the part ahead, a word followed by `mark`, which is left unread. */
+label_ahead(p: *Parser, mark: string) -> Option[PartLabel] =
+    if (p.at_kind(Word) || p.at("_")) && p.ahead(1) == mark then Some(PartLabel(p.ahead(0), p.toks.here())) else None
+
+// The value of the part `name = value`, which is read as an assignment, since only the comma after it
+// tells the two apart.
+private part_value(item: &Expr) -> &Expr = item.kind match
+    Assign(_, None, value, _, _) -> value
+    Ascribe(inner, ty) -> Expr(item.span, Ascribe(part_value(inner), ty))
+    _ -> item
+
+/** The names of a tuple's parts, written before every part or before none: a name for each, or `None`
+ * where none has one, or where a mistake in them is reported. `whole` is where the tuple is. */
+part_labels(p: *Parser, labels: Buf[Option[PartLabel]], whole: Span) -> Option[Buf[PartLabel]]
+    var names: Buf[PartLabel] = buf()
+    var sound = true
+    for label in labels
+        if label is Some(l)
+            if l.name == "_"
+                p.report.add(error(l.at, "`_` is no name for a part of a tuple: name every part, or none"))
+                sound = false
+            else reject_keyword(p, l.at, l.name, "a part of a tuple")
+            for before in names
+                if before.name == l.name && l.name != "_"
+                    p.report.add(error(l.at, s"two parts of this tuple are named `${l.name}`; each part has a name of its own"))
+                    sound = false
+            names.push(l)
+    if names.len() == 0 then return None
+    if names.len() < labels.len()
+        p.report.add(error(whole, "a tuple's parts all have names or none has: name the others too"))
+        sound = false
+    if sound then Some(names) else None
+
+/** Reports the comma at `comma`, after the only part in parentheses: no value, type or pattern is a
+ * tuple of one part. */
+lone_part(p: *Parser, comma: Span)
+    p.report.add(error(comma, "a tuple has two parts or more, and parentheses around one part are that part alone, so leave this comma out"))
 
 /** Notes a tuple of `parts` parts written in the file. */
 saw_tuple(p: *Parser, parts: usize)
@@ -1444,6 +1495,7 @@ private with_placeholders(e: &Expr, params: *Buf[LambdaParam]) -> &Expr
             Expr(e.span, Ascribe(inner, ty))
         With(base, changes) -> Expr(e.span, With(with_placeholders(base, params), changes))
         GroupedOperand(value) -> Expr(e.span, GroupedOperand(with_placeholders(value, params)))
+        Labeled(names, tuple) -> Expr(e.span, Labeled(names, with_placeholders(tuple, params)))
         Tuple(items) ->
             var parts: Buf[&Expr] = buf()
             for x in items

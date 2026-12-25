@@ -25,7 +25,7 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // **A line is re-broken only where a line break means nothing.** Inside brackets a line break is
 // not significant, so a list too long for one line is broken one item per line there, the items
 // `FormatCallIndent` columns in (a parameter list `FormatDefinitionIndent`), a comma after the last
-// (but in parentheses holding one item, where it would make a tuple), the closing bracket on a line
+// (but in parentheses holding one item, where it is refused), the closing bracket on a line
 // of its own. Of a line's brackets the one broken is outside every other, the widest where several
 // are; an item still too long is broken the same way in turn. A list the source already wrote one
 // item per line, with a line break after its opening bracket and before its closing one, is kept
@@ -38,8 +38,9 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // of calls too wide for its line breaks at its dots, one call per line, before any call's arguments
 // are opened, unless opening its last call's is enough (see `fmt_chain`). A
 // line holding a comment inside its brackets, or a block opened inside them, keeps its line breaks
-// and is only re-indented; but a parameter list whose comments stand above its parameters or after them
-// is laid out as one the source wrote one item per line, with each comment where it stood. Brackets
+// and is only re-indented; but a parameter list, or a tuple whose parts have names, whose comments stand
+// above its items or after them is laid out as one the source wrote one item per line, with each comment
+// where it stood. Brackets
 // holding one short item are never broken: the item would sit alone on its line. The break in a
 // call's only argument is inside it (see `fmt_render_argument`); it stands between its brackets on a
 // line of its own only where no such break makes the lines fit, or where a chain after a lambda's call
@@ -60,8 +61,7 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // is refused. A block of one item is compared as that item, and `then` and `do` are left out of the
 // tokens compared, so block form is no change. A file that does not parse is refused with its
 // diagnostics. A comma before a closing bracket is left out of the tokens compared, so one the
-// formatter adds or drops is no change, while a comma that would change the tree (`(x,)`, a tuple)
-// still is.
+// formatter adds or drops is no change.
 
 /** The widest a formatted line is by default, in characters, before the formatter breaks it. A
  * package sets its own with `fmt { width = … }` in its avin.hocon, and `avin fmt --width` overrides
@@ -556,7 +556,7 @@ private fmt_scan(doc: Source, program: Source, margin: usize, width: usize) -> R
         f.idle_comma.push(false)
     for o in 0..<f.toks.len()
         val c = f.partner[o]
-        if c > o + 1 && f.toks[c - 1].text == "," && !fmt_one_item_tuple(f, o, c) then f.idle_comma[c - 1] = true
+        if c > o + 1 && f.toks[c - 1].text == "," then f.idle_comma[c - 1] = true
     Ok(f)
 end fmt_scan
 
@@ -569,7 +569,7 @@ private fmt_find_remarks(f: *Fmt)
         if open.len() > 0 && fmt_comment_before(*f, k)
             val o = open[open.len() - 1]
             val placed = k == o + 1 || k == f.partner[o] || f.toks[k - 1].text == ","
-            if placed && fmt_parameter_list(f.toks, f.partner, o)
+            if placed && (fmt_parameter_list(f.toks, f.partner, o) || fmt_named_tuple(*f, o))
                 f.remarks[k] = true
                 f.commented[o] = true
         if is_opener(f.toks[k].text) then open.push(k)
@@ -597,6 +597,26 @@ private fmt_parameter_list(toks: Buf[FmtToken], partner: Buf[usize], o: usize) -
         if is_opener(t) then k = partner[k]
         k += 1
     false
+
+// Whether the brackets opened at `o` hold a tuple whose parts have names, `(name: string, age: int)` or
+// `(name = "Ada", age = 36)`: parentheses of two items or more, the first named, that call and declare
+// nothing. Those a `->` follows hold a lambda's parameters where they have types, and a pattern where
+// they have values.
+private fmt_named_tuple(f: Fmt, o: usize) -> bool
+    val c = f.partner[o]
+    if f.toks[o].text != "(" || c < o + 4 || f.toks[o + 1].kind != Word then return false
+    val mark = f.toks[o + 2].text
+    if mark != ":" && mark != "=" then return false
+    if o > 0
+        val before = f.toks[o - 1]
+        // Comments are placed before the spaces are decided, by those the source has.
+        val apart = if o < f.space.len() then f.space[o] else f.toks[o].spaced
+        if !apart && fmt_operand_end(before) || before.text == "private" then return false
+        // A method named by a symbol, `+(a: int, b: int)`.
+        val opens = before.text == "=" || before.text == "->" || before.text == "|"
+        if mark == ":" && fmt_operator_kind(before) && !opens then return false
+    if mark == ":" && c + 1 < f.toks.len() && f.toks[c + 1].text == "->" then return false
+    fmt_has_comma(f, o + 1, c)
 
 // Runs the lexer's layout over the lines, as the lexer does, and gives each line its new
 // indentation: a head line its block's, a line inside brackets its head line's and a step for each
@@ -967,14 +987,6 @@ private fmt_spaces(n: usize) -> string
         out.push(" ")
     out.finish()
 
-// Whether the brackets `o` to `c`, a comma before the closing one, may be a tuple of one item, which
-// only the comma tells from a value in parentheses: parentheses holding one item and not written
-// against the operand before them, as a call's arguments and a declaration's parameters are.
-private fmt_one_item_tuple(f: Fmt, o: usize, c: usize) -> bool
-    if f.toks[o].text != "(" then return false
-    if o > 0 && !f.space[o] && fmt_operand_end(f.toks[o - 1]) then return false
-    !fmt_has_comma(f, o + 1, c - 1)
-
 // Whether a comma stands between tokens `a` and `b` outside every bracket opened there.
 private fmt_has_comma(f: Fmt, a: usize, b: usize) -> bool
     var k = a
@@ -1020,9 +1032,9 @@ private fmt_followed(f: Fmt, stop: usize, after: usize) -> Fmt
     g
 
 // A parameter list: brackets whose items are typed, `name: T`. Braces hold a map literal's
-// `key: value` entries, never parameters.
+// `key: value` entries, never parameters, and a named tuple's type is broken as its values are.
 private fmt_definition_list(f: Fmt, o: usize, c: usize) -> bool
-    if f.toks[o].text == "{" then return false
+    if f.toks[o].text == "{" || fmt_named_tuple(f, o) then return false
     var k = o + 1
     while k < c
         if f.toks[k].text == ":" then return true
@@ -1359,7 +1371,7 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
             if is_opener(f.toks[to].text) then to = f.partner[to]
             to += 1
         // The last item takes a comma too, so the list reads one item to a line throughout, but in
-        // parentheses holding one item, where the comma would make a one-item tuple.
+        // parentheses holding one item, where the comma would be refused.
         val comma = to < c || f.toks[o].text != "(" || items > 0
         if to > e
             fmt_render_remarks(f, e, indent + step, out)
@@ -1417,9 +1429,10 @@ private fmt_indent_kept(f: *Fmt, l: usize, last: usize)
         waiting.clear()
         for k in ln.first..<ln.first + ln.count
             if is_opener(f.toks[k].text)
-                val listed = fmt_parameter_list(f.toks, f.partner, k)
+                val named = fmt_named_tuple(*f, k)
+                val listed = !named && fmt_parameter_list(f.toks, f.partner, k)
                 insets.push(insets[insets.len() - 1] + (if listed then FormatDefinitionIndent else FormatCallIndent))
-                parameters.push(listed)
+                parameters.push(listed || named)
             elif is_closer(f.toks[k].text)
                 insets.pop()
                 parameters.pop()

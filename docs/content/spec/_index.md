@@ -36,7 +36,7 @@ values. The [design choices chapter](/spec/design/) lists each choice and what i
 | --- | --- |
 | [The AVIN philosophy](/spec/philosophy/) | Abstraction, Versatility, Intuition and Naturalness: the principles behind the design |
 | [Design choices](/spec/design/) | The choices that shape the type system, runtime and library |
-| [Types](/spec/types/) | Built-in types, numbers, strings, tuples, functions, `Any`/`Nothing` |
+| [Types](/spec/types/) | Built-in types, numbers, strings, tuples and named tuples, functions, `Any`/`Nothing` |
 | [Declarations](/spec/declarations/) | Names in any script, `data`, `class`, `trait`, `object`, `impl`, members, modules, initialization |
 | [Generics and inference](/spec/generics/) | Reification, bounds, variance, type tests, local inference |
 | [Union types](/spec/unions/) | Unions written in annotations: syntax, normal form, injection at a single site, `match` by type, `?` combining errors, layout |

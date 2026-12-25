@@ -75,6 +75,12 @@ references of a trait's method are the calls made through the trait, and those o
 override are the calls on that class, so asking from `Shape.area` does not list a call the checker
 resolved to `Circle.area`.
 
+The name of a part of a [named tuple](/spec/types/#named-tuples) has no one declaration: the names are
+the type, wherever it is written. All tuples whose parts have the same names in the same order count as
+one kind of record. Hover on `age` shows `age: int  // a part of (name: string, age: int)`; its
+definition is each type written with those names, or each value where no type is; and its references are
+every place that names it in such a type, a value, a read (`p.age`), a pattern or a `with`.
+
 ### Rename
 
 Rename is built on the same references. It renames locals, parameters, fields, methods, types, a
@@ -83,7 +89,8 @@ for a parameter or a record's field (`scale(width = 3)`), in `.avin` and `.lavin
 method is renamed together with the methods it overrides or implements and those that override or
 implement it, so renaming `Shape.area` renames `Circle.area` too, from either end. A name written
 with its module (`geo.area`) is replaced after the last dot, and an import's alias, which is a name
-of its own, is left alone.
+of its own, is left alone. A part of a named tuple is renamed in every tuple of the program with the same
+names in the same order, so that values still go where they went.
 
 A rename is refused, with the reason as the error's message, when it would change what the program
 means:
@@ -110,6 +117,7 @@ what would compile there:
 | A name in an expression | The locals and parameters in scope at the cursor, then the enclosing class's members, then the module's declarations, then the file's imports, then the core library's, then the keywords that begin an expression or a local declaration: `def`, `val`, `var`, `if`, `match`, `for`, `while`, `loop`, `return`, `break`, `continue`, `true`, `false` |
 | Where a type is written: after `:`, after `->`, in `[…]` | Types only: type parameters, the module's types, imported ones, the core library's and the built-in types |
 | Among a variant's patterns, `Shipped(` | The fields the pattern does not match yet, by name or by position, each with its type |
+| Among the patterns of a tuple whose parts have names, `(age = a, ` | The parts the pattern does not name yet, each with its type |
 | In an import, `import a.` or `import a.b.{…}` | The modules below the one named and its public declarations; inside braces, the declarations only |
 
 Each item carries what hover would show for it, a signature or a type, and the comment above its
@@ -143,7 +151,7 @@ operators and comments are left to the editor's grammar.
 | `enumMember` | A variant of a data type with several |
 | `function` | A top-level or local function |
 | `method` | A method of a class, a trait or an impl |
-| `property` | A field |
+| `property` | A field, or a part of a named tuple |
 | `parameter` | A parameter |
 | `variable` | A local or a module-level value |
 

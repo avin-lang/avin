@@ -68,7 +68,8 @@ data FieldType(
     moduleName: string,
     arguments: Vector[FieldType],
     parameter: bool,
-    narrowing: Option[TypeNarrowing] = None
+    narrowing: Option[TypeNarrowing] = None,
+    partNames: Vector[string] = []
 )
 
 data TypeNarrowing(base: FieldType, interval: Option[TypeInterval], hasPredicate: bool)
@@ -108,6 +109,10 @@ impl FieldShape // and the same on TypeShape and VariantShape
     `avin`.
   - A type with no name is named for its form, in lower case, with the empty module: `tuple` with
     its items, `function` with its parameters and then its result, `union` with its members.
+  - `partNames` has the names of the parts of a [named tuple](/spec/types/#named-tuples), one for each
+    item, and is empty for every other type. `text()` writes them, `(name: string, age: int)`.
+    `==`, `hash` and printing leave them out: a tuple is one type whatever its parts are called, so a
+    field's `(name: string, age: int)` is `==` to what `typeOf` answers for the tuple, which has no names.
   - A type alias is seen through; an opaque type is itself.
   - `parameter` is set where the type is one of its own type's parameters, `A` in `data Box[A](value:
     A)`: a shape is one for every instance of the type, so it names the parameter, not what an
@@ -216,6 +221,46 @@ trait ShapePairVisitor
   // and field[F: Bound](f: FieldShape, a: F, b: F) -> Self
 ```
 
+A hook that passes a field's declared type on lets a codec see what a value does not keep, such as
+the names of a [named tuple](/spec/types/#named-tuples). The impl for tuples writes an object where
+the type it is given has names, and an array otherwise:
+
+```avin run
+trait Encode
+  encode(t: FieldType) -> string
+
+impl Encode for int
+  encode(t: FieldType) -> string = s"$self"
+
+impl[A: Encode, B: Encode] Encode for (A, B)
+  encode(t: FieldType) -> string =
+    val parts = [self.0.encode(t.arguments(0)), self.1.encode(t.arguments(1))]
+    if t.partNames.isEmpty then parts.mkString("[", ",", "]")
+    else t.partNames.zip(parts).map((n, p) -> s"\"$n\":$p").mkString("{", ",", "}")
+
+data Fields(out: Vector[string])
+
+impl ShapeVisitor for Fields
+  variant(v: VariantShape) -> Fields = self
+
+impl Fields
+  field[F: Encode](f: FieldShape, value: F) -> Fields =
+    Fields(out :+ s"\"${f.name}\":${value.encode(f.fieldType)}")
+
+derive Encode for T
+  encode(t: FieldType) -> string = T.walk(self, Fields([])).out.mkString("{", ",", "}")
+
+data Box(size: (width: int, height: int), at: (int, int)) derives Encode
+
+data Shelf(box: Box) derives Encode
+
+main() = println(Shelf(Box((3, 4), (0, 9))).encode(FieldType("", "", [], false)))
+```
+
+```text output
+{"box":{"size":{"width":3,"height":4},"at":[0,9]}}
+```
+
 ### Describing a type
 
 `T.walkShape(v)` walks the type with no value in hand: for every variant, in declaration order, it
@@ -285,7 +330,8 @@ Box[string].id().text()            // Box[string]
 Box[int].id() == Box[string].id()  // false
 ```
 
-- **Every argument is resolved**: `parameter` is set nowhere in it. A type argument of any form is
+- **Every argument is resolved**: `parameter` is set nowhere in it, and `partNames` is empty, since an
+  instance is compiled without the names of tuples' parts. A type argument of any form is
   described as a field's declared type is, a tuple, a function type and a union by their forms, an
   alias seen through; a union is the same whatever order its members are written in.
 - **It is the instance's identity.** Two descriptions are `==` exactly where they describe one

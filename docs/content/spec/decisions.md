@@ -976,8 +976,8 @@ Settled by the user on 2026-11-04:
   binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
   and brackets holding one short item are never broken (Proposed, under [Proposed](#proposed)). A comma
   is added after the last item of a list broken one item per line (not a filled one, and not in
-  parentheses holding one item), and one before a closing bracket on the same line is left out but
-  in a tuple of one item, `(x,)`; an `else if` in a chain put in block form is written `elif`
+  parentheses holding one item), and one before a closing bracket on the same line is left
+  out; an `else if` in a chain put in block form is written `elif`
   (Proposed, under [Proposed](#proposed)); the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
 
@@ -16598,7 +16598,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   interpolation, and a line that cannot be made to fit stays long. A list the source wrote one item
   per line stays so though it fits, with or without the comma; a list on one line that fits stays
   on it, a comma after its last item left out (kept until branch `fmt-tuple-comma`, 2026-12-22).
-  The comma is not added in parentheses holding one item (`(x,)` is a one-item tuple), nor to a
+  The comma is not added in parentheses holding one item (`(x,)` is refused), nor to a
   filled literal, which keeps the source's. The parser now
   takes a comma after a repeated parameter, the last in its list (`f(xs: int*,)`), which it refused,
   so a parameter list ending in one can be broken. Two instabilities a narrower width exposed are
@@ -16729,6 +16729,97 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed (branch `named-tuples`; [tuples](/spec/types/#tuples)): **a tuple has two parts or more,
+  and a comma after the only part in parentheses is refused**, in a value, a type and a pattern.
+  `(3,)` made a tuple whose type could not be written (`(int,)` read as `int`), which had no
+  `Display` and which `(n,)` did not match. A function type of one parameter and a call still take
+  a comma after their last. WHY: one part alone says nothing the part does not, and a comma that
+  changes a value's type is easy to miss. ALTERNATIVES: a one-part type written `(int,)`, with its
+  own impls (a type for one spelling, and a comma left over from an edit changes a program's
+  meaning); reading `(3,)` as `3` (hides a part left out).
+- Proposed (branch `named-tuples`; [named tuples](/spec/types/#named-tuples)): **a tuple's parts may
+  have names, `(name: string, age: int)`, which are part of its type and not of its value.**
+  - **Names and order are in the type, and a named tuple is a subtype of the tuple without them.**
+    WHY: names that did not count would let a `(first, last)` pass for a `(last, first)`, the
+    mistake they are there to catch. ALTERNATIVES: names as documentation only; names without an
+    order (the layout would need one of its own, and `.0` would mean nothing).
+  - **A written tuple takes the names expected; one already made does not.** WHY: the literal's
+    parts stand beside the type they fill, while a value from elsewhere is the case a swap hides
+    in. ALTERNATIVE: converting any tuple of the right types, which can still be allowed later,
+    where the reverse would break programs.
+  - **A tuple written where a union is expected takes the names, and its parts' types, of the one
+    member with as many parts.** A trait among the members leaves the tuple to its own parts. WHY: the
+    literal is written beside the type as anywhere else, and a collection literal and `None` take
+    theirs so. ALTERNATIVE: an error asking for the names, or for a `val` of the member's type first.
+  - **Names are erased once a program is checked.** WHY: the conversion to the plain tuple is then
+    free at any depth, a generic function is compiled once, and `Any` holds one kind of pair.
+    COST: a value held as `Any` has no names, it displays as `(Ada, 36)` (a data value displays its
+    fields without names too), and a codec reached through a type argument (`encode(rows)`) sees a
+    tuple, so it writes an array; only a named tuple that is a field of a `data` type or class shows
+    its names, through the field's declared type. ALTERNATIVE: names in the instance and in the run-time type record,
+    which lets `encode(rows)` write objects, and makes the conversion to a plain tuple a copy or a
+    second record for one value. Review with the user: rows written as objects may be wanted enough
+    to pay for that.
+  - **A part's name comes before a method's**, as a data field's does. ALTERNATIVE: refusing names
+    a tuple's methods have (an extension imported later would break a type).
+  - **A pattern with names may leave parts out; one without may not.** WHY: naming the parts says
+    which are meant. ALTERNATIVE: every part always, `age = _` for the rest.
+  - **Names tell no two declarations apart.** Two overloads whose parameter types differ in the
+    names of tuples' parts alone, one of them having none included, are declared twice with the same
+    parameter types, at any depth (`Vector[(a: int, b: int)]` beside `Vector[(c: int, d: int)]`), and
+    so are a companion's `apply` and its constructor, and a method and one it inherits without
+    overriding it. WHY: the two are one function type when the program runs, and a plain tuple passed
+    to either could mean both. ALTERNATIVE: choosing by names at a call (a value that has lost its
+    names would then have no overload, or the wrong one).
+  - **An impl is for a type without names**, so a target with them at any depth is refused, for a
+    trait's impl and for one adding methods; and a trait at type arguments that differ in names alone
+    is one conformance, stated once. A trait's type argument may have names (`class Rows: Source[(name:
+    string, age: int)]`), which its members then have. WHY: a value held as an `Any` or a trait is
+    tested without its names, so two impls could not be told apart. ALTERNATIVE: an impl for one set of
+    names, for values whose static type has them (a value's methods would change where it loses them).
+  - **Members of a union that differ in names alone are refused**, as naming a member twice is. WHY: a
+    value does not say which it is. ALTERNATIVE: reading the union as the plain tuple (the names
+    written would do nothing).
+  - **An override's parameters have the names of the method it overrides, and its result may add names
+    but not change them.** WHY: a caller seeing the overridden method passes a tuple by its names, so
+    another order would exchange the parts unseen; a result with names added is a subtype.
+    ALTERNATIVE: parameters without names in the override, which would be sound (every override's
+    parameter types are the overridden method's own, so this follows the rule there is).
+- Proposed (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
+  `partNames: Vector[string] = []`, the names of a tuple's parts, its last member, which `text()`
+  writes and which `==`, `hash` and printing leave out, as they do `narrowing`.** WHY: a codec writing a
+  field's row as an object needs the names, and the default leaves every `FieldType(…)` written before
+  compiling. An instance is compiled without the names, so `typeOf` cannot have them, and comparing them
+  would give one type two unequal descriptions, a field's and `typeOf`'s; and a program that never asks
+  carries no code for them (comparing and printing them added 18 functions to one printing a line). COST:
+  each description is one reference longer, and two that `text()` writes differently may be equal.
+  ALTERNATIVES: the name kept in each argument (every type would have an empty one); names compared by
+  `==` (a type met as a field's and as an instance's would be two keys of a map).
+- Proposed (branch `named-tuples`; [the editor service](/getting-started/editors/)): **for an editor,
+  a tuple's part is the same part in every tuple of the same names in the same order.**
+  - Its definition is each type written with those names, or each value where no type is; its
+    references are every place naming it; and a rename changes them all. WHY: the names are the type,
+    declared nowhere, and a value goes from any such tuple to any other, so a rename of some would
+    break the program. COST: `x` of two unrelated `(x: int, y: int)`s is renamed in both, under type
+    aliases too, since an alias is seen through; a `data` type keeps them apart. ALTERNATIVE:
+    following each value to the type it came from, which finds one type to go to, and leaves a rename
+    to guess which tuples meet.
+  - Hover shows `age: int  // a part of (name: string, age: int)`, and a comment above a part on a
+    line of its own in the type is its documentation. A part is coloured as a field is.
+  - A rename that would give a tuple the names another of the program has is refused, since the two
+    would become one kind of record.
+  - A field or part changed by `with { x = 1 }` is a use of it, as hover, references and rename see it.
+- Proposed (branch `named-tuples`; [narrower types](/spec/contracts/#ranged-and-predicate-types)): **a
+  value of a predicate type is taken apart, and copied with `with`, as its root is**: by a tuple's or a
+  variant's pattern, by a lambda of as many parameters, by `.0` and by a part's name. The copy is of
+  the root, `(low: int, high: int)`, and not of the narrower type. WHY: its operations are its root's,
+  whose results are the root's too, and a copy may break the rule. ALTERNATIVE: a copy of the narrower
+  type, checked as it is made, which may trap where none is written.
+- Proposed (branch `named-tuples`; [formatting](/getting-started/)): **a named tuple's type is broken as
+  its values are, one part a line and two columns in**, where a parameter list has four; and comments
+  between its parts keep their places in both. WHY: it is written where values are, inside other types
+  and lists, with no body under it that the extra columns would tell it from. ALTERNATIVE: four columns,
+  as any list of `name: T`.
 - Settled on the user's delegation 2026-12-24 (branch `format-limits`; [`avin.net.redis`](/spec/system-library/#redis)): **RESP
   attributes that directly follow attributes are one level deeper than those, against `maxDepth`.**
   A value keeps its depth after its attributes, as before. WHY: a run of empty attributes
@@ -21306,9 +21397,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the last item is written only where the closing bracket is on its own line**; one the source has
   before a bracket closing on the same line is left out, in every bracketed list. A value in
   parentheses, `(a + b)`, is no list and still breaks before its operators.
-  Settled on the user's delegation 2026-12-23: the comma of `(x,)` is kept wherever parentheses holding one item are not a call's
-  arguments or a declaration's parameters, so in a type, `(int,)`, and a lambda's `(x,) -> …` too,
-  since the tokens do not tell those from a tuple or its pattern; and an argument breaks before its
+  Settled on the user's delegation 2026-12-23: an argument breaks before its
   first operator also where one name or literal stands before it, which was left too long.
   With it, an infix call's name may follow the `)` of a receiver whose parentheses span lines,
   `(` … `) orElse b`, which was refused as not on its receiver's line though it was, and which the
@@ -21430,7 +21519,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   stays long. The same holds for an index, a constructor and a value in parentheses. In a line
   whose block follows, an `if` test say, the lines go four columns in and none ends at a `->`, whose
   body would stand where the block does. Several arguments keep one line each; a lone parameter
-  with a type, a one-item tuple and a one-item `[…]` or `{…}` keep the form of a list.
+  with a type and a one-item `[…]` or `{…}` keep the form of a list.
   WHY: a line holding only `(`'s one item costs two lines and says nothing. ALTERNATIVES: align the
   later lines with the argument (they drift right with the call's name); keep the argument on its own
   line when nothing inside it breaks (the form the rule is against).
@@ -22234,8 +22323,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
   ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
 - Proposed 2026-12-25 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
-  **a type's description says what a ranged or predicate type narrows, in a new last member of
-  `FieldType`, `narrowing: Option[TypeNarrowing] = None`**: the base's description, the declaration's own
+  **a type's description says what a ranged or predicate type narrows, in a new member of
+  `FieldType` after `parameter`, `narrowing: Option[TypeNarrowing] = None`**: the base's description, the declaration's own
   interval and whether it has a `where`; `root()`, `interval()` and `hasPredicate()` read down the chain.
   WHY: a library writing a schema could not see the limits a program had declared. As a member it stands
   wherever the type does, inside an `Option` or a `Map` too, and its default keeps every `FieldType(…)` of

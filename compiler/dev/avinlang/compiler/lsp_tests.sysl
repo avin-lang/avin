@@ -1606,6 +1606,179 @@ lsp_rename_values()
     assert_eq(lsp_rename_at(&o, 4, 11, 30, "w"), lsp_changes(4, o.uri, width))
     remove_dir_all(o.dir).unwrap_or(())
 
+// ---- the names of a tuple's parts ----
+
+// Row's type, a value, a copy, reads, a pattern, and a tuple of other names beside them.
+private lsp_row_text() -> string =
+    "// A row.\n" +
+    "type Row = (name: string, age: int)\n" +
+    "\n" +
+    "older(r: Row) -> Row = r with { age = r.age + 1 }\n" +
+    "\n" +
+    "main()\n" +
+    "  val p = (name = \"Ada\", age = 36)\n" +
+    "  val q = older(p)\n" +
+    "  println(p.name + q.name)\n" +
+    "  q match\n" +
+    "    (age = a) -> println(a)\n" +
+    "  val t = (age = 1, rank = 2)\n" +
+    "  println(t.age)\n"
+
+private lsp_text_opened(text: string) -> Kinds
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    Kinds(dir, uri, uri, server)
+
+@test("lsp: hover on the name of a tuple's part shows its type and its tuple's, in the type, a value, a read, a pattern and `with`")
+lsp_named_part_hover()
+    var o = lsp_text_opened(lsp_row_text())
+    val name = "name: string  // a part of (name: string, age: int)"
+    val age = "age: int  // a part of (name: string, age: int)"
+    lsp_hovers(&o.server, o.uri, 2, 1, 13, name, 12, 16)
+    lsp_hovers(&o.server, o.uri, 3, 1, 26, age, 26, 29)
+    lsp_hovers(&o.server, o.uri, 4, 3, 33, age, 32, 35)
+    lsp_hovers(&o.server, o.uri, 5, 3, 41, age, 40, 43)
+    lsp_hovers(&o.server, o.uri, 6, 6, 12, name, 11, 15)
+    lsp_hovers(&o.server, o.uri, 7, 8, 13, name, 12, 16)
+    lsp_hovers(&o.server, o.uri, 8, 10, 6, age, 5, 8)
+    lsp_hovers(&o.server, o.uri, 9, 12, 13, "age: int  // a part of (age: int, rank: int)", 12, 15)
+    // The value's own name shows its type with the names.
+    lsp_hovers(&o.server, o.uri, 10, 6, 6, "val p: (name: string, age: int)", 6, 7)
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: hover on a part named on a line of its own in a type shows the comment above it")
+lsp_named_part_comment()
+    var o = lsp_text_opened("type Row = (\n  // As the person writes it.\n  name: string,\n  age: int,\n)\n\nfirst(r: Row) = r.name\n\nmain() = println(first((name = \"Ada\", age = 36)))\n")
+    val shown = lsp_hover_value(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(o.uri, 6, 19))))
+    assert_eq(shown, "```avin\nname: string  // a part of (name: string, age: int)\n```\n\nAs the person writes it.")
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: the definition of a tuple's part is each type written with its tuple's names, and a value where no type is")
+lsp_named_part_definition()
+    var o = lsp_text_opened(lsp_row_text())
+    // From a read, a value, a pattern and `with`, the one type; from the type, itself.
+    val declared = s"{\"uri\":\"${o.uri}\",\"range\":${lsp_test_range(1, 26, 1, 29)}}"
+    var id = 2
+    for (line, character) in [(3, 41), (3, 33), (6, 26), (10, 6), (1, 27)]
+        assert_eq(lsp_one(&o.server, lsp_request(id, "textDocument/definition", lsp_test_at(o.uri, line, character))), lsp_reply(id, declared))
+        id += 1
+    // `(age = 1, rank = 2)` is another tuple, whose type is written nowhere.
+    assert_eq(lsp_one(&o.server, lsp_request(id, "textDocument/definition", lsp_test_at(o.uri, 12, 13))),
+        lsp_reply(id, s"{\"uri\":\"${o.uri}\",\"range\":${lsp_test_range(11, 11, 11, 14)}}"))
+    remove_dir_all(o.dir).unwrap_or(())
+    // Two types written with the same names: each of them.
+    var two = lsp_text_opened("low(b: (low: int, high: int)) = b.low\nboth() -> (low: int, high: int) = (low = 1, high = 2)\nmain() = println(low(both()))\n")
+    assert_eq(lsp_one(&two.server, lsp_request(2, "textDocument/definition", lsp_test_at(two.uri, 0, 35))),
+        lsp_reply(2, s"[${lsp_location(two.uri, 0, 8, 0, 11)},${lsp_location(two.uri, 1, 11, 1, 14)}]"))
+    remove_dir_all(two.dir).unwrap_or(())
+
+@test("lsp: references to a tuple's part are the places naming it in every tuple of the same names in the same order, and highlights are too")
+lsp_named_part_references()
+    var o = lsp_text_opened(lsp_row_text())
+    val uri = o.uri
+    val uses = s"${lsp_location(uri, 3, 32, 3, 35)},${lsp_location(uri, 3, 40, 3, 43)},${lsp_location(uri, 6, 25, 6, 28)},${lsp_location(uri, 10, 5, 10, 8)}"
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/references", lsp_references_at(uri, 10, 6, true))),
+        lsp_reply(2, s"[${lsp_location(uri, 1, 26, 1, 29)},$uses]"))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/references", lsp_references_at(uri, 1, 27, false))), lsp_reply(3, s"[$uses]"))
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/documentHighlight", lsp_test_at(uri, 12, 13))),
+        lsp_reply(4, s"[{\"range\":${lsp_test_range(11, 11, 11, 14)},\"kind\":3},{\"range\":${lsp_test_range(12, 12, 12, 15)},\"kind\":2}]"))
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: rename of a tuple's part changes the type, values, reads, patterns and `with`, and leaves tuples of other names")
+lsp_named_part_rename()
+    var o = lsp_text_opened(lsp_row_text())
+    val edits = s"${lsp_edit(1, 26, 1, 29, "years")},${lsp_edit(3, 32, 3, 35, "years")},${lsp_edit(3, 40, 3, 43, "years")},${lsp_edit(6, 25, 6, 28, "years")},${lsp_edit(10, 5, 10, 8, "years")}"
+    assert_eq(lsp_rename_at(&o, 2, 1, 27, "years"), lsp_changes(2, o.uri, edits))
+    assert_eq(lsp_rename_at(&o, 3, 10, 6, "years"), lsp_changes(3, o.uri, edits))
+    assert_eq(lsp_rename_at(&o, 4, 12, 13, "years"), lsp_changes(4, o.uri, s"${lsp_edit(11, 11, 11, 14, "years")},${lsp_edit(12, 12, 12, 15, "years")}"))
+    // Another part's name, a word that is no name, and the names of another tuple.
+    lsp_refused(lsp_rename_at(&o, 5, 1, 27, "name"), "would clash")
+    lsp_refused(lsp_rename_at(&o, 6, 1, 27, "match"), "reserved word")
+    val prepared = lsp_one(&o.server, lsp_request(7, "textDocument/prepareRename", lsp_test_at(o.uri, 8, 13)))
+    assert_eq(prepared, lsp_reply(7, s"{\"range\":${lsp_test_range(8, 12, 8, 16)},\"placeholder\":\"name\"}"))
+    remove_dir_all(o.dir).unwrap_or(())
+    // Renamed into another tuple of the program, which would make two kinds of record one.
+    var two = lsp_text_opened("f(p: (a: int, b: int)) = p.a\ng(p: (c: int, b: int)) = p.c\nmain() = println(f((1, 2)) + g((3, 4)))\n")
+    lsp_refused(lsp_rename_at(&two, 2, 0, 6, "c"), "would clash")
+    assert_eq(lsp_rename_at(&two, 3, 0, 6, "d"), lsp_changes(3, two.uri, s"${lsp_edit(0, 6, 0, 7, "d")},${lsp_edit(0, 27, 0, 28, "d")}"))
+    remove_dir_all(two.dir).unwrap_or(())
+
+@test("lsp: rename of a generic type's part reaches its instances, and one nested in another tuple only that tuple's")
+lsp_named_part_rename_nested()
+    var o = lsp_text_opened("type Tagged[A] = Vector[(tag: string, value: A)]\nfirst(xs: Tagged[int]) = xs(0).value\nmain()\n  val n = (at = (value = 1, y = 2), k = 3)\n  println(n.at.value + first([(tag = \"a\", value = 4)]))\n")
+    assert_eq(lsp_rename_at(&o, 2, 1, 33, "item"),
+        lsp_changes(2, o.uri, s"${lsp_edit(0, 38, 0, 43, "item")},${lsp_edit(1, 31, 1, 36, "item")},${lsp_edit(4, 42, 4, 47, "item")}"))
+    assert_eq(lsp_rename_at(&o, 3, 4, 17, "x"), lsp_changes(3, o.uri, s"${lsp_edit(3, 17, 3, 22, "x")},${lsp_edit(4, 15, 4, 20, "x")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: a field changed by `with` is a use of it, for hover, references and rename")
+lsp_with_field_places()
+    var o = lsp_text_opened("data P(x: int, y: int)\ndata Q(p: P)\nmain()\n  val a = Q(P(1, 2))\n  println(a with { p.x = 5 })\n")
+    lsp_hovers(&o.server, o.uri, 2, 4, 21, "val x: int", 21, 22)
+    assert_eq(lsp_rename_at(&o, 3, 0, 7, "left"), lsp_changes(3, o.uri, s"${lsp_edit(0, 7, 0, 8, "left")},${lsp_edit(4, 21, 4, 22, "left")}"))
+    assert_eq(lsp_rename_at(&o, 4, 1, 7, "at"), lsp_changes(4, o.uri, s"${lsp_edit(1, 7, 1, 8, "at")},${lsp_edit(4, 19, 4, 20, "at")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: semantic tokens show a tuple's part as a property, declared where its type is written")
+lsp_named_part_tokens()
+    var o = lsp_text_opened(lsp_row_text())
+    val tokens = lsp_decoded_tokens(lsp_one(&o.server, lsp_request(2, "textDocument/semanticTokens/full", s"{\"textDocument\":{\"uri\":\"${o.uri}\"}}")))
+    for t in ["1:12:4:property:declaration+readonly", "1:26:3:property:declaration+readonly", "3:32:3:property:readonly", "3:40:3:property:readonly",
+        "6:11:4:property:readonly", "8:12:4:property:readonly", "10:5:3:property:readonly", "11:11:3:property:declaration+readonly", "12:12:3:property:readonly"]
+        assert((" " + tokens + " ").contains(" " + t + " "), t + " in " + tokens)
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: completion after a dot offers a named tuple's parts with their types, and the tuple's methods")
+lsp_named_part_completion()
+    val text = "main()\n  val p = (name = \"Ada\", at = (x = 1, y = 2))\n  "
+    val items = lsp_complete_in("t.avin", text + "p.\n", 2, 4, false)
+    assert_eq(lsp_item(items, "name").detail, "name: string")
+    assert_eq(lsp_item(items, "name").kind, 5)
+    assert_eq(lsp_item(items, "at").detail, "at: (x: int, y: int)")
+    assert(lsp_offers(items, "swap"))
+    val inner = lsp_complete_in("t.avin", text + "println(p.at.x)\n", 2, 16, false)
+    assert_eq(lsp_item(inner, "x").detail, "x: int")
+    assert(!lsp_offers(inner, "name"))
+    // A plain tuple has no names to offer.
+    val plain = lsp_complete_in("t.avin", "main()\n  val p = (1, 2)\n  p.\n", 2, 4, false)
+    assert(lsp_offers(plain, "swap"))
+    assert(!lsp_offers(plain, "0"))
+
+// What completion offers in the arm `arm` of a `match` on a `(name: string, age: int)`.
+private lsp_part_offers(arm: string, character: int) -> string
+    var shown = ""
+    for it in lsp_complete_in("t.avin", s"f(p: (name: string, age: int)) -> int = p match\n  $arm\n  _ -> 0\n\nmain() = ()\n", 1, character, false)
+        shown = shown + (if shown == "" then "" else "; ") + (if it.detail == "" then it.label else it.detail)
+    shown
+
+@test("lsp: completion among a tuple's patterns offers the parts not named yet")
+lsp_named_part_pattern_completion()
+    assert_eq(lsp_part_offers("(na) -> 1", 5), "name: string; age: int")
+    assert_eq(lsp_part_offers("(age = a, n) -> 1", 13), "name: string")
+    assert_eq(lsp_part_offers("(ag = a) -> 1", 5), "name: string; age: int")
+    assert_eq(lsp_part_offers("(name = n, a", 14), "age: int")
+    // A pattern taking the parts by position names none.
+    assert(!lsp_part_offers("(n, a) -> 1", 7).contains("age: int"))
+
+@test("lsp: a part of a generic function type's result, and one of a literal type, are hovered, renamed and completed as any other")
+lsp_named_parts_in_other_types()
+    val text = "type Tag = [T] -> (T) -> (item: T, kind: \"a\" | \"b\")\n\nuse(f: Tag) -> int = f(1).item\n\nmain()\n  val f: Tag = [T] -> (x: T) -> (item = x, kind = \"a\")\n  println(use(f), f(\"s\").kind)\n"
+    var o = lsp_text_opened(text)
+    lsp_hovers(&o.server, o.uri, 2, 2, 27, "item: int  // a part of (item: int, kind: \"a\" | \"b\")", 26, 30)
+    lsp_hovers(&o.server, o.uri, 3, 6, 26, "kind: \"a\" | \"b\"  // a part of (item: string, kind: \"a\" | \"b\")", 25, 29)
+    assert_eq(lsp_rename_at(&o, 4, 2, 27, "value"),
+        lsp_changes(4, o.uri, s"${lsp_edit(0, 26, 0, 30, "value")},${lsp_edit(2, 26, 2, 30, "value")},${lsp_edit(5, 33, 5, 37, "value")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+    val after = lsp_complete_in("t.avin", "g(f: [T] -> (T) -> (item: T, n: int)) = f(\"a\").\n\nmain() = ()\n", 0, 47, false)
+    assert_eq(lsp_item(after, "item").detail, "item: string")
+    // The values a part may have are offered for it, by position and by name, and in a copy.
+    val base = "type Entry = (kind: \"a\" | \"b\", n: int)\n\nmain()\n  val e: Entry = (\"a\", 1)\n"
+    for (line, character) in [("  val g: Entry = (, 1)\n", 18), ("  val g: Entry = (kind = , n = 1)\n", 25), ("  println(e with { kind = x })\n", 26)]
+        assert(lsp_offers(lsp_complete_in("t.avin", base + line, 4, character, false), "\"b\""), line)
+
 @test("lsp: rename reaches the places of a multiple assignment: a local, a field, and an element's sequence and index")
 lsp_rename_multiple_assignment()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())

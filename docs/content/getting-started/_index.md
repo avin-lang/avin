@@ -516,9 +516,8 @@ inside, and a line that cannot be made to fit, a long name or string, is left as
 written one item per line, its opening bracket ending a line and its closing one starting one,
 stays that way though it would fit, and a list written on one line that fits stays on it. A parameter
 list with comments above its parameters or after them is written one parameter per line, laid out as it
-would be without them. A comma
-after the last item is left out where the closing bracket follows it on the same line, except in a
-tuple of one item, `(x,)`, which the comma makes.
+would be without them, and so is a tuple whose parts have names. A comma after the last item is left
+out where the closing bracket follows it on the same line.
 
 The width is the package's to choose, in its `avin.hocon`, and `--width` chooses it for one run:
 

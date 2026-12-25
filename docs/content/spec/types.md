@@ -1057,6 +1057,9 @@ tuples with an [impl](/spec/declarations/#impl) naming a tuple type built from i
 `impl[A, B] (A, B)` or `impl[A] (A, A)`, and a module implements a trait of its own for every tuple
 of an arity, `impl[A: Enc, B: Enc] Enc for (A, B)` ([Bounds](generics.md#bounds)).
 
+A tuple has two parts or more. Parentheses around one value, type or pattern are that value, type or
+pattern, and a comma after it, `(x,)`, is an error saying to leave it out.
+
 Where a value fills the rest of a line, a tuple needs no parentheses: after `=` in a function, clause
 or binding, after `return`, after `->` in a `match` arm, and as a line of a block, including its
 last. Inside brackets and in the body of a one-line `if` or `while`, a comma separates other things,
@@ -1143,6 +1146,66 @@ main()
   two parameters `f.tupled` is the function of the pair, and the error says so:
   ``expected `((int, int)) -> _`, found `(int, int) -> int`; `f.tupled` takes the pair``. For
   more, write the lambda, `(a, b, c) -> f(a, b, c)`.
+
+### Named tuples
+
+A tuple's parts may have names: `(name: string, age: int)` is the type, `(name = "Ada", age = 36)`
+the value, and `p.name` reads a part. It is a record with no declaration, for returning several
+values and for rows.
+
+```avin run
+extent(xs: Vector[int]) -> (low: int, high: int) = (low = xs.min, high = xs.max)
+
+main()
+  val e = extent([3, 1, 2])
+  println(e.high - e.low)
+  println(e.0) // a part is still read by its position
+  val low, high = e // and the tuple taken apart by position
+  println(s"$low to $high")
+```
+
+```text output
+2
+1
+1 to 3
+```
+
+- Every part has a name or none has, each name is written once, and `_` is none. A named tuple has
+  two parts or more, as any tuple has. The names in a function type's parameter list are no part of
+  it: `(a: int) -> int` is an error saying to write the types alone.
+- **The names and their order are part of the type.** `(name: string, age: int)`,
+  `(age: int, name: string)` and `(first: string, age: int)` are three types, and none is another.
+- **A named tuple is a tuple of its parts' types**, with nothing to convert: it goes wherever
+  `(string, int)` is expected, a `Vector` of them where a `Vector[(string, int)]` is, and what takes
+  a tuple takes it, a lambda of two parameters or a trait's impl for pairs among them. The names are
+  then forgotten.
+- **A tuple gets names only where it is written.** `("Ada", 36)` written where
+  `(name: string, age: int)` is expected is one. A tuple already made is not, since nothing says its
+  parts are those: the error shows the conversion, `(name = t.0, age = t.1)`. Names written in
+  another order than the type expected has are an error naming both, never a rearrangement.
+- Names may be given a rule of their own: `type Range = (low: int, high: int) where self.low <=
+  self.high` is a [predicate type](/spec/contracts/#ranged-and-predicate-types), and an
+  [invariant](/spec/contracts/#invariants) or a `require` reads parts as `at.low`. The trap names
+  each part it read, with its value.
+- Two branches, or two elements of a collection, whose names differ agree on the tuple without them.
+- A part's name comes before a method of the same name, as a field's does, so `(swap = 1, x = 2).swap`
+  is `1`. A part that is a function is called as `p.f(x)`.
+- **A pattern names the parts it wants**, in any order and as many as it needs:
+  `(age = a) if a > 17`, `(name = "Ada", age = _)`. A pattern without names, `(n, a)`, takes every
+  part by position. A name the tuple has no part of is an error listing those it has.
+- `p with { age = 37 }` is a copy with that part changed.
+- **The names are the compiler's alone; the value is the tuple.** `==`, the hash, the order,
+  `Display` and `Debug` are the tuple's, so `(name = "Ada", age = 36)` displays as `(Ada, 36)`. Held
+  as an `Any` it is a `(string, int)`, so a type pattern with names is an error where the value's
+  static type does not already say them, and names tell no two things apart: two overloads may not
+  differ in names alone, nor two members of a union, nor two impls of one trait, and an `impl` is for
+  a type written without them. An override's parameters have the names of the method it overrides, and
+  its result may add names to that method's.
+- A type argument keeps its names while a program is checked, `Vector[(name: string, age: int)]`
+  has elements with `name`, and a generic function is compiled once for the tuple, whatever its
+  names. The shape of a `data` type or a class [describes](/spec/derivation/#shapes) a field's
+  declared type with its names, for a codec to write; `typeOf`, which describes a compiled instance,
+  has none.
 
 ### Patterns as lambda parameters
 

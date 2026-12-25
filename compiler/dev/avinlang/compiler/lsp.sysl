@@ -851,13 +851,15 @@ private lsp_completion_kind(c: Completion) -> long
         FunctionName -> 3
         MethodName -> 2
         FieldName -> 5
+        PartName -> 5
         ParamName -> 6
         LocalName -> 6
         GlobalName -> 6
 
 /** `textDocument/definition`: where the name under the cursor was declared, its range the name the
  * declaration spells. From a call whose `using` section was filled, the function, then each given
- * it was filled with. */
+ * it was filled with. From the name of a tuple's part, each place that writes a type with the names of
+ * its tuple, or where no type is written with them, each value; from one of those places, itself. */
 lsp_definition(server: LspServer, params: Json) -> Json
     val (d, offset) = lsp_point(server, params) match
         Some(p) -> p
@@ -865,6 +867,17 @@ lsp_definition(server: LspServer, params: Json) -> Json
     val r = lsp_reference_at(d, offset) match
         Some(r) -> r
         None -> return Json.Null
+    if r.kind == PartName
+        var written: Buf[Reference] = buf()
+        for o in lsp_program_references(server, d)
+            if o.part_declared && lsp_same_declaration(o, r) then written.push(o)
+        if r.part_declared || written.len() == 0 then return lsp_place(server, r.at_file, r.at_span)
+        if written.len() == 1 then return lsp_place(server, written[0].at_file, written[0].at_span)
+        sort_by(written.view_mut(), lsp_earlier)
+        var types: Buf[Json] = buf()
+        for o in written
+            types.push(lsp_place(server, o.at_file, o.at_span))
+        return Json.Arr(types)
     // An import of a variant name several types share means each of them: one location apiece.
     var same: Buf[Reference] = buf()
     for o in d.references
@@ -885,11 +898,19 @@ private lsp_location(server: LspServer, r: Reference) -> Json
         lsp_put(&at, "uri", Json.Str(lsp_uri_of(server, manifest)))
         lsp_put(&at, "range", lsp_range(source_of(manifest, ""), Span(0, 0)))
         return Json.Obj(at)
-    val text = lsp_file_text(server, r.declared_file)
+    lsp_place(server, r.declared_file, r.declared_span)
+
+private lsp_place(server: LspServer, file: string, span: Span) -> Json
     var out: Buf[JsonMember] = buf()
-    lsp_put(&out, "uri", Json.Str(lsp_uri_of(server, r.declared_file)))
-    lsp_put(&out, "range", lsp_range(source_of(r.declared_file, text), r.declared_span))
+    lsp_put(&out, "uri", Json.Str(lsp_uri_of(server, file)))
+    lsp_put(&out, "range", lsp_range(source_of(file, lsp_file_text(server, file)), span))
     Json.Obj(out)
+
+// Every reference of the program document `d` belongs to, or its own where no analysis has read one.
+private lsp_program_references(server: LspServer, d: LspDocument) -> Buf[Reference]
+    for p in server.programs
+        if p.root == d.root then return p.references
+    d.references
 
 // What a file says: an editor's text where it holds one, the disk's otherwise.
 private lsp_file_text(server: LspServer, file: string) -> string
@@ -923,9 +944,7 @@ lsp_references(server: LspServer, params: Json) -> Json
     val declaration = lsp_at(params, ["context", "includeDeclaration"]) match
         Some(Json.Bool(b)) -> b
         _ -> false
-    var all = d.references
-    for p in server.programs
-        if p.root == d.root then all = p.references
+    val all = lsp_program_references(server, d)
     var found: Buf[Reference] = buf()
     for r in all
         if !lsp_same_declaration(r, target) then continue
@@ -1213,6 +1232,7 @@ private lsp_token_type(kind: NameKind) -> long = kind match
     FunctionName -> 7
     MethodName -> 8
     FieldName -> 9
+    PartName -> 9
     ParamName -> 10
     LocalName -> 11
     GlobalName -> 11

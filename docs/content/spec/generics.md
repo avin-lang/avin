@@ -834,7 +834,8 @@ parameters vary as a function type's do, covariant in the result and contravaria
 an `[T] -> (T, Animal) -> Dog` is an `[T] -> (T, Dog) -> Animal`. As for any generic type, they vary
 only where every union the values take or yield [keeps its layout](/spec/unions/#subtyping). A part
 that names one is compared exactly, so an `[T] -> (T) -> Vector[T]` is not an
-`[T] -> (T) -> Iterable[T]`; the lambda `[T] -> (x: T) -> f(x)` makes one from the other.
+`[T] -> (T) -> Iterable[T]`, nor an `[T] -> (T) -> (item: T, count: int)` an
+`[T] -> (T) -> (T, int)`; the lambda `[T] -> (x: T) -> f(x)` makes one from the other.
 
 A generic function value is an `Any` and a reference. It may be stored in a field, a `var`, a list or
 a map, passed, returned, captured and given to itself as an argument, and a type pattern finds it by
