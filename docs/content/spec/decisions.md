@@ -20213,6 +20213,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
   REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs
   from what `%?` writes.
+- Proposed (branch `tour-leftovers`): **the message for a missing bound shows the type parameter as
+  it is then written**, `` `+` on `T` needs `T` to have the bound `Add`; write `[T: Ord & Add]` ``,
+  the bounds and the variance it has kept, and only where the bound may be added: not on a method's
+  own parameter where the method may override or implement another, nor on one bounded by another
+  parameter. A trait's `Self` is told to have the trait require it. ALTERNATIVES: always show
+  `[T: Add]` (drops a bound the parameter has, and is refused on an override).
 - Proposed (branch `tour-leftovers`;
   [the interactive session](/getting-started/#the-interactive-session)): **that echo has the shape of a derived `Debug`**,
   `hall: Light = Light(false)`, no longer `Light(on = false)`, with `_` in the place of a
