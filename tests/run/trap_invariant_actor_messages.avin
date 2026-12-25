@@ -1,0 +1,116 @@
+// expect: exit 0
+// The report of an actor's broken invariant names the message that left its state so: by its variant,
+// whatever its fields and type parameters, or by its type where it is no `data` value, and for a union
+// by its member. A message from a timer, a watch, an adapter or a future is a message as any is.
+import avin.actors.{ActorRef, Behaviour, Ending, Stop, spawn}
+import avin.collections.mutable
+import avin.threads.Future
+import avin.time
+
+data Slot[K, V]
+  Put(key: K, value: V)
+  Take(key: K)
+
+// Generic: each instance's clauses are its own, and one reads its type parameters' members.
+actor Cache[
+    K: Hash & Sendable & Display,
+    V: Sendable & Ord,
+](limit: int, least: V) receives Slot[K, V]
+  val held = mutable.Map[K, V]()
+  var last = least
+  invariant held.size <= limit, s"${held.size} held"
+  invariant last >= least
+
+  receive
+    Put(k, v) ->
+      held(k) = v
+      last = v
+    Take(k) -> held.remove(k)
+
+// Its message type is a type parameter.
+actor Relay[M: Sendable](allowed: int) receives M
+  var passed = 0
+  invariant passed <= allowed
+
+  receive
+    _ -> passed += 1
+
+actor Sum receives int
+  var total = 0
+  invariant total < 10
+
+  receive
+    n -> total += n
+
+class Ping(val n: int): Sendable
+
+data Beat
+  Tick
+  Tock(n: int)
+
+type Either = Ping | Beat | string
+
+actor Mixed(limit: int) receives Either
+  var seen = 0
+  invariant seen < limit
+
+  receive
+    p: Ping -> seen += p.n
+    Tick -> seen += 1
+    Tock(n) -> seen += n
+    s: string -> seen += s.charCount
+
+data One(n: int)
+
+actor Single receives One
+  var n = 0
+  invariant n == 0
+
+  receive
+    One(m) -> n = m
+
+data Event
+  Begin
+  Late
+  Over(how: Ending)
+  Told(n: int)
+  Piped(n: int)
+
+actor Busy(first: int) receives Event
+  var level = 0
+  invariant level == 0
+  if first == 1 then after(time.millis(1), Late)
+  if first == 2 then watch(spawn(Brief()), e -> Over(e))
+  if first == 3 then adapter[int](n -> Told(n)).tell(4)
+  if first == 4 then pipeToSelf(Future(6), n -> Piped(n))
+
+  receive
+    Begin -> ()
+    Late -> level = 1
+    Over(_) -> level = 2
+    Told(n) -> level = n
+    Piped(n) -> level = n
+
+actor Brief receives int
+  stop()
+  receive
+    _ -> ()
+
+ended[M: Sendable](make: Behaviour[M], messages: Vector[M])
+  val a = spawn(make, onFailure = Stop)
+  for m in messages do a.tell(m)
+  println(a.ended().await())
+
+main()
+  ended(Cache[string, int](1, 0), [Put("a", 1), Take("a"), Put("b", 2), Put("c", 3)])
+  ended(Cache[int, string](5, "m"), [Put(1, "n"), Put(2, "a")])
+  ended(Relay[string](1), ["a", "b"])
+  ended(Relay[Beat](0), [Tick])
+  ended(Sum(), [4, 5, 6])
+  ended(Mixed(1), [Ping(3)])
+  ended(Mixed(1), [Tick])
+  ended(Mixed(2), [Tick, Tock(1)])
+  ended(Mixed(2), ["ab"])
+  ended(Single(), [One(0), One(1)])
+  for n in 1..4
+    ended(Busy(n), [Begin])

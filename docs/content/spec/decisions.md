@@ -21934,6 +21934,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call.** The record holds the check only in a program that asks for it, so a program whose classes have no
   invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
   for by every program).
+- Proposed (branch `invariants-actors`; [contracts](/spec/contracts/#on-actors)): **how the invariants of
+  actors are checked and reported, where the chapter was silent.** (1) The check runs once the arm is over,
+  so what the arm sent stands: an ask it answered keeps its `Ok`, and the actor then fails. WHY: a message
+  sent cannot be called back, and it is what a trap after a reply does already. ALTERNATIVES: holding an
+  arm's messages back until the check passes (every `tell` would wait, and the order of messages among
+  actors would change with a clause); checking before each reply (the arm may be part-way through an
+  update). (2) An arm that calls `stop()` is checked, so a broken state fails the actor instead of
+  stopping it. ALTERNATIVES: no check for an actor that is ending (a bug the last message made would go
+  unseen). (3) The `stopping` block is not checked after, since it may run on a state a trap left half
+  changed. (4) The report's second place is `after Increment`, the message's variant, or ``after a message
+  of type `int` `` for one that is no `data` value, and `after starting`, with no line. ALTERNATIVES: the
+  arm's line (a message's arm depends on the state and on guards, so it would have to be recorded as each
+  message is handled); the line of the `tell` (a message would carry it, and most are queued by code
+  that has nothing to do with the mistake); `made at` the declaration's own line for the start (nothing
+  is made there). (5) A context's methods the library calls are no boundary, since only the actor's own
+  code reaches its state.
+- Proposed (branch `invariants-actors`; [contracts](/spec/contracts/#on-state-machines)): **a machine is held
+  to its invariants as a class is, and after every call of `handle`, one on `self` too; a clause in a
+  `state` block is an error that says to write it beside the states.** WHY: the chapter says they hold in
+  every state, and a method that handles two events passes through one between them. ALTERNATIVES: the
+  class's rule alone (a broken state between two events of one method would pass unseen); checking only on
+  a transition (an arm that answers `stay` may change the machine's fields); invariants per state, written
+  in the `state` block and reading its parameters (worth adding once a program needs one; until then a
+  clause asks `state()`).
 - Settled on the user's delegation 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
   structure as an LLVM parameter, and `-O0` keeps clang's own choice of instruction selector.** On
   64-bit ARM, clang at `-O0` uses one selector and falls back to another for a function the first

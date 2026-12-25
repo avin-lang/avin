@@ -1,5 +1,6 @@
 module dev.avinlang.compiler
 
+import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
 
 // The invariants of classes, traits and objects.
@@ -13,6 +14,13 @@ import sysl.buf.{Buf, buf}
 // What is checked, and where, is written into the typed bodies here: a `CheckInvariant` after each call
 // of a public method and each assignment to a field that is made from outside the object, and one at the
 // end of each constructor. A program without such a type is left as it was.
+//
+// An actor's state is an object of a class no program names, which only its own code calls. It is held
+// to its clauses at the end of its constructor, when the actor has started, and in its handler after each
+// message, where the check says which message left the state so. The class it extends,
+// `avin.actors.ActorContext`, is not marked as one with guarded classes below it: a call the library makes
+// on a context is no boundary. A machine's `handle` is a transition, which ends in a state the clauses hold
+// in, so a call of it on `self` is checked too.
 //
 // A derived `build` makes an object of what comes from outside, and answers a broken invariant instead
 // of trapping. So the constructor of a class it builds checks nothing, every other call of it goes to
@@ -39,7 +47,7 @@ declare_class_invariants(c: *Checker)
             if c.classes[a].invariant is Some(f) then c.classes[id].guards.push(f)
     for id in 0..<c.classes.len()
         val held = c.classes[id].guards.len()
-        if held == 0 then continue
+        if held == 0 || is_actor_state(c, id) then continue
         for a in ancestors_furthest_first(c, id)
             if a == id then continue
             c.classes[a].guarded_below = true
@@ -50,6 +58,9 @@ private made_elsewhere(decl: &ClassDecl) -> bool
     for a in decl.annotations
         if a.name == "sysl" || a.name == "c" then return true
     false
+
+/** Whether class `id` keeps an actor's state. */
+private is_actor_state(c: *Checker, id: usize) -> bool = c.classes[id].name.starts_with(ActorClassPrefix)
 
 /** What class `id` descends from, and `id` last: all its superclass does, in the superclass's own order,
  * and then the traits it adds. */
@@ -86,7 +97,7 @@ private invariant_function(c: *Checker, id: usize, answers: bool) -> usize
     c.states.push(0)
     c.bodies.push(None)
     c.locals.push(buf())
-    c.invariant_types.put(f, k.name)
+    c.invariant_types.put(f, if is_actor_state(c, id) then k.name[ActorClassPrefix.bytes.len..] else k.name)
     if answers then c.invariant_answers.put(f, true)
     f
 
@@ -225,7 +236,9 @@ private checked_construction(c: *Checker, m: Marking, body: &TExpr) -> &TExpr
     val object = TExpr(body.span, body.ty, Local(made))
     var items: Buf[&TExpr] = buf()
     items.push(TExpr(body.span, Unit, Let(made, body)))
-    items.push(TExpr(body.span, Unit, CheckInvariant(object, "", guards_of(c, body.ty))))
+    // An actor's state is made by the actor's start, which no line of the program makes.
+    val left = if is_actor_state(c, c.symbols[m.root].owner_class.unwrap()) then "after starting\n" else ""
+    items.push(TExpr(body.span, Unit, CheckInvariant(object, left, guards_of(c, body.ty))))
     items.push(object)
     TExpr(body.span, body.ty, Block(items))
 
@@ -249,11 +262,17 @@ private guards_of(c: *Checker, t: &Type) -> Buf[usize]
             if !contains_id(out, f) then out.push(f)
     out
 
+// Whether `e` is a check, or picks one by the message handled (`message_checks`).
+private is_check(e: &TExpr) -> bool = e.kind match
+    CheckInvariant(_, _, _) -> true
+    Match(_, arms) -> arms.len() > 0 && arms[0].body.kind is CheckInvariant(_, _, _)
+    _ -> false
+
 private mark(c: *Checker, m: Marking, e: &TExpr)
     // Already marked, where two places share the expression.
     if e.kind is Block(items)
         for x in items
-            if x.kind is CheckInvariant(_, _, _) then return
+            if is_check(x) then return
         if mark_stores(c, m, e, items) then return
     if e.kind is Let(x, value)
         if c.unproven_objects.get(s"${m.root}.$x") is Some(_)
@@ -262,7 +281,7 @@ private mark(c: *Checker, m: Marking, e: &TExpr)
     for x in texpr_children(e)
         mark(c, m, x)
     if owed_check(c, m, e) is Some(owed)
-        check_after(c, m, e, owed.receiver, owed.left)
+        check_after(c, m, e, owed)
         return
     e.kind match
         LetPattern(p, _) -> mark_pattern(c, m, p)
@@ -292,6 +311,8 @@ private mark_unproven(c: *Checker, m: Marking, e: &TExpr)
 private struct Owed
     receiver: &TExpr
     left: string
+    /** The message an actor has handled, which says what left its state so in place of `left`. */
+    message: Option[&TExpr] = None
 
 // Marks `e`, the block a multiple assignment makes, if it is one: its stores follow the `MultiStore` that
 // holds what they store, and are one assignment, so each object they write is checked once, after the
@@ -386,16 +407,70 @@ private owed_by_call(c: *Checker, m: Marking, f: usize, args: Buf[&TExpr]) -> Op
     if s.constructor || !s.public || s.static_member || s.default_param is Some(_) || args.len() == 0 then return None
     val k = s.owner_class?
     if c.classes[k].guards.len() == 0 && !c.classes[k].guarded_below then return None
-    if written_self(m, args[0]) || !may_be_guarded(c, args[0].ty) then return None
+    if is_actor_state(c, k)
+        if s.decl.name != ActorReceive then return None
+        return Some(Owed(args[0], "", Some(args[1])))
+    if written_self(m, args[0]) && !(s.decl.name == MachineHandle && is_machine(c, k)) then return None
+    if !may_be_guarded(c, args[0].ty) then return None
     // Reading a field changes nothing, whether the object's own or through the trait that declares it.
     if contains_id(c.field_getters, f) || contains_id(c.trait_fields, f) then return None
     for x in c.classes[k].state
         if x.setter is Some(setter) && setter == f then return Some(Owed(args[0], s"after assigning ${c.classes[k].name}.${x.field.name}"))
     Some(Owed(args[0], "after " + member_label(c, f)))
 
-// Makes `e`, a call on `receiver` or an assignment to a field of it, the same with a check after it. The
-// receiver is kept where the check could not read it again.
-private check_after(c: *Checker, m: Marking, e: &TExpr, receiver: &TExpr, left: string)
+/** Whether class `k` is a machine's: it holds the machine's current state. */
+private is_machine(c: *Checker, k: usize) -> bool
+    for f in c.classes[k].fields
+        if f.name == MachineCurrent then return !is_actor_state(c, k)
+    false
+
+// The check of the actor's state `object` after `message`, saying which message it was: a match of the
+// message where its type has several kinds of them. No place is named, since what sent a message is not
+// known.
+private message_checks(c: *Checker, object: &TExpr, message: &TExpr) -> &TExpr
+    val guards = guards_of(c, object.ty)
+    val at = message.span
+    var arms: Buf[TArm] = buf()
+    val t = zonk(c, message.ty)
+    message_arms(c, t, at, &arms, object, guards)
+    if arms.len() == 1 then return arms[0].body
+    // The last kind is what every message left is.
+    val last = arms[arms.len() - 1]
+    arms[arms.len() - 1] = TArm(TPattern(at, t, PWildcard), None, last.body)
+    TExpr(at, Unit, Match(message, arms))
+
+private message_arms(c: *Checker, t: &Type, at: Span, arms: *Buf[TArm], object: &TExpr, guards: Buf[usize])
+    *t match
+        Data(d, _, _) if c.data[d].variants.len() > 0 ->
+            for i in 0..<c.data[d].variants.len()
+                var fields: Buf[&TPattern] = buf()
+                for field in c.data[d].variants[i].fields
+                    fields.push(TPattern(at, field, PWildcard))
+                // An alternative stands for every pack of types a variant hides, so there is one arm of it.
+                val made = TPattern(at, t, PAlternatives(single_part(TPattern(at, t, PVariant(i, fields, None)))))
+                arms.push(message_arm(at, made, object, "after " + c.data[d].variants[i].name, guards))
+        Union(members) ->
+            for member in members
+                val own = zonk(c, member)
+                var inner: Buf[TArm] = buf()
+                message_arms(c, own, at, &inner, object, guards)
+                for arm in inner
+                    arms.push(TArm(TPattern(at, t, PUnion(single_part(arm.pattern))), None, arm.body))
+        TypeVar(_, _, _) -> arms.push(message_arm(at, TPattern(at, t, PWildcard), object, "after a message", guards))
+        _ -> arms.push(message_arm(at, TPattern(at, t, PWildcard), object, "after a message of type " + type_name_quoted(t), guards))
+
+private single_part(part: &TPattern) -> Buf[&TPattern]
+    var parts: Buf[&TPattern] = buf()
+    parts.push(part)
+    parts
+
+private message_arm(at: Span, pattern: &TPattern, object: &TExpr, left: string, guards: Buf[usize]) -> TArm =
+    TArm(pattern, None, TExpr(at, Unit, CheckInvariant(object, left + "\n", guards)))
+
+// Makes `e`, a call on `owed.receiver` or an assignment to a field of it, the same with a check after it.
+// The receiver, and the message of an actor, is kept where the check could not read it again.
+private check_after(c: *Checker, m: Marking, e: &TExpr, owed: Owed)
+    val receiver = owed.receiver
     val yielded = zonk(c, e.ty)
     if *yielded is Nothing then return
     var items: Buf[&TExpr] = buf()
@@ -409,7 +484,10 @@ private check_after(c: *Checker, m: Marking, e: &TExpr, receiver: &TExpr, left: 
         items.push(TExpr(receiver.span, Unit, Let(held, receiver)))
         object = TExpr(receiver.span, receiver.ty, Local(held))
     val made = TExpr(e.span, e.ty, with_receiver(e.kind, object))
-    val check = TExpr(e.span, Unit, CheckInvariant(object, left, guards_of(c, receiver.ty)))
+    // An actor's handler gives its own parameter on, which is there to be read again.
+    val check: &TExpr = owed.message match
+        Some(message) -> message_checks(c, object, message)
+        None -> TExpr(e.span, Unit, CheckInvariant(object, owed.left, guards_of(c, receiver.ty)))
     if *yielded is Unit
         items.push(made)
         items.push(check)
