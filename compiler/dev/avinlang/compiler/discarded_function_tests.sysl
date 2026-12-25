@@ -1,0 +1,161 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// A function value thrown away is warned of where it is written, whatever its form, with how to call
+// it; `_ = f` drops one on purpose, and a value of any other type, a function held in it or not, is
+// dropped freely.
+
+// The warnings of the program `text`, rendered; it must check.
+private lost_rendered(text: string) -> string
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), true, buf(), "")
+    if !report.clean() then panic(report.render())
+    unwrapped(report.warnings)
+
+// The message of each warning the program `text` gives.
+private lost_warnings(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for line in lost_rendered(text).split("\n")
+        if line.starts_with("warning: ") then out.push(line["warning: ".len..])
+    out
+
+// What the tests' statements name.
+private const Declared: string = "import avin.fs\n\nclass Doc(var hook: () -> unit)\n  save(to: string) -> unit = println(to)\n  move(x: int, y: int) -> unit = println(x + y)\n  touch -> unit = println(\"t\")\n  flush() -> unit = println(\"f\")\n\nadd() = println(\"added\")\n\ngreet(name: string) = println(name)\n\nplus(a: int, b: int) -> int = a + b\n\nmaker() -> () -> unit = add\n\ntaker(n: int) -> (string) -> unit = s -> println(s + s\"$n\")\n\nwrites() -> Result[unit, string] = Ok(())\n\nsame[T](x: T) -> T = x\n\nbutton(label: string, act: () -> unit) = act()\n\nlater(body: -> unit) = body\n\nyields[T](f: () -> T) -> T = f()\n\n"
+
+// The warnings of `body`, the statements of a function with `d`, a `Doc`, and `held`, a function.
+private in_body(body: string) -> Buf[string] = lost_warnings(Declared + "run(d: Doc, held: () -> unit, on: bool)\n" + body + "\nmain()\n  run(Doc(add), add, true)\n")
+
+private one_lost(body: string) -> string
+    val found = in_body(body)
+    if found.len() != 1 then panic(s"${found.len()} warnings for: $body")
+    found[0]
+
+private no_loss(body: string)
+    val found = in_body(body)
+    if found.len() != 0 then panic(s"a warning for: $body: ${found[0]}")
+
+private const AddLost: string = "`add` is named here but not called, so it does nothing; write `add()` to call it, or `_ = add` to drop it on purpose"
+
+private const HeldLost: string = "`held` is named here but not called, so it does nothing; write `held()` to call it, or `_ = held` to drop it on purpose"
+
+@test("a function thrown away is warned of in each place a value is: a lambda expected to yield `unit`, a `unit` function's last line, a statement, a branch, an arm, a loop's body, a delayed argument and a deferred statement")
+lost_in_each_place()
+    assert_eq(one_lost("  button(\"Add\", () -> add)\n"), AddLost)
+    assert_eq(one_lost("  button(\"Add\", () ->\n    println(1)\n    add)\n"), AddLost)
+    assert_eq(one_lost("  add\n  println(1)\n"), AddLost)
+    assert_eq(one_lost("  println(1)\n  add\n"), AddLost)
+    assert_eq(one_lost("  if on then add\n"), AddLost)
+    assert_eq(one_lost("  if on then add else println(1)\n"), AddLost)
+    assert_eq(one_lost("  on match\n    true -> add\n    false -> println(1)\n"), AddLost)
+    assert_eq(one_lost("  for i in 0..<2 do add\n"), AddLost)
+    assert_eq(one_lost("  while on do add\n"), AddLost)
+    assert_eq(one_lost("  later(add)\n"), AddLost)
+    assert_eq(one_lost("  defer add\n"), AddLost)
+    assert_eq(one_lost("  [1, 2].foreach(n -> add)\n"), AddLost)
+    assert_eq(lost_warnings("add() = println(1)\n\nline() -> unit = add\n\nblock() -> unit\n  println(2)\n  add\n\nclass C\n  method() -> unit = add\n\nmain()\n  line()\n  block()\n  C().method()\n").len(), 3usize)
+
+@test("each branch and arm that gives a lambda's value is warned of where it is written, and one that never finishes is not")
+lost_in_a_lambdas_branches()
+    val both = in_body("  button(\"b\", () -> if on then add else held)\n")
+    assert_eq(both.len(), 2usize)
+    assert_eq(both[0], AddLost)
+    assert_eq(both[1], HeldLost)
+    val arms = in_body("  button(\"b\", () -> on match\n    true -> add\n    false -> held)\n")
+    assert_eq(arms.len(), 2usize)
+    assert_eq(arms[0], AddLost)
+    assert_eq(arms[1], HeldLost)
+    assert_eq(one_lost("  button(\"b\", () -> if on then add else fail(\"no\"))\n"), AddLost)
+
+@test("the warning is at the expression thrown away, once")
+lost_place()
+    val shown = lost_rendered("add() = println(1)\n\nbutton(act: () -> unit) = act()\n\nmain()\n  button(() -> add)\n")
+    assert(shown.contains("test.avin:6:16\n"), shown)
+    assert(shown.contains("^^^\n") && !shown.contains("^^^^"), shown)
+
+@test("a function that takes parameters is named with them and no call without them is suggested: a function's name, a method's, a `val`'s")
+lost_with_parameters()
+    assert_eq(one_lost("  greet\n"), "`greet` is named here but not called, so it does nothing; write `greet(…)` with the `string` it takes, or `_ = greet` to drop it on purpose")
+    assert_eq(one_lost("  d.save\n"), "`d.save` is named here but not called, so it does nothing; write `d.save(…)` with the `string` it takes, or `_ = d.save` to drop it on purpose")
+    assert_eq(one_lost("  d.move\n"), "`d.move` is named here but not called, so it does nothing; write `d.move(…)` with the 2 arguments it takes, `(int, int)`, or `_ = d.move` to drop it on purpose")
+    assert_eq(one_lost("  val f = plus\n  f\n"), "`f` is named here but not called, so it does nothing; write `f(…)` with the 2 arguments it takes, `(int, int)`, or `_ = f` to drop it on purpose")
+
+@test("every form of a function value is warned of: a parameter, a field, a lambda, what a call answers, an operator's value, a tuple's part, a constructor's name")
+lost_forms()
+    assert_eq(one_lost("  held\n"), HeldLost)
+    assert_eq(one_lost("  d.hook\n"), "`d.hook` is named here but not called, so it does nothing; write `d.hook()` to call it, or `_ = d.hook` to drop it on purpose")
+    assert_eq(one_lost("  () -> add()\n"), "this lambda is not called, so its body never runs; write its body alone, or `_ = …` to drop it on purpose")
+    assert_eq(one_lost("  button(\"b\", () -> () -> add())\n"), "this lambda is not called, so its body never runs; write its body alone, or `_ = …` to drop it on purpose")
+    assert_eq(one_lost("  (n: int) -> println(n)\n"), "this lambda is not called, so its body never runs; pass it where a function is wanted, or write `_ = …` to drop it on purpose")
+    assert_eq(one_lost("  maker()\n"), "the function `maker()` answers is not called, so it does nothing; write `maker()()` to call it, or `_ = maker()` to drop it on purpose")
+    assert_eq(one_lost("  taker(3)\n"), "the function `taker(3)` answers is not called, so it does nothing; write `taker(3)(…)` with the `string` it takes, or `_ = taker(3)` to drop it on purpose")
+    assert_eq(one_lost("  val pair = (add, 1)\n  pair.0\n"), "`pair.0` is a function that is not called, so it does nothing; write `pair.0()` to call it, or `_ = pair.0` to drop it on purpose")
+    assert(one_lost("  Doc\n").starts_with("`Doc` is named here but not called, so it does nothing; write `Doc(…)` with the `() -> unit` it takes"))
+
+@test("a function whose call answers a `Result` is to be called and its `Result` handled")
+lost_answering_result()
+    assert_eq(one_lost("  writes\n"), "`writes` is named here but not called, so it does nothing; write `writes()` to call it and handle the `Result` it answers, or `_ = writes` to drop it on purpose")
+
+@test("an expression over several lines, or a long one, is not repeated in its warning")
+lost_unshown()
+    assert_eq(one_lost("  same(\n    add\n  )\n"), "the function this yields is not called, so it does nothing; call it, or write `_ = …` to drop it on purpose")
+    assert_eq(one_lost("  same(same(same(same(same(same(same(same(greet))))))))\n"), "the function this yields is not called, so it does nothing; call it with the `string` it takes, or write `_ = …` to drop it on purpose")
+
+@test("what a warning says to write compiles with no warning")
+lost_suggestions_compile()
+    for fixed in ["add()", "_ = add", "held()", "d.hook()", "_ = d.hook", "maker()()", "_ = maker()", "taker(3)(\"x\")", "d.save(\"x\")", "_ = d.save", "_ = () -> add()", "defer add()", "defer _ = add"]
+        no_loss("  " + fixed + "\n  println(1)\n")
+    no_loss("  val pair = (add, 1)\n  pair.0()\n  _ = pair.0\n")
+    no_loss("  button(\"b\", () -> add())\n  button(\"b\", () -> _ = add)\n  button(\"b\", add)\n")
+
+@test("no warning where the function is used, where no function is dropped, and where the lambda's result is a type parameter or a function type")
+not_lost()
+    no_loss("  d.touch\n")
+    no_loss("  button(\"b\", () -> d.touch)\n")
+    no_loss("  yields(() -> add)()\n")
+    no_loss("  val f: () -> () -> unit = () -> add\n  f()()\n")
+    no_loss("  val g = if on then add else held\n  g()\n")
+    no_loss("  val g = on match\n    true -> add\n    false -> held\n  g()\n")
+    no_loss("  val g =\n    println(1)\n    add\n  g()\n")
+    assert_eq(lost_warnings("add() = println(1)\n\npick() = add\n\npicked() -> () -> unit = add\n\nmain()\n  pick()()\n  picked()()\n").len(), 0usize)
+
+@test("a value that only holds a function is dropped freely: an Option, a Vector, a tuple, a union, and one of a type parameter")
+holders_of_functions_drop_freely()
+    no_loss("  Some(add)\n")
+    no_loss("  [add]\n")
+    no_loss("  (add, 1)\n")
+    no_loss("  val u: (() -> unit) | string = add\n  u\n")
+    assert_eq(lost_warnings("add() = println(1)\n\ndrops[T](x: T)\n  x\n\nmain()\n  drops(add)\n").len(), 0usize)
+
+@test("a generic function's value, one inside a generic function, a trait's method and an alias of a function type are warned of")
+lost_generics_traits_and_aliases()
+    val generic = lost_warnings("runs[T](x: T, f: (T) -> unit)\n  f\n  f(x)\n\nmain()\n  runs(1, n -> println(n))\n")
+    assert_eq(generic.len(), 1usize)
+    assert_eq(generic[0], "`f` is named here but not called, so it does nothing; write `f(…)` with the `T` it takes, or `_ = f` to drop it on purpose")
+    val applied = lost_warnings("same[T](x: T) -> T = x\n\nmain()\n  same[int]\n")
+    assert_eq(applied.len(), 1usize)
+    assert_eq(applied[0], "`same[int]` is named here but not called, so it does nothing; write `same[int](…)` with the `int` it takes, or `_ = same[int]` to drop it on purpose")
+    val of_trait = lost_warnings("trait Store\n  put(n: int) -> unit\n  twice(n: int)\n    put\n    put(n)\n\nclass Mem: Store\n  override put(n: int) -> unit = println(n)\n\nuses(s: Store)\n  s.put\n\nmain()\n  Mem().twice(1)\n  uses(Mem())\n")
+    assert_eq(of_trait.len(), 2usize)
+    assert(of_trait[0].starts_with("`put` is named here but not called"), of_trait[0])
+    assert(of_trait[1].starts_with("`s.put` is named here but not called"), of_trait[1])
+    val aliased = lost_warnings("type Action = () -> unit\n\nruns(a: Action)\n  a\n\nmain()\n  runs(() -> println(1))\n")
+    assert_eq(aliased.len(), 1usize)
+    assert(aliased[0].contains("write `a()` to call it"), aliased[0])
+
+@test("a lambda given to an overloaded function is judged as the overload taken reads it, once")
+lost_in_overloaded_calls()
+    val over = "add() = println(1)\n\non(n: int, f: () -> unit) = f()\non(s: string, f: () -> unit) = f()\n\nmake(n: int, f: () -> unit) = f()\nmake(s: string, f: () -> () -> unit) = f()()\n\nmain()\n"
+    assert_eq(lost_warnings(over + "  on(1, () -> add)\n").len(), 1usize)
+    assert_eq(lost_warnings(over + "  on(1, () ->\n    add\n    println(2))\n").len(), 1usize)
+    assert_eq(lost_warnings(over + "  on(\"s\", () -> add())\n").len(), 0usize)
+    assert_eq(lost_warnings(over + "  make(1, () -> add)\n").len(), 1usize)
+    assert_eq(lost_warnings(over + "  make(\"s\", () -> add)\n").len(), 0usize)
+    assert_eq(lost_warnings(over + "  make(\"s\", () ->\n    add\n    add)\n").len(), 1usize)
+
+@test("a nested lambda's function is judged by the lambda it is in")
+lost_in_nested_lambdas()
+    assert_eq(one_lost("  button(\"a\", () -> button(\"b\", () -> add))\n"), AddLost)
+    no_loss("  button(\"a\", () -> button(\"b\", add))\n")
+    no_loss("  val f: () -> () -> () -> unit = () -> () -> add\n  f()()()\n")

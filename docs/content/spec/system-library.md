@@ -61,7 +61,8 @@ Returning an `int` from `main` sets the status the same way without stopping ear
 ### Exit hooks
 
 A program that changes something outside itself, a terminal put into raw mode on the alternate
-screen, a lock file, puts it back in an exit hook, which runs however the program ends:
+screen, a lock file, puts it back in an exit hook, which runs when `main` returns, when the program
+calls `exit` and when it traps, but for the few endings listed below:
 
 ```avin
 import avin.process
@@ -82,11 +83,21 @@ trap an actor's failure contains does not end the program and runs none. A test'
 them as a program does. The program then ends as it was ending: with `main`'s status, with
 `exit`'s, or as a trap.
 
-**What does not run them.** Running out of stack stops the program from a handler on a stack of its
-own, where no Avin code can run, so no hook runs. A signal the program does not
-[watch](#avinsignal) ends it as the signal always has, with none run; a program that wants its hooks
-to run on `Terminate` or `Interrupt` watches the signal and calls `exit`. A program killed (`Kill`)
-runs nothing.
+**Endings that run no hook.** A program that must have its
+state put back after one of these leaves that to the program that started it:
+
+- **Running out of stack.** The trap is reported by a handler on a stack of its own, where no Avin
+  code can run. It is the one trap of the program's own code that runs no hook.
+- **A signal the program does not [watch](#avinsignal)**, which ends it as the signal always has, and
+  a watch's `defaultAction()`, which ends it by the signal. A program that wants its hooks to run on
+  `Terminate` or `Interrupt` watches the signal and calls `exit`. `Kill` cannot be watched, and a
+  fault in C code the program calls is a signal too.
+- **[`exec`](#becoming-another-program)**, which puts another program in this one's place.
+- **A thread the system refuses.** Where it will not give the runtime a thread it needs, or a new
+  thread its stack, the program stops with `avin: cannot start a thread: the system refused one`.
+- **A callback on a thread the program did not start**, where the binding does not say
+  `@threaded`: the trap has no thread of the program's to run a hook on.
+- **A hook that traps while it holds a lock**, which ends the program before the hooks left, as below.
 
 **A hook may run on another thread than the one that registered it**, while the program's other
 threads go on running, so its body is `@sendable`: it captures only sendable values, as a thread's
@@ -560,6 +571,7 @@ Run `wc --help` for the options.
 | `flag(name, short, help)` | `--name`, given or not, any number of times. |
 | `string(name, short, help, default = "", required = false, repeated = false, value = "")` | `--name` with a text value. `value` names the value in the help (`--out <file>`), the option's name when empty. |
 | `int(…)`, `real(…)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. The parameters are `string`'s. `default` may be any number, 0 included; an option declared without one reads as 0 where it is not given, or as no values where it is repeated. |
+| `date(…)`, `time(…)`, `dateTime(…)` | `--name` with a [`Date`, `Time` or `DateTime`](#avintime) value, written as each displays: `2026-05-18`, `09:30`, `2026-05-18T09:30`. The parameters are `int`'s, `default` being a value of the type. The help shows how one is written, `--since <YYYY-MM-DD>`, unless `value` names it. |
 | `choice(name, choices, short, help, default = "", required = false, repeated = false)` | `--name` whose value is one of `choices` exactly as written; the help shows them, `<text\|json>`. |
 | `positional(name, help = "", required = true)` | One positional argument, after those declared before it. |
 | `positionals(name, help = "", required = false)` | Every argument left, none or more, or one or more where `required`. It is the last declared. |
@@ -576,7 +588,9 @@ an ordinary value: built once at the top of a module, or in a function.
 | `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where one is written, 0 included, and whether it is required or may be repeated. |
 | `a.flag(name) -> bool`, `a.count(name) -> int` | Whether the flag was given, and how many times: 3 for `-vvv`. |
 | `a.string(name)`, `a.int(name)`, `a.real(name)` | The option's last value, else its default; the text of a choice or of a positional argument (empty where an optional one was left off). |
-| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
+| `a.date(name)`, `a.time(name)`, `a.dateTime(name)` | The option's last value, else its default. There is no date to stand for none, as 0 does for a number, so it traps where the option has neither; declare it `required` or with a `default`, or ask with the next. |
+| `a.dateOption(name)`, `a.timeOption(name)`, `a.dateTimeOption(name)` | The same as an `Option`: `None` where the option was not given and has no default. |
+| `a.strings(name)`, `a.ints(name)`, `a.reals(name)`, `a.dates(name)`, `a.times(name)`, `a.dateTimes(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
 | `a.given(name) -> bool` | Whether the option or argument was on the command line, rather than taking its default. |
 | `a.command -> string`, `a.commandArgs -> Args` | The command given, empty where the parser has none, and the arguments after it as the command's parser read them. |
 
@@ -621,6 +635,8 @@ The reasons name what the user wrote, as they wrote it:
 | `--out` at the end | `` `--out` needs a value `` |
 | `--count abc`, `--count 2147483648` | `` `--count` needs an int, not `abc` `` |
 | `--scale fast` | `` `--scale` needs a number, not `fast` `` |
+| `--since x`, `--at 9:30` | `` `--since` needs a date written YYYY-MM-DD, not `x` ``, `` `--at` needs a time written hh:mm, not `9:30` `` |
+| `--since 2026-02-30` | `` `--since` needs a date, and the day of `2026-02-30` is out of range `` |
 | `--format xml` | `` `--format` must be one of `text`, `json`, not `xml` `` |
 | a required option left off | ``missing required option `--to` `` |
 | a required argument left off | ``missing argument `<file>` `` |
@@ -773,7 +789,7 @@ Some(the environment variable `SRV_PORT` needs an int, not `eighty`)
 `url` of the table `[db]`, or the dotted key `db.url`. A flag's value is `true` or `false`, a
 repeated option's an array of values or a single one, and every other value is of the option's
 type: a string for a string or a choice, an integer that fits for an int, an integer or a finite
-float for a real. **A key that is no option is an error**, naming the option it was most likely
+float for a real, a local date, time or date-time (`since = 2026-05-18`) for one of those. **A key that is no option is an error**, naming the option it was most likely
 meant to be, so a misspelt setting is never silently ignored.
 
 **An option's environment variable is the prefix and its name in upper case**, each `-` and `.` an
@@ -841,17 +857,59 @@ every program it started in the group together. A status a signal ended names ea
 
 | Function | Meaning |
 | --- | --- |
-| `watch(sig: int) -> Result[Watch, IoError]` | Starts watching `sig`. A number the platform does not have, `Kill` and `Stop` are `Err(Other("Invalid argument"))`. |
+| `watch(sig: int, background = false, evenIfIgnored = false) -> Result[Watch, IoError]` | Starts watching `sig`. A number the platform does not have, `Kill` and `Stop` are `Err(Other("Invalid argument"))`. |
+| `isWatched(sig: int) -> bool` | Whether an open watch that is not in the background hears `sig`, which is then the program's own to answer. |
 | `w.take() -> bool` | Whether it arrived since the last `take` or since the watch began, marking it seen. Arrivals between two takes are one `true`. |
-| `w.wait()` | Parks until it arrives, then takes it. |
+| `w.wait()` | Parks until it arrives, then takes it. On a closed watch a wait traps, once nothing is left to take. |
 | `w.wait(limit: Duration) -> bool` | The same, giving up after `limit`, and answering whether it arrived. |
+| `w.readable() -> bool` | Whether it has arrived, leaving it to be taken. A `Watch` is a `Readiness`, so a [`select`](/spec/threads/#select) waits for it beside channels and an `after`: `w.readable() -> …`. |
+| `w.defaultAction() -> bool` | Does to the program now what the signal does to one that does not watch it, and answers whether it did. |
+| `w.close() -> Result[unit, IoError]` | Stops watching. What arrived before it is still there to `take`. |
 | `w.signal() -> int` | The signal watched. |
 
 **Two watches of one signal each see every arrival**, so a library watching for its own reasons
-takes nothing from the program. When every watch of a signal has been collected, the signal does
-again what it did before the first. **A wait looks every 20 milliseconds** ([proposed](/spec/decisions/#proposed)),
-its lightweight thread parked between looks, so it answers at most that late. A `Watch` is sendable,
-belonging to one thread at a time as a connection does, so a thread of its own may wait on it.
+takes nothing from the program. When every watch of a signal has been closed or collected, the signal
+does again what it did before the first. **A signal wakes its waiter at once, and nothing runs until it
+comes**, so an idle program rests; it is heard while the main thread computes or waits in a callback. A
+`Watch` is sendable, belonging to one thread at a time as a connection does, so a thread of its own may
+wait on it, and holds a descriptor of the platform's until it is closed or collected.
+
+**A wait for a signal is no [deadlock](/spec/threads/#deadlock)**, since the signal can still come. A
+watch that the program's work does not depend on, such as a library's own, is made with
+`background = true`: a thread waiting on it does not keep the program from being reported once
+everything else waits for ever.
+
+**A signal the program ignores as a watch starts stays ignored**, and the watch never hears it: a
+script's `program &` starts its program with `Interrupt` ignored, and `nohup` with `Hangup`, so that
+neither ends it. `evenIfIgnored = true` hears it all the same, for a program that gives the signal a
+meaning of its own, as a server that reads its settings again on `Hangup` does. A program this one
+starts ignores what this one ignores, and does with a signal watched here what it does with any other.
+
+**`defaultAction` ends the program by the signal**, for `Terminate`, `Interrupt` and most others: the
+shell sees the status it always sees, no [exit hook](#exit-hooks) runs, and output still held is lost.
+`TerminalStop` stops the program, and the call returns once it is continued. It answers `false`, having
+done nothing, where the signal is ignored or the watch closed, and for a watch in the background while
+the program watches the signal itself:
+
+```avin
+import avin.io.IoError
+import avin.signal
+import avin.threads.spawn
+import avin.time.seconds
+
+// Ends the program by Ctrl-C where `asked`, told of it, has not ended it within two seconds, or by a
+// second Ctrl-C, whatever the main thread is doing.
+endOnInterrupt(asked: @sendable () -> unit) -> Result[unit, IoError]
+  val w = signal.watch(signal.Interrupt, background = true)?
+  _ = spawn(() ->
+    while true
+      w.wait()
+      if not signal.isWatched(signal.Interrupt)
+        asked()
+        _ = w.wait(seconds(2))
+        _ = w.defaultAction())
+  Ok(())
+```
 
 ## `avin.io`
 
@@ -3369,10 +3427,76 @@ false
 true
 ```
 
+### Full case mapping and folding
+
+`string.toUpper` and `toLower` map one character to one. These map a whole text by Unicode 17.0.0's
+full mappings, which look at the characters around each one and may give more characters than they
+take:
+
+| Function | Result |
+| --- | --- |
+| `upperCase(text, language)` | The upper case: `ß` gives `SS`, `ﬁ` gives `FI` |
+| `lowerCase(text, language)` | The lower case: `İ` gives `i` and U+0307, and a `Σ` that ends a word gives `ς`, any other `σ` |
+| `titleCase(text, language)` | The first letter with cases of each word in title case, the rest of the word in lower case: `don't STOP` is `Don't Stop`. Title case is upper case but for a few characters: `ǆ` gives `ǅ`, `ß` gives `Ss` |
+| `foldCase(text, language)` | The text with differences of case taken out, for comparing and looking up rather than showing: `Straße` and `STRASSE` both give `strasse`, and `σ`, `ς` and `Σ` give `σ` |
+| `equalsFolded(a, b, language)` | Whether `foldCase` gives the same for both |
+| `compareFolded(a, b, language)` | Negative, zero or positive, as `foldCase(a)` is before, equal to or after `foldCase(b)` by code point |
+| `wordEnd(text, from)` | The byte offset at which the word that starts at byte offset `from` ends, by the default word boundaries of UAX #29. Every character is in a word: a run of letters, digits and what joins them (`don't`, `3.14`, `snake_case`), a run of spaces, an emoji, or a punctuation mark on its own |
+
+A `Σ` ends a word when a letter with cases is before it and none is after it, the characters Unicode
+calls case-ignorable passed over: marks, apostrophes, full stops, the soft hyphen. So the sigma of
+`ΟΔΟΣ.` is final, and that of `Σ` alone is not.
+
+`language` is a `CaseLanguage`, `AnyLanguage` when it is left out. The mappings never ask the machine
+which language it is set to; a program whose text is in one with rules of its own says so:
+
+| `CaseLanguage` | Rules |
+| --- | --- |
+| `AnyLanguage` | Those for text in any language |
+| `Turkic` | Turkish and Azeri: `I` and `ı` are one letter's two cases, `İ` and `i` another's, in folding too |
+| `Lithuanian` | A lower-case `i`, `j` or `į` under a further accent keeps its dot, written as U+0307, and the upper and title case drop it. Folding is as for `AnyLanguage` |
+
+Title case follows the words' boundaries and knows nothing of a language's small words: `the end of
+it` is `The End Of It`. A dot above the letter it capitalizes is mapped with that letter.
+
+**Folding does not normalize.** `É` as one character and as `E` with U+0301 fold to different texts,
+as they are different to `==`. Text that may hold both is put in one
+[normalization form](/spec/types/#normalization) first: `foldCase(s.normalize(Nfd)).normalize(Nfd)`
+is alike for any two texts that differ only in case and in how their accents are written. Folded text
+sorts by code point, so `ä` comes after `z`; the order of a language's dictionary is a collation,
+which this is not.
+
+```avin run
+import avin.unicode.{Turkic, equalsFolded, foldCase, lowerCase, titleCase, upperCase, wordEnd}
+
+main()
+  println(lowerCase("ΟΔΟΣ"))
+  println(upperCase("Straße"))
+  println(upperCase("izmir", Turkic))
+  println(titleCase("the well-read o'neill"))
+  println(foldCase("Straße"))
+  println(equalsFolded("ΣΟΦΟΣ", "σοφος"))
+  println(equalsFolded("É", "e\u{301}"))
+  println(equalsFolded("É".normalize(Nfd), "e\u{301}"))
+  println(wordEnd("don't stop", 0))
+```
+
+```text output
+οδος
+STRASSE
+İZMİR
+The Well-Read O'neill
+strasse
+true
+false
+true
+5
+```
+
 ### Character properties
 
 What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
-out in both directions and breaking it into lines.
+out in both directions, breaking it into lines and forming the syllables of the Indic scripts.
 
 | Function | Answers | Its name in the database |
 | --- | --- | --- |
@@ -3385,9 +3509,15 @@ out in both directions and breaking it into lines.
 | `combiningClass(c)` | an `int` from 0 to 254 | `Canonical_Combining_Class` |
 | `lineBreakClass(c)` | a `LineBreakClass`: `Alphabetic`, `Glue`, `Ideographic` … | `Line_Break` |
 | `joiningType(c)` | a `JoiningType`: `DualJoining`, `RightJoining`, `Transparent` … | `Joining_Type` |
+| `indicSyllabicCategory(c)` | an `IndicSyllabicCategory`: `Consonant`, `Virama`, `VowelDependent`, `Other` … | `Indic_Syllabic_Category` |
+| `indicPositionalCategory(c)` | an `IndicPositionalCategory`: `Left`, `Top`, `BottomAndRight`, `NotApplicable` … | `Indic_Positional_Category` |
+| `c.isModifierCombiningMark` | a `bool`, of a `char` | `Modifier_Combining_Mark` |
 
 ```avin run
-import avin.unicode.{Script, bidiClass, generalCategory, mirrored, script, scriptExtensions}
+import avin.unicode.{
+  Script, bidiClass, generalCategory, indicPositionalCategory, indicSyllabicCategory, mirrored,
+  script, scriptExtensions
+}
 
 main()
   println(script('ب'))
@@ -3397,6 +3527,9 @@ main()
   println(mirrored('('))
   println(generalCategory('\u{301}').isMark)
   println(Script.named("Grek").map(s -> s.longName))
+  println(indicSyllabicCategory('\u{94d}'))
+  println(indicPositionalCategory('\u{93f}'))
+  println('\u{654}'.isModifierCombiningMark)
 ```
 
 ```text output
@@ -3407,22 +3540,36 @@ AL
 Some())
 true
 Some(Greek)
+Virama
+Left
+true
 ```
 
-- **Each takes a `char` or a code point as an `int`**, so code points kept in an array need no
+- **Each function takes a `char` or a code point as an `int`**, so code points kept in an array need no
   conversion. Every number has an answer. A surrogate is a `Surrogate` of the script `Unknown`. An
   unassigned code point has the values the database gives it, which for some ranges are not the
   usual ones: one set aside for a script written right to left has that direction. A number that is
   not a code point is answered as an unassigned one in no such range.
-- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass` and `JoiningType` are
+- **`GeneralCategory`, `Script`, `BidiClass`, `LineBreakClass`, `JoiningType`,
+  `IndicSyllabicCategory` and `IndicPositionalCategory` are
   [enumerations](/spec/derivation/#enumerations)**. A variant's name is the value's long name in the
   database without its underscores: `Old_Italic` is `Script.OldItalic`.
 - **`shortName` and `longName` are the database's own names** of a value, `Ital` and `Old_Italic`,
-  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other four
+  and `Script.named(name)` is the value of either, ignoring case, or `None`; the other six
   enumerations have the same three.
 - **A `GeneralCategory` says which group it is in**: exactly one of `isLetter`, `isMark`,
   `isNumber`, `isPunctuation`, `isSymbol`, `isSeparator` and `isOther` is true of it, and
   `isCasedLetter` is true of upper, lower and title case letters.
+- **A character the database lists no Indic category for is `IndicSyllabicCategory.Other` and
+  `IndicPositionalCategory.NotApplicable`**, whose short name is `NA`, and so is an unassigned code
+  point. A few characters of other scripts are listed, the digits `0` to `9` as `Number` among them.
+- **`indicPositionalCategory(c)` is where the database says a sign is drawn**, not what a font does:
+  a sign to the `Left` follows its consonant in the text, and `VisualOrderLeft` one, as in Thai,
+  precedes it.
+- **`c.isModifierCombiningMark` is true of the Arabic marks that UTR #53 moves ahead**, the hamza
+  above U+0654 among them, when it orders the marks of a letter to be drawn. It is a method of
+  `char`, seen where the file imports `avin.unicode` or any name of it, and `avin.regex` names it
+  `\p{IsModifier_Combining_Mark}`.
 - **`scriptExtensions(c)` is in the order of `Script.values`**, and is `script(c)` alone for a
   character no scripts share.
 - **`mirrored(c)` is `None` for a character no other is the mirror image of**, which includes some
@@ -3856,7 +4003,7 @@ stops the program it reports on.
 | `DefaultLogger` | `Logger()`: `Info` and above, as text, to standard error. |
 | `Sink(write, colours = false, again = () -> ())` | A sink calling `write: @sendable (string) -> unit` once a line, the line ending in `\n`; `colours` says it takes colour; `again` is what `reopen` runs. |
 | `sink.reopen()` | Makes the sink look at where it writes afresh: a file sink opens its file again at once, whatever its `recheck`, making the file where a rotator moved it away; any other sink does nothing. |
-| `reopenOnSignal(sink, sig = signal.Hangup) -> Result[Reopener, IoError]` | Watches `sig` on a thread of its own and `reopen`s `sink` each time it arrives, which is what a log rotator asks for after moving the log. An `Err` for a signal that cannot be watched. While it runs the signal no longer ends the program. |
+| `reopenOnSignal(sink, sig = signal.Hangup) -> Result[Reopener, IoError]` | Watches `sig` on a thread of its own and `reopen`s `sink` each time it arrives, which is what a log rotator asks for after moving the log. An `Err` for a signal that cannot be watched. While it runs the signal no longer ends the program, and is heard under `nohup` too; it watches [in the background](#avinsignal). |
 | `reopener.stop()` | Stops watching and waits for the thread to end; stopping again does nothing. |
 | `stderrSink()`, `stdoutSink()` | The standard streams, each line in one write, taking colour on a colour terminal. |
 | `fileSink(path, recheck = seconds(1)) -> Result[Sink, IoError]` | Appends to `path`, creating it; an `Err` where it cannot be opened. The file stays open behind a lock, and each line is one write, handed to the platform before the record's call returns. At most once every `recheck` (before every line where it is zero or less) the sink looks at what `path` names, and opens it again where a rotator moved the file away or put another in its place. |
@@ -4484,19 +4631,24 @@ uses it again.
 | `l.acceptReady() -> Result[Option[TcpStream], IoError]` | The next connection where one is already queued, given `options.connections`, and `None` where there is none; it never waits, and passes over an ended connection as `accept` does. |
 | `l.close() -> Result[unit, IoError]` | Stops listening and answers `Ok`; closing again does nothing. |
 
-```avin
+```avin run
+import avin.io.IoError
 import avin.net.{TcpListener, TcpStream}
 import avin.threads.spawn
 
-main()
-  TcpListener.bind("127.0.0.1", 0) match
-    Ok(l) ->
-      val server = spawn(() -> l.accept().flatMap(s -> s.readLine()))
-      TcpStream.connect("127.0.0.1", l.port()).flatMap(c -> c.writeText("hello\n"))
-      server.join() match
-        Ok(Some(line)) -> println(line)
-        _ -> eprintln("no line")
-    Err(e) -> eprintln(e.message)
+main() -> Result[unit, IoError]
+  val l = TcpListener.bind("127.0.0.1", 0)?
+  // Read before the thread below takes the listener over.
+  val port = l.port()
+  val server = spawn(() -> l.accept().flatMap(s -> s.readLine()))
+  val c = TcpStream.connect("127.0.0.1", port)?
+  c.writeText("hello\n")?
+  println(server.join()?.getOrElse("no line"))
+  c.close()
+```
+
+```text output
+hello
 ```
 
 ### Socket options
@@ -4538,7 +4690,7 @@ the system, so what a read answers is what the socket has.
 - Options no socket can be given trap before anything is looked up. A closed or split connection,
   and a closed listener, answers each option's read and change with an error.
 
-```avin
+```avin run
 import avin.net.{KeepAlive, ListenOptions, TcpListener, TcpOptions, TcpStream}
 import avin.time.seconds
 
@@ -4549,6 +4701,10 @@ main()
   println(c.noDelay(), c.keepAlive().map(k -> k.map(a -> a.idle)))
   _ = c.close()
   _ = l.close()
+```
+
+```text output
+Ok(true), Ok(Some(30s))
 ```
 
 ### Unix domain sockets
@@ -4805,7 +4961,7 @@ parks a lightweight thread on the runtime's poller, ended by a cancellation like
 | `u.readable()`, `u.readinessDescriptor()`, `u.writable()`, `u.writabilityDescriptor()` | As a TCP connection's, for a [`select`](/spec/threads/#select)'s `u.readable()` and `u.writable()` arms. |
 | `u.close() -> Result[unit, IoError]` | Closes it and answers `Ok`; closing again does nothing, and every other operation afterwards answers an `Err`. |
 
-```avin
+```avin run
 import avin.io.IoError
 import avin.net.{IpAddress, UdpSocket}
 import avin.threads.spawn
@@ -4820,6 +4976,10 @@ main() -> Result[unit, IoError]
   val reply = client.receiveFrom(1500)?
   println(s"${string.fromUtf8Lossy(reply.bytes)} from ${reply.sender}")
   echo.join()
+```
+
+```text output
+ping from 127.0.0.1
 ```
 
 ### TLS
@@ -4865,7 +5025,7 @@ negative `timeout` traps.
 | `server.orOffer(names)` | The server itself where it accepts protocols of its own, and otherwise one accepting `names`, the same one for the same names asked again: for code that serves a protocol and is given settings that may name none. |
 | `c.versions(min: TlsVersion, max: TlsVersion)`, `server.versions(min, max)` | The settings speaking the protocol versions from `min` to `max`, both included; `Tls12` to `Tls13` by default. A `min` newer than `max` traps. |
 | `protocols`, `minVersion`, `maxVersion` | The settings' fields, also parameters of `TlsClient(…)` and `TlsServer(…)` after their own, defaulted; one made directly with a name ALPN cannot carry, or `minVersion` newer than `maxVersion`, traps at its first connection. |
-| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. |
+| `c.present(certificate: string, key: string) -> TlsClient`, `identity: Option[TlsIdentity]`, `TlsIdentity(certificate, key)` | A client presenting `certificate` (a chain, leaf first) and its private `key`, PEM text, to a server that [asks for one](#client-certificates), in place of any it presented; nothing is sent to a server that does not ask. `identity`, `None` by default, is the last parameter of `TlsClient(…)`. A certificate or key that is not PEM, or a key that does not go with the certificate, fails each connection as `Credentials`. A `TlsIdentity` displays, and shows in `debug`, as its certificate's subject, `TlsIdentity(CN=client)`, or its names where the subject is empty, and never its key; `pem` is the certificate and the key. |
 | `server.requestClientCertificates(trusted: string, required: bool) -> TlsServer`, `clientCertificates: Option[ClientCertificates]`, `ClientCertificates(trusted, required)` | A server asking every client for a certificate issued by one of the authorities in `trusted`, PEM text that may hold several, in place of what it asked for; where `required`, a client with none is refused. `clientCertificates`, `None` by default, is the last parameter of `TlsServer(…)`. PEM holding no certificate fails each connection, and `reload(certificate, key)`'s check, as `Credentials`. |
 | `s.protocol -> Option[string]`, `s.version -> TlsVersion` | The application protocol the two ends agreed on, `None` where one offered none or the server chose none, and the protocol version spoken; still known after `close` and `split`. |
 | `s.exportKeyingMaterial(label: string, context: Option[Array[byte]], length: int) -> Result[Array[byte], IoError]` | `length` bytes exported from the session's secrets for `label` and `context` (RFC 5705), the same at both ends of the connection; see [keying material](#keying-material-and-channel-binding). An empty label, a length below one or a context over 65535 bytes traps. |
@@ -4973,7 +5133,7 @@ main() -> Result[unit, TlsError | IoError]
   val tls = ReloadableTlsServer(identity.offer(["http/1.1"]))
   _ = http.serve("0.0.0.0", 8443, r -> Response.text(200, "hello"), tls = Some(tls))?
   // A hangup reads the certificate and key again; the connections open go on as they were.
-  val hangup = signal.watch(signal.Hangup)?
+  val hangup = signal.watch(signal.Hangup, evenIfIgnored = true)?
   while true
     hangup.wait()
     tls.reload(fs.readText("cert.pem")?, fs.readText("key.pem")?) match
@@ -5089,7 +5249,7 @@ import avin.net.TcpServer
 main()
   val server = TcpServer.start("0.0.0.0", 7000, (s, _) ->
     while s.readLine() is Ok(Some(line))
-      s.writeText(line + "\n")).get
+      _ = s.writeText(line + "\n")).get
   server.join()
 ```
 
@@ -5253,6 +5413,8 @@ is RFC 9110's phrase for a status, empty for one it does not name.
 
 **Cookies** (RFC 6265). `request.cookies()` reads every `Cookie` header into `Cookie(name, value)`s
 in order, `request.cookie(name)` the first value of a name; `Cookie.parse(header)` reads one header.
+A `Cookie` displays, and shows in `debug`, as its name alone, `Cookie(sid)`, since its value is often
+the key to a session; `cookie.header` is the whole, `sid=abc`.
 Pairs are split at `;`, space around a pair, name and value is dropped, a value in double quotes is
 read without them, a name seen twice gives two cookies, an empty value is a cookie and a `=` in a
 value belongs to it. A pair that is not a cookie is skipped and the rest kept: empty, no `=`, a name
@@ -5756,7 +5918,7 @@ not counted. A fault is named where it is read, so a body with two may be refuse
 `parse` names; a source that fails is `FormError.BodyUnreadable(IoError)` (`400`); every read after a
 fault fails alike; and a delimiter's line may carry at most 1024 spaces and tabs after its boundary.
 
-```avin
+```avin run
 import avin.net.http
 import avin.net.http.{Response, ServerRequest, ToResponse, fromResult}
 
@@ -5781,6 +5943,10 @@ main()
       println("serving")
       server.shutdown()
     Err(e) -> println(e.message)
+```
+
+```text output
+serving
 ```
 
 A connection waiting for a first request waits `readTimeout` or `headerTimeout`, whichever is
@@ -5810,7 +5976,7 @@ by the socket buffers, not by the server. A request refused is answered and its 
 the drain after it half a second in all. A connection's memory is what its one request holds:
 requests kept alive one after another leave none behind.
 
-```avin
+```avin run
 import avin.net.http
 import avin.net.http.Response
 import avin.time.{millis, seconds}
@@ -5826,8 +5992,14 @@ main()
     maxHeaders = 50
   )
   server match
-    Ok(s) -> s.shutdown()
+    Ok(s) ->
+      println("serving")
+      s.shutdown()
     Err(e) -> println(e.message)
+```
+
+```text output
+serving
 ```
 
 **Upgrades.** `Response.upgrade(protocol, take)` answers `101 Switching Protocols` with `Upgrade:
@@ -6078,7 +6250,7 @@ offered), and `Unreachable(error)`, the URL, the connection or its TLS failing a
 
 `import avin.net.Url` brings in a URL as RFC 3986 reads a URI. `Url.parse(text) -> Result[Url,
 UrlError]` reads an absolute URL, one that begins with its scheme, and `Url(text)` reads one and
-traps on text that is not, with the error's message and the text, as `Regex(p)` traps where
+traps on text that is not, with the error's message and the text (as `Url.redact` gives it), as `Regex(p)` traps where
 `Regex.compile(p)` answers a `Result`.
 
 A `Url` is a `data` type of its components: `scheme`, `userInfo`, `host`, `port` (an `Option[int]`),
@@ -6105,18 +6277,42 @@ it. An ASCII name with no escape and no `xn--` label is kept as written, in lowe
 
 The scheme and host are held in lower case (an address's zone name as written),
 and a port that is the scheme's default is held as `None`, so URLs differing only in those are
-equal, and a `Url` displays as the text it was read from with exactly those differences:
-`Url("HTTP://Example.COM:80/A")` displays as `http://example.com/A`.
+equal. `href` is the text a `Url` was read from with exactly those differences:
+`Url("HTTP://Example.COM:80/A").href` is `http://example.com/A`, and `Url.parse(u.href)` is `u` again.
+
+**A `Url` displays, and shows in `debug`, with `***` for its user information**, which is often a
+password or a token, so one written to a log or named in a failed `assertEq` gives nothing away. The
+text a `Url` displays as is therefore for a person: a program that sends, stores or parses a URL again
+takes `href`. Only the user information is hidden, and only a non-empty one; a secret in a query is
+shown. `Url.redact` hides it in the same way in a URL held as text, such as a `Request`'s:
+
+```avin run
+import avin.net.Url
+
+main()
+  val u = Url("https://ann:s3cret@example.com/inbox?page=2")
+  println(u)
+  println(u.href)
+  println(Url.redact("https://ann:s3cret@example.com/inbox"))
+```
+
+```text output
+https://***@example.com/inbox?page=2
+https://ann:s3cret@example.com/inbox?page=2
+https://***@example.com/inbox
+```
 
 | Member | Meaning |
 | --- | --- |
 | `u.portOrDefault -> Option[int]` | The port, or where none is written the scheme's default: 80 for `http` and `ws`, 443 for `https` and `wss`. |
 | `u.unicodeHost -> Option[string]` | The host for a person to read: each `xn--` label decoded, as `idna.toUnicode` gives it (`bücher.example`). A name that does not decode to a valid one is kept in ASCII, so a person is never shown a name the URL does not reach. |
-| `u.unicodeText -> string` | The URL written as it displays, with `unicodeHost` for the host: `http://bücher.example/`. |
+| `u.href -> string` | The whole URL, its user information included, which `Url.parse` reads back as `u`. |
+| `u.unicodeText -> string` | The URL written as it displays, its user information hidden, with `unicodeHost` for the host: `http://bücher.example/`. |
 | `u.queryParams -> Vector[(string, string)]` | The query split at each `&` (an empty piece skipped) and each piece at its first `=`, decoded, a `+` standing for a space as a form writes one; no `=` gives an empty value, no query no pairs. |
 | `u.resolve(ref: string) -> Result[Url, UrlError]` | The reference, relative or absolute, resolved against `u` by RFC 3986 §5.2: its missing components taken from `u` and its dot segments removed, strictly, so `http:g` stays `http:g`. |
 | `u.resolve(ref: Url) -> Url` | An absolute reference with its dot segments removed. |
 | `u.withScheme(s)`, `withUserInfo(i)`, `withHost(h)`, `withPort(p)`, `withPath(p)`, `withQuery(q)`, `withFragment(f)` | The URL with one component replaced, as written with its escapes, held as `parse` holds it; the optional ones take a value or an `Option`, `None` taking the component away. A component the URL cannot hold traps: one with a character it may not, a port outside 0 to 65535, user information or a port without a host, a path beside a host not beginning with `/`. |
+| `Url.redact(text) -> string` | `text` with `***` for the user information of the URL it is, and otherwise as written. In text that is not a URL everything up to the last `@` is hidden, but for a scheme and its `//`. |
 | `Url.encode(text) -> string` | Every byte of the text's UTF-8 but a letter, a digit, `-`, `.`, `_` and `~` written `%XX` in upper case, so the result can stand as any component. |
 | `Url.decode(text) -> Result[string, UrlError]` | Each `%XX` replaced by its byte and the bytes read as UTF-8; a `+` is kept. |
 | `Url.formDecode(text) -> Result[Vector[(string, string)], UrlError]` | `application/x-www-form-urlencoded` read as WHATWG URL reads it, and as `queryParams` reads a query: split at each `&` (an empty piece skipped) and each piece at its first `=`, a `+` a space, each decoded; a malformed escape is `BadPercent` and bytes not UTF-8 `InvalidUtf8`, at their offset. |
@@ -6373,7 +6569,8 @@ one whose [streamed body](#streamed-request-bodies-from-a-client) had begun to b
 **The response is read strictly.** A header line beginning with a space (an obsolete folded
 line), a header name that is not a token (`Bad Name:`), a `Content-Length` that is not digits or
 says two lengths (`5, 6`; `3, 3` is one), a carriage return inside a header's value, and a chunk size
-past `int.MaxValue` are `Malformed`. A
+past `int.MaxValue` are `Malformed`, whose text names the header or shows the line's first word and no
+more of it, since the rest may be a cookie. A
 `Transfer-Encoding` whose last coding is `chunked` reads chunks, whatever `Content-Length` says, and
 one with any other coding reads to the close.
 
@@ -6447,7 +6644,7 @@ The handler's thread keeps both directions moving: it hands the request's body o
 whatever else it waits for. An upstream that breaks off is an `Err` from `r.body.read`, passed on by
 `abort`; a client that breaks off is an `Err` from its `BodyReader`, passed on through the channel.
 
-```avin
+```avin run
 import avin.io.{ChannelReader, IoError}
 import avin.net.http
 import avin.net.http.{BodyReader, BodyWriter, Client, HttpError, Request, Response, ServerRequest, StreamedBody}
@@ -6525,6 +6722,10 @@ main()
   upstream.shutdown()
 ```
 
+```text output
+Ok(PASSED THROUGH)
+```
+
 **Streamed responses.** `StreamedResponse` has the `status`, `reason`, `headers` and `header(name)`
 a `Response` has, and its `body`, a `ResponseBodyReader` (named apart from the server's
 `BodyReader`, which reads a request's body), is a [`Reader`](#avinio): `read(max)` answers what has
@@ -6576,7 +6777,7 @@ Some(sid=abc)
 | `jar.setCookie(url: string, header: string) -> bool` | Stores the cookie of a `Set-Cookie` value from a response to `url`; answers whether it was taken (stored, or removing the one it names where it has already expired). |
 | `jar.receive(url: Url, headers)` | Stores every `Set-Cookie` among a response's headers. |
 | `jar.cookies(url) -> Vector[Cookie]`, `jar.header(url) -> Option[string]` | The cookies a request to `url` carries, in order, and its `Cookie` header; `url` is a `string` or a `Url`. |
-| `jar.all() -> Vector[StoredCookie]`, `jar.size` | The cookies held and not expired, in the order first stored: `StoredCookie(name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expires, created)`. |
+| `jar.all() -> Vector[StoredCookie]`, `jar.size` | The cookies held and not expired, in the order first stored: `StoredCookie(name, value, domain, path, hostOnly, secure, httpOnly, sameSite, expires, created)`. One displays, and shows in `debug`, as `StoredCookie(sid example.com /)`, without its value; `header` is `sid=abc`. |
 | `jar.clear()`, `jar.clearSession()` | Removes every cookie, or those with no `Max-Age` or `Expires`. |
 
 A cookie without `Domain` goes back to the host that set it only (`hostOnly`); one with `Domain`
@@ -6938,6 +7139,13 @@ main() -> Result[unit, SqliteError]
     tx.queryValue[long]("select count(*) from notes")
   )?
   println(s"$kept notes after the transaction")
+  // An error of the program's own rolls back too.
+  val fourth = db.transaction[long, SqliteError | string](tx ->
+    val id = tx.execute("insert into notes (body) values ('fourth')")?.lastInsertRowid
+    if id > 3 then return Err("three notes are enough")
+    Ok(id)
+  )
+  println(fourth)
   for note in db.queryAs[Note]("select id, body, stars from notes order by id")?
     println(note)
   Ok(())
@@ -6947,6 +7155,7 @@ main() -> Result[unit, SqliteError]
 added row 2
 refused: true, UNIQUE constraint failed: notes.body
 3 notes after the transaction
+Err(three notes are enough)
 Note(1, first, Some(3))
 Note(2, second, None)
 Note(3, third, None)
@@ -7010,6 +7219,28 @@ answering what `f` answered. `transaction(mode, f)` begins it `Deferred` (the de
 undoes its own work and keeps the outer transaction's, and the outer one's rollback undoes everything.
 Where SQLite has rolled a transaction back by itself (a full disk), a body answering `Ok` is an
 `Abort`, since nothing was committed. `inTransaction` sees the program's own `BEGIN` too.
+
+A body may answer **errors of its own**, a refusal that has nothing to do with the database, and any
+`Err` rolls back. `transaction[T, E](f)` runs an `f` answering `Result[T, E]` and answers
+`Result[T, SqliteError | E]`, since beginning, committing and rolling back can fail whatever `E` is;
+`transaction[T, E](mode, f)` and `savepoint[T, E](f)` are the same. `E` is any type: an error type, a
+`string`, a union. A body that uses `?` or `return` needs the two types written, as above, and its `?`
+passes a `SqliteError` on as in any function, so `E` is a union holding `SqliteError` or a type that
+implements `From[SqliteError]`. With such a type the `?` after the call converts what is left:
+
+```avin
+book(db: Connection, seats: int) -> Result[Booking, Refusal]
+  val booking = db.transaction[Booking, Refusal](tx ->
+    val free = tx.queryValue[int]("select free from flight")?
+    if free < seats then return Err(TooFew(free))
+    tx.execute("update flight set free = free - ?", seats)?
+    Ok(Booking(seats))
+  )?
+  Ok(booking)
+```
+
+Where the rollback itself fails, as after a body that ended the transaction and began another, the
+answer is that `SqliteError` in place of the body's error, since the work may not be undone.
 
 **Prepared statements.** Each statement `execute` and the queries run is prepared once and kept, by
 its text, in the connection's cache, up to `statementCacheSize`, the least recently used finalized

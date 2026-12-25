@@ -1,0 +1,136 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// The formatter's measure of a line: everything written on it counts, what follows the piece laid out
+// there (a comma after a list's item, a closing bracket, the parenthesis around a test) as much as the
+// piece, and only a comment after the code does not.
+
+// The text laid out with lines up to `width` characters wide, its lines re-broken without falling
+// back to the source's breaks, and the same when laid out again.
+private laid_out(width: usize, text: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", text), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted at $width: $why\n$text")
+    val twice = format_text_at("probe.avin", once, width).unwrap()
+    if twice != once then panic(s"not stable at $width:\n$once\nthen:\n$twice")
+    once
+
+// The characters of the longest line of `text`.
+private widest(text: string) -> usize
+    var most = 0usize
+    var n = 0usize
+    for b in text.bytes
+        if b == 10
+            if n > most then most = n
+            n = 0
+        elif b < 0x80 || b >= 0xC0 then n += 1
+    most
+
+// `text` is the formatter's layout at exactly its longest line's width, and one character less has
+// that line broken, so that no line is too long.
+private exact(text: string)
+    val width = widest(text)
+    assert_eq(laid_out(width, text), text)
+    val narrower = laid_out(width - 1, text)
+    if widest(narrower) >= width then panic(s"a line of $width at width ${width - 1}:\n$narrower")
+
+// The same of an item in each kind of bracketed list, its longest line the item and its comma.
+private exact_in_lists(item: string)
+    exact(s"val a = [\n  $item,\n  b(1),\n]\n")
+    exact(s"val a = [\n  b(1),\n  $item,\n]\n")
+    exact(s"val a = {\n  $item,\n  b(1),\n}\n")
+    exact(s"val a = (\n  $item,\n  b(1),\n)\n")
+    exact(s"val a = f(\n  $item,\n  b(1),\n)\n")
+    exact(s"val a = f(\n  b(1),\n  named = $item,\n)\n")
+    exact(s"val a = f(\n  $item,\n  b(1),\n).g(x)\n")
+    exact(s"main()\n  f(\n    b(1),\n    $item,\n  )\n")
+
+@test("fmt: the comma after a list's item counts toward the width, in every kind of list and for every form of item")
+fmt_counts_the_comma()
+    for item in ["join(note, 1, something, another, theLast)", "firstOperand + secondOperand + thirdOperand", "firstOperand && join(note, 1, something)", "[join(note), join(other), join(another)]", "{\"first\": join(note), \"second\": join(other)}", "(join(note), join(other), join(another))", "join(note)(first, second, third, fourth)", "Vector[int](first, second, third, fourth)", "join(firstOperandOfAll + theSecondOperandOfAll)"]
+        exact_in_lists(item)
+        exact(s"val a = {\n  \"k\": $item,\n  \"l\": b(1),\n}\n")
+
+@test("fmt: the comma after an item that is a lambda, an `if` or a chain of calls counts toward the width")
+fmt_counts_the_comma_after_a_form()
+    for item in ["x -> join(note, x, something, another)", "(x, y) -> firstOperand(x) + secondOperand(y)", "join(note, x -> asked.set(first, second, third))", "join(x -> asked.set(first, second, third, fourth))", "if ready(note) then join(note, 1) else join(other, 2)", "join(if ready(note) then join(note, 1) else join(other, 2))", "notes.filter(isWanted).map(toTheOther).take(limit)", "notes.filter(x -> x.wanted).map(x -> x.other(first))", "join(note, 1, onChange = _ -> asked.set(false)).named(\"note1\")", "join(first, second, third).padded(1, 2).named(third)"]
+        exact_in_lists(item)
+
+@test("fmt: the comma after the item of a list inside other lists counts toward the width, however deep")
+fmt_counts_the_comma_when_nested()
+    exact("val a = f(\n  [\n    {\n      join(note, 1, something, another),\n      b(1),\n    },\n    c(2),\n  ],\n  d(3),\n)\n")
+    // The line that is too long closes a list of its own before the comma.
+    exact("val a = f(\n  [\n    b(1),\n    c(2),\n  ].join(note, 1, something, another),\n  d(3),\n)\n")
+
+@test("fmt: the comma after a parameter, a record's field, an enum case's field or a type argument counts toward the width")
+fmt_counts_the_comma_in_declarations()
+    exact("f(\n    first: Map[string, Option[Vector[int]]],\n    second: int,\n) -> int = 1\n")
+    exact("f(\n    second: int,\n    first: (int, string, Vector[int]) -> Option[int],\n) -> int = 1\n")
+    exact("f(\n    second: int,\n    first: Vector[int] = join(note, something, another),\n) -> int = 1\n")
+    exact("data D(\n    first: Map[string, Option[Vector[int]]],\n    second: int,\n)\n")
+    exact("class D(\n    first: Map[string, Option[Vector[int]]],\n    second: int,\n)\n")
+    exact("data E\n  A(\n      first: Map[string, Option[Vector[int]]],\n      second: int,\n  )\n  B\n")
+    exact("type T = Map[\n  Map[string, Option[Vector[int]]],\n  Vector[int],\n]\n")
+    exact("val a = join[\n  Map[string, Option[Vector[int]]],\n  Vector[int],\n](1)\n")
+
+@test("fmt: a list of names, imported or a pattern's, is at most as wide as the line with all that follows it")
+fmt_counts_what_follows_a_list()
+    val names = "import avin.math.{sqrt, sin, cos, tan}\n"
+    exact(names)
+    assert_eq(laid_out(37, names), "import avin.math.{\n  sqrt, sin, cos, tan\n}\n")
+    // ` =`, ` ->` and a body after a closing bracket.
+    exact("f(first: int, second: string) -> int =\n  1\n")
+    exact("f(t: T) -> int = t match\n  Shape(Some(first), Other(second, third)) -> join(1, 2)\n  _ -> 0\n")
+    exact("val total = join(first, second, third) + another\n")
+    exact("val a = f(g(h(first, second, third, fourth)))\n")
+
+@test("fmt: the `->` after a pattern counts toward the width, and so does the comma after a part of a broken one")
+fmt_counts_the_arrow_after_a_pattern()
+    val text = "f(t: T) -> int = t match\n  Shape(Some(theFirstOfAll), Other(second, third)) ->\n    1\n  _ -> 0\n"
+    exact(text)
+    assert_eq(laid_out(52, text), "f(t: T) -> int = t match\n  Shape(\n    Some(theFirstOfAll),\n    Other(second, third),\n  ) ->\n    1\n  _ -> 0\n")
+    exact("f(t: T) -> int = t match\n  Shape(\n    Other(theFirstOfAll, second, third, fourth, fifth),\n    Some(theFirstOfAll),\n  ) ->\n    1\n  _ -> 0\n")
+
+@test("fmt: the parenthesis that closes a test broken over lines counts toward the width")
+fmt_counts_the_parenthesis_of_a_test()
+    exact("main()\n  if (ready\n      && join(note, something, another))\n    stop()\n")
+    exact("main()\n  while (ready\n      && join(note, something, another))\n    stop()\n")
+    exact("main()\n  if ready\n    stop()\n  elif (ready\n      && join(note, something, another))\n    stop()\n")
+    // The parentheses the formatter puts around a test it breaks.
+    val bare = "main()\n  if ready && join(note, something, another)\n    stop()\n"
+    assert_eq(laid_out(40, bare), "main()\n  if (ready\n      && join(note, something, another))\n    stop()\n")
+    assert_eq(laid_out(39, bare), "main()\n  if (ready\n      && join(\n        note,\n        something,\n        another,\n      ))\n    stop()\n")
+
+@test("fmt: the branches of an `if` in a list, and what follows its `then`, count the comma after the last")
+fmt_counts_the_comma_after_branches()
+    exact("val a = f(\n  if ready then first\n  else join(note, something, another, theLastOne),\n  b(1),\n)\n")
+
+@test("fmt: a wide character counts as one, and the comma after it as another")
+fmt_counts_the_comma_after_wide_characters()
+    exact_in_lists("join(\"漢字かな\", first, second, third)")
+    exact_in_lists("join(note, first, second, \"é👍漢字\")")
+    exact_in_lists("firstOperand + secondOperand + \"漢字かな\"")
+
+@test("fmt: a comment after an item and its comma does not count toward the width")
+fmt_does_not_count_a_comment()
+    val text = "f(\n    first: Map[string, Option[Vector[int]]], // what the comment says goes on\n    second: int,\n) -> int = 1\n"
+    val width = widest("    first: Map[string, Option[Vector[int]]],\n")
+    assert_eq(laid_out(width, text), text)
+    assert(laid_out(width - 1, text) != text)
+
+@test("fmt: an item with nothing to break stays on its line, its comma past the width")
+fmt_keeps_an_unbreakable_item()
+    val text = "val a = f(\n  \"a string that is long, with no place to break it\",\n  b(1),\n)\n"
+    for width in 30..52
+        assert_eq(laid_out(width, text), text)
+
+@test("fmt: a list whose item is broken for its comma alone")
+fmt_breaks_for_the_comma()
+    val text = "val a = [\n  join(note, 1, onChange = something).named(\"a name\"),\n  join(note, 2),\n]\n"
+    assert_eq(laid_out(54, text), text)
+    assert_eq(laid_out(53, text), "val a = [\n  join(note, 1, onChange = something)\n    .named(\"a name\"),\n  join(note, 2),\n]\n")
+    val lambda = "val a = [\n  join(note, 1, onChange = _ -> asked.set(false)).named(\"note1\"),\n  join(note, 2),\n]\n"
+    exact(lambda)
+    assert_eq(laid_out(40, "val a = f(\n  firstOperandOfAll + secondOperandOfAll,\n  b(1),\n)\n"), "val a = f(\n  firstOperandOfAll\n    + secondOperandOfAll,\n  b(1),\n)\n")

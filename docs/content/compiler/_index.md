@@ -207,12 +207,16 @@ instance whose own key has an entry replays the requests, so the instances and t
 lowering the instance would grow them, and reads the code back by those names; an entry naming a type
 or function the program no longer has is read without being made and lowered fresh instead. A trap
 site inside the instance's declaration is kept counted from the declaration's start, so a function
-that moved keeps its entry and its sites report their new lines. Only the program's own functions
+that moved keeps its entry and its sites report their new lines. One outside it,
+as every place in an actor's arms is, is kept counted from the declaration its site is named by. Only the program's own functions
 with bodies get lowered entries: closure entries, bindings and the functions lowering makes are small
 and lowered every build. Its **text entry**, under its finished key and the facts emission reads of
 the whole program for it (for each call, the callee's symbol and signature, whether it may collect
-and whether the call may close a cycle of the call graph; a shim's extensions), holds its LLVM text
-and the declarations the text needs.
+and whether the call may close a cycle of the call graph; a shim's extensions; the name of each trap
+site its code uses), holds its LLVM text and the declarations the text needs. The sites' names count
+for a binding above all, which has no body to give its key a place: the members of a `@sysl` trait
+that a handle conforms to are declared once for both, so their sites are named by their offset in the
+file, and lines added above the trait emit those members again.
 
 **The instance key.** An instance's text is reused only while everything it was made from is the
 same. The key is a hash over:
@@ -446,6 +450,30 @@ and a build without it carries no debug information at all.
   `-O2` keep the information valid: clang's verifier, which drops debug information it finds
   invalid with a warning, accepts every unit.
 
+## Profiles
+
+`avin run --profile` and `avin build --profile` build a program that counts and times the calls of its
+own functions ([profiling](/getting-started/profiling/); `profile.sysl` in the compiler and in the
+runtime). A program built without it holds no call of any of this.
+
+- **Lowering puts the calls in.** Once every instance is lowered, and before anything inlines or
+  removes a call, each function with a row calls `avin_rt_profile_enter` with its row as it begins and
+  `avin_rt_profile_leave` before it returns, so the counts are those of the calls as written, at both
+  optimization levels. Neither entry collects. A function that loops on itself in tail position counts
+  each pass with `avin_rt_profile_again`.
+- **A tail call stays one where the callee has a row.** The caller calls `avin_rt_profile_hand` before
+  it and nothing after it; its entry is marked, and ends when the callee's does. A function met again
+  in a chain of such calls takes up its own entry, so an endless chain needs no more entries than it
+  has functions. A tail call of a function value, through a method table or of the library may reach a
+  function that says nothing, so the caller leaves after it and it is an ordinary call.
+- **Rows are trap sites**: a function's name as the reason, and its place. `main` gives the runtime the
+  table before the module-level values are made.
+- **Each thread keeps the calls it is inside and a clock that stops while it waits.** The sums are kept
+  for each carrier, which one thread at a time runs on, so counting takes no lock. A contained trap or
+  a cancellation, which drops frames, ends the calls in them.
+- **A profiled build does not use the instance cache**, since rows are numbered across the whole
+  program; `avin run` keeps its executable beside the plain one.
+
 ## Sysl bindings and the shim cache
 
 A [binding](/spec/sysl-bindings/) is checked as a top-level function without a body: its
@@ -622,7 +650,11 @@ binding is **not** a shim: it is a direct call from the program's own code.
   `view:`) is glued like `array:`, the glue writing its `length:`; lowering allocates the view, fills it
   and stores it in the lender's fifth word, which every bound method, field accessor and `close()` of
   the lender clears after setting the view's closed flag. A block is passed as its address and length
-  after `avin_rt_c_memory_check`, never copied. With `attach:`, the C unit defines
+  after `avin_rt_c_memory_check`, never copied. The closed flag also counts the Sysl calls reading the
+  bytes: a `ByteView` parameter of a Sysl binding is checked the same way, and the shim adds to the count
+  (`view_lend`), roots the view, and takes from it after the call; `avin_rt_c_view_close`, which every
+  use of the lender calls for the view it lent, stops the program while the count is not zero. The shim
+  makes the call through a trait's method, whose parameters Sysl holds to be borrowed. With `attach:`, the C unit defines
   `avin_c_attach_i(pointer, record)` over a static `key:` object and `avin_rt_c_attach_destroy`;
   lowering makes the record at a handle's first keep (`avin_rt_c_attach_new`, kept in the sixth word),
   gives it to C, and after each keep hands it the head of the handle's kept list
@@ -1133,7 +1165,11 @@ body for the type (`derive_through_template`), declared in the template's file s
 names resolve as the template's do, and carrying a `DeriveSite` that names the type, its unit and
 the entry. The impl's type parameters are the type's, by position, each bounded by the trait and
 renamed to a name no source can spell, so the template's `T`, `Writer` or any other name it uses
-means what its author meant whatever the type calls its parameters. The type gains its shape, as
+means what its author meant whatever the type calls its parameters. Once every conformance is known,
+and before any type argument is held to a bound, the bounds the fields do not need are dropped
+(`settle_derived_bounds`): every such impl starts with none, and gains the ones its fields fall short
+without, until no impl gains any, which is the least set and settles types that hold each other. The
+type gains its shape, as
 private module values of its module. A template is checked once over its `T`; in each impl made
 from it, every call of a member of `Shaped` on `T` is replaced by code written for the type's
 variants and fields (`shaped_call`), checked in the type's file, and what goes wrong in the impl is
@@ -1256,7 +1292,7 @@ runtime flushes what the program has written to standard output first, so no out
 writes the message and stops.
 
 A thread that runs out of stack stops the program the same way, with `avin: trap: stack overflow`
-and no place. The runtime's C handler (`runtime/avin/rt/__posix__/stack_guard.c`) is installed by
+and the name of the function it was in, with no place. The runtime's C handler (`runtime/avin/rt/__posix__/stack_guard.c`) is installed by
 each thread before it runs Avin code, on the main thread when the runtime starts and on a started
 thread before its closure runs, and removed when that closure returns. Installing it records the
 lowest address of the thread's own stack, read from the operating system, and gives the thread an

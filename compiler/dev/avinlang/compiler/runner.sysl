@@ -86,21 +86,24 @@ private path_key(full: string, target: string) -> string
  * the cache when one there was built from the same inputs, and otherwise built and kept there. An
  * error is the program's diagnostics, rendered, or a message saying why it could not be built.
  * `warn` is told the warnings of the program's own files, once: before the link by a build that
- * compiles, and from what the cache keeps with the executable by one that finds it there. */
-cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> ()) -> Result[Built, string]
+ * compiles, and from what the cache keeps with the executable by one that finds it there. With
+ * `profile` other than `NotProfiled` it is the program with that profile built in, kept beside the one
+ * without. */
+cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
     // Held and touched before anything in it is read, so a sweep of the cache leaves it (`cache.sysl`).
     // One that is not there yet is made, and held, once the program has compiled. A directory beside
     // the program, on a machine with no cache, is never swept.
     var held: Option[File] = if tc.builds == "" then None else hold_entry(cache, program, false)
     _ = touch_entry(cache)
-    val kind = if testing then "-tests" else ""
+    val kind = if testing then "-tests" elif profile != NotProfiled then s"-profile$profile" else ""
     // A program named `.` is named by the directory it is.
     val name = stem(canonicalize(program).unwrap_or(program)).unwrap_or("program")
     val binary = cache + "/" + name + kind + optimization
     val record = binary + ".key"
     // A program's resources are part of what it is built from: each one's file, size and time.
-    val built_from = build_key(tc, files, testing, optimization, sysl, c)
+    val plain = build_key(tc, files, testing, optimization, sysl, c)
+    val built_from = if profile == NotProfiled then plain else content_key(plain + s"\nprofile $profile")
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
     if exists(binary)
         // Named before its stamp is read, so what is run is what the record was compared with.
@@ -121,7 +124,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
         Some(handed) ->
             told = true
             handed
-        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program)
+        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" && !told then warn(compiled.warnings)
     make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
@@ -130,7 +133,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
     defer _ = remove_file(linked)
-    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program), linked, optimization).map_err(message -> "avin: " + message)?
+    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile), linked, optimization).map_err(message -> "avin: " + message)?
     val stamp = executable_stamp(linked)
     var made = run_as_own(linked, binary)
     made.tests = compiled.tests
@@ -463,7 +466,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
             if t.should_trap is Some(text)
                 if ran.status is Signalled(_)
                     val shown = as_reported(text)
-                    verdict = if text == "" || ran.everything.contains(text) || spaced_once(ran.reason).contains(spaced_once(shown)) then "" else s"trapped without printing \"$shown\": ${ran.reason}"
+                    verdict = if text == "" || spaced_once(ran.trap).contains(spaced_once(shown)) then "" else s"trapped without printing \"$shown\": ${ran.reason}"
         elif t.teardown != ""
             teardown_failed = true
             if t.should_trap is Some(_) then verdict = "returned, and should have trapped"
@@ -504,14 +507,14 @@ end run_tests
 
 /** One process of a test's run: how it ended; whether the module's `@setup` and then the test had
  * returned in it; why it stopped, for one that did not exit 0; what it printed, standard output then
- * standard error without the trap's report; and everything it wrote, the trap's report included. */
+ * standard error without the trap's report; and the report of the trap that ended it, "" for none. */
 private struct Ran
     status: Status
     ready: bool
     returned: bool
     reason: string
     printed: Buf[string]
-    everything: string
+    trap: string
 
 // The variables every process of a test is started with, beside the runner's own environment.
 private var test_env: Buf[Var] = buf()
@@ -546,22 +549,21 @@ private run_part(built: Built, i: usize, part: string, limit: int) -> Ran
         printed.push(line)
     var ready = false
     var returned = false
-    var trapped = false
     var lines: Buf[string] = buf()
     for line in err.lines() do lines.push(line)
+    val ended = ending_report(lines)
     var read = 0usize
     while read < lines.len()
         val line = lines[read]
         read += 1
         if line == TestReady then ready = true
         elif line == TestReturned then returned = true
-        elif !trapped && s"$line ".starts_with(TrapPrefix)
+        elif ended == Some(read - 1) && s"$line ".starts_with(TrapPrefix)
             val (said, after) = trap_said(lines, read - 1)
             reason = said
             read = after
-            trapped = true
         else printed.push(line)
-    Ran(output.status, ready, returned, reason, printed, output.text + err)
+    Ran(output.status, ready, returned, reason, printed, if ended is Some(at) then report_text(lines, at) else "")
 
 // A failed hook's report: why it stopped, then what it printed.
 private report(ran: Ran, say: string -> unit)
@@ -659,6 +661,46 @@ private wrap_detail_line(line: string, pad: string, room: usize, lines: *Buf[str
 /** How the runtime begins its report of a trap on standard error. */
 private const TrapPrefix: string = "avin: trap: "
 
+/** How the runtime begins its report of a trap in an actor's code, before the actor's name. */
+private const ActorTrapPrefix: string = "avin: trap in "
+
+/** How the runtime begins its report of a trap in an exit hook. */
+private const HookTrapPrefix: string = "avin: trap in an exit hook: "
+
+/** The index of the line of `lines`, a process's standard error, at which the report of the trap that
+ * ended it begins, or `None` where there is none. A process reports one such trap, so of several
+ * lines that read like one the last is the runtime's and the others are what the program printed. A
+ * trap in an actor's code ends the process only where no other trap did, the actor's failure having
+ * passed every parent, and a trap in an exit hook only where the process was ending without one. */
+ending_report(lines: Buf[string]) -> Option[usize]
+    var own: Option[usize] = None
+    var actor: Option[usize] = None
+    var hook: Option[usize] = None
+    for i in 0..<lines.len()
+        val line = s"${lines[i]} "
+        if line.starts_with(TrapPrefix) || line.starts_with("avin: out of memory: ") || line.starts_with("avin: cannot start a thread: ") then own = Some(i)
+        elif line.starts_with(HookTrapPrefix) then hook = Some(i)
+        elif line.starts_with(ActorTrapPrefix) then actor = Some(i)
+    if own is Some(_) then own elif actor is Some(_) then actor else hook
+
+/** The report that begins at `lines[at]`, whole: how it begins, the reason and the places, in the
+ * lines the runtime broke it into. A deadlock's lists the threads too. */
+report_text(lines: Buf[string], at: usize) -> string
+    val first = s"${lines[at]} "
+    val pad = if first.starts_with(TrapPrefix) && !first.starts_with(TrapPrefix + "deadlock: ") then " ".repeat(TrapPrefix.len) else "  "
+    var out = str_builder()
+    out.push(lines[at])
+    var i = at + 1
+    while i < lines.len()
+        // An empty line belongs to the report only where more of it follows.
+        var next = i
+        while next < lines.len() && lines[next] == "" do next += 1
+        if next >= lines.len() || !(lines[next].starts_with(pad) || place_said(lines[next]) is Some(_)) then break
+        out.push("\n")
+        out.push(lines[next])
+        i = next + 1
+    out.finish()
+
 /** What the trap report that begins at `lines[at]` says, and the index of the first line after it:
  * the reason as the program gave it, the lines the runtime broke it into joined again, then each
  * place on a line of its own, as `at main.avin:3:5`. A line break the reason holds itself is kept:
@@ -690,13 +732,19 @@ trap_said(lines: Buf[string], at: usize) -> (string, usize)
         out.push("\n")
         out.push(place)
         i += 1
+    // A stack overflow has no place, but may say which function it was in.
+    if i == at + 1 && lines[at] == TrapPrefix + "stack overflow" && i < lines.len() && lines[i].starts_with("  in ")
+        out.push("\n")
+        out.push(lines[i][2..])
+        i += 1
     val said = out.finish()
     // With an empty reason, the first line is the place.
     (if said.starts_with("\n") then said[1..] else said, i)
 
-// The place a line of a trap's report names, `at main.avin:3:5`, or `None` for any other line.
+// The place a line of a trap's report names, `at main.avin:3:5`, or the contract clause it was in,
+// ``checking `require n > 0` ``; `None` for any other line.
 private place_said(line: string) -> Option[string]
-    for label in ["  at ", "  called at ", "  returning at "]
+    for label in ["  at ", "  checking `", "  called at ", "  returning at "]
         if line.starts_with(label) then return Some(line[2..])
     None
 

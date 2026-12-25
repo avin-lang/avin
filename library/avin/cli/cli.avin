@@ -32,6 +32,11 @@ module avin.cli
 import avin.fs
 import avin.io.NotFound
 import avin.process
+
+import avin.time.{
+  Date, DateTime, OutOfRange, Time, TimeParseError, parseDate, parseDateTime, parseTime
+}
+
 import avin.toml
 import avin.toml.Toml
 
@@ -42,12 +47,16 @@ private terminalText(text: string) -> string
 // The character an option without a one-letter form has for its `short`.
 private val noShort = '\u{0}'
 
-// What an option holds: nothing (a flag), text, an int, a real, or one of a fixed set of words.
+// What an option holds: nothing (a flag), text, an int, a real, a date, a time of day, a date and time,
+// or one of a fixed set of words.
 private data Kind
   Switch
   Text
   Whole
   Fraction
+  Day
+  Clock
+  Moment
   OneOf(choices: Vector[string])
 
 // One option as declared. `fallback` is the text it reads as where it is not given, and `defaulted`
@@ -269,6 +278,86 @@ class Parser private (
   ) -> Parser =
     withOption(Opt(name, short, help, Fraction, s"$default", true, required, repeated, value))
 
+  // As `string`, for an option whose value is a `Date`: `--since 2026-03-27`. Read it with
+  // `Args.date`, or `Args.dateOption` where it may be left off, or `Args.dates`. The help shows
+  // how it is written, `YYYY-MM-DD`, unless `value` names it.
+  date(
+      name: string,
+      short: char = noShort,
+      help: string = "",
+      required: bool = false,
+      repeated: bool = false,
+      value: string = "",
+  ) -> Parser =
+    withOption(Opt(name, short, help, Day, "", false, required, repeated, value))
+
+  // As the other `date`, with the value `default` where the option is not given, which the help
+  // shows. A `repeated` option that is not given has it as its one value.
+  date(
+      name: string,
+      short: char = noShort,
+      help: string = "",
+      default: Date,
+      required: bool = false,
+      repeated: bool = false,
+      value: string = "",
+  ) -> Parser =
+    withOption(Opt(name, short, help, Day, s"$default", true, required, repeated, value))
+
+  // As `string`, for an option whose value is a `Time` of day: `--at 09:30`, with seconds and
+  // a fraction of one where they are written, `09:30:15.5`. Read it with
+  // `Args.time`, or `Args.timeOption` where it may be left off, or `Args.times`. The help shows
+  // how it is written, `hh:mm`, unless `value` names it.
+  time(
+      name: string,
+      short: char = noShort,
+      help: string = "",
+      required: bool = false,
+      repeated: bool = false,
+      value: string = "",
+  ) -> Parser =
+    withOption(Opt(name, short, help, Clock, "", false, required, repeated, value))
+
+  // As the other `time`, with the value `default` where the option is not given, which the help
+  // shows. A `repeated` option that is not given has it as its one value.
+  time(
+      name: string,
+      short: char = noShort,
+      help: string = "",
+      default: Time,
+      required: bool = false,
+      repeated: bool = false,
+      value: string = "",
+  ) -> Parser =
+    withOption(Opt(name, short, help, Clock, s"$default", true, required, repeated, value))
+
+  // As `string`, for an option whose value is a `DateTime`, a
+  // date and a time with no zone: `--from 2026-03-27T09:30`, or with a space for the `T`. Read it with
+  // `Args.dateTime`, or `Args.dateTimeOption` where it may be left off, or `Args.dateTimes`. The help shows
+  // how it is written, `YYYY-MM-DDThh:mm`, unless `value` names it.
+  dateTime(
+      name: string,
+      short: char = noShort,
+      help: string = "",
+      required: bool = false,
+      repeated: bool = false,
+      value: string = "",
+  ) -> Parser =
+    withOption(Opt(name, short, help, Moment, "", false, required, repeated, value))
+
+  // As the other `dateTime`, with the value `default` where the option is not given, which the help
+  // shows. A `repeated` option that is not given has it as its one value.
+  dateTime(
+      name: string,
+      short: char = noShort,
+      help: string = "",
+      default: DateTime,
+      required: bool = false,
+      repeated: bool = false,
+      value: string = "",
+  ) -> Parser =
+    withOption(Opt(name, short, help, Moment, s"$default", true, required, repeated, value))
+
   // As `string`, for an option whose value is one of `choices`, exactly as written: `--format
   // json`. Its value is read with `Args.string`. A `default` that is not empty must be one of the
   // choices, and the help shows them all: `--format <text|json>`.
@@ -357,7 +446,8 @@ class Parser private (
   //   also the key `host` of the table `[db]`. A key that is no option is an error, so a misspelt
   //   setting is not silently ignored. A flag's value is `true` or `false`, a repeated option's an
   //   array or a single value, and every other value must be of the option's type: a string for a
-  //   string or a choice, an integer for an int, an integer or a float for a real.
+  //   string or a choice, an integer for an int, an integer or a float for a real, and a
+  //   TOML date, time or date-time, `since = 2026-03-27`, for one of those.
   // - The environment variable of an option is `envPrefix` and the option's name in upper case, each
   //   `-` and `.` an `_`: `APP_MAX_CONNECTIONS` for `max-connections` with the prefix `APP_`. With an
   //   empty prefix the environment is not read. A flag's variable is `true`, `false`, `1` or `0`; a
@@ -511,6 +601,15 @@ class Parser private (
       Toml.Float(x) ->
         if x.isFinite then Ok([s"$x"]) else Err(wrong(s"$place needs a finite number, not $x"))
       _ -> Err(wrong(s"$place needs a number, not ${v.kind}"))
+    Day -> v match
+      Toml.LocalDate(d) -> Ok([s"$d"])
+      _ -> Err(wrong(s"$place needs a date, not ${v.kind}"))
+    Clock -> v match
+      Toml.LocalTime(t) -> Ok([s"$t"])
+      _ -> Err(wrong(s"$place needs a time, not ${v.kind}"))
+    Moment -> v match
+      Toml.LocalDateTime(dt) -> Ok([s"$dt"])
+      _ -> Err(wrong(s"$place needs a date and time, not ${v.kind}"))
     OneOf(choices) -> v match
       Toml.Str(s) ->
         checked(o, place, s)?
@@ -815,10 +914,27 @@ class Parser private (
         Ok(())
       else
         Err(wrong(s"$place needs a number, not `$text`"))
+    Day -> timely(parseDate(text), place, "a date", o.kind, text)
+    Clock -> timely(parseTime(text), place, "a time", o.kind, text)
+    Moment -> timely(parseDateTime(text), place, "a date and time", o.kind, text)
     OneOf(choices) ->
       if choices.contains(text) then Ok(())
       else Err(wrong(s"$place must be one of ${listed(choices)}, not `$text`"))
     _ -> Ok(())
+
+  // Whether `text`, given at `place` for an option holding `what`, was read as one: where it was not, the
+  // error says how `what` is written, or which part of a text written so is out of its range.
+  private timely[T](
+      read: Result[T, TimeParseError],
+      place: string,
+      what: string,
+      kind: Kind,
+      text: string,
+  ) -> Result[unit, ArgsError] = read match
+    Ok(_) -> Ok(())
+    Err(OutOfRange(_, part)) ->
+      Err(wrong(s"$place needs $what, and the $part of `$text` is out of range"))
+    Err(_) -> Err(wrong(s"$place needs $what written ${shapeOf(kind)}, not `$text`"))
 
 // The values given so far with `text` added for `o`: kept beside the others where `o` is repeated,
 // replacing them where it is not.
@@ -861,10 +977,20 @@ private edits(a: string, b: string) -> int
     row = next
   row(y.length)
 
-// The long form of `o` with its value's placeholder: `--top <N>`, or `--lines` for a flag.
+// How the value of an option holding a date or a time is written, or empty for any other kind.
+private shapeOf(kind: Kind) -> string
+shapeOf(Day) = "YYYY-MM-DD"
+shapeOf(Clock) = "hh:mm"
+shapeOf(Moment) = "YYYY-MM-DDThh:mm"
+shapeOf(_) = ""
+
+// The long form of `o` with its value's placeholder: `--top <N>`, or `--lines` for a flag. One with no
+// placeholder of its own has how its value is written, `--since <YYYY-MM-DD>`, or else its name.
 private spelling(o: Opt) -> string = o.kind match
   Switch -> s"--${o.name}"
-  _ -> s"--${o.name} <${if o.value == "" then o.name else o.value}>"
+  _ ->
+    val shape = shapeOf(o.kind)
+    s"--${o.name} <${if o.value != "" then o.value else if shape != "" then shape else o.name}>"
 
 // The help of `o`, followed by its default where the help shows one, and by whether it is required
 // or may be repeated.
@@ -883,6 +1009,9 @@ kindName(Switch) = "a flag"
 kindName(Text) = "a string"
 kindName(Whole) = "an int"
 kindName(Fraction) = "a real"
+kindName(Day) = "a date"
+kindName(Clock) = "a time"
+kindName(Moment) = "a date and time"
 kindName(OneOf(_)) = "a choice"
 
 // The arguments of one command line, as `Parser.parse` read them. Each value is asked for by the name
@@ -956,6 +1085,66 @@ class Args private (
   reals(name: string) -> Vector[real]
     expect(name, "a real", k -> k is Fraction)
     every(name, true).map(_.toRealOption.get)
+
+  // The value of the date option `name`: the last given, else its default. Where it has neither there
+  // is no date to answer, so it traps: declare the option `required` or with a `default`, or read it
+  // with `dateOption`.
+  date(name: string) -> Date = dateOption(name).getOrElse(absent(name, "date"))
+
+  // The value of the date option `name`: the last given, else its default, or `None` where it has
+  // neither.
+  dateOption(name: string) -> Option[Date]
+    expect(name, "a date", k -> k is Day)
+    val text = last(name, true)
+    if text == "" then None else Some(parseDate(text).get)
+
+  // Every value given for the repeated date option `name`, in order. Where none was, it is the
+  // option's default alone, or empty where the option was declared with no `default`.
+  dates(name: string) -> Vector[Date]
+    expect(name, "a date", k -> k is Day)
+    every(name, true).map(parseDate(_).get)
+
+  // The value of the time option `name`: the last given, else its default. Where it has neither there
+  // is no time to answer, so it traps: declare the option `required` or with a `default`, or read it
+  // with `timeOption`.
+  time(name: string) -> Time = timeOption(name).getOrElse(absent(name, "time"))
+
+  // The value of the time option `name`: the last given, else its default, or `None` where it has
+  // neither.
+  timeOption(name: string) -> Option[Time]
+    expect(name, "a time", k -> k is Clock)
+    val text = last(name, true)
+    if text == "" then None else Some(parseTime(text).get)
+
+  // Every value given for the repeated time option `name`, in order. Where none was, it is the
+  // option's default alone, or empty where the option was declared with no `default`.
+  times(name: string) -> Vector[Time]
+    expect(name, "a time", k -> k is Clock)
+    every(name, true).map(parseTime(_).get)
+
+  // The value of the date and time option `name`: the last given, else its default. Where it has neither there
+  // is no date and time to answer, so it traps: declare the option `required` or with a `default`, or read it
+  // with `dateTimeOption`.
+  dateTime(name: string) -> DateTime = dateTimeOption(name).getOrElse(absent(name, "dateTime"))
+
+  // The value of the date and time option `name`: the last given, else its default, or `None` where it has
+  // neither.
+  dateTimeOption(name: string) -> Option[DateTime]
+    expect(name, "a date and time", k -> k is Moment)
+    val text = last(name, true)
+    if text == "" then None else Some(parseDateTime(text).get)
+
+  // Every value given for the repeated date and time option `name`, in order. Where none was, it is the
+  // option's default alone, or empty where the option was declared with no `default`.
+  dateTimes(name: string) -> Vector[DateTime]
+    expect(name, "a date and time", k -> k is Moment)
+    every(name, true).map(parseDateTime(_).get)
+
+  // Traps for the option `name`, not given and with no default, whose value was asked for by `method`.
+  private absent(name: string, method: string) -> Nothing =
+    fail(
+      s"cli: `--$name` was not given and has no default; `${method}Option` answers `None` for it"
+    )
 
   private declared(name: string) -> bool =
     options.exists(_.name == name) or arguments.exists(_.name == name)

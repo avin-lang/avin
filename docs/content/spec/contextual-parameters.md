@@ -41,13 +41,17 @@ everywhere. Givens do not take part in that:
 - **A contextual parameter's type names no type parameter**, of its function or of an enclosing
   class, trait or impl: `using codec: Codec[T]` is an error. Its type is fixed where the function is
   declared, so every call resolves it the same way at every instance. What a type parameter needs
-  of its argument is a bound.
+  of its argument is a bound, and a value whose type depends on one is an ordinary parameter.
 - **A given has no type parameters.** A given is a value, and no value in Avin is generic.
 - **A given's type is a type of the program's own kind**: a class, an object's type, a trait used as
   a type, a `data` type or an [opaque type](/spec/declarations/#opaque-types), with closed type
   arguments (`Pool[Connection]`). A built-in type, a
   tuple, a function type and a union are refused: a given `int` would be given wherever any `int`
-  is asked for. A trait that mentions `Self` or has static members is a bound and not a type, so it
+  is asked for. So are the standard library's types that hold plain values, which say no more of what
+  they are for: a collection, mutable or not (`Vector[int]`, `Map[string, int]`, `Buffer[string]`,
+  `Seq[int]`), a range, an `Option`, an `Either`, a `Result`, and a `BigInt`, `BigDecimal`, `Rational`,
+  `Complex` or `Quaternion`. A type of its own says it: `data Limits(values: Vector[int])`. The
+  library's other types, a `Writer` or a `Logger`, are givens as the program's are. A trait that mentions `Self` or has static members is a bound and not a type, so it
   is no given's type either.
 
 An ordering other than a type's natural one is an argument of the one call it belongs to
@@ -307,7 +311,7 @@ actor is made and held to the rules of any actor parameter.
 Each error is at the place a reader would change, and says what to write:
 
 - *no given*: "`insert` needs a `Transaction` for `tx`, and no given of that type is in scope:
-  declare one (`given tx = …`), take one as `using`, import one, or pass `tx = …`". Where a module
+  declare one (`given tx = …`), take one as `using tx: Transaction`, import one, or pass `tx = …`". Where a module
   the file imports whole declares one, it adds: "`app.db` declares the given `current`, which this
   file does not import: `import app.db.{current}`". Otherwise it names up to three givens in scope of
   a near type, a supertype of the one needed or one sharing a superclass or a trait of the program's
@@ -329,8 +333,9 @@ Each error is at the place a reader would change, and says what to write:
   position is shown how it is passed: "expected `(Log) -> unit`, but `note` takes `log` after
   `using`; pass `log -> note(log = log)`".
 - *positional*: "`tx` is a contextual parameter of `insert`, passed by name: `tx = …`".
-- *a type parameter*: "`codec: Codec[T]` names the type parameter `T`; a contextual parameter's
-  type is fixed where its function is declared, and what `T` needs is a bound: `[T: Codec]`".
+- *a type parameter*: "`codec: Codec[T]` names the type parameter `T`, and a contextual
+  parameter's type is fixed where its function is declared; take `codec` as an ordinary parameter,
+  before the `using`".
 - *a built-in type*: "a given is of a class, object, trait or data type: `int` would be given
   wherever an `int` is asked for; give it a type of its own (`data Retries(count: int)`)".
 - *no given for a function value*: "this `(using Tx) -> int` needs a `Tx` for its `using` section,
