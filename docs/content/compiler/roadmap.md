@@ -701,7 +701,7 @@ is in the front end and tooling. Each step is one agent, gated on its own with t
    Lowering passes a contextual parameter as its type (`mir_type`). Tests:
    `tests/run/context_fn_{blocks,values,words,stress,threads,adapters,members,overloads,overload_values}.avin`, the
    builders `tests/run/context_fn_{html,config}.avin`,
-   `tests/reject/context_fn_{types,syntax,calls,lambdas,sharing,kept,overloads,discarded,discarded_more,discarded_branches}.avin`,
+   `tests/reject/context_fn_{types,syntax,calls,lambdas,sharing,kept,overloads,overloads_alike,discarded,discarded_more,discarded_branches}.avin`,
    `tests/programs/run/context_fn_modules`.
 
 **The test matrix.** Each claim of the chapter is a test; these are the cases the steps owe.
