@@ -878,8 +878,8 @@ main()
 ```
 
 ```text
-avin: trap in Counter#1: invariant of Counter failed: `count >= 0`; `count` was
-                         -3
+avin: trap in Counter#1: invariant of Counter failed: `count >= 0`; `count`
+                         was -3
   at main.avin:11:13
   after Increment
 avin: restarting Counter#1
