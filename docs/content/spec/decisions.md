@@ -2915,7 +2915,7 @@ their words are reserved.
 - Settled on the user's delegation 2026-11-05 (built on branch `unicode-identifiers`): **Names in any script** (branch `unicode-identifiers`, 2026-11-05; [names](/spec/declarations/#names)).
   A name starts with a character of Unicode's `XID_Start` or `_` and continues with `XID_Continue`
   (UAX #31, the Unicode identifier rule), at the Unicode version the compiler's tables were cut
-  from (17.0.0). Why: domain vocabulary is written in the programmer's own language, and the XID
+  from (18.0.0). Why: domain vocabulary is written in the programmer's own language, and the XID
   properties are the ones designed to be stable under normalization and across Unicode versions.
   Alternatives weighed: ASCII only (what the lexer had; refuses `größe` for no reason a reader
   could guess); any non-ASCII character that is not a space (admits emoji, arrows and operators
@@ -11275,7 +11275,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   first character, each character after it adding its own width, except that a variation selector 16
   after an emoji, or a skin tone, makes it 2, two regional indicators are one flag of 2, and a
   pictograph a zero-width joiner joins adds nothing. The table is generated from
-  the Unicode Character Database 17.0.0 (the version `sysl.unicode` answers with) by
+  the Unicode Character Database 18.0.0 (the version `sysl.unicode` answers with) by
   `scripts/display_width_table.avin` into `library/avin/display_width_table.avin`, about 3 KB of
   base-32 runs decoded on the first character beyond ASCII; ASCII is answered without it. Choices,
   each with its rationale and the alternatives weighed:
@@ -12700,9 +12700,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   collection literal against every candidate first (a literal that fits as it stands would then
   choose differently than it did).
 - Settled on the user's delegation 2026-11-24 (branch `idna`): **Internationalized domain names are
-  `avin.net.idna`, in Avin, from tables of Unicode 17.0.0, and a `Url` holds a host beyond ASCII in
+  `avin.net.idna`, in Avin, from tables of Unicode 18.0.0, and a `Url` holds a host beyond ASCII in
   its ASCII form** ([system library](/spec/system-library/#internationalized-domain-names)).
-  - **Unicode 17.0.0**, the version `string.normalize` answers from (its utf8proc), so a name is
+  - **Unicode 18.0.0**, the version `string.normalize` answers from (its utf8proc), so a name is
     mapped by the same database it is normalized by. Alternatives: the latest IDNA table with an
     older normalizer (a mapped character could then come out of NFC unnormalized), or binding a C
     library (macOS ships none for UTS #46; libidn2 is IDNA2008 without UTS #46's mapping by
@@ -15268,14 +15268,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-15 (branch `real-bits-normalize`): **Unicode
   normalization is `string.normalize(form: NormalizationForm)` and `isNormalized(form)`, the forms
   `Nfc`, `Nfd`, `Nfkc`, `Nfkd`** ([types](/spec/types/#normalization)). `NormalizationForm` mirrors
-  `sysl.unicode.Form`, so the data is utf8proc's Unicode 17.0.0, the database `char`'s methods and
+  `sysl.unicode.Form`, so the data is utf8proc's Unicode 18.0.0, the database `char`'s methods and
   `avin.regex` already answer from, and no table is generated or carried for it; a mirror's
   variants must have the Sysl names, and `Nfc` is also how Avin spells an acronym in a name
-  (`Utf8Error`, `TlsStream`), so the brief's `NFC` became `Nfc`. A code point unassigned in 17.0.0
+  (`Utf8Error`, `TlsStream`), so the brief's `NFC` became `Nfc`. A code point unassigned in 18.0.0
   is left alone (utf8proc's `STABLE`). A string of ASCII characters only is answered without
   crossing into Sysl, since it is in every form; `isNormalized` normalizes and compares rather than
   using the quick-check property, which utf8proc does not expose. Tested against every line of
-  `NormalizationTest.txt` 17.0.0 (committed as `tests/fixtures/unicode/NormalizationTest.txt`,
+  `NormalizationTest.txt` 18.0.0 (committed as `tests/fixtures/unicode/NormalizationTest.txt`,
   1 MB with the character-name comments removed; the original's SHA-256 is in the test) and every
   code point its part 1 does not list. Alternatives weighed: variants `NFC` … (refused by the
   mirror, and against the naming rule); four methods `toNfc` … (four names for one operation with
@@ -20079,7 +20079,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the general mismatch.
 - Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
   extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
-  They segment by the rules and Unicode 17.0.0 table a regular expression's `\X` and `\b{g}` use
+  They segment by the rules and Unicode 18.0.0 table a regular expression's `\X` and `\b{g}` use
   (`graphemeEnd` of `avin.unicode`, which module `avin` and `avin.regex` both import). WHY: a string
   had no way to give the one character a reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES:
   segment by `displayWidth`'s former clusters (wrong for CRLF, Hangul jamo after a non-jamo, Indic
@@ -22011,6 +22011,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
   `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
   ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
+
+- **Proposed** (branch `unicode-18`): **Unicode 18.0.0**. Avin's tables are those of 18.0.0,
+  `Script` gains `Jurchen`, `ProtoCuneiform` and `Seal`, and grapheme clusters follow the rule of
+  UAX #29 for 18.0.0 that joins a consonant to a conjunct linker before it, whether or not a
+  consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
+  of one version. ALTERNATIVES: staying at 17.0.0.
 
 ## Open
 

@@ -3429,7 +3429,7 @@ true
 
 ### Full case mapping and folding
 
-`string.toUpper` and `toLower` map one character to one. These map a whole text by Unicode 17.0.0's
+`string.toUpper` and `toLower` map one character to one. These map a whole text by Unicode 18.0.0's
 full mappings, which look at the characters around each one and may give more characters than they
 take:
 
@@ -3495,7 +3495,7 @@ true
 
 ### Character properties
 
-What the Unicode Character Database, version 17.0.0, says of a character: for shaping text, laying it
+What the Unicode Character Database, version 18.0.0, says of a character: for shaping text, laying it
 out in both directions, breaking it into lines and forming the syllables of the Indic scripts.
 
 | Function | Answers | Its name in the database |
@@ -6354,7 +6354,7 @@ https://xn--bcher-kva.example/katalog
 https://bücher.example/katalog
 ```
 
-`toAscii` and `toUnicode` process a name as UTS #46 defines, with the tables of Unicode 17.0.0, the
+`toAscii` and `toUnicode` process a name as UTS #46 defines, with the tables of Unicode 18.0.0, the
 version `normalize` answers from. Each character is mapped: upper case to lower case, fullwidth and
 compatibility forms to their plain letters, the ideographic full stop `。` to `.`, and a few, such
 as the soft hyphen, removed. The result is put in normalization form NFC and split into labels at

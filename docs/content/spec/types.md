@@ -938,7 +938,7 @@ The same text can be more than one sequence of characters: `é` is one character
 `e` and the combining acute accent U+0301, and `==` compares characters, so the two are not equal.
 `s.normalize(form)` puts a string in one of the four Unicode normalization forms (UAX #15), the
 values of `NormalizationForm`, and `s.isNormalized(form)` says whether it is in that form already,
-by the Unicode Character Database 17.0.0, the one `char`'s methods answer from:
+by the Unicode Character Database 18.0.0, the one `char`'s methods answer from:
 
 | Form | Meaning |
 |---|---|
@@ -997,7 +997,7 @@ after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an
 indicators are one flag of 2, and a pictograph a zero-width joiner joins adds nothing. A control
 character is a cluster of its own, but for a carriage return and the line feed after it, which are
 one. `truncateWidth` never cuts a cluster. The table is the Unicode Character Database's, version
-17.0.0.
+18.0.0.
 
 ```avin
 "hello".displayWidth          // 5
@@ -1017,7 +1017,7 @@ A character a reader sees may be several `char`s: an `e` and a combining accent,
 skin tone, a family of pictographs joined by zero-width joiners, a flag of two regional indicators.
 `graphemes` gives each such unit, an **extended grapheme cluster** as Unicode's text segmentation
 (UAX #29) defines it, as a string of its own, and `graphemeCount` counts them. The rules are the
-ones a regular expression's `\X` matches by, from the same Unicode Character Database 17.0.0
+ones a regular expression's `\X` matches by, from the same Unicode Character Database 18.0.0
 tables: a cluster also holds the jamo of one Hangul syllable, the spacing marks and conjunct
 consonants of the Indic scripts, and a carriage return with the line feed after it. Joined, the
 clusters are the string again.

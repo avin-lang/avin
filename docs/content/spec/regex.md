@@ -107,7 +107,7 @@ start first.
 ## Unicode properties
 
 The properties beyond the general category answer from tables generated from the Unicode Character
-Database 17.0.0, the version the general categories come from, by `scripts/unicode_tables.avin`;
+Database 18.0.0, the version the general categories come from, by `scripts/unicode_tables.avin`;
 a table is read the first time a pattern names it. The categories and scripts are those
 [`avin.unicode`](/spec/system-library/#character-properties) answers.
 
