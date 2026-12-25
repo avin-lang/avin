@@ -1,0 +1,86 @@
+// stderr: actor numbers vary
+// Calls made while an invariant is checked are not checked themselves, however deep and whatever object
+// they are made on; and a check left by a trap an actor contains or by a cancellation is over, so what
+// the thread runs next is checked: the deferred statements a cancellation runs, and the actor's next
+// message.
+import avin.actors.{Restart, spawn}
+import avin.threads.{Atomic, Channel, Mutex, scope, sleep}
+import avin.time.hours
+
+val checks = Atomic(0)
+
+counted() -> bool
+  checks.add(1)
+  true
+
+class Inner(var n: int)
+  invariant counted() and n >= 0
+
+  spin() -> bool
+    n += 1
+    true
+
+class Outer(inner: Inner)
+  // Leaves `inner` as its own invariant forbids, unseen, and puts it back; and makes one.
+  invariant inner.spin() and tripped(inner) and Inner(-1).n < 0
+
+  def go -> int = inner.n
+
+  run() -> int = go
+
+tripped(i: Inner) -> bool
+  i.n = -5
+  i.n = 7
+  true
+
+class Slow(log: Channel[string], var waits: bool)
+  invariant hold(log, waits)
+
+  wait()
+    waits = true
+
+hold(log: Channel[string], waits: bool) -> bool
+  if waits
+    defer log.send(s"deferred: ${checked(() -> Inner(1))}")
+    log.send("checking")
+    sleep(hours(1))
+  true
+
+// How many invariants `body` checks.
+checked(body: () -> Inner) -> int
+  val before = checks.load()
+  body()
+  checks.load() - before
+
+class Fragile(var n: int)
+  invariant 10 / n > 0
+
+actor Worker(log: Channel[string]) receives int
+  val f = Fragile(1)
+  receive
+    0 -> f.n = 0
+    n -> log.send(s"after a trap: ${checked(() -> Inner(n))}")
+
+main()
+  val before = checks.load()
+  val o = Outer(Inner(1))
+  println(s"made: ${checks.load() - before}")
+  println(o.run())
+  println(s"called: ${checks.load() - before}")
+  val log = Channel[string]()
+  val w = spawn(Worker(log), onFailure = Restart(3, hours(1)))
+  w.tell(0)
+  w.tell(3)
+  println(log.receive().get)
+  scope(s ->
+    s.spawn(() -> Slow(log, false).wait())
+    println(log.receive().get)
+    s.cancel()
+    println(log.receive().get))
+  println(s"at the end: ${checked(() -> Inner(2))}")
+  // An object under a lock is checked inside it, on the thread that holds it.
+  val locked = Mutex(Inner(1))
+  val start = checks.load()
+  println(locked.with(x ->
+    x.spin()
+    checks.load() - start))

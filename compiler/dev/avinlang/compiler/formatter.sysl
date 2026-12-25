@@ -1245,7 +1245,9 @@ private fmt_break_chain(f: Fmt, a: usize, b: usize, indent: usize, nested: bool,
     if !nested then g.opens = false
     fmt_render_link(g, a, cuts[0], indent, nested, out, lead)
     for i in 0..<cuts.len()
-        fmt_render_link(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, indent + FormatCallIndent, nested, out, 0)
+        val end = if i + 1 < cuts.len() then cuts[i + 1] else b
+        if nested || fmt_fits(f, cuts[i], end, indent + FormatCallIndent) then fmt_render_link(f, cuts[i], end, indent + FormatCallIndent, nested, out, 0)
+        else fmt_render_continued(f, cuts[i], end, indent + FormatCallIndent, out)
     true
 
 // Tokens `a` to `b`, moved to a line of their own by a chain broken at its dots or an argument that
@@ -1254,6 +1256,21 @@ private fmt_break_chain(f: Fmt, a: usize, b: usize, indent: usize, nested: bool,
 private fmt_render_link(f: Fmt, a: usize, b: usize, indent: usize, nested: bool, out: *Buf[string], lead: usize)
     if fmt_fits(f, a, b, indent + lead) then out.push(fmt_spaces(indent) + fmt_flat(f, a, b))
     else fmt_render(f, a, b, indent, nested, 0, out, lead)
+
+/** Tokens `a` to `b`, a line that goes on with a statement outside brackets, at `indent`. When it is
+ * read again it is laid out by itself, so whether it may end at a `->` is settled here for it alone,
+ * whatever the lines before and after it do. */
+private fmt_render_continued(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string])
+    var g = f
+    g.opens = true
+    var laid: Buf[string] = buf()
+    fmt_render(g, a, b, indent, false, 0, &laid)
+    if !fmt_reads_back(laid, indent, f.width)
+        g.opens = false
+        laid.clear()
+        fmt_render(g, a, b, indent, false, 0, &laid)
+    for line in laid.view()
+        out.push(line)
 
 // Where the value of the item `a` to `b` of a bracketed list starts: after the last `=` or `->` outside
 // its brackets, or after a binary operator that starts it.
@@ -1755,7 +1772,9 @@ private fmt_break_operators(f: Fmt, a: usize, b: usize, indent: usize, nested: b
     if value_from == a && !nested && fmt_reads_as_signature(f, a, cuts[0]) then return false
     fmt_render(f, a, cuts[0], indent, nested, 0, out)
     for i in 0..<cuts.len()
-        fmt_render(f, cuts[i], if i + 1 < cuts.len() then cuts[i + 1] else b, indent + FormatCallIndent, nested, 0, out)
+        val end = if i + 1 < cuts.len() then cuts[i + 1] else b
+        if nested then fmt_render(f, cuts[i], end, indent + FormatCallIndent, true, 0, out)
+        else fmt_render_continued(f, cuts[i], end, indent + FormatCallIndent, out)
     true
 
 // Whether tokens `a` to `b`, a statement's first line, would declare a function with the lines under
@@ -1983,14 +2002,24 @@ private fmt_flat_chain(f: *Fmt, branches: Buf[FmtBranch]) -> Buf[FmtBranch]
             chain.push(inner[i])
 
 /** The statement `a` to `b` at `indent`: in block form where it is a one-line form too wide for the
- * line, and broken by `fmt_render` otherwise. */
+ * line, and broken by `fmt_render` otherwise. Whether it may end a line at a `->` is settled for it
+ * alone, as `fmt_render_continued` does. */
 private fmt_render_statement(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string])
     if indent + fmt_width(fmt_flat(f, a, b)) > f.width
         val branches = fmt_one_line_branches(f, a, b)
         if branches.len() > 0
             fmt_render_block_form(f, branches, indent, out)
             return
-    fmt_render_expression(f, a, b, indent, fmt_value_in(f, a, b), out)
+    var g = f
+    g.opens = true
+    var laid: Buf[string] = buf()
+    fmt_render_expression(g, a, b, indent, fmt_value_in(f, a, b), &laid)
+    if !fmt_reads_back(laid, indent, f.width)
+        g.opens = false
+        laid.clear()
+        fmt_render_expression(g, a, b, indent, fmt_value_in(f, a, b), &laid)
+    for line in laid.view()
+        out.push(line)
 
 /** Tokens `a` to `b`, a statement no block follows, at `indent`, as `fmt_render` lays them out; but
  * where that leaves one line too wide and the statement is an expression of its own, it breaks
@@ -2428,6 +2457,20 @@ private fmt_doc_comments(lines: *Buf[FmtLine], f: Fmt, program: Source, document
             elif commented || !fmt_annotations_only(f, ln.first, ln.first + ln.count) then break
             above -= 1
 
+// Whether the deeper line under the head line `l` starts with a `++` or `--` between two operands, the
+// last one of `l` and one after it, and so goes on with the value as a line that starts with a `+` does.
+// Under a `for` header it is the block's first statement, `++n`.
+private fmt_step_goes_on(f: Fmt, l: usize) -> bool
+    val ln = f.lines[l]
+    if !fmt_steps(f.toks[ln.end].text) || !fmt_operand_end(f.toks[ln.end - 1]) || !fmt_operand_follows(f, ln.end) then return false
+    if f.toks[ln.first].text != "for" then return true
+    var k = ln.first
+    while k < ln.end
+        val t = f.toks[k].text
+        if t == "yield" || t == "do" then return true
+        k = if is_opener(t) then f.partner[k] + 1 else k + 1
+    false
+
 /** The statement of the head line `l`, laid out afresh. */
 private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     val ln = f.lines[l]
@@ -2446,7 +2489,7 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
             var g = f
             g.opens = false
             fmt_render(g, ln.first, ln.end, ln.indent, false, 0, out)
-        elif ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end)
+        elif ln.next_level > ln.level && !fmt_operator_kind(f.toks[ln.end]) && !fmt_binary(f, ln.end) && !fmt_step_goes_on(f, l)
             fmt_render_header(f, ln.first, ln.end, ln.indent, out)
         elif ln.next_level > ln.level
             fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
@@ -2455,7 +2498,9 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
 /** Whether a statement laid out as `lines` at `indent` is given the same indentation when it is read
  * again. A line that ends at a `->` opens a block inside brackets, so the statement then keeps its
  * lines, each measured from the brackets open where it starts, and a line that stands elsewhere (an
- * operator's, a parameter's) would move. Any other statement is laid out afresh. */
+ * operator's, a parameter's) would move. Any other statement is laid out afresh. Only the lines up to
+ * the next that starts outside brackets count: from there on each such line is laid out by itself, and
+ * was settled so (see `fmt_render_continued` and `fmt_render_statement`). */
 private fmt_reads_back(lines: Buf[string], indent: usize, width: usize) -> bool
     var opened = false
     for i in 0..<lines.len()
@@ -2471,6 +2516,7 @@ private fmt_reads_back(lines: Buf[string], indent: usize, width: usize) -> bool
         Err(_) -> false
         Ok(g) ->
             for i in 0..<lines.len()
+                if i > 0 && g.lines[i + 1].count > 0 && g.lines[i + 1].brackets == 0 then return true
                 if lines[i] != "" && fmt_width(lines[i]) != fmt_width(lines[i].trim_start()) + indent + g.lines[i + 1].indent then return false
             true
 

@@ -1,0 +1,296 @@
+// expect: exit 0
+// `avin.signal` in programs that real signals are sent to, each this program started again to play a
+// part. A program whose main thread, or any thread, waits for a signal is not deadlocked; one whose
+// threads wait for something else is, whatever it watches in the background. A thread hears a signal
+// while the main thread loops for ever, and ends the program by it after a limit or a second one. A signal
+// ignored as the program starts stays ignored, and still reopens a log, whose thread hides no deadlock. An idle watcher uses next to no processor time.
+import avin.fs
+import avin.io.IoError
+import avin.log
+import avin.process
+import avin.process.{Child, Command, ExitStatus, Exited, Signalled}
+import avin.signal
+import avin.signal.Watch
+import avin.threads.{Channel, sleep, spawn}
+import avin.time.{Duration, hours, millis, seconds}
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+@sysl("avin.rt.scheduler_timers")
+timers() -> long
+
+@sysl("avin.rt.lightweight_parked")
+parked() -> long
+
+me(part: string) -> Command = Command(process.executable().get, part)
+
+// The parts.
+
+ready()
+  println("ready")
+  flush()
+
+// Waits for ever for what nothing sends.
+stuck()
+  println(Channel[int]().receive())
+
+// A library's own thread: waits for `w`, each wait at most `limit` where there is one.
+aside(w: Watch, limit: Option[Duration])
+  _ = spawn(() ->
+    while true
+      limit match
+        None -> w.wait()
+        Some(d) -> _ = w.wait(d))
+  while parked() != 1 do ()
+
+background(sig: int) -> Watch = ok(signal.watch(sig, background = true))
+
+// Ends the program by Interrupt once `limit` has passed since it came, or it comes again.
+insist(limit: Duration)
+  val w = background(signal.Interrupt)
+  _ = spawn(() ->
+    w.wait()
+    if not signal.isWatched(signal.Interrupt)
+      println("heard")
+      flush()
+      _ = w.wait(limit)
+      _ = w.defaultAction())
+
+play(part: string) = part match
+  "main waits" ->
+    val w = ok(signal.watch(signal.Terminate))
+    ready()
+    w.wait()
+    println("terminated")
+  "main waits in the background" ->
+    val w = background(signal.Terminate)
+    ready()
+    w.wait()
+    println("terminated")
+  "main selects in the background" ->
+    val w = background(signal.Terminate)
+    val c = Channel[int]()
+    ready()
+    select
+      w.readable() -> println("terminated", w.take())
+      c.receive() as _ -> println("received")
+  "a thread waits" ->
+    val w = ok(signal.watch(signal.Terminate))
+    val stop = Channel[unit]()
+    _ = spawn(() ->
+      w.wait()
+      stop.close())
+    while parked() != 1 do ()
+    ready()
+    println(stop.receive())
+  "idle" ->
+    val w = ok(signal.watch(signal.Terminate))
+    aside(background(signal.Hangup), None)
+    val before = process.cpuTime()
+    val pending = timers()
+    ready()
+    w.wait()
+    val used = process.cpuTime()
+    val spent = used.user + used.system - before.user - before.system
+    println(pending, if spent < millis(10) then "at rest" else s"$spent")
+  "stuck" ->
+    aside(background(signal.Terminate), None)
+    stuck()
+  "stuck with a limit" ->
+    aside(background(signal.Terminate), Some(hours(1)))
+    stuck()
+  "stuck with short limits" ->
+    aside(background(signal.Terminate), Some(millis(5)))
+    stuck()
+  "stuck beside a select" ->
+    val w = background(signal.Terminate)
+    val closed = Channel[unit]()
+    _ = spawn(() ->
+      select
+        w.readable() -> ()
+        closed.receive() as _ -> ()
+        after hours(1) -> ())
+    while parked() != 1 do ()
+    stuck()
+  "loops" ->
+    insist(millis(200))
+    ready()
+    var n = 1
+    while n > 0 do n = n rem 10 + 1
+  "loops until asked again" ->
+    insist(hours(1))
+    ready()
+    var n = 1
+    while n > 0 do n = n rem 10 + 1
+  "answers itself" ->
+    insist(millis(1))
+    val mine = ok(signal.watch(signal.Interrupt))
+    ready()
+    mine.wait()
+    // The other watch has heard it too, and left it alone.
+    sleep(millis(300))
+    println("mine", background(signal.Interrupt).defaultAction())
+    // The end by a signal writes nothing out.
+    flush()
+    // Without the program's own watch, the one in the background may act.
+    _ = mine.close()
+    _ = background(signal.Interrupt).defaultAction()
+  "ignores" ->
+    val w = ok(signal.watch(signal.Interrupt))
+    val term = ok(signal.watch(signal.Terminate))
+    ready()
+    term.wait()
+    println(w.take(), w.wait(millis(20)), w.defaultAction(), signal.isWatched(signal.Interrupt))
+    val heard = ok(signal.watch(signal.Interrupt, evenIfIgnored = true))
+    _ = process.signal(process.pid(), signal.Interrupt)
+    println(heard.wait(seconds(30)), signal.isWatched(signal.Interrupt))
+    // Closed, it leaves the signal ignored again.
+    _ = heard.close()
+    _ = process.signal(process.pid(), signal.Interrupt)
+    println("still here")
+  "waits for an ignored one" ->
+    val w = ok(signal.watch(signal.Interrupt))
+    ready()
+    w.wait()
+  "reopens" ->
+    val dir = fs.createTempDir("avin-signal").ok.get
+    val sink = log.fileSink(s"$dir/log", hours(1)).ok.get
+    val reopener = log.reopenOnSignal(sink).ok.get
+    _ = fs.rename(s"$dir/log", s"$dir/old")
+    _ = process.signal(process.pid(), signal.Hangup)
+    while not fs.exists(s"$dir/log") do sleep(millis(5))
+    _ = fs.removeDirAll(dir)
+    println("reopened")
+    flush()
+    stuck()
+    reopener.stop()
+  "closes" ->
+    val w = ok(signal.watch(signal.Terminate))
+    _ = process.signal(process.pid(), signal.Terminate)
+    println(w.wait(seconds(30)))
+    _ = process.signal(process.pid(), signal.Terminate)
+    _ = w.close()
+    _ = w.close()
+    println(w.take(), w.take(), signal.isWatched(signal.Terminate), w.defaultAction())
+    ready()
+    sleep(hours(1))
+  "stops" ->
+    val w = ok(signal.watch(signal.TerminalStop))
+    ready()
+    w.wait()
+    println(w.defaultAction())
+    // Watched again once continued.
+    _ = process.signal(process.pid(), signal.TerminalStop)
+    println(w.wait(seconds(30)))
+  "watches nothing" ->
+    ready()
+    stuckAsleep()
+  _ -> fail(part)
+
+stuckAsleep() = sleep(hours(1))
+
+// The parent.
+
+start(c: Command) -> Child
+  val child = ok(c.pipeOutput().errorsToOutput().start())
+  println(ok(child.stdout().readLine()).getOrElse("nothing"))
+  child
+
+// What `child` still writes, and how it ends.
+finish(child: Child)
+  while ok(child.stdout().readLine()) is Some(line) do println(s"  $line")
+  println(s"  ${ok(child.waitFor())}")
+
+// Sends `sig` to a program that has waited a while.
+sent(part: string, sig: int)
+  println(part)
+  val child = start(me(part))
+  sleep(millis(100))
+  ok(child.signal(sig))
+  finish(child)
+
+// A program that ends by itself, as a deadlocked one does: only its first line and how it ended.
+deadlocked(part: string)
+  println(part)
+  val child = ok(me(part).pipeOutput().errorsToOutput().start())
+  var report: List[string] = []
+  while ok(child.stdout().readLine()) is Some(line) do report = report :+ line
+  println(s"  ${report.head}")
+  println(s"  threads: ${report.count(l -> l.contains("thread 1"))}")
+  println(s"  ${ok(child.waitFor()) == Exited(0)}")
+
+main(args: Vector[string])
+  if args.length == 1
+    play(args(0))
+    return
+  sent("main waits", signal.Terminate)
+  sent("main waits in the background", signal.Terminate)
+  sent("main selects in the background", signal.Terminate)
+  sent("a thread waits", signal.Terminate)
+
+  println("idle")
+  val idle = start(me("idle"))
+  sleep(seconds(3))
+  ok(idle.signal(signal.Terminate))
+  finish(idle)
+
+  deadlocked("stuck")
+  deadlocked("stuck with a limit")
+  deadlocked("stuck with short limits")
+  deadlocked("stuck beside a select")
+
+  sent("loops", signal.Interrupt)
+  println("loops until asked again")
+  val looping = start(me("loops until asked again"))
+  ok(looping.signal(signal.Interrupt))
+  println(ok(looping.stdout().readLine()).get)
+  ok(looping.signal(signal.Interrupt))
+  finish(looping)
+  sent("answers itself", signal.Interrupt)
+
+  println("ignores")
+  val ignoring =
+    start(Command("/bin/sh", "-c", "trap '' INT; exec \"$0\" ignores", process.executable().get))
+  ok(ignoring.signal(signal.Interrupt))
+  sleep(millis(100))
+  ok(ignoring.signal(signal.Terminate))
+  finish(ignoring)
+
+  println("waits for an ignored one")
+  val deaf = start(Command(
+    "/bin/sh",
+    "-c",
+    "trap '' INT; exec \"$0\" 'waits for an ignored one'",
+    process.executable().get,
+  ))
+  ok(deaf.signal(signal.Interrupt))
+  sleep(millis(100))
+  println(s"  ${deaf.isAlive()}")
+  ok(deaf.signal(signal.Terminate))
+  finish(deaf)
+
+  println("reopens")
+  val reopening =
+    start(Command("/bin/sh", "-c", "trap '' HUP; exec \"$0\" reopens", process.executable().get))
+  finish(reopening)
+
+  println("closes")
+  val closing = ok(me("closes").pipeOutput().start())
+  for _ in 0..<3 do println(ok(closing.stdout().readLine()).get)
+  ok(closing.signal(signal.Terminate))
+  finish(closing)
+
+  println("stops")
+  val stopping = start(me("stops").inNewGroup)
+  ok(stopping.signal(signal.TerminalStop))
+  while not state(stopping.pid()).startsWith("T") do sleep(millis(20))
+  println("  stopped")
+  ok(stopping.signal(signal.Continue))
+  finish(stopping)
+
+  sent("watches nothing", signal.Terminate)
+
+// The state the platform gives the process `pid`.
+state(pid: long) -> string = Command("ps", "-o", "stat=", "-p", s"$pid").output().get.trim

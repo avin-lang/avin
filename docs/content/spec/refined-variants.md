@@ -286,9 +286,10 @@ is not (``expected `R` for `message`, the first argument of `ActorRef.tell`, fou
 - **A trait the type derives holds of a hidden parameter only by its bounds**, `Sendable` included:
   each value may hold another type there. `Ask`'s `R: Sendable` is what makes `AccountMsg` an
   actor's message type; `data Box` with `Hold[A](value: A)` has no automatic `Display`, and with
-  `Hold[A: Display](value: A)` it has one. A parameter of the type that a refined variant hides,
-  as `T` in `Hide(value: T) -> Tagged[int]`, is the value's own, not the instance's, and is held
-  the same way.
+  `Hold[A: Display](value: A)` it has one. A field that does not need the trait of the parameter,
+  as `door: Door[A]` with `data Door[S](name: string)`, asks for no bound. A parameter of the type
+  that a refined variant hides, as `T` in `Hide(value: T) -> Tagged[int]`, is the value's own, not
+  the instance's, and is held the same way.
 - **An `is` test or a binding takes apart no field of a hidden type**: the code its names reach is
   not one arm. `if m is Ask(_, _)` tests the variant, and a field whose type every value of the
   variant shares may be matched and bound; `if m is Ask(q, _)` is an error, which says to take the

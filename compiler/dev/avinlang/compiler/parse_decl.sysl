@@ -863,14 +863,20 @@ private parse_range_pattern(p: *Parser) -> &Pattern
     val inclusive = p.accept("..")
     if !inclusive then p.expect("..<")
     val upper = parse_pattern_atom(p)
+    val held = p.named_bounds.len()
     val low = literal_of(p, lower)
     val high = literal_of(p, upper)
+    val between = if inclusive then " <= " else " < "
+    bounds_in(p, held, lower.span.to(upper.span), "", pattern_text(p, lower.span) + " <= ", between + pattern_text(p, upper.span))
     Pattern(lower.span.to(upper.span), Range(low, high, inclusive))
 
 private literal_of(p: *Parser, pattern: &Pattern) -> &Expr = bound_of(p, pattern, "a range pattern's bounds are literals")
 
 private bound_of(p: *Parser, pattern: &Pattern, message: string) -> &Expr = pattern.kind match
     Literal(value) -> value
+    Name(name) if p.holds_bounds ->
+        p.named_bounds.push(NamedBound(pattern.span, message, name, pattern.span, "", "", ""))
+        Expr(pattern.span, Invalid)
     _ ->
         p.report.add(error(pattern.span, message))
         Expr(pattern.span, Invalid)
@@ -888,6 +894,96 @@ private bound_builtin(p: *Parser, pattern: &Pattern) -> &Pattern = builtin_name_
     None -> pattern
 
 builtin_bound(name: string) -> string = s"`$name` is a built-in type, so a pattern cannot bind it: alone it tests for the type, and `n: $name` binds the value as one"
+
+/** A name written as a bound of a range or comparison pattern, where a literal belongs, and what is
+ * said of it. `shape` is that pattern, which tests the value `bound` names between `before` and
+ * `after`; `bound` is empty where it binds none. */
+struct NamedBound
+    at: Span
+    message: string
+    name: string
+    shape: Span
+    bound: string
+    before: string
+    after: string
+
+/** A pattern as it is written with a name in place of the bounds it may not have, and the test of that
+ * name that says what they meant. */
+struct BoundsTest
+    pattern: string
+    test: string
+
+private pattern_text(p: *Parser, at: Span) -> string = from_utf8_unchecked(p.src.text(at))
+
+// Gives the bounds held since `from` the pattern `shape` they are written in.
+private bounds_in(p: *Parser, from: usize, shape: Span, bound: string, before: string, after: string)
+    for i in from..<p.named_bounds.len()
+        val b = p.named_bounds[i]
+        p.named_bounds[i] = NamedBound(b.at, b.message, b.name, shape, bound, before, after)
+
+/** Reports the names held as bounds, the first with `hint`. */
+report_bounds(p: *Parser, hint: string)
+    for i in 0..<p.named_bounds.len()
+        val b = p.named_bounds[i]
+        p.report.add(error(b.at, b.message + (if i == 0 then hint else "")))
+    p.named_bounds = buf()
+
+/** The pattern or patterns at `whole` with a test in place of the bounds held: `Some(n)` and `n < limit`
+ * for `Some(n < limit)`. `None` where bounds of several patterns are held, where the test would hold
+ * for one alternative only, or where the file declares no value of a bound's name. */
+bounds_test(p: *Parser, whole: Span) -> Option[BoundsTest]
+    if p.named_bounds.len() == 0 then return None
+    val first = p.named_bounds[0]
+    val text = pattern_text(p, whole)
+    if text.bytes.len > 60 || text.contains("\n") || text.contains("|") then return None
+    for b in p.named_bounds
+        if b.shape.start != first.shape.start || b.name == first.bound || !declares_value(p, b.name, true) then return None
+    // `limit < n` reads as a new name `limit` below `n`, which is not what it means where `limit` is
+    // a value.
+    if first.bound != "" && declares_value(p, first.bound, false) then return None
+    var bound = first.bound
+    if bound == ""
+        for fresh in ["x", "y", "z", "v", "w"]
+            if bound == "" && !names_word(text, fresh) then bound = fresh
+    if bound == "" then return None
+    val pattern = pattern_text(p, Span(whole.start, first.shape.start)) + bound + pattern_text(p, Span(first.shape.end, whole.end))
+    Some(BoundsTest(pattern, first.before + bound + first.after))
+
+// Whether the file declares a value `name` with `val` or `var`, or, with `typed`, a parameter or a
+// field, `name: T`.
+private declares_value(p: *Parser, name: string, typed: bool) -> bool
+    val items = p.toks.items
+    for i in 0..<items.len()
+        if p.spelling(items[i]) != name then continue
+        if i > 0
+            val before = p.spelling(items[i - 1])
+            if before == "val" || before == "var" then return true
+        if typed && i + 1 < items.len() && p.spelling(items[i + 1]) == ":" then return true
+    false
+
+/** Whether `word` stands in `text` with no letter, digit or `_` beside it. */
+names_word(text: string, word: string) -> bool
+    val n = word.bytes.len
+    for i in 0..<text.bytes.len
+        if i + n > text.bytes.len then return false
+        if text[i..<i + n] != word then continue
+        val before = i > 0 && ascii_word_byte(text.bytes[i - 1])
+        val after = i + n < text.bytes.len && ascii_word_byte(text.bytes[i + n])
+        if !before && !after then return true
+    false
+
+/** Whether `b` may stand inside a name. */
+ascii_word_byte(b: u8) -> bool =
+    u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || u8('0') <= b <= u8('9') || b == u8('_')
+
+/** Whether a `not` or `!` stands before `left`, the value an `is` tests. */
+follows_negation(p: *Parser, left: &Expr) -> bool
+    var i = p.toks.position
+    while i > 0
+        i -= 1
+        val t = p.toks.items[i]
+        if t.span.end <= left.span.start then return p.spelling(t) == "not" || p.spelling(t) == "!"
+    false
 
 // `n + k` and the comparison patterns: `n < k`, `n <= k`, `n > k`, `n >= k`, and a bound before
 // the name, `lo <= n` or `lo <= n < hi`, with `<` or `<=` on either side. The name may be `_`.
@@ -914,7 +1010,20 @@ private parse_comparison_pattern(p: *Parser) -> &Pattern
     p.toks.advance()
     if binder(first)
         val limit = parse_pattern_atom(p)
+        // `low <= n < high`: the name is the one between, and what stands before it is a bound.
+        if first.kind is Name(_) && limit.kind is Name(between) && (p.at("<") || p.at("<=")) && (op == "<" || op == "<=")
+            val held = p.named_bounds.len()
+            val low = bound_of(p, first, "a comparison pattern compares a name with a literal")
+            val upper_op = p.ahead(0)
+            p.toks.advance()
+            val top = parse_pattern_atom(p)
+            val high = bound_of(p, top, "a comparison pattern compares with a literal")
+            val span = first.span.to(top.span)
+            bounds_in(p, held, span, between, pattern_text(p, Span(first.span.start, limit.span.start)), pattern_text(p, Span(limit.span.end, top.span.end)))
+            return Pattern(span, Bounded(limit, Some(PatternBound(low, op == "<=")), Some(PatternBound(high, upper_op == "<="))))
+        val held = p.named_bounds.len()
         val value = bound_of(p, limit, "a comparison pattern compares with a literal")
+        bounds_in(p, held, first.span.to(limit.span), if first.kind is Name(n) then n else "", "", pattern_text(p, Span(first.span.end, limit.span.end)))
         val bound = PatternBound(value, op == "<=" || op == ">=")
         val span = first.span.to(limit.span)
         if at_comparison(p)
@@ -934,7 +1043,9 @@ private parse_comparison_pattern(p: *Parser) -> &Pattern
     val upper_op = p.ahead(0)
     p.toks.advance()
     val limit = parse_pattern_atom(p)
+    val held = p.named_bounds.len()
     val high = bound_of(p, limit, "a comparison pattern compares with a literal")
+    bounds_in(p, held, first.span.to(limit.span), if name.kind is Name(n) then n else "", pattern_text(p, Span(first.span.start, name.span.start)), pattern_text(p, Span(name.span.end, limit.span.end)))
     Pattern(first.span.to(limit.span), Bounded(name, lower, Some(PatternBound(high, upper_op == "<="))))
 
 private at_comparison(p: *Parser) -> bool = p.at("<") || p.at("<=") || p.at(">") || p.at(">=")
@@ -1546,11 +1657,17 @@ private parse_clause(p: *Parser, scoped: bool) -> Clause
     p.toks.advance()
     p.expect("(")
     var patterns: Buf[&Pattern] = buf()
+    p.holds_bounds = true
     if !p.at(")")
         loop
             patterns.push(parse_pattern(p))
             if !p.accept(",") || p.at(")") then break
+    p.holds_bounds = false
     p.expect(")")
+    val test = if p.at("=") then bounds_test(p, start.to(p.ended())) else None
+    report_bounds(p, test match
+        Some(t) -> s"; to compare with a value, write `${t.pattern} | ${t.test} =`"
+        None -> "")
     var bodies: Buf[GuardedBody] = buf()
     if p.accept("|")
         val guard = expression(p, 3)
@@ -1713,7 +1830,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
     if one_line
         val whole = start.to(p.ended())
         refuse_indented_derives(p, DerivesHeader("data", name, true))
-        refuse_invariant_block(p)
+        variants[0].invariants = parse_invariant_block(p)
         return DataDecl(annotations, whole, name, type_params, variants, derives)
     val header_end = p.ended()
     // Between the header and its variants, `derives` at the header's own depth.
@@ -1724,6 +1841,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         variants.push(Variant(start.to(header_end), name, buf(), buf(), buf(), None))
         return DataDecl(annotations, start.to(header_end), name, type_params, variants, derives)
     p.expect_kind(Indent, "expected indented data variants")
+    var invariants: Buf[ContractClause] = buf()
     loop
         if p.toks.at_end() || p.accept_kind(Dedent) then break
         if p.accept_kind(Newline) then continue
@@ -1737,7 +1855,7 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
             skip_line(p)
             continue
         if invariant_ahead(p, 0)
-            refuse_invariant(p, true)
+            invariants.push(parse_contract_clause(p, false))
             continue
         val variant_annotations = parse_inline_annotations(p)
         // An annotation may stand on the line before its variant.
@@ -1758,12 +1876,23 @@ private parse_data(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Da
         if p.at("(") then fields = parse_params(p, false)
         var result: Option[&TypeExpr] = None
         if p.accept("->") then result = Some(parse_type(p))
-        variants.push(Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result))
+        var made = Variant(at.to(p.ended()), variant, fields, variant_annotations, variant_params, result)
         if p.at("derives") then refuse_derives(p, DerivesHeader("variant", name, false))
         else refuse_indented_derives(p, DerivesHeader("variant", name, false))
-        refuse_invariant_block(p)
+        made.invariants = parse_invariant_block(p)
+        if made.invariants.len() > 0 && fields.len() == 0
+            for clause in made.invariants
+                p.report.add(error(clause.span, s"`$variant` has no fields, so an invariant on it says nothing"))
+            made.invariants = buf()
+        variants.push(made)
         if p.toks.position == before then p.toks.advance()
-    DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives)
+    // A type written with invariants and no variants is the one variant with no fields.
+    if variants.len() == 0 && invariants.len() > 0
+        for clause in invariants
+            p.report.add(error(clause.span, s"`$name` has no fields, so an invariant on it says nothing"))
+        variants.push(Variant(start.to(header_end), name, buf(), buf(), buf(), None))
+        invariants = buf()
+    DataDecl(annotations, start.to(p.ended()), name, type_params, variants, derives, invariants)
 
 // `class Name[T](params): Parent(args), Trait derives Eq` and an optional indented body of fields,
 // methods and statements, each possibly `private`; `open` or `abstract` may come first. `private`
@@ -1790,8 +1919,9 @@ private parse_class(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
         loop
             derives.push(parse_type(p))
             if !p.accept(",") then break
-    val members = parse_class_body(p, name, DerivesHeader("class", name, params.len() > 0))
-    ClassDecl(annotations, start.to(p.ended()), name_span, name, modifier, modifier_span, type_params, params, parents, derives, members, false, private_constructor)
+    var invariants: Buf[ContractClause] = buf()
+    val members = parse_class_body(p, name, &invariants, DerivesHeader("class", name, params.len() > 0))
+    ClassDecl(annotations, start.to(p.ended()), name_span, name, modifier, modifier_span, type_params, params, parents, derives, members, false, private_constructor, invariants)
 
 /** The declaration a `derives` out of place comes after: `kind` is `data`, `class`, `object`, `trait`,
  * or `variant`, whose `name` is its data type's, or "" for any other. `fields` says whether its header
@@ -1880,8 +2010,9 @@ private parse_object(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &
     val parents = parse_parents(p)
     val header = DerivesHeader("object", name, false)
     if p.at("derives") then refuse_derives(p, header)
-    val members = parse_class_body(p, name, header)
-    ClassDecl(annotations, start.to(p.ended()), name_span, name, "", start, buf(), buf(), parents, buf(), members, true, false)
+    var invariants: Buf[ContractClause] = buf()
+    val members = parse_class_body(p, name, &invariants, header)
+    ClassDecl(annotations, start.to(p.ended()), name_span, name, "", start, buf(), buf(), parents, buf(), members, true, false, invariants)
 
 // `trait Name[+T]: Required, Other` and an optional indented body of methods, each with or without
 // a body. A trait is recorded as a class whose modifier is `trait`; it takes no parameters, since it
@@ -1899,8 +2030,9 @@ private parse_trait(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &C
     val parents = parse_parents(p)
     val header = DerivesHeader("trait", name, false)
     if p.at("derives") then refuse_derives(p, header)
-    val members = parse_class_body(p, name, header)
-    ClassDecl(annotations, start.to(p.ended()), name_span, name, "trait", modifier_span, type_params, buf(), parents, buf(), members, false, false)
+    var invariants: Buf[ContractClause] = buf()
+    val members = parse_class_body(p, name, &invariants, header)
+    ClassDecl(annotations, start.to(p.ended()), name_span, name, "trait", modifier_span, type_params, buf(), parents, buf(), members, false, false, invariants)
 
 /** The private class of the values Sysl makes of the `@sysl` trait `t`, where it is one: a handle on
  * the Sysl trait, conforming to `t`, whose traps name `t`. The checker gives it a method bound to the
@@ -1996,8 +2128,10 @@ private parse_impl(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &Im
     val name = target.kind match
         Named(path, _) -> path
         _ -> "impl"
-    val members = parse_class_body(p, name)
-    ImplDecl(start.to(p.ended()), type_params, trait_name, target, members, false, None)
+    var invariants: Buf[ContractClause] = buf()
+    val members = parse_class_body(p, name, &invariants)
+    refuse_impl_invariants(p, invariants)
+    ImplDecl(start.to(p.ended()), type_params, trait_name,target, members, false, None)
 
 // `derive Trait for T` and an indented body: the trait's methods, written once for every type that
 // derives it, `T` standing for that type.
@@ -2011,12 +2145,20 @@ private parse_derive(p: *Parser, start: Span, annotations: Buf[Annotation]) -> &
     val name = declared_name(p, "the type a template is written for")
     var type_params: Buf[TypeParam] = buf()
     type_params.push(TypeParam(name_at.to(p.ended()), name, Invariant, buf(), s"${p.src.name}:${name_at.start}", None, buf()))
-    val members = parse_class_body(p, name)
+    var invariants: Buf[ContractClause] = buf()
+    val members = parse_class_body(p, name, &invariants)
+    refuse_impl_invariants(p, invariants)
     ImplDecl(start.to(p.ended()), type_params, Some(trait_name), TypeExpr(name_at.to(name_at), Named(name, buf())), members, true, None)
 
-// The indented body of a class or an object: fields, methods and statements, one per line. `header` is
-// the declaration's, for a `derives` written in the body.
-private parse_class_body(p: *Parser, name: string, header: DerivesHeader = DerivesHeader("", "", false)) -> Buf[ClassMember]
+// An impl adds methods to a type whose values are made elsewhere, so it states nothing of them.
+private refuse_impl_invariants(p: *Parser, invariants: Buf[ContractClause])
+    for clause in invariants
+        p.report.add(error(clause.span, "an impl declares no invariant: it stands in the body of the type itself, whose values it is true of"))
+
+// The indented body of a class or an object: fields, methods and statements, one per line, and its
+// `invariant` clauses, which go to `invariants`. `header` is the declaration's, for a `derives`
+// written in the body.
+private parse_class_body(p: *Parser, name: string, invariants: *Buf[ContractClause], header: DerivesHeader = DerivesHeader("", "", false)) -> Buf[ClassMember]
     var members: Buf[ClassMember] = buf()
     val indented = p.accept_kind(Indent)
     if indented
@@ -2033,7 +2175,7 @@ private parse_class_body(p: *Parser, name: string, header: DerivesHeader = Deriv
             if p.at("@") && p.ahead(1) == "tests"
                 _ = parse_annotations(p, false)
                 continue
-            if invariant_ahead(p, 0) then refuse_invariant(p, false)
+            if invariant_ahead(p, 0) then invariants.push(parse_contract_clause(p, false))
             else members.push(parse_class_member(p))
             if p.toks.position == before then p.toks.advance()
             if !p.toks.at_end() && !p.at_kind(Newline) && !p.at_kind(Dedent) && !after_block(p)

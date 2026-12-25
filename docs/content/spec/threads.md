@@ -246,6 +246,9 @@ spawnOnMain(() ->
 | `scope.spawnOnMain(body, stack)` | The same, as one of the scope's threads, which it waits for and cancels |
 | `runMainThreads()` | Runs each pinned thread ready now, until it waits or ends, and answers how many ran |
 | `isPinnedToMain()` | Whether the calling code runs on a pinned thread |
+| `mainThreadsReady()` | Whether a pinned thread is ready and waits for the main thread to run it |
+| `setMainWaker(wake)` | Has `wake` called when a pinned thread is ready and the main thread is outside Avin's own waits |
+| `clearMainWaker()` | Has nothing called from then on, and answers once a call under way has returned |
 
 - **It runs on the main thread only, and never beside the main thread's own code.** Only the main
   thread runs a pinned thread: when it calls `runMainThreads()`, which the [frame
@@ -253,6 +256,19 @@ spawnOnMain(() ->
   join, a channel, a future, a select or a sleep, so the main thread joining a pinned thread runs it.
   A pinned thread made ready while the main thread computes waits for it. A wait of the main thread
   on a connection, or in a call that blocks it in the system, runs none.
+- **A loop that sleeps in the system is woken for it.** A
+  library whose loop owns the main thread and sleeps in a window system's wait for events gives
+  `setMainWaker` what ends that sleep, and keeps one order: it handles its events, calls
+  `runMainThreads()`, and sleeps only where `mainThreadsReady()`, asked last, answers `false`. A thread
+  ready by then is seen by the question, and one ready after it has `wake` called after it, so no
+  thread is left waiting, provided a wake that comes before the sleep begins ends the sleep, as an
+  event on a queue does. `wake` runs on a thread of the runtime's own, one call at a time, with no lock
+  held around it, so it is any function another thread may run, checked as `spawn`'s body is: a
+  binding, or Avin code that allocates and takes locks. The threads made ready before a call begins
+  share it, and a call may come for a thread that has just run. It must not wait for the main thread.
+  Setting another replaces it, and once `setMainWaker` or `clearMainWaker` returns, no call of the one
+  before is running or will begin. Both are the main thread's to call; on another thread they stop the
+  program. A waker hides no deadlock.
 - **It parks, and carries on on the main thread.** A pinned thread waiting on anything parks, the
   main thread goes on with its frame or its own wait, and whatever ends the wait, another thread, a
   timer or the main thread itself, makes it ready for the main thread again. Ready pinned threads run
@@ -306,7 +322,7 @@ error: the lambda passed to `spawn` may use only sendable values from around it,
 
 A captured `var` lives in a box on the heap that the closure would share with the code that made
 it, so it is never captured for another thread, whatever its type: the closure copies it into a
-`val` first, or the two share an `Atomic`. A closure is checked by what it captures, the closures
+`val` first, or the two share an `Atomic`, or a `Mutex` where the value is itself mutable. A closure is checked by what it captures, the closures
 it makes and the local functions it calls included; a method value captures its object, so
 `spawn(counter.tick)` needs a sendable `counter`; and a by-name body, as `Future(body)` takes, is a
 closure too. A function value of a plain function type is not sendable, since its type does not say
@@ -1439,9 +1455,15 @@ moment
 
 - no lightweight thread is running or ready, so every one waits too, and
 - nothing outside the threads can end a wait: no timer is set (a sleep, a wait with a limit, an
-  `ask`'s limit, an actor's timer, a signal watch's `wait`), no thread waits on a socket, no thread
+  `ask`'s limit, an actor's timer), no thread waits on a socket or for a signal, no thread
   the program did not start is attached, and no callback that such a thread may call
   ([`@threaded`](/spec/sysl-bindings/#callbacks)) is held.
+
+**A signal can still come, so a program with a thread waiting for one is not deadlocked**, a server
+whose `main` waits for `Terminate` among them. **A watch made in the background is the exception**: a
+thread's wait for its signal, and that wait's time limit, are left out of the check and of the report,
+so a library that listens for a signal hides no deadlock of the program's. `main`'s own wait for a
+signal always counts, whichever watch it is for ([`avin.signal`](/spec/system-library/#avinsignal)).
 
 A thread in a blocking call (a [`blocking`](/spec/sysl-bindings/#calls-that-wait) binding, reading
 input, waiting for a command to end) is running, so a program with one is never deadlocked, and
@@ -1456,14 +1478,25 @@ which wait for work by design and are as many as the machine has processors, are
 thread waits on is one of: a lock (a mutex's), a condition, a thread to end (a join), receiving from
 a channel, sending to a full channel, a future, or a select, `waiting in a select on 2 channels`,
 which counts its arms that name a channel. A select with an `after` is a wait with a limit, whose
-timer can always end it, so it is never part of a deadlock. The report goes to standard error after what the
+timer can always end it, so it is never part of a deadlock, unless a signal in the background is among
+what it waits on. The report goes to standard error after what the
 program had printed is flushed, the exit hooks run after it, and the program ends as a trap ends it.
 
 Under each thread, a line each, comes where the program waits, `at`, the call into the library that
 has not returned, and, but for `main`, `started at`, where the program started the thread. A wait
 inside a library function is placed at the program's call of that function.
 
-A channel only an actor could fill is a common cause, and an actor waiting for mail has no thread to
+Where every thread of a [pool](#futures) waits, what was given to the pool and never started is a likely
+cause, and no thread of the list shows it, so the report says how many futures and tasks that is:
+
+```text
+  never started: 3 futures or tasks, every thread of their pool waiting
+```
+
+A body waiting for a lock or a channel inside [`blocking`](#futures) leaves its place to another, and
+they start. With none left there is no such line.
+
+A channel only an actor could fill is a common cause too, and an actor waiting for mail has no thread to
 list, so the report ends with the live [actors](/spec/actors/) that are idle, by the names their
 references are shown by and in the order they started: `idle actors: Room#1, Person#2, Person#3`. After
 the first ten it says how many are left, `and 2 more`; with none idle there is no such line. An actor
