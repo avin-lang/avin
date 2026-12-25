@@ -21725,6 +21725,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   would be unlike every other `Any` parameter, a collection of such values or generic code would still
   reach them, and a class with no `Display` prints today); showing a class's constructor parameters too
   (they may be private, and a class says what it shows by declaring `Display`).
+- Proposed (branch `tour-checks`; [what givens are for](/spec/contextual-parameters/#what-givens-are-for)):
+  **the standard library's types that hold plain values are refused as a given's type and a contextual
+  parameter's, as built-in types are**: every type of the core library with type arguments (the
+  collections and their traits, `Option`, `Either`, `Result`), `Range`, `BitSet`, `BigInt`, `BigDecimal`,
+  `Rational`, `Complex`, `Quaternion` and the mutable collections. WHY: a given `Vector[int]` would be given
+  wherever a `Vector[int]` is asked for, the reason `int` is refused, and that these are declared as
+  classes is the library's own affair. No library module or package used one; two tests kept a log in a
+  `Buffer[string]`. ALTERNATIVES: refusing only what a literal makes (a `Buffer` and an `Option` say no
+  more of themselves); refusing every library type (a `Writer` or a `Logger` is what a given is for);
+  leaving them allowed and saying so (the rule would then turn on how the library is written).
 
 ## Open
 
