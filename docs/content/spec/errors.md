@@ -241,7 +241,8 @@ save(text: string)
 ```
 
 Reading it anywhere, a lambda included, is enough; `_ = e` drops it on purpose. `val _ = e` says as
-much, as does a name that begins with `_`, and neither is warned of.
+much, as does a name that begins with `_`, and neither is warned of. A value entered in `avin repl`,
+named or not, isn't either: it has been shown, and a later input may read it.
 
 ### A function thrown away is warned of
 

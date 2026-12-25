@@ -22061,3 +22061,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   a code point as an `int`. WHY: a yes-or-no question of a character reads as `isLetter` does.
   ALTERNATIVES: a pair of functions, `isModifierCombiningMark(c)` of a `char` and of an `int`, in the
   form of the module's other properties.
+
+- Settled on the user's delegation 2026-12-25 (branch `repl-unread-result`): **a file with an error whose report has more
+  diagnostics than are shown is reported without its warnings**, and the count says how many errors
+  there are. A report that fits still shows both. WHY: the ones shown are the first by place, so five
+  warnings above an error hid what stopped the program. ALTERNATIVES: errors first, then warnings up
+  to the limit, which breaks the order of places; no limit on errors, which prints pages for one slip.
+
+- Settled on the user's delegation 2026-12-25 (branch `repl-unread-result`): **a `Result` an input of `avin repl` answers or
+  keeps in a `val` of its own is not [warned of as never read](/spec/errors/#a-result-kept-and-never-read-is-warned-of)**;
+  one inside a function or a block of the input is. WHY: the value has been shown, and a later input
+  may read it. ALTERNATIVES: exempt only the unnamed `resN`, which warns of a `val` before its reader
+  can be typed.

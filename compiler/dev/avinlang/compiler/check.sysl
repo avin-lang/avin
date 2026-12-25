@@ -1285,9 +1285,19 @@ struct Checked
     render(self) -> string
         var out = ""
         for u in self.units
-            if u.report.has_errors() then out = out + u.report.render(u.src)
+            if u.report.has_errors() then out = out + rendered_report(u.report, u.src)
         out
 end Checked
+
+/** `report` rendered against `src`. A report shows only its first few diagnostics, so one that holds
+ * more than it shows, an error among them, is rendered without its warnings: they never take the place
+ * of what stops the program. */
+rendered_report(report: Report, src: Source) -> string
+    if report.limit == 0 || report.len() <= report.limit || !report.has_errors() then return report.render(src)
+    var errors = Report(buf(), report.limit)
+    for i in 0..<report.len()
+        if report.at(i).is_error() then errors.add(report.at(i))
+    errors.render(src)
 
 /** The core library's module. Its public declarations are seen by every file without an import, and
  * the built-in types belong to it. */
@@ -21549,12 +21559,30 @@ private warn_unread_results(c: *Checker)
     for id in 0..<c.symbols.len()
         if id >= c.bodies.len() then break
         if c.bodies[id] is Some(body) then note_reads(c.symbols[id].root.unwrap_or(id), body, &read)
+    note_shown_at_prompt(c, &read)
     for (key, k) in c.kept_results
         if c.units[k.unit].foreign || read.get(key) is Some(_) || k.local >= c.locals[k.root].len() then continue
         val local = c.locals[k.root][k.local]
         if local.name != k.name then continue
         if checked_answer(c, zonk(c, local.ty)) is Some("Result")
             c.units[k.unit].report.add(warning(k.at, s"`${k.name}` holds a `Result` that is never read, so a failure goes unseen; handle it (`?`, `match`, `getOrElse`), or write `_ = …` to drop it on purpose"))
+
+// Marks as read each `val` a REPL's input makes at its own level, the `resN` of an expression among
+// them: its value has been shown, and a later input may read it. One in a block of the input or in a
+// function is seen by neither.
+private note_shown_at_prompt(c: *Checker, read: *Map[string, bool])
+    if c.lines_shown.file == "" then return
+    val main = c.scope.get(qualified(c.root_module, "main")) match
+        Some(ids) -> if ids.len() > 0 then ids[0] else return
+        None -> return
+    if main >= c.bodies.len() then return
+    if c.bodies[main] is Some(body) then note_own_vals(main, body, read)
+
+private note_own_vals(root: usize, body: &TExpr, read: *Map[string, bool])
+    if body.kind is Let(x, _) then read.put(s"$root:$x", true)
+    elif body.kind is Block(items)
+        for item in items
+            if item.kind is Let(x, _) then read.put(s"$root:$x", true)
 
 private note_reads(root: usize, e: &TExpr, read: *Map[string, bool])
     if e.kind is Local(x) then read.put(s"$root:$x", true)
