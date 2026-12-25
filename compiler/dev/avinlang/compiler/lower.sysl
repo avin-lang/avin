@@ -811,10 +811,16 @@ private is_class_constructor(program: TProgram, id: usize) -> bool
         Some(k) -> symbol.constructor && program.classes[k].constructor == id
         None -> false
 
-/** Whether function `id` makes an object that is held to an invariant, which its caller's site is
- * reported with. */
-guarded_constructor(program: TProgram, id: usize) -> bool =
-    is_class_constructor(program, id) && program.classes[program.symbols[id].owner_class.unwrap()].guards.len() > 0
+/** Whether function `id` makes an object and holds it to its invariants, which its caller's site is
+ * reported with: a class's constructor, or the function that does so for it (`ClassSymbol.proving`). */
+guarded_constructor(program: TProgram, id: usize) -> bool
+    val owner = program.symbols[id].owner_class match
+        Some(k) -> program.classes[k]
+        None -> return false
+    if owner.guards.len() == 0 then return false
+    owner.proving match
+        Some(f) -> f == id
+        None -> is_class_constructor(program, id)
 
 /** Whether a function has no code: an abstract method, or an abstract class's or a trait's constructor. */
 private never_compiled(program: TProgram, id: usize) -> bool
@@ -4769,9 +4775,16 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             val made = l.program.symbols[f.symbol].module_name == CoreModule && l.program.sources[l.unit].name == TupleImplsFile
             if l.locating && !made then declare_variables(l, symbol, f.symbol, f.locals)
             enter_contract(l, f.contract)
-            l.tail_calls = !guaranteed && !is_class_constructor(l.program, f.symbol)
+            // What the clauses of an object's invariants call is not checked, as in a check of them.
+            val answering = answers_for_object(f.contract)
+            val checking = fresh(l, MInt(32))
+            if answering
+                l.insts.push(Load(checking, CheckingWord))
+                l.insts.push(Store(CheckingWord, ConstInt(32, 1)))
+            l.tail_calls = !guaranteed && !answering && !is_class_constructor(l.program, f.symbol)
             val result = lower_at(l, body, true)
             l.tail_calls = false
+            if answering then l.insts.push(Store(CheckingWord, Value(checking)))
             // A class's object is made by its constructor and complete when the constructor is.
             if is_class_constructor(l.program, f.symbol) then l.insts.push(Publish)
             l.exit_span = last_part(body).span

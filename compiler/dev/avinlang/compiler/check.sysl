@@ -183,6 +183,11 @@ struct ClassSymbol
     /** The function checking the `invariant` clauses it declares, where it has any
      * (`declare_class_invariants`). */
     invariant: Option[usize] = None
+    /** The function answering what a failure of them would say. */
+    broken: Option[usize] = None
+    /** The function making an object with the constructor and then checking it, where a derived `build`
+     * makes one of the class: the constructor then checks nothing (`unproven_object`). */
+    proving: Option[usize] = None
     /** Those functions of every clause its objects are held to: of its superclasses, the furthest
      * first, of its traits, and its own. */
     guards: Buf[usize] = buf()
@@ -1045,6 +1050,8 @@ struct Checker
     /** Whether the data value about to be made has its invariants left unchecked (`Unproven`): read,
      * and cleared, where it is made. */
     unproven: bool = false
+    /** The locals keeping an object made with its invariants left unchecked, as `root.local`. */
+    unproven_objects: Map[string, bool] = map()
     /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
      * clause, or the operand of an `old`, which decides what `result` and `old` mean. */
     contract_mode: u8 = 0
@@ -19159,7 +19166,8 @@ private check_contract(c: *Checker, id: usize)
 // the trap's own, the message or the condition as written and the values it compared.
 private broken_invariant_body(c: *Checker, id: usize) -> &TExpr
     val clauses = c.contracts.get(id).unwrap_or(no_contract()).requires
-    c.contracts.put(id, no_contract())
+    val of_object = c.symbols[id].owner_class is Some(_)
+    c.contracts.put(id, if of_object then TContract(buf(), buf(), buf(), None, c.invariant_types.get(id).unwrap_or("")) else no_contract())
     val prefix = s"invariant of ${c.invariant_types.get(id).unwrap_or("")} failed: "
     var rest: &TExpr = TExpr(c.symbols[id].decl.span, Str, StrConst(""))
     for k in 0..<clauses.len()
@@ -19240,6 +19248,22 @@ private broken_invariant(c: *Checker, at: Span, id: usize, variant: Option[usize
         for x in fields
             args.push(check_expr(c, x, None))
     TExpr(at, Str, Call(f, args, data_args(c, id, made.ty, buf())))
+
+// The same of the object `value` and the clauses its class, or a class or trait it has, `holder`, declares
+// (`BrokenObject`).
+private broken_object(c: *Checker, at: Span, holder: usize, value: &Expr) -> &TExpr
+    val made = check_expr(c, value, None)
+    val f = c.classes[holder].broken match
+        Some(f) -> f
+        None -> return TExpr(at, Str, StrConst(""))
+    val type_args = trait_view(c, made.ty, holder) match
+        Some(t) -> *t match
+            Class(_, _, own) -> own
+            _ -> buf()
+        None -> buf()
+    var args: Buf[&TExpr] = buf()
+    args.push(made)
+    TExpr(at, Str, Call(f, args, type_args))
 
 // A clause of function `id` with no message whose condition is a comparison: the condition with each
 // operand whose value its failure shows kept in a local as it is evaluated, so none is evaluated
@@ -21331,8 +21355,9 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         c.unproven = true
         val made = check_expr(c, value, expected)
         c.unproven = false
-        made
+        unproven_object(c, made)
     BrokenInvariant(data, variant, value, fields) -> broken_invariant(c, e.span, data, variant, value, fields)
+    BrokenObject(holder, value) -> broken_object(c, e.span, holder, value)
     DiscreteAttribute(alias, op, value) -> discrete_attribute(c, e.span, alias, op, value)
     Member(target, name) ->
         // The rewritten use is judged as this one is, by the caller, so it is checked as used.
@@ -41299,20 +41324,17 @@ private narrowed_fields_reported(c: *Checker, x: usize, variants: Buf[ShapeVaria
         _ -> buf()
     val site = c.derived[x].site
     var ok = true
-    // A class's constructor checks its invariants and stops the program where one is broken, which what
-    // comes from outside must not do.
-    if *zonk(c, c.derived[x].target) is Class(k, _, _)
-        if c.classes[k].guards.len() > 0
-            derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: it is a class with invariants, and a derived `build` cannot yet report one that a value read from outside breaks; write the impl, checking the values before it makes the object")
-            return false
     // The hook a broken invariant is reported through takes the variant's shape.
-    if *zonk(c, c.derived[x].target) is Data(id, _, _)
-        var held = false
-        for i in 0..<c.data[id].variants.len()
-            if has_invariants(c, id, i) then held = true
-        if held && !invalid_hook(c, methods, "VariantShape")
-            ok = false
-            derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: it has invariants, which `build` checks, and the builder `${type_name(b)}` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one")
+    var held = false
+    *zonk(c, c.derived[x].target) match
+        Data(id, _, _) ->
+            for i in 0..<c.data[id].variants.len()
+                if has_invariants(c, id, i) then held = true
+        Class(k, _, _) -> held = c.classes[k].guards.len() > 0
+        _ -> ()
+    if held && !invalid_hook(c, methods, "VariantShape")
+        ok = false
+        derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: it has invariants, which `build` checks, and the builder `${type_name(b)}` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one")
     if invalid_hook(c, methods, "FieldShape") then return ok
     for v in variants
         for f in v.fields
@@ -41377,29 +41399,34 @@ private variant_build(c: *Checker, x: usize, at: Span, site: DeriveSite, v: Shap
         if f.variadic then passed = Expr(at, Splice(local(at, f.name)))
         made.push(Argument(at, None, passed, false))
     val value = if v.fields.len() == 0 && site.data then Expr(at, Name(v.name)) else Expr(at, Call(Expr(at, Name(v.name)), made))
-    val id = if site.data then *zonk(c, c.derived[x].target) match
-        Data(id, _, _) -> Some(id)
-        _ -> None
-    else None
-    if id is None || !has_invariants(c, id.unwrap(), i)
+    // What asks each list of clauses the value is held to what is broken, in the order they are checked.
+    var asked: Buf[&Expr] = buf()
+    val made_value = local(at, "__shape_made")
+    *zonk(c, c.derived[x].target) match
+        Data(id, _, _) ->
+            var parts: Buf[&Expr] = buf()
+            for f in v.fields
+                parts.push(local(at, f.name))
+            if c.data[id].variants[i].invariants.broken is Some(_) then asked.push(Expr(at, BrokenInvariant(id, Some(i), made_value, parts)))
+            if c.data[id].invariants.broken is Some(_) then asked.push(Expr(at, BrokenInvariant(id, None, made_value, parts)))
+        Class(k, _, _) ->
+            for guard in c.classes[k].guards
+                if c.symbols[guard].owner_class is Some(holder) then asked.push(Expr(at, BrokenObject(holder, made_value)))
+        _ -> ()
+    if asked.len() == 0
         items.push(plain_call(at, "Ok", one(value)))
         return block_of(at, items)
     // The value is made with its invariants unchecked and then asked about: what comes from outside
     // is refused as the builder's `invalid`, never a trap.
     items.push(Expr(at, Binding("__shape_made", None, Expr(at, Unproven(value)), false)))
-    var parts: Buf[&Expr] = buf()
-    for f in v.fields
-        parts.push(local(at, f.name))
-    for of_variant in [true, false]
-        val functions = if of_variant then c.data[id.unwrap()].variants[i].invariants else c.data[id.unwrap()].invariants
-        if functions.broken is None then continue
-        val said = if of_variant then "__shape_broken" else "__shape_broken_type"
-        items.push(Expr(at, Binding(said, None, Expr(at, BrokenInvariant(id.unwrap(), if of_variant then Some(i) else None, local(at, "__shape_made"), parts)), false)))
+    for j in 0..<asked.len()
+        val said = s"__shape_broken$j"
+        items.push(Expr(at, Binding(said, None, asked[j], false)))
         val shape = shape_name_expr(at, site.type_name, Some(i), None)
         val refused = method_call(at, builder_local, "invalid", two(shape, local(at, said)), None)
         val holds = Expr(at, Member(local(at, said), "isEmpty"))
         items.push(Expr(at, If(holds, Expr(at, UnitLit), Some(Expr(at, Return(Some(plain_call(at, "Err", one(refused)))))))))
-    items.push(plain_call(at, "Ok", one(local(at, "__shape_made"))))
+    items.push(plain_call(at, "Ok", one(made_value)))
     block_of(at, items)
 
 // Whether a value variant `i` of data type `id` makes is held to an invariant.

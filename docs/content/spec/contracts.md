@@ -996,8 +996,11 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   type with such a field, an error at the `derives` entry naming the field. A data type's invariants,
   once the value is made, are reported through `invalid(v: VariantShape, reason: string) -> E`, with the
   first one broken as the reason. A builder without that hook cannot build a type with invariants, an
-  error at the `derives` entry. A class with invariants derives no `build` yet, the same error: its
-  constructor would stop the program.
+  error at the `derives` entry.
+- **A class's object is built the same way.** Its constructor runs, its body included, and then every
+  clause the object is held to is asked, its superclass's and its traits' among them, in the order a
+  check has. What the program's own code makes on the way, in the class's body or for a default, is
+  checked as anywhere, and traps.
 
 ## Bindings
 
@@ -1137,7 +1140,6 @@ are [verification](/spec/verification/)'s.
 | An invariant on a variant with no fields | `` `Empty` has no fields, so an invariant on it says nothing `` |
 | An invariant on a mirror | `` a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one `` |
 | A derived `build` of a type with invariants, by a builder that cannot report one | `` `Span` cannot derive `Decode`: it has invariants, which `build` checks, and the builder `Reader` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one `` |
-| A derived `build` of a class with invariants | `` `Built` cannot derive `Make`: it is a class with invariants, and a derived `build` cannot yet report one that a value read from outside breaks; write the impl, checking the values before it makes the object `` |
 | An invariant on a handle | `` a handle's objects are made by the code it is a handle on, which checks no invariant of Avin's; check the condition with `require` in the methods that rely on it `` |
 | An invariant in an impl | `` an impl declares no invariant: it stands in the body of the type itself, whose values it is true of `` |
 | A trait with invariants implemented for a type that is no class | `` `Sized` has invariants, which only the objects of a class are held to; `Point` cannot conform to it `` |

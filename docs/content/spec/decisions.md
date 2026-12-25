@@ -21625,6 +21625,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the field's overload is; a builder written before still compiles until a type with invariants
   derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
   earlier); trapping where the hook is missing (a decoder its input could stop).
+- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` makes a class's object with its whole constructor, unchecked, and then asks each clause the
+  object is held to, answering the first one broken; what the program's own code makes on the way still
+  traps.** The constructor of a class some `build` makes checks nothing, and every other call of it goes
+  through a function that calls it and then checks, so a class no `build` makes has the code it had. WHY:
+  a class's clauses may read what its body sets, so they can be asked only once it is over. ALTERNATIVES:
+  asking before the constructor runs (a clause on a field the body sets cannot be); telling the
+  constructor at run time (a word every construction would write and read); answering the trap of an
+  object the body or a default makes (it is the code's mistake, and says so where it is).
 - Proposed (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
   read and checked, where the chapter was silent.** (1) Traits and objects take invariants as classes do.
   A trait with one is implemented only by classes, and by every instance of a generic class or none, an
