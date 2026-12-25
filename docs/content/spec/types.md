@@ -38,13 +38,31 @@ a parameter, the other operand, the other branches of an `if` or elements of a c
 Where a `real` is expected, an integer literal is that real (`x * 2`), provided it is exact: its
 magnitude is at most 2^53.
 
+**Writing a number.** An integer literal is decimal, or in the base its prefix names, wherever an
+integer literal may stand, a pattern included:
+
+| Written | Base |
+|---|---|
+| `42`, `1_000_000` | decimal; a leading zero changes nothing, so `010` is ten |
+| `0xff`, `0xFFFF_0000` | hexadecimal |
+| `0o755` | octal |
+| `0b1010`, `0b1111_0000` | binary |
+
+The prefix's letter and the hexadecimal digits may be in either case. A literal in any base is the
+number it writes, not a pattern of bits: `0xffff_ffff` is 4294967295 and does not fit an `int`. A
+decimal literal has a fraction, an exponent or both (`1.5`, `1e3`, `2.5E-3`), is always in base ten,
+and is a `real` unless the context makes it [another type](#decimals-meet-a-type-that-takes-them). A
+point has a digit on each side, so one half is `0.5`. In any number an `_` may stand between two
+digits, and nowhere else. A sign is no part of the literal: `-5` is the operator `-` and `5`.
+
 Conversions: widening sign-extends; narrowing traps when the value does not fit the narrower width
-(`i8(300)` traps, `i8(127)` is `127`), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
+(with `n` as `300`, `i8(n)` traps), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
 bits (`44`); real-to-integer
 truncates toward zero and traps on NaN, on an infinity and on a value whose truncation the width does
-not hold (`int(2147483647.9)` is `2147483647`, `int(2147483648.0)` and `i8(-129.0)` trap), and a real
+not hold (`int(2147483647.9)` is `2147483647`), and a real
 has no `wrap` form; `char(n)` traps on a value that
-is not a Unicode scalar. Conversions are written as a call of the target type, and these exist: between
+is not a Unicode scalar. **A conversion of a literal that could only trap is a compile error**, as a
+literal out of its type's range is: `i8(300)`, `byte(-1)`, `int(2147483648.0)`, `char(0xd800)`. Conversions are written as a call of the target type, and these exist: between
 any two integer types; integers and `real` in both directions; an integer or `byte` to `byte` and
 `char`; `byte` and `char` to any integer type; `byte` to `real`. A conversion to the same type is
 allowed and does nothing. Named without a call where a function is expected, a conversion is the
@@ -302,7 +320,7 @@ true
 - **Mixing.** An integer of any width and a `BigInt` meet a `BigDecimal` under the five operators,
   the comparisons and `==`, on either side and in chains, and in a compound assignment to a
   `BigDecimal`; a decimal literal beside one is one too (`price + 0.01`, `0 < price < 20.0`). A `real`
-  meets one nowhere. A decimal literal is no pattern for a `BigDecimal`; compare with `==`.
+  meets one nowhere, nor does a `Rational` ([number types together](#number-types-together)). A decimal literal is no pattern for a `BigDecimal`; compare with `==`.
 - **Parts and conversions.** `unscaled`, `scale`, `precision` (the unscaled value's digits, 1 for
   zero), `sign`, `isZero` and `abs`. `toBigInt`, `toLong` and `toInt` take the whole part, toward
   zero; `toLong` and `toInt` trap with `value out of range for long` (or `int`) where it does not fit,
@@ -341,7 +359,7 @@ trait FromDecimal: FromInteger
   `BigDecimal.parse(text, maxExponent = n)` reads a larger one.
 - **A `BigInt` operand beside one is converted to it**, as `T.fromBigInt(n)`, under the operators,
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
-  takes integers alone takes no `BigInt`.
+  takes integers alone takes no `BigInt`, except that a [`Rational`](#rational) does.
 - **A `real` value is never converted**, and a decimal literal is no pattern for such a type.
 
 ## Rational
@@ -376,6 +394,10 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   denominator traps with `division by zero`, as a zero divisor does for an integer. A `Rational`
   takes integers by [`FromInteger`](#integers-meet-a-type-that-takes-them): `val r: Rational = 5`,
   `r * 2`, `3 - r` and `r == 0` work, chains included.
+- **A `BigInt` beside one is converted to it**, as `Rational(n)`, on either side and with nothing lost:
+  under the operators, the comparisons and `==`, in chains, and in a compound assignment to a
+  `Rational`. A `real` or a `BigDecimal` beside one is an error naming the conversion, and it takes no
+  decimal literal: `r * 0.5` says to write `Rational("0.5")`.
 - **Arithmetic is exact.** `+`, `-`, `*`, `/` and unary `-` answer the exact fraction and never round;
   only a zero divisor traps. `rem` is the remainder of a division rounded towards zero, taking the
   dividend's sign, and `mod` that of one rounded down, taking the divisor's, as on the integer types. Ordering compares by cross-multiplication.
@@ -407,6 +429,46 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
 - **To a `real`.** `toReal` is the nearest `real` to the exact value, a tie going to the even one,
   however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
   A value too small for a normal `real` is rounded twice and may be one unit in the last place off.
+
+## Number types together
+
+Two operands of different number types meet under `+`, `-`, `*`, `/`, `rem`, `mod`, the comparisons and
+`==` where one type holds every value of the other exactly and is one of the library's, whichever side
+each is on. Every other pair is an error that names the conversion to write, on the operand it belongs
+to:
+
+| | `int`, `long` | `real` | `BigInt` | `BigDecimal` | `Rational` |
+|---|---|---|---|---|---|
+| `int`, `long` | `long(n)` | `real(n)` | a `BigInt` | a `BigDecimal` | a `Rational` |
+| `real` | `real(n)` | a `real` | `b.toReal` | `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)` | `q.toReal` |
+| `BigInt` | a `BigInt` | `b.toReal` | a `BigInt` | a `BigDecimal` | a `Rational` |
+| `BigDecimal` | a `BigDecimal` | `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)` | a `BigDecimal` | a `BigDecimal` | `Rational(d.toString)` |
+| `Rational` | a `Rational` | `q.toReal` | a `Rational` | `Rational(d.toString)` | a `Rational` |
+
+A `BigDecimal` becomes a `Rational` and not the other way round, since every decimal is a fraction and
+a fraction such as `1/3` is no decimal. A compound assignment's target keeps its type, so there the
+error names the conversion of the value: `total += d.toReal` for a `real` target.
+
+```avin run
+import avin.math.Rational
+
+main()
+  val b: BigInt = 4
+  val q = Rational(1, 3)
+  val d: BigDecimal = 0.25
+  val x = 1.5
+  println(b * q, q - b) // 4/3, -11/3
+  println(q < b, b == Rational(8, 2)) // true, true
+  println(q + Rational(d.toString)) // 7/12
+  println(x * b.toReal, x < q.toReal) // 6, false
+```
+
+```text output
+4/3, -11/3
+true, true
+7/12
+6, false
+```
 
 ## Complex
 
@@ -657,8 +719,8 @@ letter
 ## real and char
 
 `real` arithmetic follows IEEE 754, including NaN and signed zero; comparisons with NaN are false
-except `!=`, while `compare`, which the sorts and the sorted collections go by, puts NaN
-[after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
+except `!=`, while `compare`, which the sorts, the sorted collections and the operators of generic code
+go by, puts NaN [after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
 value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `x.toLong` are
 `int(x)` and `long(x)`, truncating toward zero and trapping on NaN, an infinity and a value beyond
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
@@ -712,6 +774,7 @@ A `char` has these methods, classifying by the Unicode Character Database:
 | `isUpper`, `isLower` | Cased and upper, cased and lower |
 | `isControl` | U+0000 to U+001F and U+007F to U+009F |
 | `displayWidth` | The columns of a terminal it takes drawn on its own: 2, 1, or 0 ([Display width](#display-width)) |
+| `byteLength` | The number of bytes UTF-8 encodes it in, 1 to 4: what it adds to a string's `byteLength`, and how far the next character is in one |
 | `toUpper`, `toLower` | The simple case mapping, one character for one: `'ß'.toUpper` is `'ß'` |
 | `asDigit` | The digit's value in radix 36: a decimal digit of any script gives its value, an ASCII or fullwidth letter, either case, gives 10 to 35; any other character gives -1 |
 
@@ -765,7 +828,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `byteAt(at)`, `charAt(at)` | The byte at offset `at`, and the character whose encoding begins there; each traps when `at` is outside the string, and `charAt` also when `at` is inside a character's encoding |
 | `slice(from, until)` | The bytes from byte offset `from` up to byte offset `until`; traps unless `0 <= from <= until <= byteLength()` and both offsets are character boundaries |
 | `sliceFrom(from)`, `sliceUntil(until)` | The text from byte offset `from` to the end, and before byte offset `until`: `slice(from, byteLength)` and `slice(0, until)`, trapping as `slice` does, a search's -1 included. `s.sliceFrom(s.indexOf(x))` is the text from the first `x` |
-| `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE` |
+| `toUpper`, `toLower` | Each character's simple case mapping, one character for one, as `char`'s methods of the same names map it: `"straße".toUpper` is `STRAßE`. The full mappings, by which it is `STRASSE` and a final sigma is `ς`, and title case are [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `upperCase`, `lowerCase` and `titleCase` |
 | `normalize(form)`, `isNormalized(form)` | The string in a Unicode normalization form, `Nfc`, `Nfd`, `Nfkc` or `Nfkd`, and whether it is in it already ([Normalization](#normalization)) |
 | `strip`, `stripLeading`, `stripTrailing` | Without the Unicode `White_Space` characters at both ends, the start, the end |
 | `trim` | Without the characters up to U+0020, the ASCII controls and the space, at both ends |
@@ -805,7 +868,7 @@ offset is inside. A search's -1 given to a method taking a byte offset traps, wh
 | `displayWidth` | The columns of a terminal it takes, cluster by cluster ([Display width](#display-width)) |
 | `padStartWidth(w, c)`, `padEndWidth(w, c)` | At least `w` columns of a terminal wide, `c` (default `' '`) repeated before, after as often as it fits, and a space for a column a wide `c` leaves over; a string already that wide is unchanged, and a `c` that takes no column traps when padding is needed |
 | `truncateWidth(w, e)` | At most `w` columns wide: the string itself when it fits, or else as many whole clusters from the start as fit with the ellipsis `e` (default `"…"`) after them; an ellipsis wider than `w` is left off, and a `w` of 0 or less keeps nothing |
-| `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping |
+| `equalsIgnoreCase(o)` | Whether the two are equal after each character's simple lower-case mapping. [`avin.unicode`'s](/spec/system-library/#full-case-mapping-and-folding) `equalsFolded` compares by full case folding, by which `Straße` equals `STRASSE` |
 | `take(n)`, `drop(n)` | The first `n` characters, all but the first `n`; `n` is a character count, not a byte offset, and is clamped to the string, so 0 or less takes none. The text before or from a search's answer is `sliceUntil`'s or `sliceFrom`'s |
 | `takeRight(n)`, `dropRight(n)` | The last `n` characters, all but the last `n`; `n` is a character count |
 | `toInt`, `toLong` | The number written in decimal: an optional `-` or `+`, then one or more ASCII digits and nothing else; a trap otherwise, whose reason is the `message` of the `NumberError` the `Result` form answers: `"4x" is not a number`, or, for a number that does not fit the type, `"99999999999" is outside int's range, -2147483648 to 2147483647` |

@@ -42,17 +42,25 @@ beside an `Eq` by the same fields. A data type derives from each variant's field
 compares and hashes by them, so `derives Eq, Hash` on it changes nothing. Each field's type must
 implement what is derived from it: `class Ranked(p: Plain) derives Eq, Hash, Ord` is an error naming
 `p` when `Plain` has no `Ord`. A generic type's derived `Ord`, `Display` and `Debug`, a data type's
-or a class's, hold for the type arguments that implement the trait: `data Pair[A, B](a: A, b: B)
+or a class's, hold where the fields have the trait at the type arguments: `data Pair[A, B](a: A, b: B)
 derives Display` displays a `Pair[int, string]`, and a `Pair[Plain, int]` is still made but does not
-display.
+display. A type parameter no field needs the trait of [is not asked for
+it](/spec/derivation/#derives-with-a-library-trait): `data Id[S](n: long) derives Ord` orders an
+`Id[Plain]`.
 
-**`compare` is a total order, `real`'s too.** The operators on reals are IEEE 754's, so `<`, `<=`,
-`>`, `>=` and `==` are false where either side is NaN, and `!=` is true; the methods they are written
-with, `less` to `greaterOrEqual` and `equals`, answer the same, and so does generic code over a
-`T: Ord` that writes an operator. `compare` orders the reals by value with **NaN after every other,
-the infinity included, and equal to itself**, whatever its sign and payload; `-0.0` and `0.0` are
-equal, as `==` has them and their hash agrees. What puts values in order goes by `compare`, and so
-works with a NaN among them:
+**`compare` is a total order, `real`'s too.** It orders the reals by value with **NaN after every
+other, the infinity included, and equal to itself**, whatever its sign and payload; `-0.0` and `0.0`
+are equal, as `==` has them and their hash agrees. `Ord`'s methods `less`, `lessOrEqual`, `greater` and
+`greaterOrEqual` go by it, and so do `<`, `<=`, `>` and `>=` in generic code, on values whose type is a
+type parameter: `a <= b or b <= a` holds for any two values of a `T: Ord`.
+
+**Between two values written as `real`s the operators are IEEE 754's instead**, or as a distinct type
+of `real`: `<`, `<=`, `>` and `>=` are false where either side is NaN. That is the one difference
+between the two, and only a NaN shows it. `==` has no such pair of meanings: a NaN equals nothing,
+itself included, on a `real`, by `equals` and through a `T: Eq` alike, so in generic code `a <= b and
+a >= b` holds for two NaNs where `a == b` does not; ask `a.compare(b) == 0`.
+
+What puts values in order goes by `compare`, and so works with a NaN among them:
 
 - the sorts put NaN last, a descending one first; `search` finds it there; a priority queue takes it
   out first;
@@ -68,7 +76,6 @@ works with a NaN among them:
 `max` and `min` are arithmetic, as `math.max` is: NaN where any value is NaN, wherever it stands,
 whether written `a max b`, `max(a, b, c)` or `xs.max`. `x.clamp(low, high)` leaves a NaN `x` as it is,
 traps on a NaN `low`, which orders after every other `high`, and takes a NaN `high` for no upper bound.
-Code of your own that needs an order over a `T: Ord`, rather than an operator, calls `compare`.
 
 ```text
 val xs = [2.0, real.NaN, 1.0]
@@ -76,6 +83,9 @@ xs.sorted                          // [1, 2, NaN]
 xs.max                             // NaN
 real.NaN.compare(1.0)              // 1
 real.NaN < 1.0 or real.NaN >= 1.0  // false
+
+atLeast[T: Ord](a: T, b: T) -> bool = a >= b
+atLeast(real.NaN, 1.0)             // true
 ```
 
 All five derivations are [derive templates](/spec/derivation/#the-built-in-derivations) in the core
@@ -126,7 +136,24 @@ type is allowed and means the same. An impl of the type's own replaces the autom
 Display for Money` gives `Money` its own `Display` while its `Debug` stays the derived one, and `List`,
 `Map` and `Set` keep their literal forms this way. A field without the trait leaves the type without
 it rather than being an error: `data Wrapper(p: Plain)` is made, compared and matched, and only a use
-that needs its `Display` is rejected, naming the field. A program that never shows a value compiles
+that needs its `Display`, a hole of an interpolated string or a `[T: Display]` bound, is rejected,
+naming the field. `println` needs none, since it takes [any value](/spec/strings-and-formatting/), and
+shows such a value with its fields all the same, each by the type it has, so only the field without a
+`Display` is its type's name:
+
+```avin run
+class Light(watts: int)
+
+data Room(name: string, size: int, light: Light)
+
+main() = println(Room("hall", 12, Light(60)))
+```
+
+```text output
+Room(hall, 12, Light)
+```
+
+A program that never shows a value compiles
 none of this code; it makes only each type's shape, before `main`.
 
 A derived `Display` writes the type's or variant's name and its fields in parentheses, separated by
@@ -134,8 +161,12 @@ A derived `Display` writes the type's or variant's name and its fields in parent
 fields is its bare name, `Empty`, and so is a class without constructor parameters. A derived `Debug` has the same shape with each field's `Debug`
 form, so strings and chars inside are quoted and escaped: `Named("ada", Point(1, 2))`. A field width
 in the `FormatSpec` pads the whole rendering; the fields themselves are written without one. Derived
-on a generic type, either holds for the type arguments that implement the trait: `data Box[T](item:
-T)` displays a `Box[int]`, and a `Box` of a type without `Display` does not display.
+on a generic type, either holds where the fields have the trait at the type arguments: `data Box[T](item:
+T)` displays a `Box[int]`, and a `Box` of a type without `Display` does not display. A parameter
+that no field's `Display` needs is not asked for one: with `data Door[S](name: string)`, where `S`
+only says what state a door is in, every `Door[S]` displays, `Door(front)`, inside a function
+generic over `S` too, and so does a `data House[S](doors: List[Door[S]])`. The parameter is no part
+of what is shown, nor of what `==` compares, though doors of two states are two types.
 
 A collection displays as its elements in brackets, separated by `, `, each in its own `Display` form:
 an `Array[int]` or a `List[int]` as `[1, 2, 3]`, an empty one as `[]`, nested ones as `[[1], [2,

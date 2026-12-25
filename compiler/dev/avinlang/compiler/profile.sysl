@@ -1,0 +1,66 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+
+// The profile `--profile` builds into a program: calls of the runtime (`runtime/avin/rt/profile.sysl`)
+// where each of the program's own functions begins and returns. They are put into the lowered code
+// before anything inlines or removes a call, so the counts are those of the calls as written, the same
+// at every optimization level.
+//
+// The library's functions get none, so what they cost is their caller's, and neither do the functions
+// no source spells: a default argument's, an argument passed by name, a structural `==`.
+
+/** The `profile` of a program built without one; any other value is the flags the runtime is given. */
+const NotProfiled: int = -1
+/** `--no-times`: the report leaves the times out. */
+const ProfileNoTimes: int = 1
+/** `--profile=all`: the report shows every function called. */
+const ProfileAll: int = 2
+
+private profile_call(signatures: *MirSignatures, symbol: string, row: Option[usize]) -> Inst
+    var types: Buf[MirType] = buf()
+    var args: Buf[Operand] = buf()
+    if row is Some(r)
+        types.push(MInt(64))
+        args.push(ConstInt(64, long(r)))
+    Call(None, Runtime(symbol, signatures.plain(types, None)), args)
+
+/** The call that counts one more call of function `row`, which jumps to its own start instead. */
+profile_again(signatures: *MirSignatures, row: usize) -> Inst = profile_call(signatures, "avin_rt_profile_again", Some(row))
+
+/** Each function of `functions` with a row in `rows`, by its index, made to say when it begins and when
+ * it returns. One whose last act is a call of another such function says so before that call and
+ * nothing after it, so the call stays in tail position and may take the caller's place on the stack; a
+ * tail call of anything else, which might say nothing, becomes a call that returns first. */
+profile_functions(functions: *Buf[MirFunction], rows: Buf[Option[usize]], signatures: *MirSignatures)
+    for k in 0..<functions.len()
+        if k >= rows.len() then break
+        if rows[k] is Some(row)
+            var f = functions[k]
+            var blocks: Buf[MirBlock] = buf()
+            for b in 0..<f.blocks.len()
+                val block = f.blocks[b]
+                var insts: Buf[Inst] = buf()
+                if b == 0 then insts.push(profile_call(signatures, "avin_rt_profile_enter", Some(row)))
+                val returns = block.term is Return(_)
+                val handed = if returns then handing_call(block, rows) else None
+                for i in 0..<block.insts.len()
+                    if handed == Some(i) then insts.push(profile_call(signatures, "avin_rt_profile_hand", None))
+                    insts.push(block.insts[i])
+                if returns && handed is None then insts.push(profile_call(signatures, "avin_rt_profile_leave", None))
+                blocks.push(MirBlock(insts, block.term))
+            f.blocks = blocks
+            functions[k] = f
+
+// The call a block that returns ends in, but for the words the call hands on, where it is a direct one
+// of a function with a row.
+private handing_call(block: MirBlock, rows: Buf[Option[usize]]) -> Option[usize]
+    var c = block.insts.len()
+    while c > 0
+        c -= 1
+        block.insts[c] match
+            CallWord(_, _, _) -> ()
+            ReturnWord(_, _) -> ()
+            Call(_, Direct(g), _) -> return if g < rows.len() && rows[g] is Some(_) then Some(c) else None
+            _ -> return None
+    None

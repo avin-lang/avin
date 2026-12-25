@@ -307,7 +307,8 @@ A union takes part in subtyping by its members:
 
 - **`A <: A | B`**: a member converts to the union.
 - **`A | B` converts to `C` exactly when each member does**: `Dog | Cat` is an `Animal`, `int | long`
-  an `Any`, and `int | string` a `Display`.
+  an `Any`, and `int | string` a `Display`. A `Percent | Score` of two ranged types over `int` is an
+  `int` where one is expected.
 - **`A | B` converts to `C | D` exactly when each member converts to a member of `C | D`.**
 - **Through generics, variance holds where the layouts agree**, as the
   [variance rules](/spec/generics/#variance) already say for `Any`: where every member of the union
@@ -316,7 +317,28 @@ A union takes part in subtyping by its members:
   with no conversion: `List[Dog] <: List[Dog | Cat]`, `Option[Dog | Cat] <: Option[Animal]`,
   `Result[T, IoError] <: Result[T, IoError | ParseError]`. A union with a member that would need a box
   (a number, a `char`, a `bool`, `unit`) is a value laid out by its tag, so `List[int]` is not a
-  `List[int | string]`, nor is a `List[int | string]` a `List[int | string | bool]`.
+  `List[int | string]`, nor is a `List[int | string]` a `List[int | string | bool]`. Two such unions
+  are laid out alike where they differ only in a [ranged or predicate
+  type](/spec/contracts/#ranged-and-predicate-types) and its base, so a `List[Percent | string]` is a
+  `List[int | string]`.
+- **A type whose own declaration makes a union with its parameter** varies only where that union keeps
+  its layout too. With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a `D[Dog]` a
+  `D[Animal]`, while a `D[string]` is no `D[Any]`: the one holds a `string | long`, a tag and its
+  payload, and the other an `Any`, one pointer. With `T | int` a `D[Percent]` is no `D[int]` either,
+  which holds a plain `int`. The rule reads every union a value is reached through: in the type's fields
+  and parents, in what the methods called through its method table take and answer, and in the generic
+  types those name. The error says which union differs and, where it can, the value to build instead. A field or method of a class whose inferred type would be
+  the first to bring it such a union is asked to write the type:
+
+```avin
+data D[+T](x: T | int)
+
+show(d: D[Any]) -> string = s"${d.x}"
+
+show(d)              // error, for d: D[string]: write `D[Any](d.x)`
+show(D[Any](d.x))
+```
+
 - **Function types** follow the same terms: `(Dog | Cat) -> int` is a `(Dog) -> int`, and
   `() -> Dog` a `() -> Dog | Cat`; `(int | string) -> int` is not an `(int) -> int` as a value already
   made, though a named function is made into one where it is written, as above.
@@ -568,7 +590,8 @@ same at `-O0` and `-O2`:
   `==`, hashing it or showing it, each of which reads the tag. Seen as an `Any` or as a trait, a
   scalar member is boxed there, as any scalar is.
 - The tag numbering is fixed by the normal form, not by the order written, so `int | string` and
-  `string | int` are one layout.
+  `string | int` are one layout. A ranged or predicate member is numbered as its base would be, so
+  `Percent | long` and `int | long` are one layout too.
 - An integer member wider than 64 bits does not fit the bits slot: the union keeps it boxed in its
   reference slot, as it keeps a reference, so `i128 | int` has a reference slot and injecting an
   `i128` allocates its box. Every bit of it is kept.

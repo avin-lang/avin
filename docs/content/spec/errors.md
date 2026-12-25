@@ -12,9 +12,9 @@ signature, and the caller must deal with it.
 
 **A bug is a trap.** An index out of bounds, division by zero, an invalid conversion, `next()` on an
 exhausted iterator or a failed assertion stops the program with a message and the source location.
-A trap is not a value and cannot be caught. What the program needs put back however it ends, a
+A trap is not a value and cannot be caught. What the program needs put back as it ends, a
 terminal's mode, goes in an [exit hook](/spec/system-library/#exit-hooks), which runs after the
-trap's report.
+trap's report, for every trap but running out of stack.
 
 **`fail(message)` is how a program says "this cannot happen".** It is in the prelude, stops the
 program with `message` at the place it is called, and has type `Nothing`, so it stands where a value
@@ -64,8 +64,19 @@ program, as `Array.tabulate` calls the function it is given, a trap the program'
 the library again reports that inner call, the nearest one the program wrote.
 
 **Running out of stack is a trap.** Recursion that never reaches a base case stops the program with
-`avin: trap: stack overflow`, after the output it had already written. The message names no place, and no exit hook runs: the report comes from a handler on a stack of
-its own, where no Avin code can run.
+`avin: trap: stack overflow`, after the output it had already written. Under it the report names the function the thread was in, without its place, and no exit hook runs: the
+report comes from a handler on a stack of its own, where no Avin code can run.
+
+```text
+avin: trap: stack overflow
+  in Tree.depth
+```
+
+The name is read from the program's own symbols, as a [profile](/getting-started/profiling/#what-a-row-is)
+shows it, after its module where it has one: `lambda in main`, `geometry.area`. Where the stack ran out
+inside the runtime, it is that of the function that called it, which may be one of the standard library's. In
+functions that call each other it is the one that was running, any of them. A program whose symbols were
+stripped, or a stack that ran out where the caller cannot be told, has no such line.
 It holds on the main thread, whose stack is the operating system's to size, and on every thread
 `spawn` starts, whose stack is 8 MiB unless `spawn` is asked for another size.
 
@@ -88,6 +99,9 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
   at main.avin:2:11
   called at main.avin:9:3
 ```
+
+A trap in the code of a contract clause [says which clause](/spec/contracts/#a-trap-in-a-clause) was being
+checked.
 
 A reason wider than 76 columns is wrapped at spaces, as a compile-time message is, each later line
 under the reason's first character and no backquoted span broken. A line break in the reason itself
@@ -172,7 +186,8 @@ and the value's type is still to be inferred, as in a generic
 `transaction[T](f: (Tx) -> Result[T, DbError]) -> Result[T, DbError]`, `?` checks against that
 shape and the body decides the value's type, so `db.transaction(tx -> Ok(tx.execute(sql)? + 1))`
 takes `T = int`. `return` in such a lambda checks against the same shape. A `Result` whose error
-type is itself still unknown, and a result of any other shape, are not enough. So
+type is itself still unknown, and a result of any other shape, are not enough: the call's type
+arguments, written, then give them, as in `db.transaction[Booking, Refusal](tx -> …)`. So
 `prices.map(p -> p.toIntResult?)` is an error, since `map` takes a function of any result: to stop
 at the first failure, `prices.traverse(p -> p.toIntResult)` maps with a function yielding the
 `Result` itself and gives one `Result` of all the values. A delayed argument
@@ -211,8 +226,56 @@ if closed then _ = conn.close() else _ = conn.held()
 
 **A deferred statement may drop its `Result`**: `defer f.close()` runs while its block is being left,
 where no `?` or `return` could pass a failure on. A lambda written inside one is a function of its
-own and follows the rule. Values of every other type are dropped freely: a statement such as
-`buffer.append(x)` that answers the buffer needs no `_ =`.
+own and follows the rule. Values of every other type are dropped freely, a function with a warning
+(below): a statement such as `buffer.append(x)` that answers the buffer needs no `_ =`.
+
+### A `Result` kept and never read is warned of
+
+A `val` that holds a `Result` no code reads hides a failure as a dropped one does, so **it is warned
+of**, at the `val`:
+
+```avin
+save(text: string)
+  val saved = fs.writeText("out.txt", text) // warning: `saved` holds a `Result` that is never read
+  println("saved")
+```
+
+Reading it anywhere, a lambda included, is enough; `_ = e` drops it on purpose. `val _ = e` says as
+much, as does a name that begins with `_`, and neither is warned of. A value entered in `avin repl`,
+named or not, isn't either: it has been shown, and a later input may read it.
+
+### A function thrown away is warned of
+
+A function value thrown away is nearly always a call whose parentheses were forgotten, so **it
+is warned of in each of the places above**, and in a deferred statement and an argument
+[passed by name](/spec/by-name/) whose parameter yields `unit`, since `defer close` closes nothing:
+
+```avin
+add() = println("added")
+
+button(label: string, act: () -> unit) = act()
+
+main()
+  button("Add one", () -> add) // warning: `add` is named here but not called
+  button("Add one", () -> add()) // calls it at each press
+  button("Add one", add) // so does passing the function itself
+```
+
+The warning is at the function, and says how to call it and how to drop it on purpose:
+
+| Thrown away | Warning |
+|---|---|
+| a function that takes nothing, by name | `` `add` is named here but not called, so it does nothing; write `add()` to call it, or `_ = add` to drop it on purpose `` |
+| one that takes parameters | `` `d.save` is named here but not called, so it does nothing; write `d.save(…)` with the `string` it takes, or `_ = d.save` to drop it on purpose `` |
+| what a call answers | `` the function `maker()` answers is not called, so it does nothing; write `maker()()` to call it, or `_ = maker()` to drop it on purpose `` |
+| a lambda | `` this lambda is not called, so its body never runs; write its body alone, or `_ = …` to drop it on purpose `` |
+
+Where the body of a lambda or a function yielding `unit` is an `if` or a `match`, each branch and arm
+that gives a function is warned of. **`_ = add` says it is on purpose and is silent.** So is a method
+declared with no parameter list, which its name alone calls; a lambda whose result is a type
+parameter or a function type, which yields the function; and a value that only holds a function, such
+as an `Option`, a tuple or a union. A warning
+[never fails a build](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of).
 
 ## The Error trait
 
@@ -234,9 +297,32 @@ trait Error: Display
   file or directory`. A message that is empty is left out with its `: `. A data type implementing
   `Error` takes this display in place of the one it would have by its fields; one with a `Display`
   of its own keeps it, and its cause, if any, is then its own to show.
-- **Every error type of the standard library is an `Error`**: `IoError`, `CommandError`,
-  `HttpError`, `UrlError`, `TlsError`, `TimeParseError`, `ZoneError`, `PatternError`,
-  `MatchError`, `AskError`, `SendError` and `Utf8Error`, and the json package's `JsonError`.
+- **Every error type of the standard library is an `Error`**, as the json package's `JsonError`
+  is. By module they are:
+
+  | Module | Error types |
+  |---|---|
+  | the prelude | `ContextError`, `NumberError`, `Utf8Error` |
+  | `avin.actors` | `AskError`, `SendError` |
+  | `avin.binary`, `avin.cbor`, `avin.msgpack`, `avin.toml` | `BinaryError`, `CborError`, `MsgpackError`, `TomlError` |
+  | `avin.c` | `Errno` |
+  | `avin.cli` | `ArgsError` |
+  | `avin.compress` | `CompressError` |
+  | `avin.crypto` | `CryptoError`, `OtpError`; `PasswordHashError` in `avin.crypto.password`, `X509Error` in `avin.crypto.x509` |
+  | `avin.encoding` | `DecodeError` |
+  | `avin.io` | `IoError` |
+  | `avin.net` | `UrlError` |
+  | `avin.net.http` | `HttpError`, `WebSocketError`, `CookieError`, `FormError`, `ParamError` |
+  | `avin.net.idna` | `IdnaError`, `PunycodeError` |
+  | `avin.net.mail`, `avin.net.smtp` | `MailError`, `SmtpError` |
+  | `avin.net.redis` | `RedisError`, `RespError` |
+  | `avin.net.tls` | `TlsError` |
+  | `avin.process` | `CommandError` |
+  | `avin.regex` | `PatternError`, `MatchError` |
+  | `avin.resilience`, `avin.threads` | `BreakerError[E]` and `PoolError[E]`, where `E` is an `Error`; `DeadlineExceeded` |
+  | `avin.sqlite` | `SqliteError` |
+  | `avin.time` | `TimeParseError`, `ZoneError`, `ZoneTimeError` |
+
   An error that only wraps another one, as `CommandError.Io(e)` does, has `e`'s message and no
   cause of its own, so it shows once.
 - **A type of the program's own becomes one** by giving it a message:

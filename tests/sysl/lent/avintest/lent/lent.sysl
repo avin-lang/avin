@@ -1,0 +1,211 @@
+module avintest.lent
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+import sysl.sync.Atomic
+import sysl.time.{millis, sleep}
+
+/** The sum of the bytes. */
+sum(b: []const u8) -> u64
+    var total = 0u64
+    for x in b do total += u64(x)
+    total
+
+/** The address the slice reads from, as a number. */
+address(b: []const u8) -> i64 = i64(usize(as_ptr(b)))
+
+/** How many elements there are, of any type. */
+count[T](b: []const T) -> usize = b.len
+
+/** The first byte, what `f` does, then the first byte again, as the slice reads it then. */
+around(b: []const u8, f: &Fn() -> unit) -> (u8, u8)
+    val before = b[0]
+    f()
+    (before, b[0])
+
+/** Writes the sum of `b` into the first byte of `into`, and answers `text` with how many there were. */
+into_first(text: string, b: []const u8, into: []u8, by: u32) -> string
+    into[0] = u8(sum(b) * u64(by))
+    text + b.len.to_string()
+
+/** All but the first byte, a view of the same bytes. */
+rest(b: []const u8) -> []const u8 = b[1usize..]
+
+/** Whether both slices read the same bytes from the same place. */
+same(a: []const u8, b: []const u8) -> bool = as_ptr(a) == as_ptr(b) && a.len == b.len
+
+// A gate one thread waits at until another opens it.
+private var gate_open: Atomic[i32] = Atomic(0)
+private var gate_waiters: Atomic[i32] = Atomic(0)
+
+/** The sum of the bytes, read only once the gate opens. */
+sum_after_gate(b: []const u8) -> u64
+    gate_waiters.add(1)
+    while gate_open.load() == 0 do sleep(millis(1))
+    gate_waiters.sub(1)
+    sum(b)
+
+/** How many threads wait at the gate. */
+waiting() -> i32 = gate_waiters.load()
+
+/** Opens the gate, and shuts it. */
+open_gate() = gate_open.store(1)
+shut_gate() = gate_open.store(0)
+
+/** A picture holding a copy of its bytes. */
+struct Picture
+    bytes: Buf[u8]
+
+    /** Adds a copy of `b`. */
+    add(*self, b: []const u8) = self.bytes.extend(b)
+
+    /** The sum of the picture's bytes and `b`'s. */
+    with(*self, b: []const u8) -> u64 = sum(self.bytes.view()) + sum(b)
+
+/** A picture of a copy of `b`. */
+picture(b: []const u8) -> &Picture
+    var bytes: Buf[u8] = buf()
+    bytes.extend(b)
+    Picture(bytes)
+
+// What keeps the slice it is given: in module storage, in a closure, in its answer and in the value a
+// method is called on; and what would write into it.
+private var kept: Buf[[]const u8] = buf()
+private var later: Buf[&Fn() -> usize] = buf()
+
+keep(n: i64, b: []const u8) -> i64
+    kept.push(b)
+    n
+
+keep_in_closure(b: []const u8)
+    later.push(() -> b.len)
+
+/** A window on bytes it does not own. */
+struct Window
+    bytes: []const u8
+
+    /** Looks at `b` instead. */
+    look_at(*self, b: []const u8)
+        self.bytes = b
+
+window(b: []const u8) -> &Window = Window(b)
+
+blank(b: []u8)
+    for i in 0..<b.len do b[i] = 0
+
+/** Makes `w` look at `b`. */
+turn(w: &Window, b: []const u8)
+    w.bytes = b
+
+/** What `f` makes of the bytes. */
+handed(b: []const u8, f: &Fn([]const u8) -> usize) -> usize = f(b)
+
+maybe_window(b: []const u8) -> Option[&Window] = Some(Window(b))
+
+/** The sum of `b` and of the picture's bytes, a picture passed beside a view. */
+picture_and(p: &Picture, b: []const u8) -> u64 = sum(p.bytes.view()) + sum(b)
+
+/** The sum of the slice kept at `n`, read where it was when it was kept. */
+kept_sum(n: i64) -> u64 = sum(kept[usize(n)])
+
+/** How many bytes the closure kept at `n` says its slice has. */
+later_count(n: i64) -> usize = later[usize(n)]()
+
+private var writable: Buf[[]u8] = buf()
+
+/** Keeps `b`, and fills it with `x`. */
+keep_filled(b: []u8, x: u8)
+    writable.push(b)
+    for i in 0..<b.len do b[i] = x
+
+/** Fills every slice `keep_filled` kept with `x`, and answers their sum before it did. */
+refill(x: u8) -> u64
+    var total = 0u64
+    for b in writable
+        for i in 0..<b.len
+            total += u64(b[i])
+            b[i] = x
+    total
+
+/** Keeps `b`, waits, and writes `x` into its first byte. */
+keep_slowly(b: []u8, x: u8)
+    writable.push(b)
+    sleep(millis(1))
+    if b.len > 0 then b[0] = x
+
+/** Fills `b` with `x` a byte at a time, waiting before each. */
+fill_slowly(b: []u8, x: u8)
+    for i in 0..<b.len
+        sleep(millis(1))
+        b[i] = x
+
+/** The sum of the bytes `w` looks at. */
+seen(w: &Window) -> u64 = sum(w.bytes)
+
+/** Makes `w` look at `b`, where there is one. */
+turn_maybe(w: Option[&Window], b: []const u8)
+    w match
+        Some(x) -> x.bytes = b
+        None -> ()
+
+/** Makes each of `ws` look at `b`. */
+turn_all(ws: []const &Window, b: []const u8)
+    for w in ws do w.bytes = b
+
+/** Gives `f` a window on `b`, and answers what it does. */
+with_window(b: []const u8, f: &Fn(&Window) -> u64) -> u64 = f(Window(b))
+
+/** Makes the window `f` answers look at `b`. */
+turn_answered(b: []const u8, f: &Fn() -> &Window)
+    f().bytes = b
+
+/** Writes 1 into the first byte of `b`, runs `f`, and answers the first byte then, and writes 2 into the last. */
+write_around(b: []u8, f: &Fn() -> unit) -> u8
+    b[0] = 1
+    f()
+    val first = b[0]
+    b[b.len - 1] = 2
+    first
+
+/** Something bytes are read from into a slice. */
+trait Source
+    /** Fills `into`, and answers how many bytes it wrote. */
+    read(*self, into: []u8) -> usize
+
+/** A source of one byte, over and over, held by any thread. */
+struct Tap
+    byte: Atomic[u32]
+
+    /** Fills `into` with the byte. */
+    pour(&sync self, into: []u8) -> usize
+        for i in 0..<into.len do into[i] = u8(self.byte.load())
+        into.len
+
+tap(byte: u8) -> &sync Tap = Tap(Atomic(u32(byte)))
+
+/** A source counting up. */
+struct Ramp
+    next: u8
+
+impl Source for Ramp
+    read(*self, into: []u8) -> usize
+        for i in 0..<into.len
+            into[i] = self.next
+            self.next += 1
+        into.len
+
+ramp(next: u8) -> &Source = Ramp(next)
+
+/** A ramp `f` is given by a pointer. */
+with_ramp(next: u8, f: &Fn(*Ramp) -> usize) -> usize
+    var r = Ramp(next)
+    f(&r)
+
+/** Remembers where the bytes it was shown begin, from any thread. */
+struct Spot
+    at: Atomic[*const u8]
+
+    /** Remembers where `b` begins. */
+    mark(&sync self, b: []const u8) = self.at.store(as_ptr(b))
+
+spot() -> &sync Spot = Spot(Atomic(as_ptr("-".bytes)))
