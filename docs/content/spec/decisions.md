@@ -20928,10 +20928,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     tests, one has such calls: nine in six of texish's test files, each `abs` on a `real`, which is
     `avin.math`'s `Float`. `import avin.math` cures each, as the error says. An impl that leaned on an
     unrelated trait's method is refused too, and none was found.
-  - *Compile time*: nothing is keyed by a method's name for a type; lookup reads the type's methods, or
-    those of all built-in types, comparing names. The new test runs only on the methods whose name
+  - *Compile time*: a type's methods are read comparing names, those of all built-in types for one of
+    them; the methods that extensions and impls for one instance add, and the default bodies the latter
+    take, are kept by name. The new test runs only on the methods whose name
     matched. The impl's trait is recorded for every method, and such a method's symbol gets the suffix
     static members have, `as a.Describe`, only where two share a name.
+    Measured in instructions against 0.0.85, `avin check` of the library with its tests takes 0.5%
+    more, of marshal 0.1% less, of texish 0.4% more and of turbine 0.2% less.
   - ALTERNATIVES: *only traits the file can name are seen* (simpler, without the tie rule, but
     `import avin.html.Html` would no longer bring `html"…"`, as `tests/run/html_page.avin` and every
     other user of it expects); *every method callable as today, an error only where two are found
