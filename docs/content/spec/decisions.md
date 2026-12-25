@@ -21710,6 +21710,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
 
+- Proposed 2026-12-24 (branch `search-length`; [collections](/spec/collections/#methods-every-iterable-has)):
+  **a method of `Seq` walks a sequence whose `knownSize` is `-1`, and a `Queue`, instead of reading it by
+  index.** WHY: a loop that may see its sequence change asks for the length at every step, which on a
+  list counts the elements every time; and `toArraySeq`, `patch`, `flatten` and others took time in the
+  square of a list's or a queue's length. Every other sequence is still asked at each step, since the
+  program's function may change it, or what it is a view of. A sequence of the program's own that counts
+  its elements and leaves `knownSize` as it is, is taken for one that can change.
+  ALTERNATIVES: a new member of `Seq` that says whether a sequence can change (one more thing to write,
+  and wrong answers where it is forgotten); a binary search that steps through a list to each element
+  it looks at (no copy, but about as much time, and a second loop to keep right).
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
