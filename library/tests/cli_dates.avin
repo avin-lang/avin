@@ -1,0 +1,169 @@
+// `avin.cli`'s options holding a date, a time of day, or both: what each accepts and answers, what a
+// mistake is told, in every place a value comes from, and how the help shows them.
+import avin.cli
+import avin.cli.{Args, Default, Parser}
+import avin.time.{date, dateTime, time}
+import avin.toml
+
+private val dated = Parser("tasks")
+  .date("today", short = 'd', help = "a date to use as today's")
+  .time("at")
+  .dateTime("from")
+
+private datesRead(p: Parser, args: Vector[string] = []) -> Args = p.parse(args) match
+  Ok(a) -> a
+  Err(e) -> fail(e.message)
+
+private datesRefused(p: Parser, args: Vector[string]) -> string = p.parse(args) match
+  Ok(_) -> "accepted"
+  Err(e) -> e.message
+
+@test("a date, a time and a date and time are read as their own types, however they are given")
+cliDatesValues()
+  val a =
+    datesRead(dated, ["--today", "2026-05-18", "--at=09:30", "--from", "2026-03-27T09:30:15.5"])
+  assertEq(a.date("today"), date(2026, 5, 18))
+  assertEq(a.dateOption("today"), Some(date(2026, 5, 18)))
+  assertEq(a.time("at"), time(9, 30))
+  assertEq(a.timeOption("at"), Some(time(9, 30)))
+  assertEq(s"${a.dateTime("from")}", "2026-03-27T09:30:15.5")
+  assertEq(a.dateTimeOption("from"), Some(a.dateTime("from")))
+  assertEq(datesRead(dated, ["-d2024-02-29"]).date("today"), date(2024, 2, 29))
+  assertEq(datesRead(dated, ["-d", "0001-01-01"]).date("today"), date(1, 1, 1))
+  // A date before the year 0 begins with a sign, and is still the option's value.
+  assertEq(s"${datesRead(dated, ["--today", "-0044-03-15"]).date("today")}", "-0044-03-15")
+  assertEq(
+    datesRead(dated, ["--from", "2026-03-27 09:30"]).dateTime("from"),
+    dateTime(2026, 3, 27, 9, 30),
+  )
+  // The last one given is the value.
+  assertEq(
+    datesRead(dated, ["--today=2026-01-01", "--today=2026-01-02"]).date("today"),
+    date(2026, 1, 2),
+  )
+
+@test("a text that is no date names the option, and how a date is written")
+cliDatesShapes()
+  assertEq(
+    datesRefused(dated, ["--today", "x"]),
+    "`--today` needs a date written YYYY-MM-DD, not `x`",
+  )
+  assertEq(datesRefused(dated, ["-dx"]), "`-d` needs a date written YYYY-MM-DD, not `x`")
+  assertEq(datesRefused(dated, ["--today="]), "`--today` needs a date written YYYY-MM-DD, not ``")
+  assertEq(
+    datesRefused(dated, ["--today", "2026-5-18"]),
+    "`--today` needs a date written YYYY-MM-DD, not `2026-5-18`",
+  )
+  assertEq(
+    datesRefused(dated, ["--today", "2026-05-18T09:30"]),
+    "`--today` needs a date written YYYY-MM-DD, not `2026-05-18T09:30`",
+  )
+  assertEq(datesRefused(dated, ["--at", "9:30"]), "`--at` needs a time written hh:mm, not `9:30`")
+  assertEq(
+    datesRefused(dated, ["--from", "2026-05-18"]),
+    "`--from` needs a date and time written YYYY-MM-DDThh:mm, not `2026-05-18`",
+  )
+  assertEq(datesRefused(dated, ["--today"]), "`--today` needs a value")
+
+@test("a date written as one, with a part out of its range, is told which part")
+cliDatesRanges()
+  assertEq(
+    datesRefused(dated, ["--today", "2026-13-01"]),
+    "`--today` needs a date, and the month of `2026-13-01` is out of range",
+  )
+  assertEq(
+    datesRefused(dated, ["--today", "2026-02-29"]),
+    "`--today` needs a date, and the day of `2026-02-29` is out of range",
+  )
+  assertEq(
+    datesRefused(dated, ["--at", "24:00"]),
+    "`--at` needs a time, and the hour of `24:00` is out of range",
+  )
+  assertEq(
+    datesRefused(dated, ["--from", "2026-05-18T09:60"]),
+    "`--from` needs a date and time, and the minute of `2026-05-18T09:60` is out of range",
+  )
+
+@test("an option not given is `None`, or its default, and a repeated one every value it was given")
+cliDatesAbsences()
+  val none = datesRead(dated)
+  assertEq((none.dateOption("today"), none.timeOption("at")), (None, None))
+  assertEq(none.dateTimeOption("from"), None)
+  assertEq(none.given("today"), false)
+  assertEq((none.dates("today"), none.times("at"), none.dateTimes("from")), ([], [], []))
+  val p = Parser("p")
+    .date("day", default = date(2026, 1, 2), repeated = true)
+    .time("at", default = time(0, 0))
+    .dateTime("from", default = dateTime(2026, 1, 2, 3, 4), repeated = true)
+  val a = datesRead(p)
+  assertEq((a.date("day"), a.dates("day")), (date(2026, 1, 2), [date(2026, 1, 2)]))
+  assertEq((a.time("at"), a.times("at")), (time(0, 0), [time(0, 0)]))
+  assertEq(a.dateTimes("from"), [dateTime(2026, 1, 2, 3, 4)])
+  assert(a.origin("day") is Default)
+  val b = datesRead(p, ["--day", "2026-05-18", "--day", "2026-05-19"])
+  assertEq(b.dates("day"), [date(2026, 5, 18), date(2026, 5, 19)])
+  assertEq(b.date("day"), date(2026, 5, 19))
+  assertEq(
+    datesRefused(Parser("p").date("day", required = true), []),
+    "missing required option `--day`",
+  )
+
+@test(
+    "asking for a date not given, where there is no default, traps",
+    should_trap: "cli: `--today` was not given and has no default; `dateOption` answers `None` for it",
+)
+cliDatesAbsentDate()
+  datesRead(dated).date("today")
+
+@test(
+    "asking for a date option as text traps",
+    should_trap: "cli: `--today` is a date option, asked for as a string",
+)
+cliDatesWrongKind()
+  datesRead(dated, ["--today", "2026-05-18"]).string("today")
+
+@test(
+    "asking for a time option as a date and time traps",
+    should_trap: "cli: `--at` is a time option, asked for as a date and time",
+)
+cliDatesWrongTimeKind()
+  datesRead(dated, ["--at", "09:30"]).dateTimeOption("at")
+
+@test("the help shows how a date is written, or the option's own placeholder, and its default")
+cliDatesHelp()
+  val p = Parser("p")
+    .date("today")
+    .time("at", help = "when", default = time(9, 30))
+    .dateTime("from", required = true)
+    .date("until", value = "date", default = date(2026, 5, 18))
+  val lines = p.help.split("\n").map(l -> l.trim)
+  val about = (name: string) -> lines.find(l -> l.startsWith(s"--$name")).getOrElse("")
+  assertEq(about("today"), "--today <YYYY-MM-DD>")
+  assert(about("at").startsWith("--at <hh:mm> "), about("at"))
+  assert(about("at").endsWith(s"when (default: ${time(9, 30)})"), about("at"))
+  assert(about("from").startsWith("--from <YYYY-MM-DDThh:mm> "), about("from"))
+  assert(about("until").startsWith("--until <date> "), about("until"))
+  assert(about("until").endsWith("(default: 2026-05-18)"), about("until"))
+  assertEq(p.usage, "Usage: p --from <YYYY-MM-DDThh:mm> [options]")
+
+@test("the environment and a TOML file give dates and times, checked and named")
+cliDatesLayers()
+  val none: Map[string, string] = HashMap.empty[string, string]()
+  val conf = toml.parse("today = 2026-05-18\nat = 09:30:00\nfrom = 2026-05-18T09:30:00\n").get
+  val a = dated.parseWithConfig([], conf, "app.toml", env = none).get
+  assertEq((a.date("today"), a.time("at")), (date(2026, 5, 18), time(9, 30)))
+  assertEq(a.dateTime("from"), dateTime(2026, 5, 18, 9, 30))
+  val b = dated.parseLayered([], envPrefix = "T_", env = {"T_TODAY": "2026-05-19"}).get
+  assertEq(b.date("today"), date(2026, 5, 19))
+  assertEq(
+    dated.parseLayered([], envPrefix = "T_", env = {"T_TODAY": "x"}).err.map(e -> e.message),
+    Some("the environment variable `T_TODAY` needs a date written YYYY-MM-DD, not `x`"),
+  )
+  val said = (text: string) ->
+    dated.parseWithConfig([], toml.parse(text).get, "app.toml", env = none).err.map(e -> e.message)
+  assertEq(said("today = '2026-05-18'"), Some("`today` in app.toml needs a date, not a string"))
+  assertEq(said("at = 2026-05-18"), Some("`at` in app.toml needs a time, not a local date"))
+  assertEq(
+    said("from = 2026-05-18T09:30:00Z"),
+    Some("`from` in app.toml needs a date and time, not an offset date-time"),
+  )

@@ -560,6 +560,7 @@ Run `wc --help` for the options.
 | `flag(name, short, help)` | `--name`, given or not, any number of times. |
 | `string(name, short, help, default = "", required = false, repeated = false, value = "")` | `--name` with a text value. `value` names the value in the help (`--out <file>`), the option's name when empty. |
 | `int(…)`, `real(…)` | `--name` with an `int` or a `real` value, refused at parse time when it is not one. The parameters are `string`'s. `default` may be any number, 0 included; an option declared without one reads as 0 where it is not given, or as no values where it is repeated. |
+| `date(…)`, `time(…)`, `dateTime(…)` | `--name` with a [`Date`, `Time` or `DateTime`](#avintime) value, written as each displays: `2026-05-18`, `09:30`, `2026-05-18T09:30`. The parameters are `int`'s, `default` being a value of the type. The help shows how one is written, `--since <YYYY-MM-DD>`, unless `value` names it. |
 | `choice(name, choices, short, help, default = "", required = false, repeated = false)` | `--name` whose value is one of `choices` exactly as written; the help shows them, `<text\|json>`. |
 | `positional(name, help = "", required = true)` | One positional argument, after those declared before it. |
 | `positionals(name, help = "", required = false)` | Every argument left, none or more, or one or more where `required`. It is the last declared. |
@@ -576,7 +577,9 @@ an ordinary value: built once at the top of a module, or in a function.
 | `usage -> string`, `help -> string` | The usage line, and the whole help: usage, `about`, the arguments, then the options in the order declared, each with its help, its default where one is written, 0 included, and whether it is required or may be repeated. |
 | `a.flag(name) -> bool`, `a.count(name) -> int` | Whether the flag was given, and how many times: 3 for `-vvv`. |
 | `a.string(name)`, `a.int(name)`, `a.real(name)` | The option's last value, else its default; the text of a choice or of a positional argument (empty where an optional one was left off). |
-| `a.strings(name)`, `a.ints(name)`, `a.reals(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
+| `a.date(name)`, `a.time(name)`, `a.dateTime(name)` | The option's last value, else its default. There is no date to stand for none, as 0 does for a number, so it traps where the option has neither; declare it `required` or with a `default`, or ask with the next. |
+| `a.dateOption(name)`, `a.timeOption(name)`, `a.dateTimeOption(name)` | The same as an `Option`: `None` where the option was not given and has no default. |
+| `a.strings(name)`, `a.ints(name)`, `a.reals(name)`, `a.dates(name)`, `a.times(name)`, `a.dateTimes(name)` | Every value of a repeated option in order. Where none was given, its default alone if it has one, else an empty vector: `int("n", repeated = true)` starts empty, and with `default = 0` it starts as `[0]`. An empty text is no default. For a `positionals`, every argument it took. |
 | `a.given(name) -> bool` | Whether the option or argument was on the command line, rather than taking its default. |
 | `a.command -> string`, `a.commandArgs -> Args` | The command given, empty where the parser has none, and the arguments after it as the command's parser read them. |
 
@@ -621,6 +624,8 @@ The reasons name what the user wrote, as they wrote it:
 | `--out` at the end | `` `--out` needs a value `` |
 | `--count abc`, `--count 2147483648` | `` `--count` needs an int, not `abc` `` |
 | `--scale fast` | `` `--scale` needs a number, not `fast` `` |
+| `--since x`, `--at 9:30` | `` `--since` needs a date written YYYY-MM-DD, not `x` ``, `` `--at` needs a time written hh:mm, not `9:30` `` |
+| `--since 2026-02-30` | `` `--since` needs a date, and the day of `2026-02-30` is out of range `` |
 | `--format xml` | `` `--format` must be one of `text`, `json`, not `xml` `` |
 | a required option left off | ``missing required option `--to` `` |
 | a required argument left off | ``missing argument `<file>` `` |
@@ -773,7 +778,7 @@ Some(the environment variable `SRV_PORT` needs an int, not `eighty`)
 `url` of the table `[db]`, or the dotted key `db.url`. A flag's value is `true` or `false`, a
 repeated option's an array of values or a single one, and every other value is of the option's
 type: a string for a string or a choice, an integer that fits for an int, an integer or a finite
-float for a real. **A key that is no option is an error**, naming the option it was most likely
+float for a real, a local date, time or date-time (`since = 2026-05-18`) for one of those. **A key that is no option is an error**, naming the option it was most likely
 meant to be, so a misspelt setting is never silently ignored.
 
 **An option's environment variable is the prefix and its name in upper case**, each `-` and `.` an
