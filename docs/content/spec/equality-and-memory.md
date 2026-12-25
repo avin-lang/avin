@@ -128,7 +128,24 @@ type is allowed and means the same. An impl of the type's own replaces the autom
 Display for Money` gives `Money` its own `Display` while its `Debug` stays the derived one, and `List`,
 `Map` and `Set` keep their literal forms this way. A field without the trait leaves the type without
 it rather than being an error: `data Wrapper(p: Plain)` is made, compared and matched, and only a use
-that needs its `Display` is rejected, naming the field. A program that never shows a value compiles
+that needs its `Display`, a hole of an interpolated string or a `[T: Display]` bound, is rejected,
+naming the field. `println` needs none, since it takes [any value](/spec/strings-and-formatting/), and
+shows such a value with its fields all the same, each by the type it has, so only the field without a
+`Display` is its type's name:
+
+```avin run
+class Light(watts: int)
+
+data Room(name: string, size: int, light: Light)
+
+main() = println(Room("hall", 12, Light(60)))
+```
+
+```text output
+Room(hall, 12, Light)
+```
+
+A program that never shows a value compiles
 none of this code; it makes only each type's shape, before `main`.
 
 A derived `Display` writes the type's or variant's name and its fields in parentheses, separated by

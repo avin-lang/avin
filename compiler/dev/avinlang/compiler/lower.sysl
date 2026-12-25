@@ -10574,8 +10574,9 @@ private any_rendering(l: *Lowering, name: string, entry: usize) -> MirFunction
 // A record's `display` or `debug` entry for type `t`: the object rendered by the type's own
 // implementation of the trait that declares `name`; where that implementation asks of a type argument
 // what it lacks, by the implementation at `Any` in its place, which renders each element by its own
-// type; and otherwise as the type's name, or `<function>` for a function, a partial function among
-// them, or `Iterator[int]` for an iterator of the standard library's.
+// type; where it is a data type that a field left without the trait, as its variant with each field
+// rendered by the field's own type; and otherwise as the type's name, or `<function>` for a function,
+// a partial function among them, or `Iterator[int]` for an iterator of the standard library's.
 private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
     val params = rendering_params(l, name)
     var operands: Buf[Operand] = buf()
@@ -10592,6 +10593,7 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             for i in 1..<operands.len()
                 args.push(operands[i])
             call_instance(l, index, args, None)
+        None if withdrawn_rendering(l, t, name) -> render_fields(l, t, name, operands)
         None ->
             val function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
             val shown = if function then "<function>" else type_name(in_key_order(l.program, library_iterator(l, t).unwrap_or(t)))
@@ -10602,6 +10604,65 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, library_function(l, "renderTypeName"), args, None)
     finish(l, Return(None))
     MirFunction(s"avin.record.$name.${stable_type_key(l.program, t)}",mir_signature(params, None), l.values, l.slots, l.blocks)
+
+/** Whether `t` is a data type the checker left without the automatic implementation of the rendering
+ * method `name`, one of its fields lacking the trait. */
+private withdrawn_rendering(l: *Lowering, t: &Type, name: string) -> bool
+    if *t is Data(id, _, _)
+        for m in l.program.data[id].withdrawn
+            if l.program.symbols[m].decl.name == name then return true
+    false
+
+// The body of a rendering of data type `t` with no implementation of its own, for the operands of its
+// record's entry: the variant's name and its fields as a derived one writes them, each field an `Any`
+// rendered by the type it has, so a field without the trait is its type's name and the others are
+// whole. A width pads the whole, which the core library renders apart and writes in the field.
+private render_fields(l: *Lowering, t: &Type, name: string, operands: Buf[Operand])
+    val object = operands[0]
+    val out = operands[1]
+    val wide = call_instance(l, library_function(l, if name == "display" then "displayPadded" else "debugPadded"), operands, Some(MBool)).unwrap()
+    val padded = new_block(l)
+    val plain = new_block(l)
+    finish_into(l, Branch(wide, padded, plain), padded)
+    finish_into(l, Return(None), plain)
+    if *t is Data(id, _, _)
+        val shape = layout(l, t)
+        val tag = if shape.variants.len() == 1 then ConstInt(64, 0) else variant_tag(l, object)
+        for v in 0..<shape.variants.len()
+            val body = new_block(l)
+            val other = new_block(l)
+            finish_into(l, Branch(compare(l, CmpEq, tag, ConstInt(64, long(v))), body, other), body)
+            if hides(l, id, v)
+                // Each pack of hidden types lays the variant's fields out for itself.
+                val at = fresh(l, MPtr)
+                l.insts.push(DescriptorOf(at, object))
+                for pack in packs_of(l, t, v)
+                    val packed = new_block(l)
+                    val next = new_block(l)
+                    finish_into(l, Branch(compare(l, CmpEq, Value(at), DescriptorAddress(pack.shape.descriptor)), packed, next), packed)
+                    render_variant(l, id, v, packed_fields_at(l.program.data[id], id, v, type_args_of(t), pack.types).unwrap(), pack.shape.fields, name, object, out)
+                    finish_into(l, Return(None), next)
+            else render_variant(l, id, v, field_types(l, t, v), shape.variants[v].fields, name, object, out)
+            finish_into(l, Return(None), other)
+
+// Writes variant `v` of data type `id`, whose fields have the types `types` and lie at `fields`.
+private render_variant(l: *Lowering, id: usize, v: usize, types: Buf[&Type], fields: Buf[Option[FieldSlot]], name: string, object: Operand, out: Operand)
+    var named: Buf[Operand] = buf()
+    named.push(string_constant(l, l.program.data[id].variants[v].name))
+    named.push(out)
+    call_instance(l, library_function(l, "writeRendered"), named, None)
+    for i in 0..<types.len()
+        val held = if fields[i] is Some(slot) then Some(load_field(l, object, slot)) else None
+        var args: Buf[Operand] = buf()
+        args.push(box_value(l, types[i], held).unwrap())
+        args.push(ConstInt(32, long(i)))
+        args.push(out)
+        call_instance(l, library_function(l, if name == "display" then "displayField" else "debugField"), args, None)
+    if types.len() > 0
+        var closed: Buf[Operand] = buf()
+        closed.push(string_constant(l, ")"))
+        closed.push(out)
+        call_instance(l, library_function(l, "writeRendered"), closed, None)
 
 /** `t` with the members of every union in it in the order of their keys. `int | string` and
  * `string | int` are one type, with one rendering, so its name may not follow whichever spelling the
