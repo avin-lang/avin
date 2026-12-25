@@ -1035,6 +1035,9 @@ struct Checker
     /** The lambdas passed to the `map` of a value that also has `traverse`, by `span_key`: one using
      * `?` is told of `traverse`. */
     mapping_lambdas: Map[string, bool] = map()
+    /** The lambdas passed where what they yield is no `Option` or `Result`, though not known in full, by
+     * `span_key`, each with what it is to yield: a `?` in one could never leave it. */
+    unleavable_lambdas: Map[string, &Type] = map()
     /** The lambdas passed to a call that has yet to infer what they yield, by `span_key`: one using `?`
      * or `return` is told that the call's type arguments, written, decide it. */
     undecided_lambdas: Map[string, bool] = map()
@@ -1084,6 +1087,12 @@ struct Checker
     /** Where each `for` loop's pattern begins, so that a pattern there that does not match every
      * element is said to be the loop's. */
     for_patterns: Buf[string] = buf()
+    /** The loops of a `for` with several generators but its outermost, by `span_key`: a `break` leaves
+     * the innermost of them alone, and none takes an `else`. */
+    inner_generators: Map[string, bool] = map()
+    /** The collections whose element a compound assignment, `xs(i) += v`, reads before it writes, by
+     * `span_key`, and whether it adds or subtracts, so that `0` or `""` is what an element starts from. */
+    compound_elements: Map[string, bool] = map()
     /** Set while a lambda is checked only for its own errors, as an argument of a call that already
      * failed (a method its receiver does not have): nothing gives its parameters types, which follows
      * from that failure, so a parameter with no type is not reported. Its body's own errors are. */
@@ -12186,7 +12195,10 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
         // A local `lazy val`'s cell is sendable where its value is, and is named as its value.
         if is_lazy_cell(c, t)
             if *zonk(c, t) is Class(_, _, args) then t = args[0]
-        if mark == SendableMark && u.captured && l.mutable then return Some(s"it captures `$name`, a `var`, which the closure would share with the code that made it; copy it into a `val`, or share it through an `Atomic` or a `Mutex`")
+        if mark == SendableMark && u.captured && l.mutable
+            // A copy serves a closure that only reads a value a thread may be given.
+            val copied = !u.changed && !(sendability(conformances(c), zonk(c, l.ty), k) is CannotSend(_))
+            return Some(s"it captures `$name`, a `var`, which the closure would share with the code that made it; ${if copied then "copy it into a `val`, or " else ""}share it through ${var_sharing(c, l.ty, k)}")
         // A `val` that could have taken the `@sendable` function type says why it did not.
         if refused_sendable_local(c, root, u.index) is Some(v)
             return Some(s"it uses `$name`, which is not `@sendable`: declared with no type (${place_of(c, v.unit, c.symbols[root].unit, v.span)}), its value ${v.reason}")
@@ -12214,7 +12226,9 @@ private send_use_problem(c: *Checker, root: usize, u: SendUse, mark: int, k: usi
             if name == "" then return Some(s"it carries its receiver, ${quoted_type(ty)}, ${nested_reason(why)}")
             // A copy is no fix for a closure that changes the value: the change would be lost.
             if u.changed && why.starts_with("it is mutable; an immutable copy")
-                return Some(s"it uses `$name`, ${quoted_type(ty)}, which is mutable, and changes it; a copy would not keep the change, so hold it in a `Mutex`, or share an `Atomic`, or return the result instead")
+                return Some(s"it uses `$name`, ${quoted_type(ty)}, which is mutable, and changes it; a copy would not keep the change, so hold it in ${mutex_shown(c, ty)}, or return the result instead")
+            if u.changed && why.ends_with(FieldMadeVal)
+                return Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why[0..<why.bytes.len - FieldMadeVal.bytes.len])}, and changes it; hold it in ${mutex_shown(c, ty)}, or return the result instead")
             val written = c.written_functions.get(sendable_val_key(root, u.index, None)) is Some(_)
             Some(s"it uses `$name`, ${quoted_type(ty)}, ${nested_reason(why)}${function_cure(ty, written)}")
         _ -> None
@@ -12263,6 +12277,12 @@ private changes_value(c: *Checker, e: &TExpr, index: usize, param: bool, aliases
             if names_state(value, index, param, *aliases) then aliases.push(x)
         StoreField(object, _, _, _) ->
             if names_state(object, index, param, *aliases) then return true
+        // A `var` given another value.
+        Store(x, _, _) -> if !param && x == index then return true
+        Step(x, _, _, _) -> if !param && x == index then return true
+        MultiStore(locals, _) ->
+            for l in locals
+                if l is Some(x) && !param && x == index then return true
         Call(m, args, _) ->
             if changes_argument(c, e, m, args, index, param, *aliases, methods) then return true
         Dispatch(m, _, args, _) ->
@@ -12330,10 +12350,31 @@ private function_cure(t: &Type, written: bool) -> string
     val marked = type_name(as_sendable(t))
     if written then s"; leave its type out, so that it is inferred, or write `$marked`" else s"; what it comes from has to give `$marked`"
 
-/** What lets threads share a mutable module-level value, said after why it is refused as it is: empty
- * where `why` is not that it is mutable. */
-private sharing_cure(why: string) -> string =
-    if why.contains("is mutable") then ", or share it through an `Atomic` or a `Mutex`" elif why.contains("is a `var`") then "; or share it through an `Atomic` or a `Mutex`" else ""
+/** Why module-level value `name`, of type `t`, is not sendable, and what lets threads share it. One that
+ * is mutable is held in a `Mutex`, whose lock every change takes; an immutable copy, or a field made a
+ * `val`, comes after it, since neither serves a thread that changes the value. */
+private shared_reason(c: *Checker, name: string, t: &Type, why: string) -> string
+    val copied = why.split("; an immutable copy (")
+    if copied.len == 2 then return s"${nested_reason(copied[0])}; hold `$name` in ${mutex_shown(c, t)}, or an immutable copy (${copied[1].split(")")[0]}), which is sendable"
+    if why.ends_with(FieldMadeVal) then return s"${nested_reason(why[0..<why.bytes.len - FieldMadeVal.bytes.len])}; hold `$name` in ${mutex_shown(c, t)}, or make the field a `val`"
+    if why.contains("is mutable") then return s"${nested_reason(why)}; hold `$name` in ${mutex_shown(c, t)}"
+    nested_reason(why)
+
+/** What is said last of a value whose field is a `var`. */
+private const FieldMadeVal: string = "; make it a `val`"
+
+/** A `Mutex` for a value of type `t`, written out where the value is a collection made empty: a mutex
+ * takes no value the program keeps, only one made in its argument. */
+private mutex_shown(c: *Checker, t: &Type) -> string
+    if *t is Class(k, _, _)
+        val name = c.classes[k].name
+        if c.classes[k].module_name.starts_with(CoreModule) && (name == "Buffer" || name == "Deque" || name == "Map" || name == "Set") && !has_unknowns(t)
+            return s"a `Mutex`, as in `Mutex(${type_name(t)}())`"
+    "a `Mutex`, made in its argument"
+
+/** What threads may share a `var` of type `t` through: an `Atomic` holds only a sendable value. */
+private var_sharing(c: *Checker, t: &Type, k: usize) -> string =
+    if sendability(conformances(c), zonk(c, t), k) is CannotSend(_) then "a `Mutex`" else "an `Atomic` or a `Mutex`"
 
 // The locals and parameters `e` uses, a closure's captures among them, and the locals it binds itself.
 // A local holding an argument evaluated before the call stands for the expression it holds.
@@ -12358,6 +12399,12 @@ private collect_send_uses(c: *Checker, e: &TExpr, uses: *Buf[SendUse], bound: *B
                 for i in c.symbols[f].captured_params
                     uses.push(SendUse(i, true, true, changes_capture(c, f, i, true)))
         Let(x, _) -> bound.push(x)
+        // A method value, `b.clear`: its receiver held, and the closure that calls the method on it. A
+        // method that changes its receiver changes the local the receiver is.
+        Block(items) ->
+            if items.len() == 2
+                if items[0].kind is Let(h, receiver) && items[1].kind is FunctionValue(f, _)
+                    if receiver.kind is Local(x) && changes_capture(c, f, h, false) then uses.push(SendUse(x, false, false, true))
         LetPattern(p, _) -> pattern_binds(p, bound)
         Match(_, arms) ->
             for arm in arms
@@ -13497,7 +13544,11 @@ private forbidden_global(c: *Checker, u: Uses, k: usize) -> Option[usize]
 // sendable.
 private module_state_problem(c: *Checker, g: usize, k: usize) -> Option[string]
     val global = c.globals[g]
-    if global.mutable then return Some(s"`${global.name}`, a module-level `var`, which every thread would share; share it through an `Atomic` or a `Mutex` held in a `val`")
+    if global.mutable
+        val shared = c.symbols[global.init].result match
+            Some(t) -> var_sharing(c, t, k)
+            None -> "an `Atomic` or a `Mutex`"
+        return Some(s"`${global.name}`, a module-level `var`, which every thread would share; share it through $shared held in a `val`")
     val t = c.symbols[global.init].result match
         Some(t) -> zonk(c, t)
         None -> return None
@@ -13508,7 +13559,7 @@ private module_state_problem(c: *Checker, g: usize, k: usize) -> Option[string]
             // A `val` that could have taken the `@sendable` function type says why it did not.
             if refused_sendable_global(c, g) is Some(v) then return Some(s"`${global.name}`, a module-level value declared with no type, which is not `@sendable`: its value ${v.reason}")
             val written = c.symbols[global.init].decl.result is Some(_) && global_makes_function(c, global.init)
-            Some(s"`${global.name}`, a module-level value holding ${quoted_type(t)}, ${nested_reason(why)}${function_cure(t, written)}${sharing_cure(why)}")
+            Some(s"`${global.name}`, a module-level value holding ${quoted_type(t)}, ${shared_reason(c, global.name, t, why)}${function_cure(t, written)}")
         _ -> None
 
 /** Whether the module-level value function `init` computes is a function value made there. */
@@ -22240,7 +22291,7 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
             val yields = zonk(c, call.ty)
             if !(*yields is Function(_, _, _) || *yields is TypeVar(_, _, _) || *yields is ErrorType) && settled(yields)
                 val name = c.symbols[m].decl.name
-                c.note(unit, at, s"`$name` takes no parameter list, so it has no function value: naming it calls it; for a function, write a lambda, as in `() -> x.$name`")
+                c.note(unit, at, parameterless_message(c, name, zonk(c, want), yields, called_text(c, at, receiver, name)))
                 return TExpr(at, ErrorType, UnitConst)
             return call
         return method_call(c, at, at, receiver, m, buf(), explicit, expected, false, buf())
@@ -23040,13 +23091,39 @@ private immutable_change_note(c: *Checker, object: Span, ty: &Type, name: string
         ImmutableMap ->
             val m = receiver_shown(c, object, "m")
             if name == "prepend" then ""
-            elif drops then s"$immutable: `$m.removed(k)` makes a copy without `k`; a `mutable.Map` is changed in place"
-            else s"$immutable: `$m.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place"
+            elif drops then s"$immutable: `$m.removed(k)` makes a copy without `k`; ${changed_in_place(c, "Map")}"
+            else s"$immutable: `$m.updated(k, v)` makes a copy with `v` at `k`; ${changed_in_place(c, "Map")}"
         ImmutableSet ->
             val s = receiver_shown(c, object, "s")
             if name == "prepend" then ""
-            elif drops then s"$immutable: `$s.excl(x)` makes a copy without `x`; a `mutable.Set` is changed in place"
-            else s"$immutable: `$s.incl(x)` makes a copy with `x` in it; a `mutable.Set` is changed in place"
+            elif drops then s"$immutable: `$s.excl(x)` makes a copy without `x`; ${changed_in_place(c, "Set")}"
+            else s"$immutable: `$s.incl(x)` makes a copy with `x` in it; ${changed_in_place(c, "Set")}"
+
+/** The mutable collection `name` as what may be changed, with the import that names it where the file
+ * has none. */
+private changed_in_place(c: *Checker, name: string) -> string = s"a `mutable.$name`${mutable_import(c)} is changed in place"
+
+private mutable_import(c: *Checker) -> string =
+    if c.files[unit_of(c)].modules.get("mutable") is Some(_) then "" else " (`import avin.collections.mutable`)"
+
+/** The note for `m(k) += v` on an immutable map of type `ty`, `m` being `receiver`. The entry is read
+ * before it is written, so a `mutable.Map` alone would trap at the first use of a key: one with a
+ * default value is made, `0` or `""` where the assignment adds to it (`adds`). */
+private compound_entry_note(c: *Checker, ty: &Type, receiver: string, adds: bool) -> string
+    val args = *zonk(c, ty) match
+        Class(_, _, args) -> args
+        Data(_, _, args) -> args
+        _ -> buf()
+    var start = ""
+    if adds && args.len() == 2 && !has_unknowns(args[0])
+        *zonk(c, args[1]) match
+            Int(_) -> start = "0"
+            Real -> start = "0.0"
+            Str -> start = "\"\""
+            _ -> ()
+    val copy = s"`$receiver.updated(k, v)` makes a copy with `v` at `k`"
+    if start == "" then return s"${changed_in_place(c, "Map")}, and one made with `withDefaultValue` has an entry to start from where a key is missing; $copy"
+    s"${changed_in_place(c, "Map")}, and one made as `mutable.Map[${type_name(args[0])}, ${type_name(args[1])}]().withDefaultValue($start)` starts a missing key at `$start`; $copy"
 
 // Reports that a value of type `ty`, written at `object`, has no member `name`, `said` being the
 // message. `xs(i) = v` calls `xs.update(i, v)`, whose place is then the receiver's alone: on an
@@ -23066,10 +23143,11 @@ private no_member(c: *Checker, at: Span, object: Span, ty: &Type, name: string, 
                     c.note_with(unit, at, s"$refused elements cannot be assigned", copy + "an `Array` or a `Buffer` is changed in place")
                 ImmutableMap ->
                     val m = receiver_shown(c, object, "m")
-                    c.note_with(unit, at, s"$refused entries cannot be assigned", s"`$m.updated(k, v)` makes a copy with `v` at `k`; a `mutable.Map` is changed in place")
+                    val note = if c.compound_elements.get(span_key(unit, at)) is Some(adds) then compound_entry_note(c, ty, m, adds) else s"`$m.updated(k, v)` makes a copy with `v` at `k`; ${changed_in_place(c, "Map")}"
+                    c.note_with(unit, at, s"$refused entries cannot be assigned", note)
                 ImmutableSet ->
                     val s = receiver_shown(c, object, "s")
-                    c.note_with(unit, at, s"$refused elements cannot be assigned", s"`$s.incl(x)` and `$s.excl(x)` make a copy with `x` and without it; a `mutable.Set` is changed in place")
+                    c.note_with(unit, at, s"$refused elements cannot be assigned", s"`$s.incl(x)` and `$s.excl(x)` make a copy with `x` and without it; ${changed_in_place(c, "Set")}")
             return
     val change = immutable_change_note(c, object, ty, name)
     c.note_with(unit, at, said, if change != "" then change else member_name_note(c, ty, name))
@@ -24553,12 +24631,7 @@ private check_contextual_param(c: *Checker, unit: usize, p: Param, written: &Typ
         _ -> "_"
     val t = zonk(c, written)
     if type_parameter_named(t) is Some(tp)
-        var bound = ""
-        *t match
-            Class(_, head, _) -> bound = s": `[$tp: $head]`"
-            Data(_, head, _) -> bound = s": `[$tp: $head]`"
-            _ -> ()
-        c.note(unit, p.span, s"`$name: ${type_name(t)}` names the type parameter `$tp`; a contextual parameter's type is fixed where its function is declared, and what `$tp` needs is a bound$bound")
+        c.note(unit, p.span, s"`$name: ${type_name(t)}` names the type parameter `$tp`, and a contextual parameter's type is fixed where its function is declared; take `$name` as an ordinary parameter, before the `using`")
         return
     val problem = given_type_problem(c, t, "a contextual parameter")
     if problem != "" then c.note(unit, p.span, problem)
@@ -24790,8 +24863,8 @@ private ascribe_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr) -> &TEx
 
 /** `value as ty`, refused at the `as`: `as` converts nothing and casts nothing. The diagnostic names
  * what would be accepted: the ascription, `(value: ty)`, alone for a value that has the type
- * already; the conversion, `ty(value)`, and the ascription for a literal the type takes; and the
- * conversion alone for any other value. */
+ * already; the conversion, `ty(value)`, and the ascription for a literal the type takes; a test for a
+ * value of a wider type; and the conversion alone for any other value it is accepted for. */
 private refused_as_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr, at: Span) -> &TExpr
     val unit = unit_of(c)
     val want = resolve_type(c, unit, ty)
@@ -24799,6 +24872,9 @@ private refused_as_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr, at: 
     // A value that has the type already needs no conversion, which for a class or a union would
     // not even be a call that converts.
     var has_type = false
+    // Whether the value may be tested for the type, which is narrower than its own.
+    var narrower = false
+    var value_type: &Type = ErrorType
     if !(*zonk(c, want) is ErrorType)
         if literal_value(value)
             // A literal takes the type it is given, as `(300: byte)` does or does not.
@@ -24807,11 +24883,14 @@ private refused_as_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr, at: 
             val tried = check_expr(c, value, Some(want))
             ascribes = c.muted_notes == before && fits(c, tried.ty, want)
             c.muted -= 1
+            if muted_check(c, value, None) is Some(own) then value_type = own.ty
         else
             val typed = check_expr(c, value, None)
+            value_type = typed.ty
             if !(*zonk(c, typed.ty) is ErrorType)
                 ascribes = fits(c, typed.ty, want)
                 has_type = ascribes
+                narrower = !ascribes && fits(c, want, typed.ty)
     else check_ignored(c, value)
     // A value that spans lines is a block, not a short example: it is quoted as `…`.
     val src = c.units[unit].src
@@ -24822,11 +24901,34 @@ private refused_as_expr(c: *Checker, e: &Expr, value: &Expr, ty: &TypeExpr, at: 
             break
     val named = from_utf8_unchecked(src.text(ty.span))
     val lead = "`as` converts nothing and casts nothing: write"
-    val message = if has_type then s"$lead `($text: $named)` to give the value a type it already has"
+    val message = if narrower then s"`as` converts nothing and casts nothing, and `$named` is narrower than ${type_name_quoted(zonk(c, value_type))}; test the value with `is` or `match`"
+        elif has_type then s"$lead `($text: $named)` to give the value a type it already has"
         elif ascribes then s"$lead `$named($text)` to convert, or `($text: $named)` to give the value a type it already has"
-        else s"$lead `$named($text)` to convert"
+        elif *zonk(c, want) is ErrorType || conversion_accepted(c, value, ty) then s"$lead `$named($text)` to convert"
+        elif *zonk(c, value_type) is ErrorType then "`as` converts nothing and casts nothing"
+        elif *zonk(c, want) is Str && muted_check(c, Expr(value.span, Member(value, "toString")), None) is Some(_)
+            s"$lead `${if simple_operand(text) || quoted_text(text) then text else s"($text)"}.toString` to convert"
+        else s"`as` converts nothing and casts nothing, and no conversion makes ${type_article_quoted(zonk(c, want))} of ${type_article_quoted(zonk(c, value_type))}"
     c.note(unit, at, message)
     TExpr(e.span, ErrorType, UnitConst)
+
+/** Whether the call `ty(value)` is accepted, tried without reporting: a conversion, or a type that is
+ * made of one such value. */
+private conversion_accepted(c: *Checker, value: &Expr, ty: &TypeExpr) -> bool
+    val callee = ty.kind match
+        Named(path, args) ->
+            // `m.T` is the member `T` of what `m` names.
+            val parts = path.split(".")
+            var named = Expr(ty.span, Name(parts[0]))
+            for i in 1..<parts.len do named = Expr(ty.span, Member(named, parts[i]))
+            if args.len() > 0 then named = Expr(ty.span, TypeApply(named, args))
+            named
+        _ -> return false
+    var args: Buf[Argument] = buf()
+    args.push(Argument(value.span, None, value, false))
+    muted_check(c, Expr(ty.span.to(value.span), Call(callee, args)), None) match
+        Some(t) -> !(*zonk(c, t.ty) is ErrorType)
+        None -> false
 
 /** Whether `e` is a literal whose type the type expected of it decides: a number, a string, a
  * character or a boolean. */
@@ -26067,6 +26169,7 @@ private element_assignment(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argum
         for a in args do all.push(a)
         all.push(Argument(value.span, None, value, false))
         return Expr(e.span, Call(Expr(callee.span, Member(callee, "update")), all))
+    if op is Some(o) then c.compound_elements.put(span_key(unit_of(c), callee.span), o is Add || o is Subtract)
     var items: Buf[&Expr] = buf()
     val held = held_element(c, e, callee, args, &items)
     val current = Expr(held.callee.span, Call(held.callee, held.args))
@@ -26086,6 +26189,7 @@ private element_update(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument]
     val op: BinaryOp = if increment then Add else Subtract
     val one = Expr(op_span, IntLit("1"))
     if !postfix then return element_assignment(c, e, callee, args, Some(op), one, true, op_span)
+    c.compound_elements.put(span_key(unit_of(c), callee.span), true)
     var items: Buf[&Expr] = buf()
     val held = held_element(c, e, callee, args, &items)
     val old = s"element old ${e.span.start}"
@@ -28049,9 +28153,11 @@ private shared_variant_use(c: *Checker, e: &Expr) -> bool
     n > 1 || n == 1 && hidden_variants(c, name).len() > 0
 
 /** How a comparison chain reads, for an error about its link `failing`: "comparisons chain: this is
- * `1 < 2 and 2 == true`; write `(1 < 2) == true` to compare the result". The grouping offered puts
- * the link before the failing one in parentheses, or, at the first link, the one after it. */
-private chain_reading(c: *Checker, operands: Buf[&Expr], ops: Buf[CompareOp], failing: usize) -> string
+ * `1 < 2 and 2 == true`; write `(1 < 2) == true` to compare the result". The grouping is offered only
+ * where a `bool` stands beside the failing link, since a comparison's result compares with nothing
+ * else: every link before it is grouped where the `bool` is its right operand, and every link after
+ * it where the `bool` is its left. */
+private chain_reading(c: *Checker, operands: Buf[&Expr], typed: Buf[&TExpr], ops: Buf[CompareOp], failing: usize) -> string
     val src = c.units[unit_of(c)].src
     var parts: Buf[string] = buf()
     for o in operands
@@ -28060,11 +28166,19 @@ private chain_reading(c: *Checker, operands: Buf[&Expr], ops: Buf[CompareOp], fa
     for i in 0..<ops.len()
         if i > 0 then links = links + " and "
         links = links + s"${parts[i]} ${compare_spelling(ops[i])} ${parts[i + 1]}"
-    var grouped = s"${parts[0]} ${compare_spelling(ops[0])} (${parts[1]} ${compare_spelling(ops[1])} ${parts[2]})"
-    if failing > 0
-        val k = failing - 1
-        grouped = s"(${parts[k]} ${compare_spelling(ops[k])} ${parts[k + 1]}) ${compare_spelling(ops[failing])} ${parts[failing + 1]}"
-    s"comparisons chain: this is `$links`; write `$grouped` to compare the result"
+    val reading = s"comparisons chain: this is `$links`"
+    var open = 0usize
+    var close = 0usize
+    if failing > 0 && *zonk(c, typed[failing + 1].ty) is Bool then close = failing
+    elif failing + 1 < ops.len() && *zonk(c, typed[failing].ty) is Bool
+        open = failing + 1
+        close = ops.len()
+    else return reading
+    var grouped = ""
+    for i in 0..<parts.len()
+        if i > 0 then grouped = grouped + s" ${compare_spelling(ops[i - 1])} "
+        grouped = grouped + (if i == open then "(" else "") + parts[i] + (if i == close then ")" else "")
+    s"$reading; write `$grouped` to compare the result"
 
 /** An operand of a comparison built around a number or collection literal, `Some(["a"])` or
  * `(1, "a")`, whose literals take what the other operand, of type `anchor`, has in their place. The
@@ -28193,7 +28307,7 @@ private compare_expr(c: *Checker, e: &Expr, operands: Buf[&Expr], ops: Buf[Compa
     if !linked
         for i in 0..<ops.len()
             if methods[i] is None
-                if ops.len() > 1 then c.chain_note = chain_reading(c, operands, ops, i)
+                if ops.len() > 1 then c.chain_note = chain_reading(c, operands, typed, ops, i)
                 compare_link(c, ops[i], operands[i], operands[i + 1], typed[i], typed[i + 1])
                 c.chain_note = ""
     var ty: &Type = Bool
@@ -28418,10 +28532,11 @@ private operator_conforms(c: *Checker, at: Span, spelling: string, t: &Type, tra
             val k = owner - self_owner(0)
             val label = c.classes[k].name
             val repair = if c.classes[k].decl.parents.len() == 0 && c.classes[k].decl.type_params.len() == 0 then s"; write `trait $label: $trait_name`" else ""
-            c.note(unit_of(c), at, s"`$spelling` on `$name` needs the trait `$label` to require `$trait_name`$repair")
+            c.note_with(unit_of(c), at, s"`$spelling` on `$name` needs the trait `$label` to require `$trait_name`$repair", "")
             return false
-        c.note(unit_of(c), at, s"`$spelling` on `$name` needs `$name` to have the bound `$trait_name`${bound_to_write(c, owner, index, trait_name)}")
-    else c.note(unit_of(c), at, s"`$spelling` needs ${type_name_quoted(t)} to implement `$trait_name`")
+        // The two sides are of one type, so how a chain of comparisons reads is not what is wrong.
+        c.note_with(unit_of(c), at, s"`$spelling` on `$name` needs `$name` to have the bound `$trait_name`${bound_to_write(c, owner, index, trait_name)}", "")
+    else c.note_with(unit_of(c), at, s"`$spelling` needs ${type_name_quoted(t)} to implement `$trait_name`", "")
     false
 
 /** What the message for a missing bound adds where adding it is known to compile: the type parameter
@@ -29352,7 +29467,8 @@ private while_expr(c: *Checker, e: &Expr, condition: &Expr, body: &Expr, otherwi
         broken = true
         if other is None
             if !(*site.ty is Unit || *site.ty is ErrorType)
-                c.note(unit, site.span, "a `break` with a value needs its loop to have an `else`")
+                if c.inner_generators.get(span_key(unit, e.span)) is Some(_) then c.note(unit, site.span, "a `for` with several generators yields no value, and its `break` leaves only the innermost generator's loop; put the loops in a function and `return` the value")
+                else c.note(unit, site.span, "a `break` with a value needs its loop to have an `else`")
         elif used
             join_expected(c, ty, site.ty, expected) match
                 Some(t) -> ty = t
@@ -29472,6 +29588,8 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
     val tag = s"${at.start}"
     val mark = c.body.visible.len()
     c.for_patterns.push(s"$unit:${pattern.span.start}")
+    // A generator's own loop begins at its pattern, and a loop written as one at its `for`.
+    if at.start == pattern.span.start then c.inner_generators.put(span_key(unit, at), true)
     var lets: Buf[&TExpr] = buf()
     var items: Buf[&Expr] = buf()
     source.kind match
@@ -30193,18 +30311,20 @@ private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
     val declared = symbol.result match
         Some(r) -> zonk(c, r)
         None ->
-            if symbol.lambda then c.note(unit, e.span, lambda_question_hint(c, symbol, ty, is_option))
+            if symbol.lambda
+                c.unleavable_lambdas.get(span_key(symbol.unit, symbol.decl.span)) match
+                    Some(yields) -> c.note(unit, e.span, question_leaves(c, symbol, ty, zonk(c, yields), is_option))
+                    None -> c.note(unit, e.span, lambda_question_hint(c, symbol, ty, is_option, e, value))
             else c.note(unit, e.span, s"`${symbol.name}` uses `?`, so it needs a declared result type")
             return TExpr(e.span, ErrorType, UnitConst)
     if *declared is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
-    val wanted = if is_option then "an Option" else "a Result"
     var failure: Buf[&Type] = buf()
     *declared match
         Data(id, _, xs) if id == d -> failure = xs
         _ ->
             val passes = if is_option then "`None`" else "the `Err`"
             if at_prompt(c) then c.note(unit, e.span, s"`?` on ${type_name_quoted(ty)} returns $passes from the function it is written in, and at the prompt it is in none; take the value apart with `match` or `getOrElse`, or write the `?` in a function")
-            else c.note(unit, e.span, s"`?` on ${type_name_quoted(ty)} returns $passes from ${described(c, symbol)}, which yields ${type_name_quoted(declared)}, not $wanted")
+            else c.note(unit, e.span, question_leaves(c, symbol, ty, declared, is_option))
             return TExpr(e.span, ErrorType, UnitConst)
     // The value's own local and the failure's are hidden from the program's names.
     val held = c.body.locals.len()
@@ -30241,10 +30361,29 @@ private at_prompt(c: *Checker) -> bool
         Some(ids) -> ids.len() > 0 && ids[0] == c.current
         None -> false
 
-/** What is said of a `?` on a `ty` in the lambda `symbol`, whose result type nothing gives: the type to
- * declare it by, made of the lambda's own parameters and of `ty`, and `traverse` where the lambda is
- * passed to a `map`. */
-private lambda_question_hint(c: *Checker, symbol: FunctionSymbol, ty: &Type, is_option: bool) -> string
+/** What is said of a `?` on a `ty` in `symbol`, which yields a `yields`, no `Option` or `Result` a
+ * failure could be returned in. */
+private question_leaves(c: *Checker, symbol: FunctionSymbol, ty: &Type, yields: &Type, is_option: bool) -> string
+    val passes = if is_option then "`None`" else "the `Err`"
+    s"`?` on ${type_name_quoted(ty)} returns $passes from ${described(c, symbol)}, which yields ${type_name_quoted(yields)}, not ${if is_option then "an Option" else "a Result"}"
+
+/** What is said of a `?`, `question` on `value` of type `ty`, in the lambda `symbol`, whose result type
+ * nothing gives: `traverse`, where the lambda is passed to a `map`, written out where the `?` is all
+ * the lambda does; and otherwise the type to declare it by, made of the lambda's own parameters and
+ * of `ty`. */
+private lambda_question_hint(c: *Checker, symbol: FunctionSymbol, ty: &Type, is_option: bool, question: &Expr, value: &Expr) -> string
+    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is Some(_)
+        val kind = if is_option then "`Option`" else "`Result`"
+        val stop = s"this lambda uses `?`, so its result type must be known, and `map` does not give it; to stop at the first ${if is_option then "`None`" else "`Err`"}, "
+        val yielding = s"in place of `map`: its function yields the $kind itself, with no `?`"
+        // The lambda as it is written, without the `?` it ends with.
+        val src = c.units[symbol.unit].src
+        val from = symbol.decl.span.start
+        if question.span.end == symbol.decl.span.end && symbol.decl.body is Some(body)
+            if body.span.start == question.span.start && body.span.end == question.span.end
+                val written = from_utf8_unchecked(src.bytes[from..<value.span.end])
+                if written.bytes.len <= 40 && !written.contains("\n") then return s"${stop}write `traverse($written)` $yielding"
+        return s"${stop}use `traverse` $yielding"
     var params: Buf[&Type] = buf()
     var known = !has_unknowns(ty) && !holds_error(ty)
     for p in symbol.params
@@ -30254,10 +30393,7 @@ private lambda_question_hint(c: *Checker, symbol: FunctionSymbol, ty: &Type, is_
     val shape: &Type = Function(params, ty, false)
     val example = if known then type_name(shape) elif is_option then "(string) -> Option[int]" else "(string) -> Result[int, string]"
     val success = if is_option then "a `Some`" else "an `Ok`"
-    val text = s"this lambda uses `?`, so its result type must be known where it is written, as in `val f: $example = …`, whose body yields $success"
-    if c.mapping_lambdas.get(span_key(symbol.unit, symbol.decl.span)) is None then return text + type_arguments_hint(c, symbol)
-    val kind = if is_option then "`Option`" else "`Result`"
-    s"$text; to stop at the first ${if is_option then "`None`" else "`Err`"}, use `traverse` in place of `map`: its function yields the $kind itself, with no `?`"
+    s"this lambda uses `?`, so its result type must be known where it is written, as in `val f: $example = …`, whose body yields $success${type_arguments_hint(c, symbol)}"
 
 /** The other way to give the lambda `symbol` its result type, where a call it is passed to infers it. */
 private type_arguments_hint(c: *Checker, symbol: FunctionSymbol) -> string
@@ -35808,6 +35944,77 @@ private named_function_value(c: *Checker, at: Span, name: string, explicit: Opti
             c.note(unit, at, s"`$name` used as ${type_name_quoted(zonk(c, expected.unwrap()))} is ambiguous: ${overload_list(c, fitting)} each accept it")
             TExpr(at, ErrorType, UnitConst)
 
+/** What is said of `name`, declared without a parameter list, where the function type `want` is
+ * expected and naming it yields a `yields`: the lambda that calls it, `call`, taking the parameters
+ * `want` has. None is offered where `call` is "" or its value is not what `want` returns. */
+private parameterless_message(c: *Checker, name: string, want: &Type, yields: &Type, call: string) -> string
+    val said = s"`$name` takes no parameter list, so it has no function value: naming it calls it"
+    if call == "" then return said
+    *want match
+        Function(ps, result, _) ->
+            val returned = zonk(c, result)
+            if !has_unknowns(returned) && !(*returned is Unit) && !fits(c, yields, returned) then return said
+            s"$said; for a function, write a lambda, as in `${ignoring_parameters(ps.len() - contextual_count(ps))} -> $call`"
+        _ -> said
+
+/** The parameters of a lambda that uses none of its `n`: `()`, `_` or `(_, _)`. */
+private ignoring_parameters(n: usize) -> string
+    if n == 1 then return "_"
+    var text = "("
+    for i in 0..<n
+        text = text + (if i == 0 then "_" else ", _")
+    text + ")"
+
+/** The member `name` read from `receiver` as the program writes it, to stand in a lambda's body: `x`
+ * for a receiver too long for a message, and "" for one that holds a placeholder's `_`, which would
+ * be the lambda's own. */
+private called_text(c: *Checker, at: Span, receiver: &TExpr, name: string) -> string
+    val shown = shown_member(c, at, receiver, name)
+    if shown.starts_with("_.") then return ""
+    if !shown.starts_with(".") then return shown
+    val text = from_utf8_unchecked(c.units[unit_of(c)].src.text(receiver.span))
+    if text == "" || text.bytes.len > 40 || text.contains("\n") then return s"x$shown"
+    if text.contains("_") && holds_placeholder(text) then return ""
+    if simple_operand(text) || quoted_text(text) || call_text(text) then s"$text$shown" else s"($text)$shown"
+
+// Whether `text` is one call of a name, `time.date(2024, 1, 1)`: the parenthesis after the name closes
+// at the text's end.
+private call_text(text: string) -> bool
+    val b = text.bytes
+    var at = 0usize
+    while at < b.len && (name_byte(b[at]) || b[at] == u8('.')) do at += 1
+    if at == 0 || at == b.len || b[at] != u8('(') then return false
+    var depth = 0
+    var quoted = false
+    while at < b.len
+        if quoted
+            if b[at] == u8('\\') then at += 1
+            elif b[at] == u8('"') then quoted = false
+        elif b[at] == u8('"') then quoted = true
+        elif b[at] == u8('(') then depth += 1
+        elif b[at] == u8(')')
+            depth -= 1
+            if depth == 0 then return at + 1 == b.len
+        at += 1
+    false
+
+// Whether `text` is one string literal, from its first quote to its last.
+private quoted_text(text: string) -> bool
+    val b = text.bytes
+    if b.len < 2 || b[0] != u8('"') || b[b.len - 1] != u8('"') then return false
+    for i in 1..<b.len - 1
+        if b[i] == u8('"') then return false
+    true
+
+// Whether a `_` in `text` stands alone, as a placeholder does, rather than inside a name.
+private holds_placeholder(text: string) -> bool
+    val b = text.bytes
+    for i in 0..<b.len
+        if b[i] == u8('_') && !(i > 0 && name_byte(b[i - 1])) && !(i + 1 < b.len && name_byte(b[i + 1])) then return true
+    false
+
+private name_byte(b: u8) -> bool = u8('a') <= b <= u8('z') || u8('A') <= b <= u8('Z') || u8('0') <= b <= u8('9') || b == u8('_')
+
 /** The function `name` refers to when it is one declared without a parameter list: `def now -> int`
  * at the top level or in a block. Such a function is the only one of its name in its scope. */
 private parameterless_function(c: *Checker, name: string) -> Option[usize]
@@ -35825,7 +36032,7 @@ private parameterless_function_read(c: *Checker, at: Span, id: usize, expected: 
         val yields = zonk(c, call.ty)
         if !(*yields is Function(_, _, _) || *yields is TypeVar(_, _, _) || *yields is ErrorType) && settled(yields)
             val name = c.symbols[id].decl.name
-            c.note(unit_of(c), at, s"`$name` takes no parameter list, so it has no function value: naming it calls it; for a function, write a lambda, as in `() -> $name`")
+            c.note(unit_of(c), at, parameterless_message(c, name, zonk(c, want), yields, name))
             return TExpr(at, ErrorType, UnitConst)
         return call
     call_function(c, at, at, id, buf(), None, expected, buf())
@@ -36389,6 +36596,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         elif question_shape(c, known) && exits_lambda(body) then result = Some(known)
         else
             if may_be_left(c, known) then c.undecided_lambdas.put(span_key(unit, e.span), true)
+            else c.unleavable_lambdas.put(span_key(unit, e.span), known)
             if !(*known is Var(_)) then hint = Some(known)
     // A body written with its type, `p -> (Ok(read(p)?): Result[int, E])`, declares the lambda's
     // result as a function type expected of it does, so a `?` or a `return` in it checks against that.

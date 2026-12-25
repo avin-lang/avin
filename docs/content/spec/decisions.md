@@ -20521,8 +20521,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   start of a body (they are part of the language).
 - Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
   how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
-  to compare the result"), the link before the failing one grouped, or at the first link the one
-  after it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
+  to compare the result"), every link before the failing one grouped, or every link after it, offered
+  only where a `bool` stands beside it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
   and points at `.flatten` for `Option` elements, or a guard otherwise; **alternatives that bind
   names** are one error for the pattern, the names standing defined (as values in error) in the arm;
   **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
@@ -21939,6 +21939,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   builds a type and describes it, as a JSON decoder with a schema does, could build such a field and not
   describe it. ALTERNATIVES: always the root, as `build` does, which hides the declared type from a hook
   that had it before; refusing, as before, which leaves each such template to do without a description.
+- Proposed (branch `advice-that-works`): **the first repair a message offers, applied word for word,
+  compiles and does what the program meant; where none can be known, the message says what is wrong
+  and offers nothing.** Each repair is applied in a test (`tests/run/advice_applied.avin`). So `as`
+  offers a call only where the call is accepted, a test where the type is narrower, and `toString` for
+  a `string`; a contextual parameter naming a type parameter is offered an ordinary parameter; an
+  `Atomic` is offered only for a sendable value, a mutable one being held in a `Mutex`; a member with
+  no parameter list is offered the lambda the function type takes (`_ -> x.head`); a `?` in a `map`
+  is offered `traverse` first; `m(k) += v` on an immutable map is offered a mutable one with a default
+  value; a comparison chain is offered a grouping only beside a `bool`; and a `break` with a value in
+  a `for` with several generators is offered a function that returns it. WHY: the tour book's readers
+  followed each message into a second error. ALTERNATIVES: an `else` allowed on a `for` with several
+  generators (no one loop owns its `break`s); a bound `[T: Codec[T]]` for a contextual parameter (it
+  asks the type itself to be the codec, another program); every grouping of a chain offered (most
+  compare a `bool` with a number).
 
 ## Open
 
