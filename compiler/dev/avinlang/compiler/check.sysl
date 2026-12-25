@@ -41120,17 +41120,36 @@ private shape_hook(c: *Checker, x: usize, t: &Type, name: string, role: string, 
     derived_note(c, x, s"`${site.type_name}` cannot derive `${site.trait_text}`: the $role `${type_name(t)}` the template names declares no method `$signature`, with one type parameter of its own")
     None
 
-// Holds each field of the deriving type to the bounds of the hook's type parameter, reporting each
-// that falls short at the `derives` entry, by name. Whether every field meets them is the result. With
-// `rooted`, as `build` reads them, a field of a ranged or predicate type is held to them at its root.
-private fields_meet_hook(c: *Checker, x: usize, variants: Buf[ShapeVariant], hook: usize, rooted: bool) -> bool
+/** The type a hook is given for a field of a ranged or predicate type; any other field's is its own. */
+private enum HookType
+    /** The declared type, as a walk of a value passes the value. */
+    AsDeclared
+    /** The root, as `build` reads it. */
+    AtRoot
+    /** The declared type where it meets the hook's bounds, and the root where it does not, as a walk of
+     * the type describes it: there is no value, so either says what the field holds. */
+    DeclaredOrRoot
+
+private hook_type(c: *Checker, t: &Type, bounds: Buf[&Type], given: HookType) -> &Type
+    given match
+        AsDeclared -> return t
+        AtRoot -> return built_as(c, t)
+        DeclaredOrRoot -> ()
+    for b in bounds
+        if !conforms_to_bound(c, t, b) then return built_as(c, t)
+    t
+
+// Holds each field of the deriving type to the bounds of the hook's type parameter, at the type `given`
+// says, reporting each that falls short at the `derives` entry, by name. Whether every field meets them
+// is the result.
+private fields_meet_hook(c: *Checker, x: usize, variants: Buf[ShapeVariant], hook: usize, given: HookType) -> bool
     val s = c.symbols[hook]
     val bounds = bounds_at(c, s.type_owner, s.type_params, s.type_params.len() - 1)
     val site = c.derived[x].site
     var ok = true
     for v in variants
         for f in v.fields
-            val read = if rooted then built_as(c, f.ty) else f.ty
+            val read = hook_type(c, f.ty, bounds, given)
             for b in bounds
                 if conforms_to_bound(c, read, b) then continue
                 ok = false
@@ -41147,7 +41166,7 @@ private fields_meet_hook(c: *Checker, x: usize, variants: Buf[ShapeVariant], hoo
 // for that variant.
 private walk_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf[ShapeVariant], value: &Expr, visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
     val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape, value: F)")?
-    if !fields_meet_hook(c, x, variants, hook, false) then return None
+    if !fields_meet_hook(c, x, variants, hook, AsDeclared) then return None
     val site = c.derived[x].site
     val subject = local(at, "__shape_value")
     var items: Buf[&Expr] = buf()
@@ -41173,7 +41192,7 @@ private walk_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf[
 // of different variants look theirs up.
 private walk_pair_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf[ShapeVariant], a: &Expr, b: &Expr, visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
     val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape, a: F, b: F)")?
-    if !fields_meet_hook(c, x, variants, hook, false) then return None
+    if !fields_meet_hook(c, x, variants, hook, AsDeclared) then return None
     val site = c.derived[x].site
     val first = local(at, "__shape_a")
     val second = local(at, "__shape_b")
@@ -41205,18 +41224,21 @@ private walk_pair_code(c: *Checker, x: usize, at: Span, target: &Type, variants:
     Some(block_of(at, items))
 
 // `T.walkShape(visitor)`: for each variant of the type in order, the visitor's `variant`, then its
-// `field` once per field at the field's own type, with no value, then its `finish`, each call on what
-// the one before returned.
+// `field` once per field at the field's own type, or the root of a ranged or predicate type that does
+// not meet the hook's bound itself, with no value, then its `finish`, each call on what the one before
+// returned.
 private walk_shape_code(c: *Checker, x: usize, at: Span, variants: Buf[ShapeVariant], visitor: &Expr, visitor_type: &Type) -> Option[&Expr]
     val hook = shape_hook(c, x, zonk(c, visitor_type), "field", "visitor", "field[F: Bound](f: FieldShape)")?
-    if !fields_meet_hook(c, x, variants, hook, false) then return None
+    if !fields_meet_hook(c, x, variants, hook, DeclaredOrRoot) then return None
+    val s = c.symbols[hook]
+    val bounds = bounds_at(c, s.type_owner, s.type_params, s.type_params.len() - 1)
     val site = c.derived[x].site
     var chain = visitor
     for i in 0..<variants.len()
         val v = variants[i]
         chain = method_call(at, chain, "variant", one(shape_name_expr(at, site.type_name, Some(i), None)), None)
         for j in 0..<v.fields.len()
-            chain = method_call(at, chain, "field", one(shape_name_expr(at, site.type_name, Some(i), Some(j))), Some(resolved(c, at, v.fields[j].ty)))
+            chain = method_call(at, chain, "field", one(shape_name_expr(at, site.type_name, Some(i), Some(j))), Some(resolved(c, at, hook_type(c, v.fields[j].ty, bounds, DeclaredOrRoot))))
         chain = method_call(at, chain, "finish", one(shape_name_expr(at, site.type_name, Some(i), None)), None)
     Some(chain)
 
@@ -41305,8 +41327,8 @@ private build_code(c: *Checker, x: usize, at: Span, target: &Type, variants: Buf
             return None
     val field_hook = shape_hook(c, x, b, "field", "builder", "field[F: Bound](f: FieldShape) -> Result[F, E]")?
     val missing_hook = shape_hook(c, x, b, "missing", "builder", "missing[F: Bound](f: FieldShape) -> Result[F, E]")?
-    if !fields_meet_hook(c, x, variants, field_hook, true) then return None
-    if !fields_meet_hook(c, x, variants, missing_hook, true) then return None
+    if !fields_meet_hook(c, x, variants, field_hook, AtRoot) then return None
+    if !fields_meet_hook(c, x, variants, missing_hook, AtRoot) then return None
     if !narrowed_fields_reported(c, x, variants, b) then return None
     val result_id = c.types.get(qualified(CoreModule, "Result")) match
         Some(id) -> id

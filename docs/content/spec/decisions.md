@@ -21916,6 +21916,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
   arguments without `--check`**: ``2 files are not formatted; `avin fmt --width 80 src` rewrites them``, each
   argument quoted as a shell needs.
+- Settled on the user's delegation 2026-12-25: **`T.walkShape` gives its hook a field of a ranged or
+  predicate type at the declared type where that meets the hook's bound, and at its root where it does
+  not** ([contracts](/spec/contracts/#display-and-derivation)). WHY: a decoder's bound has a member
+  answering `Result[Self, …]`, which a `Percent` does not have from `int`, so a template that both
+  builds a type and describes it, as a JSON decoder with a schema does, could build such a field and not
+  describe it. ALTERNATIVES: always the root, as `build` does, which hides the declared type from a hook
+  that had it before; refusing, as before, which leaves each such template to do without a description.
 
 ## Open
 
