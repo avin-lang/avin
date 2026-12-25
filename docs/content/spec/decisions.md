@@ -21752,3 +21752,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spares its other users the 29 kilobytes until the compiler leaves out descriptions nothing reads;
   only the values the Indic scripts of today use; `NA` as the variant's name.
 
+- Proposed (branch `indic-categories`): **`Modifier_Combining_Mark` is the method
+  `isModifierCombiningMark` of `char`, added by
+  [`avin.unicode`](/spec/system-library/#character-properties)**, and `avin.regex` names it
+  `\p{IsModifier_Combining_Mark}`, with its underscores as the database writes it. It has no form for
+  a code point as an `int`. WHY: a yes-or-no question of a character reads as `isLetter` does.
+  ALTERNATIVES: a pair of functions, `isModifierCombiningMark(c)` of a `char` and of an `int`, in the
+  form of the module's other properties.

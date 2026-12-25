@@ -124,7 +124,7 @@ of them.
 **Binary properties** after `Is`: `Alphabetic`, `Ideographic`, `Letter`, `Lowercase`, `Uppercase`,
 `Titlecase`, `Punctuation`, `Control`, `White_Space`, `Digit`, `Hex_Digit`, `Join_Control`,
 `Noncharacter_Code_Point`, `Assigned`, `Emoji`, `Emoji_Presentation`, `Emoji_Modifier`,
-`Emoji_Modifier_Base`, `Emoji_Component`, `Extended_Pictographic`, and `Word` (alphabetic
+`Emoji_Modifier_Base`, `Emoji_Component`, `Extended_Pictographic`, `Modifier_Combining_Mark`, and `Word` (alphabetic
 characters, marks, decimal digits, connector punctuation and the two joiners); `Hex_Digit`,
 `Join_Control`, `White_Space` and `Noncharacter_Code_Point` are also written without their `_`. After them come the POSIX classes over Unicode, which `U` gives the
 names without `Is` too: `Alpha` is `Alphabetic`, `Lower` and `Upper` are `Lowercase` and

@@ -3495,6 +3495,7 @@ out in both directions, breaking it into lines and forming the syllables of the 
 | `joiningType(c)` | a `JoiningType`: `DualJoining`, `RightJoining`, `Transparent` … | `Joining_Type` |
 | `indicSyllabicCategory(c)` | an `IndicSyllabicCategory`: `Consonant`, `Virama`, `VowelDependent`, `Other` … | `Indic_Syllabic_Category` |
 | `indicPositionalCategory(c)` | an `IndicPositionalCategory`: `Left`, `Top`, `BottomAndRight`, `NotApplicable` … | `Indic_Positional_Category` |
+| `c.isModifierCombiningMark` | a `bool`, of a `char` | `Modifier_Combining_Mark` |
 
 ```avin run
 import avin.unicode.{
@@ -3512,6 +3513,7 @@ main()
   println(Script.named("Grek").map(s -> s.longName))
   println(indicSyllabicCategory('\u{94d}'))
   println(indicPositionalCategory('\u{93f}'))
+  println('\u{654}'.isModifierCombiningMark)
 ```
 
 ```text output
@@ -3524,9 +3526,10 @@ true
 Some(Greek)
 Virama
 Left
+true
 ```
 
-- **Each takes a `char` or a code point as an `int`**, so code points kept in an array need no
+- **Each function takes a `char` or a code point as an `int`**, so code points kept in an array need no
   conversion. Every number has an answer. A surrogate is a `Surrogate` of the script `Unknown`. An
   unassigned code point has the values the database gives it, which for some ranges are not the
   usual ones: one set aside for a script written right to left has that direction. A number that is
@@ -3547,6 +3550,10 @@ Left
 - **`indicPositionalCategory(c)` is where the database says a sign is drawn**, not what a font does:
   a sign to the `Left` follows its consonant in the text, and `VisualOrderLeft` one, as in Thai,
   precedes it.
+- **`c.isModifierCombiningMark` is true of the Arabic marks that UTR #53 moves ahead**, the hamza
+  above U+0654 among them, when it orders the marks of a letter to be drawn. It is a method of
+  `char`, seen where the file imports `avin.unicode` or any name of it, and `avin.regex` names it
+  `\p{IsModifier_Combining_Mark}`.
 - **`scriptExtensions(c)` is in the order of `Script.values`**, and is `script(c)` alone for a
   character no scripts share.
 - **`mirrored(c)` is `None` for a character no other is the mirror image of**, which includes some
