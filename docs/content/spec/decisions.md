@@ -21709,6 +21709,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
+- Proposed 2026-12-24 (branch `tour-wishes`): **`minFrom(k)` and `maxTo(k)` are the nearest entries that
+  may be `k` itself**, on `SortedMap`, `SortedSet` and the mutable tree and bit collections. The
+  slices already say it: `From` is at least, `To` at most, `Until` less than. So `minFrom(k)` is the
+  first of `rangeFrom(k)` and `maxTo(k)` the last of `rangeTo(k)`, which had no name. `maxBefore`
+  leaves its key out, as its name says, and stays. `minAfter` includes its key, which its name denies;
+  it stays as another name for `minFrom`, unchanged, since Avin has no way to mark a name deprecated.
+  In both traits `minFrom` is written on `minAfter` and `maxTo` on `rangeTo`, so a class implementing
+  one needs no change. ALTERNATIVES: `minAfter` made strict (a silent change of answers); `minAfter`
+  removed (breaks programs for a name); `maxUntil` for `maxBefore` (a second name for one that is
+  not wrong).
 
 ## Open
 

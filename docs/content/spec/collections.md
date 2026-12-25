@@ -710,8 +710,10 @@ The ordered operations, members of `SortedMap` and `SortedSet`, answering a map'
 | `headOption`, `lastOption` | the least and the greatest entry, as an `Option` |
 | `head`, `last` | the least and the greatest entry; trap when empty |
 | `firstKey`, `lastKey` | the least and the greatest key (of a set, element); trap when empty |
-| `minAfter(k)` | the entry with the least key at least `k`, as an `Option` |
-| `maxBefore(k)` | the entry with the greatest key less than `k`, as an `Option` |
+| `minFrom(k)` | the entry with the least key at least `k`, as an `Option`: the first of `rangeFrom(k)` |
+| `maxTo(k)` | the entry with the greatest key at most `k`, as an `Option`: the last of `rangeTo(k)` |
+| `maxBefore(k)` | the entry with the greatest key less than `k`, as an `Option`: the last of `rangeUntil(k)` |
+| `minAfter(k)` | another name for `minFrom(k)`; an entry whose key is `k` itself is answered too |
 | `rangeFrom(low)` | the entries whose keys are at least `low` |
 | `rangeTo(high)` | the entries whose keys are at most `high` |
 | `rangeUntil(high)` | the entries whose keys are less than `high` |
@@ -719,14 +721,16 @@ The ordered operations, members of `SortedMap` and `SortedSet`, answering a map'
 | `iteratorFrom(k)` | the entries whose keys are at least `k`, in ascending order; a map also has `keysIteratorFrom(k)` and `valuesIteratorFrom(k)` |
 | `reverseIterator()` | the entries in descending order |
 
-The four slices are collections of the same kind, sharing their structure with the original.
+`From` and `To` include the key they are given, in `minFrom` and `maxTo` as in `rangeFrom` and
+`rangeTo`; `Until` and `maxBefore` leave it out. The four slices are collections of the same kind, sharing their structure with the original.
 
 ```avin
 val scores = TreeMap(("cy", 7), ("al", 9), ("bo", 4))
 println(scores)                     // {al: 9, bo: 4, cy: 7}
 println(scores.range("b", "c"))     // {bo: 4}
 println(scores.maxBefore("bz"))     // Some((bo, 4))
-println(scores.minAfter("bo"))      // Some((bo, 4))
+println(scores.minFrom("bo"))       // Some((bo, 4))
+println(scores.maxTo("bo"))         // Some((bo, 4))
 val small: TreeSet[int] = {5, 1, 3}
 println(small.rangeUntil(4))        // {1, 3}
 println(small.rangeTo(3))           // {1, 3}
@@ -741,8 +745,8 @@ traits, and a literal where a `SortedMap` or `SortedSet` is expected builds a tr
 are the in-place counterparts, with the whole mutable `Map` and `Set` API (`m(k) = v`, `get`,
 `remove`, `getOrElseUpdate`, `updateWith`, `+=`, `-=`, `++=`, `--=`, `filterInPlace`, `copy()`, and
 for a set `add`, `union`, `intersect`, `diff`, `subsetOf`) and the ordered operations of the table
-above: `headOption`, `lastOption`, `head`, `last`, `firstKey`, `lastKey`, `minAfter`,
-`maxBefore`, `reverseIterator()` and the four `range` forms. The slices are new mutable collections,
+above: `headOption`, `lastOption`, `head`, `last`, `firstKey`, `lastKey`, `minFrom`,
+`maxTo`, `maxBefore`, `minAfter`, `reverseIterator()` and the four `range` forms. The slices are new mutable collections,
 not views. Two operations are their own: `removeFirst()` and `removeLast()` unbind the least or the
 greatest key and answer its entry (a set's element), trapping when empty, and `removeFirstOption()` and
 `removeLastOption()` answer an `Option` instead. A mutable tree collection holds an immutable `TreeMap`
@@ -762,7 +766,7 @@ queue(30) = "c"
 queue(10) = "a"
 queue(20) = "b"
 println(queue.removeFirst()) // (10, a)
-println(queue.minAfter(21)) // Some((30, c))
+println(queue.minFrom(21)) // Some((30, c))
 for (k, v) in queue
   queue.remove(k) // the loop still visits both entries
 println(queue.isEmpty) // true
@@ -820,7 +824,7 @@ one.
 
 A negative number is not an element of any `BitSet`. `contains` of one answers `false` and `excl` of
 one leaves the set as it was, but anything that would put one in traps: `incl`, `++`, `BitSet(…)`
-and the builder. `minAfter`, `maxBefore` and the four slices take any `int`, so `rangeFrom(-5)` is
+and the builder. `minFrom`, `maxTo`, `maxBefore` and the four slices take any `int`, so `rangeFrom(-5)` is
 the whole set.
 
 `toBitMask` answers the words as a `Vector[long]`, the lowest element in bit 0 of the first, with no
