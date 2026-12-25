@@ -1000,8 +1000,9 @@ avin: trap: division by zero
   called at main.avin:5:18
 ```
 
-An `ensure` clause shows `returning at` and the way out that was taken. The clause is on one line, and cut
-where it is wider than the page. Only the clause's own code says so, calls of the standard library
+An `ensure` clause shows `returning at` and the way out that was taken, and an `invariant` what left the
+value it was checking: `made at`, `after Account.withdraw at` or `after assigning Account.limit at`. The
+clause is on one line, and cut where it is wider than the page. Only the clause's own code says so, calls of the standard library
 included: a trap inside a function of the program that the clause calls, or in a lambda it passes, is
 reported at its own place, as it is anywhere else. So is one in what `old(…)` holds.
 
