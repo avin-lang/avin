@@ -371,7 +371,8 @@ Some(Teen)
   type](/spec/declarations/#opaque-types)'s `within` and `where` belong to its module, as its
   representation does, and its description says nothing of them.
 - It is part of the description, so it costs what the description does: read-only data, and nothing runs to
-  make it.
+  make it. `==`, `hash` and printing leave it out, since a type's name, module and arguments already say
+  which type it is.
 
 ### Building a value
 

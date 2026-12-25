@@ -22017,8 +22017,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   interval and whether it has a `where`; `root()`, `interval()` and `hasPredicate()` read down the chain.
   WHY: a library writing a schema could not see the limits a program had declared. As a member it stands
   wherever the type does, inside an `Option` or a `Map` too, and its default keeps every `FieldType(…)` of
-  four arguments compiling; no code in the organization's repositories matches one by position. An equality
-  with a `FieldType` built by hand for a ranged type now needs its `narrowing`. ALTERNATIVES: a value
+  four arguments compiling; no code in the organization's repositories matches one by position. `==`, `hash`
+  and printing leave it out: the name, module and arguments decide the type, a description written by hand
+  stays equal to the compiler's, and a program that never asks carries no code for it (the derived ones
+  added 25 kilobytes to every program). ALTERNATIVES: a value
   apart from the description (`narrowingOf[A]()`, and a member of `FieldShape` for fields), which says
   nothing of a type's arguments; the interval of the whole chain only, which hides that a `Teen` is a
   `Percent`; the predicate's source text beside the flag (a reader can show it and not test it).
