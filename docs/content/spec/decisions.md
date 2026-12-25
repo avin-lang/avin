@@ -10394,7 +10394,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   builder's block: with a `unit` result nothing else reports it. Alternatives weighed: passing on a
   call that answers a function of the expected type (the call would have to be tried before it is known
   to be a body, twice per level of nested blocks, and a call's meaning would turn on its type); every
-  function value (a method that answers one, called for its effect, would need `_ =`); leaving it.
+  function value (a method that answers one, called for its effect, would need `_ =`); the warning any
+  other function gets (one rule for all of them, but a builder would go on making a page with parts
+  missing). It is judged where that warning is, each branch and arm by itself, and is the only message;
+  a deferred one, where a `Result` may be dropped, gets the warning.
 - Proposed (2026-12-22, branch `context-functions`): **a block among overloads.** An overload that takes
   an argument as it is written is chosen before one that would make it a block's body, a number literal
   included, which becomes a body only where no overload takes it as a value. A lambda's `using` chooses

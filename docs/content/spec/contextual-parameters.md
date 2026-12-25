@@ -271,8 +271,9 @@ saveAll(db: Db, rows: Vector[Row])
 - **A value of the type is not thrown away.** `rule` written for `rule()` in a block makes nothing run,
   and so does a call that answers a block where a block of no value is expected
   (`server(host, presets())`), so a contextual function value dropped where
-  [a `Result` may not be](/spec/errors/#a-result-is-not-dropped) is an error. `_ = rule` drops one on
-  purpose.
+  [a `Result` may not be](/spec/errors/#a-result-is-not-dropped) is an error, where any other function
+  [is warned of](/spec/errors/#a-function-thrown-away-is-warned-of). `_ = rule` drops one on purpose, and
+  `defer rule` is warned of.
 - **Modes are part of the type.** `(using Tx) -> R` and `(Tx) -> R` are different types, as `(-> T)`
   and `(T)` are: a value of one is never one of the other, so a function taking a `Tx` by position
   is passed where a contextual one is expected as a lambda, `using tx -> f(tx)`. A contextual

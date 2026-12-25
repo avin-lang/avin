@@ -217,7 +217,7 @@ and left freely, one answering an `Option` among them, as an `Option` itself is 
 
 **A value of a [contextual function type](/spec/contextual-parameters/#contextual-function-types) is
 held to it too**, since it is a block that was made and never ran: `rule` as a statement is an error
-where `rule()` was meant.
+where `rule()` was meant. Any other function is [warned of](#a-function-thrown-away-is-warned-of).
 
 A failure is handled with `?`, a `match`, or one of `Result`'s methods (`getOrElse`, `isOk`, …).
 **`_ = e` drops a value on purpose**: it evaluates `e` and keeps nothing, which says to a reader that

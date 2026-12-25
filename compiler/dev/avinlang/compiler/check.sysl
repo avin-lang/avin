@@ -21511,9 +21511,8 @@ private yields_a_part(e: &Expr) -> bool =
 // at, so it is an error; `_ = e` drops one on purpose. A form that yields one of its parts (a block,
 // `if`, `match`, a loop) is not judged itself: each of its parts is, where it is discarded. A
 // deferred statement may drop one: it runs while its block is being left, where no `?` or `return`
-// could pass a failure on, so `defer f.close()` stays as it is written. A value of a contextual
-// function type is a block that was made and never run, `rule` for `rule()` in a builder's block or a
-// call answering a block where one is expected, so it is held to the same rule.
+// could pass a failure on, so `defer f.close()` stays as it is written. A function dropped is judged by
+// `judge_lost_function`.
 private report_discarded(c: *Checker, e: &Expr, t: &TExpr)
     if c.body.defer_floor is Some(_) || c.body.quiet_discards > 0 then return
     val ty = zonk(c, t.ty)
@@ -21528,10 +21527,6 @@ private report_discarded(c: *Checker, e: &Expr, t: &TExpr)
                         Some(name) -> name
                         None -> return
                     s"a `Thread` whose body answers a `$answer` is discarded here; `join` it, and handle what it answers"
-                Function(ps, _, _) ->
-                    if contextual_count(ps) == 0 then return
-                    val how = if contextual_count(ps) == ps.len() then "call it with `()`" else "call it with its arguments"
-                    s"a `${type_name(ty)}` is discarded here, and never runs; $how"
                 _ -> return
     c.note(unit_of(c), e.span, s"$hint, or write `_ = …` to drop it on purpose")
 
@@ -21597,7 +21592,10 @@ private note_reads(root: usize, e: &TExpr, read: *Map[string, bool])
 
 // Notes `t`, the value of `e`, as thrown away where it is a function: nearly always a call whose
 // parentheses were forgotten, as in `button("Add", () -> add)`. Unlike a `Result`, one is noted in a
-// deferred statement too, since `defer close` closes nothing.
+// deferred statement too, since `defer close` closes nothing. A value of a contextual function type is
+// a block that was made and never run, `rule` for `rule()` in a builder's block or a call answering a
+// block where one is expected: dropping one is an error, as dropping a `Result` is, and in a deferred
+// statement, where a `Result` may be dropped, it is warned of as any function is.
 private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
     if c.body.quiet_discards > 0 || c.suggesting || c.derived_context is Some(_) then return
     val ty = zonk(c, t.ty)
@@ -21605,6 +21603,11 @@ private judge_lost_function(c: *Checker, e: &Expr, t: &TExpr)
     *ty match
         Function(params, result, _) ->
             val unit = unit_of(c)
+            val section = contextual_count(params)
+            if section > 0 && c.body.defer_floor is None
+                val how = if section == params.len() then "call it with `()`" else "call it with its arguments"
+                c.note(unit, e.span, s"a `${type_name(ty)}` is discarded here, and never runs; $how, or write `_ = …` to drop it on purpose")
+                return
             val key = lost_function_key(unit, e.span)
             val found = LostFunction(unit, e.span, lost_function_message(c, e, params, result), c.muted > 0, true)
             c.lost_function_at.get(key) match
@@ -21651,8 +21654,12 @@ private warn_lost_functions(c: *Checker)
 
 // What is said of `e`, a function of `params` yielding `result` that is thrown away: that it is not
 // called, how to call it, and how to drop it on purpose. A call is written out only where it needs no
-// argument; otherwise what it takes is named.
-private lost_function_message(c: *Checker, e: &Expr, params: Buf[&Type], result: &Type) -> string
+// argument; otherwise what it takes is named. A `using` section is filled from the givens, so it is
+// neither counted nor named.
+private lost_function_message(c: *Checker, e: &Expr, declared: Buf[&Type], result: &Type) -> string
+    var params: Buf[&Type] = buf()
+    for p in declared
+        if !(*p is Contextual(_)) then params.push(p)
     if e.kind is Lambda(ps, _)
         if !placeholder_lambda(ps)
             val instead = if ps.len() == 0 then "write its body alone, or" else "pass it where a function is wanted, or write"

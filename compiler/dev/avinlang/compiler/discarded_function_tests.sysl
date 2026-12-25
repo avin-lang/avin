@@ -159,3 +159,45 @@ lost_in_nested_lambdas()
     assert_eq(one_lost("  button(\"a\", () -> button(\"b\", () -> add))\n"), AddLost)
     no_loss("  button(\"a\", () -> button(\"b\", add))\n")
     no_loss("  val f: () -> () -> () -> unit = () -> () -> add\n  f()()()\n")
+
+// Statements of a function that has `rule`, a contextual function value, and `on`, a flag.
+private with_section(body: string) -> string = "data Page(title: string)\n\npage(body: (using Page) -> unit) = body(using Page(\"p\"))\n\nsubscribe(f: () -> unit) -> () -> unit = f\n\nmaker() -> (using Page) -> unit = println(\"made\")\n\nlater(body: -> unit) = body\n\nbutton(act: () -> unit) = act()\n\nrun(rule: (using Page) -> unit, row: (int, using Page) -> unit, on: bool)\n  given top = Page(\"top\")\n" + body + "\nmain() = ()\n"
+
+// The lines of what a check of `body` reports, errors and warnings, each a headline.
+private section_messages(body: string) -> Buf[string]
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", with_section(body))), true, buf(), "")
+    var out: Buf[string] = buf()
+    for text in [unwrapped(report.render()), unwrapped(report.warnings)]
+        for line in text.split("\n")
+            if line.starts_with("error: ") || line.starts_with("warning: ") then out.push(line)
+    out
+
+@test("a contextual function value thrown away is one error and no warning beside it, in each place a value is")
+lost_contextual_is_one_error()
+    for body in ["  rule\n  println(1)\n", "  println(1)\n  rule\n", "  if on then rule\n", "  for i in 0..<2 do rule\n", "  maker()\n  println(1)\n", "  page(maker())\n", "  button(() -> rule)\n", "  button(() -> if on then rule else println(1))\n", "  later(rule)\n", "  row\n  println(1)\n"]
+        val found = section_messages(body)
+        if found.len() != 1 then panic(s"${found.len()} messages for: $body")
+        assert(found[0].starts_with("error: a `(") && found[0].contains("is discarded here, and never runs; call it with "), found[0])
+    assert_eq(section_messages("  button(() -> if on then rule else rule)\n").len(), 2usize)
+
+@test("a deferred contextual function value is warned of, and its section is not named as an argument to write")
+lost_contextual_deferred()
+    val whole = section_messages("  defer rule\n")
+    assert_eq(whole.len(), 1usize)
+    assert_eq(whole[0], "warning: `rule` is named here but not called, so it does nothing; write `rule()` to call it, or `_ = rule` to drop it on purpose")
+    val partly = section_messages("  defer row\n")
+    assert_eq(partly.len(), 1usize)
+    assert_eq(partly[0], "warning: `row` is named here but not called, so it does nothing; write `row(…)` with the `int` it takes, or `_ = row` to drop it on purpose")
+
+@test("a call answering a plain function is warned of and not refused, as a statement of a block with a section and as its body")
+lost_answer_beside_a_section()
+    for body in ["  subscribe(() -> println(1))\n  println(1)\n", "  page(subscribe(() -> println(1)))\n", "  page\n    subscribe(() -> println(1))\n    println(1)\n"]
+        val found = section_messages(body)
+        if found.len() != 1 then panic(s"${found.len()} messages for: $body")
+        assert(found[0].starts_with("warning: the function `subscribe(() -> println(1))` answers is not called"), found[0])
+
+@test("a contextual function value called, passed on or dropped on purpose is silent")
+kept_contextual()
+    for body in ["  rule()\n", "  _ = rule\n", "  defer _ = rule\n", "  defer rule()\n", "  page(rule)\n", "  row(3)\n", "  maker()()\n", "  button(() -> _ = rule)\n"]
+        val found = section_messages(body)
+        if found.len() != 0 then panic(s"a message for: $body: ${found[0]}")
