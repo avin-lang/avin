@@ -256,8 +256,10 @@ digits[T: Integer](x: T) -> int
   `Monoid`'s `empty()`. Each implements its own trait and the traits that trait requires, and no
   other: a call through a bound, or a function value taken through one, runs that trait's, and
   `Option.empty[int]()`, which names neither, is ambiguous, as a call and as a function value. Where
-  one trait requires the other, or the type declares the member itself, the two clash as any
-  overloads of one parameter types do.
+  one trait requires the other, the two clash as any overloads of one parameter types do. Where the
+  type declares the member itself, the type's own is the one a call on the type finds, and in a file
+  that sees only one of the two impls, or can name only one of the traits, that one's is
+  ([which method a call finds](/spec/declarations/#which-method-a-call-finds)).
 
 ```avin run
 trait Enc

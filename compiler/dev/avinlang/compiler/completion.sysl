@@ -59,6 +59,8 @@ struct Candidate
     global: Option[usize]
     /** A built-in type, which has no declaration. */
     builtin: bool
+    /** A trait's method offered after the trait's name, whose call takes the value first. */
+    of_trait: bool = false
 
 /** What the checker recorded at the stand-in: the last time it met it, since a body may be checked
  * more than once. */
@@ -280,8 +282,9 @@ completing_literals(c: *Checker, want: &Type)
             add_candidate(c, Candidate(written, 0, ValueTarget("", written, t, LocalRole), None, false, None, false))
 
 // `target.<stand-in>`: a module's declarations, a type's static members, or a value's members.
-private completing_member(c: *Checker, target: &Expr)
+private completing_member(c: *Checker, written: &Expr)
     begin_site(c, MemberSite)
+    val target = type_target(c, written)
     val marker = marker_of(c)
     val unit = unit_of(c)
     var name = ""
@@ -296,6 +299,7 @@ private completing_member(c: *Checker, target: &Expr)
                 if c.files[unit].modules.get(name) is Some(module_path)
                     declaration_candidates(c, module_path, true, 1, false)
                     return
+            trait_candidates(c, target, name)
             if global_named(c, name) is None
                 if static_receiver(c, target, marker) is Some(t)
                     member_candidates(c, t, 1, false)
@@ -308,6 +312,19 @@ private completing_member(c: *Checker, target: &Expr)
                 if c.class_types.get(key) is Some(k)
                     if !c.classes[k].decl.object then member_candidates(c, own_class_type(c.classes[k], k), 1, false)
     member_candidates(c, check_expr(c, target, None).ty, 1, true)
+
+// The methods `Trait.method(x)` calls, where `target` names a trait: those of values that it declares
+// or has from the traits it requires, private ones in its module only.
+private trait_candidates(c: *Checker, target: &Expr, name: string)
+    val k = c.class_types.get(resolve_name(c, unit_of(c), name)) match
+        Some(k) -> k
+        None -> return
+    if !is_trait(c, k) then return
+    for member in member_names(c)
+        if trait_meant(c, target, member) is None then continue
+        for m in visible_methods(c, methods_through(c, k, member))
+            val s = c.symbols[m]
+            add_candidate(c, Candidate(member, 1, FunctionTarget(m), Some((s.unit, s.decl.span.start)), false, None, false, true))
 
 // Whether a name is one a program writes, not one the compiler made: no name a program writes holds
 // a `$` or a space, as the hidden members of a machine and an actor and the class holding an actor's
@@ -359,6 +376,7 @@ private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool
                 // `Result[_, E].`: the static members of the constructor traits it implements.
                 Constructor(_, _) -> constructor_static_members(c, ty, name)
                 _ -> visible_methods(c, receiver_methods(c, ty, name))
+            ms = own_statics_first(c, ty, ms)
         for m in ms
             if c.symbols[m].static_member == instance then continue
             // A method added to some other instance of a type built from parameters is not this one's.
@@ -587,7 +605,11 @@ finish_completion(c: *Checker) -> Completions
         val doc = cand.home match
             Some((unit, starts)) -> doc_before(c.units[unit].src.bytes, starts)
             None -> ""
-        items.push(Completion(cand.label, kind, cand.property, cand.builtin, detail, doc, cand.group, call_params(c, target)))
+        var params: Buf[string] = buf()
+        if cand.of_trait then params.push("x")
+        for p in call_params(c, target)
+            params.push(p)
+        items.push(Completion(cand.label, kind, cand.property, cand.builtin, detail, doc, cand.group, params))
     Completions(ix.probe.site, items)
 
 // The parameters a call of a function writes, past a method's receiver and leaving out those with a

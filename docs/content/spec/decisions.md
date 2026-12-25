@@ -19662,7 +19662,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   needs the functions as methods of `T`; it lives in `avin.math` beside the functions it names, so
   the core library does not depend on `avin.math`. ALTERNATIVES: `impl Complex[real]` only (no other
   float type could reuse it); putting the trait in the core module. `Float` requires `Field`, so
-  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. `real` gains these as methods where `avin.math` is imported.
+  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. The methods are also `real`'s own, seen with no import (branch `real-methods`, below).
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an inherited clause is checked again in the inheriting method, as written in its own
   declaration**: by the parameter names that declaration gave, in its module's scope, against the
@@ -20940,6 +20940,121 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   FromPairs` still holds only where `A` is a `FromPairs` too, as before. ALTERNATIVE: have a template
   state its hook's bound in its header, which would free such a parameter and is a syntax of its own.
   Review with the user.
+- Proposed (branch `impl-visibility`): **an impl of a trait never clashes with
+  another trait's, and a call sees the methods of the traits its file sees.** Two modules that do not
+  know of each other can then always be in one program. The chapter's section is
+  [which method a call finds](/spec/declarations/#which-method-a-call-finds), and the four entries
+  after this one settle what it leaves open: the calls the language makes, static members, classes,
+  and impls for one instance.
+  - WHY: with one method of each name and parameter types for a type, whichever impl gave it, a
+    dependency's trait took its names from every program, a private trait's too; the second of two
+    impls was an error where it was declared, in a module that could be another package's; and where
+    `Tell` had a default `describe`, `impl Tell for int` without one took another trait's in silence.
+  - *Declaring*: impls of two traits may give a type one name, with the same parameter types or other
+    ones, with a parameter list or without, and so may an impl of a trait and the type itself. Within
+    one impl, one trait and the traits it requires, or the type's own methods, the overload rules stay.
+    A class that names both traits in its header still implements both with one method.
+  - *Implementing*: a trait's method is the one its own impl gives, or an impl of a trait requiring it;
+    then the trait's default; never an unrelated trait's. An impl that gives neither lacks the method,
+    and is refused where it is written.
+  - *Calling* `x.describe`, a method value and a bare name in an impl alike: (1) the type's own
+    methods, those of its class or of an impl without a trait in its module; (2) those of conformances
+    and extensions whose module the file sees, by the rule extensions have: it is the file's own, it is
+    imported, whole or a declaration of it, or it is the core library. A conformance written in its
+    type's module is seen wherever the type is, and a private trait's only in its own module. A method
+    of an earlier step hides only those of the same parameter types. Of two in step 2 with the same
+    ones, a trait the file can name (declares, imports, or has from the core library) comes before one
+    it cannot. Two that remain are an error at the call, naming both traits and the way to pick.
+  - *Picking*: **`Tell.describe(x)`, `Near.near(x, y)`**, the trait's method with its receiver as the
+    first argument, called directly, for every trait, one that mentions `Self` too. A member of the
+    trait's companion object with that name is found first. The ascription, `(x: Tell).describe`, still
+    works, but not for a trait that mentions `Self`, which is a bound and no type, and its receiver is
+    boxed. Static members are picked by a type parameter bounded by the trait.
+  - *The errors say what to write*, and what they say compiles. A method not seen: "`describe` is added
+    to `int` by module `a`, which this file does not import; add `import a`", every module that gives
+    it being named, the import under a name the file has free, and where the file's package may not
+    import the module, one that exports a declaration of it or else the entry its manifest lacks. Two
+    that fit: "name the trait meant, as in `Tell.describe(x)`", the trait written as the file writes
+    it, or with the import that would name it. A private trait's method is not told of.
+  - *Through the trait*: a bound (`T: Tell`) and a value of type `Tell` always get `Tell`'s, by its
+    place in the type's method table, and need no import. `is` and a type pattern test the conformance,
+    not a name. What the language calls by itself calls its own trait's method: a hole and `println`
+    `Display`'s, `==` `Eq`'s, `<` `Ord`'s, `for` `Iterable`'s, an operator the one of `Add` and its
+    like where the type has it. A derive template's code sees what the template's file sees, so a
+    derived codec never depends on the imports of the type's file. An interpolator is found by step
+    2's rule.
+  - *Tools*: completion offers what a call would find, and after a trait's name, `Tell.`, the methods
+    that form calls, the value first. It adds no import for any name, so an unseen trait's method is
+    not offered; the error names the import.
+  - *What it breaks*: a call of a trait's method in a file that imports nothing of the module its impl
+    is in. None of the 55 packages of the avin-lang repositories, texish and turbine, checked with
+    their tests, has such a call. Texish had 22, in eleven files, each `abs` on a `real`, which was
+    `avin.math`'s `Float`'s alone and is now `real`'s own (branch `real-methods`, below). An impl
+    that leaned on an unrelated trait's method is refused too, and none was found.
+  - *Compile time*: a type's methods are read comparing names, those of all built-in types for one of
+    them; the methods that extensions and impls for one instance add, and the default bodies the latter
+    take, are kept by name. The new test runs only on the methods whose name
+    matched. The impl's trait is recorded for every method, and such a method's symbol gets the suffix
+    static members have, `as a.Describe`, only where two share a name.
+    Measured in instructions against 0.0.85, `avin check` of the library with its tests takes 0.5%
+    more, of marshal 0.1% less, of texish 0.4% more and of turbine 0.2% less.
+  - ALTERNATIVES: *only traits the file can name are seen* (simpler, without the tie rule, but
+    `import avin.html.Html` would no longer bring `html"…"`, as `tests/run/html_page.avin` and every
+    other user of it expects); *every method callable as today, an error only where two are found
+    and neither trait is in scope* (breaks nothing, but a call that leans on an unseen trait breaks when
+    a second dependency adds the name, and no program was found that needs it); *no tie rule* (importing
+    a class from a module would make a program's own trait's call ambiguous); *the type's own methods
+    and traits' equal* (a method the library adds to `int` would break programs instead of being
+    taken in silence; an extension already gives way to the type's own); *the ascription alone to
+    pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
+    **Review with the user**: a call can need an import it did
+    not need, and a type's new method takes over a call that found a trait's.
+- Proposed (branch `impl-visibility`): **what the language calls by itself names its core trait
+  everywhere**: beside the holes, comparisons, operators and `for` of the entry above, a collection
+  literal's and a repeated parameter's builder (`Buildable`, `Builder`), a number literal of a type of
+  the program (`FromInteger`, `FromDecimal`), the conversion of an error by `?` (`From`), and the
+  visits a derived impl's code makes (`ShapeVisitor` and its like). An operator is the core trait's
+  where the type has it, so another trait's method named `+` is then called by its trait's name alone.
+  ALTERNATIVE: finding them by name as a program's call does (a second trait with a `next` or a `from`
+  would stop a loop or a literal from compiling, or change what it does in silence).
+- Proposed (branch `impl-visibility`): **a static member and a method of one name may stand on a
+  built-in type when different traits give them, or a trait and the type**; what is written before the
+  dot, a type or a value, tells them apart. The type's own two still clash. A call on a type,
+  `Item.make(3)`, finds static members as a call on a value finds methods: the type's own, then those
+  whose impls the file sees. ALTERNATIVES: refusing the pair on built-in types alone (two modules that
+  do not know of each other could not be in one program); a data type's or class's static members seen
+  everywhere and a built-in type's by import (two rules for one form).
+- Proposed (branch `impl-visibility`): **whose method a trait's is where impls and classes meet.** A
+  trait of type constructors is still met by the type's own method (`Vector`'s `map` for `Functor`).
+  The traits a class names in its header share its methods and defaults. A subclass's own method
+  overrides what an impl of a trait gave its superclass. An extension gives way to the method of a
+  trait the file can name, unless the extension is of the file's own module. ALTERNATIVES: each impl
+  restating the method (every constructor trait's impl would repeat the collection's); an extension
+  and a trait's method equal (a call ambiguous for a module's import alone).
+- Proposed (branch `impl-visibility`): **the methods of an impl for one instance, `impl Show for
+  Box[int]`, are their trait's as any impl's are**: they replace neither the type's own method nor
+  another trait's. The default bodies the impl takes are methods of those values too, so
+  `Box(1).describe` calls one, as `Show.describe(Box(1))` does. ALTERNATIVE: the instance's methods
+  hiding all of the name (a comprehension over a `Box[int]` would take an unrelated trait's `map`).
+- Proposed (branch `real-methods`): **every method `Float` gives a `real` is one of `real`'s own**:
+  `abs`, `copySign`, `signBit`, `sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `hypot` and `pow`, beside `isNaN`, `isInfinite` and `isFinite`
+  ([the methods of a `real`](/spec/system-library/#the-methods-of-a-real)). They need no import.
+  - WHY: a call sees a trait's methods only where its file imports the module of the impl, so
+    `(-1.5).abs` needed `import avin.math` where `(-1).abs` needs nothing. All of them move, so there
+    is one rule and no list to remember.
+  - `impl Float for real` calls each by one line, so generic code gets the same bits. `Float`'s static
+    members (`pi`, `nan`, `infinity`, `fromReal`) stay the trait's, and `avin.math`'s functions stay.
+  - *What it breaks*: an extension that gives `real` a method of one of these names and parameter
+    types is an error where it is declared, as for any method a type has; and a trait of the program
+    that gives `real` an `abs` is reached by `Size.abs(x)` or a bound, `x.abs` being `real`'s. No
+    `avin.math` import that a program wrote for these methods is warned of, as no unused import is.
+  - The size of a program and the machine code of a loop of `abs` and `sqrt` at `-O2` are unchanged.
+  - ALTERNATIVES: `abs` and `sqrt` alone (a list to remember); `impl Float for real` in the core
+    library (the core library would depend on `avin.math`, and the static members would be seen
+    everywhere); leaving the import, which the error names. Whether `floor`, `ceil`, `rint`, `trunc`,
+    `round`, `cbrt`, `log2`, `log10`, `asin` and `acos`, which `Float` lacks, should be methods too is
+    open. **Review with the user.**
 - Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
   the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
   module of a package that only a dependency names is refused, the error naming the package and the
@@ -21409,7 +21524,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   trait, so it cannot be instantiated" is true and sends the reader looking for a class. ALTERNATIVES:
   the bare name taken as the expected type's variant (an import would no longer say what a name
   means); a note under the old message (the first line would still mislead).
-- Settled on the user's delegation 2026-12-23 (branch `default-clash`; [impl](/spec/declarations/#impl)): **a method an impl of one trait
+- (Superseded by the Proposed entry **an impl of a trait never clashes with another trait's**, branch
+  `impl-visibility`: each trait keeps its own method, and neither impl is refused.) Settled on the
+  user's delegation 2026-12-23 (branch `default-clash`; [impl](/spec/declarations/#impl)): **a method an impl of one trait
   declares never replaces an unrelated trait's default body**; the impl that would take the default is
   refused, as one writing the method out is, and the message names the trait whose impl has the
   method. WHY: the type has one method of a name and parameter types, and the second trait's bodies
@@ -21420,7 +21537,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   them, as before. Between an impl for every integer width and one width's, which may each write the
   method, the trait keeps its default. ALTERNATIVES: each trait keeping its own method (a change to
   the one-method rule); a warning (the program still runs the wrong method).
-- Settled on the user's delegation 2026-12-23 (built on branch `default-clash-subclass`;
+- (Superseded by the same Proposed entry, branch `impl-visibility`: the inherited default stays the
+  trait's method, beside the impl's.) Settled on the user's delegation 2026-12-23 (built on branch `default-clash-subclass`;
   [impl](/spec/declarations/#impl)): **nor does it replace a
   default body the class inherits**: a subclass's impl of an unrelated trait declaring the method is
   refused at that impl, and the message names the trait whose default it is and the class that

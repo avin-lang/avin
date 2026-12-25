@@ -2118,8 +2118,9 @@ println(s"took ${time.monotonic() - start}")
 
 ## `avin.math`
 
-The elementary functions on `real`, and the constants `Pi` and `E`. They are functions
-of the module rather than methods, called through it or imported by name:
+The elementary functions on `real`, and the constants `Pi` and `E`. They are functions of the
+module, called through it or imported by name; [many are methods of a `real`](#the-methods-of-a-real)
+too:
 
 ```avin
 import avin.math
@@ -2160,15 +2161,39 @@ NaN, a pole gives the infinity its limit approaches, and the infinities go where
 (`sqrt` of positive infinity is positive infinity, `exp` of negative infinity is `0.0`). The limits
 of `real` itself, its infinities and NaN, are on the type: `real.PositiveInfinity`, `real.NaN`.
 
+### The methods of a `real`
+
+These functions are methods of every `real` too, with the same results, and need no import: `x.abs`,
+`x.sqrt`, `x.exp`, `x.expm1`, `x.log`, `x.log1p`, `x.sin`, `x.cos`, `x.tan`, `x.atan`, `y.atan2(x)`,
+`x.sinh`, `x.cosh`, `x.tanh`, `x.hypot(y)`, `x.pow(y)`, `x.copySign(s)` and `x.signBit`. The others,
+`floor`, `round` and `log10` among them, are functions alone.
+
+```avin run
+main()
+  println((-1.5).abs) // 1.5
+  println(3.0.hypot(4.0)) // 5
+  println([1.0, 4.0, 9.0].map(_.sqrt)) // [1, 2, 3]
+```
+
+```text output
+1.5
+5
+[1, 2, 3]
+```
+
+They are the type's own, so they are [found before](/spec/declarations/#which-method-a-call-finds) a
+method of the same name and parameter types that a trait gives `real`, and an
+[extension](/spec/declarations/#extensions) cannot declare one again.
+
 ### `Float`
 
-`Float` is the trait of the binary floating-point numbers, so code generic over one reaches the
-functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `exp`, `expm1`, `log`,
-`log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
-beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
+`Float` is the trait of the binary floating-point numbers, so code generic over one reaches
+[a `real`'s methods](#the-methods-of-a-real) on it, `isNaN`, `isInfinite` and `isFinite` among them.
+It builds its constants with
 `T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
 `T.zero`, `T.one`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
-values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
+values. `real` implements it with its own methods; the trait's static members are a `real`'s,
+`real.pi()`, where `avin.math` is imported.
 [`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
 [`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
 

@@ -1441,6 +1441,48 @@ private lsp_field_offers(arm: string, character: int) -> string
         shown = shown + (if shown == "" then "" else "; ") + (if it.detail == "" then it.label else it.detail)
     shown
 
+@test("lsp: completion, hover and definition go by the traits whose modules a file imports, and through a trait's own name")
+lsp_trait_methods_seen()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/a").unwrap()
+    make_dir_all(dir + "/b").unwrap()
+    write_text(dir + "/a/a.avin", "module a\n\ntrait Tell\n  // Tells it.\n  describe -> string\n  near(other: Self) -> bool = true\n  static telling -> int = 1\n\nimpl Tell for int\n  describe -> string = \"a\"\n").unwrap()
+    write_text(dir + "/b/b.avin", "module b\n\ntrait Say\n  describe -> string\n  speak -> string = describe\n  static saying -> int = 2\n\nimpl Say for int\n  describe -> string = \"b\"\n\nprivate trait Hidden\n  hush -> string = \"h\"\n\nimpl Hidden for int\n").unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val other = "import b.Say as Said\n\nother() -> string = 1.speak\n"
+    write_text(dir + "/other.avin", other).unwrap()
+    val head = "import a.Tell\n\nmain()\n  println(1.describe)\n  println(Tell.describe(1))\n"
+    write_text(dir + "/main.avin", head).unwrap()
+    var server = lsp_server(repository_toolchain())
+    lsp_answer(&server, lsp_request(1, "initialize", "{\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}"))
+    lsp_answer(&server, lsp_open(uri, head))
+    // Both calls are of the method the impl in `a` declares.
+    val home = lsp_file_uri(dir + "/a/a.avin")
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 3, 13))), lsp_location_of(2, home, 9, 2, 9, 10))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/definition", lsp_test_at(uri, 4, 17))), lsp_location_of(3, home, 9, 2, 9, 10))
+    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/definition", lsp_test_at(uri, 4, 11))), lsp_location_of(4, home, 2, 6, 2, 10))
+    for (id, line, at) in [(5, 3, 13), (6, 4, 17)]
+        val hover = lsp_one(&server, lsp_request(id, "textDocument/hover", lsp_test_at(uri, line, at)))
+        assert(hover.contains("int.describe -> string"), hover)
+        assert(hover.contains("Tells it."), hover)
+    // On a value: the methods of the trait imported, none of the other module's.
+    var version = 2
+    for (written, there, absent) in [("3.", "describe near", "speak hush"), ("int.", "telling", "saying describe"), ("Tell.", "describe near", "speak hush")]
+        val text = head + "  " + written + "\n"
+        lsp_answer(&server, lsp_change(uri, text))
+        version += 1
+        val items = lsp_offered(lsp_one(&server, lsp_request(10 + version, "textDocument/completion", lsp_test_at(uri, 5, int(2 + written.bytes.len)))))
+        for name in there.split(" ")
+            assert(lsp_offers(items, name), written + name)
+        for name in absent.split(" ")
+            assert(!lsp_offers(items, name), written + name)
+        // After the trait's name the value is the first argument.
+        if written == "Tell."
+            assert_eq(lsp_item(items, "describe").insert, "describe(${1:x})")
+            assert_eq(lsp_item(items, "near").insert, "near(${1:x}, ${2:other})")
+        if written == "3." then assert_eq(lsp_item(items, "describe").insert, "describe")
+
 @test("lsp: completion among a variant's patterns offers the fields not matched yet, by name or by position, at the types the value gives them")
 lsp_completion_field_patterns()
     assert_eq(lsp_field_offers("Shipped() -> 1", 10), "val carrier: string; val id: int; val paid: bool")

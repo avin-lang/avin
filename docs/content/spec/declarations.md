@@ -1564,19 +1564,14 @@ main()
   ```
 - **The methods of `impl Trait for Type` implement the trait's methods**, so they are not marked
   `override`, and each must be a method of the trait or of a trait it requires. A default body the
-  impl leaves alone stays, and every abstract method must be implemented. One method of a name and
-  parameter types implements every trait method of that name and parameter types the type conforms
-  to, as a class's does; a `data`
-  type's method implementing a trait's method is declared in an impl of that trait. An impl of a
-  trait with no body states a conformance the type's methods already satisfy.
-- **A method an impl of one trait declares never replaces another trait's default body**, unless its
-  trait requires that one. Where `Tell` gives `describe` a default and `impl Describe for int`
-  declares a `describe`, `impl Tell for int` is an error, whether it leaves `describe` out or writes
-  it: a type has one method of a name and parameter types. A method the type itself declares does
-  replace the default. The same holds of a default a class inherits: where `Base` takes `Tell`'s
-  `describe` and `Sub` extends `Base`, `impl Describe for Sub` declaring a `describe` is an error, and
-  a `Sub` that is to describe itself declares `override describe` in its body. An impl for every
-  integer width keeps its methods apart from one width's, so there the trait's default serves.
+  impl leaves alone stays, and every abstract method must be implemented, by the impl itself or by one
+  of a trait requiring this one.
+- **Each trait has its own method on a type.** Impls of two traits may give a type methods of one name
+  and the same parameter types, and so may an impl and the type itself: `impl Describe for int` and
+  `impl Tell for int` each declare a `describe`, and a value of type `Tell`, a `T: Tell` and
+  `Tell.describe(1)` get `Tell`'s. Neither replaces the other's default body, one a class inherits
+  included. A class whose header names both traits implements both with one method.
+  [Which method a call finds](#which-method-a-call-finds) says which `1.describe` is.
 - **A `data` value of a type that conforms to a trait is a value of the trait's type.** Its calls
   through the trait dispatch as a class instance's do, a variant without fields included; a call on
   the data type itself is direct.
@@ -1751,9 +1746,9 @@ main() = println("hey".shout()) // hey!
 - **An extension's methods are seen by its own module and by every file that imports the module**:
   whole (`import a.b`, `import a.b as c`), or any declaration of it (`import a.b.X`,
   `import a.b.{X, y}`), directly or through a module that exports a declaration of it
-  ([modules](#visibility-and-modules)). Nothing else is needed, and a file that imports neither does not see them:
-  a call there is an error naming the module that adds the method and saying the file does not
-  import it. The core library's impls are seen everywhere. Importing is per file, as for names.
+  ([modules](#visibility-and-modules)). Nothing else is needed, and a file that imports neither does
+  not see them: a call there is an error naming the module that adds the method and the import to
+  write. The core library's impls are seen everywhere. Importing is per file, as for names.
 - **An extension adds methods, never meaning.** Its methods are not the type's: they reach no private
   field or method of a type of another module, are in no method table, are not inherited as the
   type's and are not overridden; a call is compiled for the receiver's static type, as the methods
@@ -1772,6 +1767,64 @@ main() = println("hey".shout()) // hey!
 - **Infix calls, method values and calls through a bound see extensions as dotted calls do.** In
   `middle[S: Seq[int]](xs: S) -> int = xs.median()`, `median` is found where `middle` is written,
   so `middle`'s own file must see the extension; each instance calls it at its type arguments.
+
+### Which method a call finds
+
+Two modules that do not know of each other may each give a type a `describe`, through a trait of its
+own or an extension. What a call `x.describe` finds depends on the type and on what the file imports:
+
+```avin
+module tags
+
+trait Tag
+  describe -> string
+
+impl Tag for int
+  describe -> string = s"#$self"
+```
+
+```avin
+import tags.Tag
+
+trait Tell
+  describe -> string
+
+impl Tell for string
+  describe -> string = s"it says $self"
+
+main()
+  println(1.describe)         // #1
+  println("a".describe)       // it says a
+  println(Tag.describe(1))    // #1, whatever else gives `int` a `describe`
+```
+
+- **The type's own method is found first**: one its declaration has, a class's inherited one, or one
+  an `impl` without a trait adds in the type's module.
+- **Then those of the traits it implements and of extensions, where the file sees the module they are
+  written in**, as an [extension](#extensions) is seen: it is the file's own, the file imports it, whole
+  or a declaration of it, or it is the core library. An impl in the type's own module is seen wherever
+  the type is. The methods of another module's private trait are never found.
+- **Methods of other parameter types are overloads**, chosen between by the arguments wherever each
+  comes from.
+- **Of two traits' methods with the same parameter types**, the one whose trait the file can name,
+  because it declares or imports it, is called. Where that leaves two, the call is an error naming both
+  traits. An extension of the file's own module comes before the method of a trait the file cannot name.
+- **`Trait.method(x)` calls the trait's own**, the value first and the other arguments after it:
+  `Tag.describe(1)`, `Near.near(a, b)`. It needs no import but the trait's name, it reaches a method
+  that the type's own hides, and without arguments it is a function value, `xs.map(Tag.describe)`. A
+  member of that name in the trait's companion object is found before it.
+- **A type's static members are found the same way**, `Item.make(3)`: the type's own first, then those
+  of the traits whose impls the file sees. Where two traits each give one, a function bounded by the
+  trait calls that trait's, as `T.make(3)`.
+- **A trait's method called through the trait needs no import**: on a value of type `Tag`, or of a type
+  parameter bounded by it. What the language calls by itself, `Display` in a string, `Iterable` in a
+  `for`, `Eq`, `Ord` and the operators' traits, is the core library's trait's, whatever else the type
+  has of the name.
+- **A call that finds nothing for want of an import says which to write**:
+
+  ```text
+  error: `describe` is added to `int` by module `tags`, which this file does not import; add `import tags`
+  ```
 
 ## object
 
@@ -2223,7 +2276,8 @@ main() = println(s"${circleArea(Circle(2))}")
   names a module nowhere else: `import a.b.self` is an error, and so is `self` in an `export`, since a
   module is not a declaration.
 - **Importing a module, or any declaration of it, also brings in the methods its
-  [extensions](#extensions) add**, so `"hey".shout()` works in every file that imports `words`.
+  [extensions](#extensions) and its traits' impls add**, so `"hey".shout()` works in every file that
+  imports `words` ([which method a call finds](#which-method-a-call-finds)).
 - **A module may export declarations of other modules**, presenting one surface over modules it
   keeps internal:
 
