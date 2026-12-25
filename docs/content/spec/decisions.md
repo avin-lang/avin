@@ -21716,6 +21716,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   it proved nothing. ALTERNATIVES: standard error only (a test may print there too); the reason alone
   (an escalated failure's actor and a deadlock's threads are worth expecting); counting a trap that
   failed only an actor (the test did not stop by it: such a test reads the actor's end instead).
+- Proposed (branch `tour-checks`; [display](/spec/equality-and-memory/)): **a `data` type that a field
+  leaves without `Display` or `Debug` is shown, as an `Any`, with its fields all the same**, each by the
+  type it has: `Room(hall, 12, Light)`, where it was `Room`. The type still has no `Display`, so a hole of
+  an interpolated string and a `[T: Display]` bound refuse it, naming the field. WHY: one field hid all
+  the others, and `println` takes any value by a settled decision, so what it shows should lose nothing it
+  can show. ALTERNATIVES: refusing the value at `println`, as the chapter read (`print` and `println`
+  would be unlike every other `Any` parameter, a collection of such values or generic code would still
+  reach them, and a class with no `Display` prints today); showing a class's constructor parameters too
+  (they may be private, and a class says what it shows by declaring `Display`).
 
 ## Open
 
