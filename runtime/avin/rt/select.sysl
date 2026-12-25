@@ -48,8 +48,10 @@ struct SelectWait
      * when the wait ends or a new round begins; under `guard`. */
     claimable: bool
     count: usize
-    /** How many of its links watch a descriptor on the poller in this round, for the thread dump. */
+    /** How many of its links watch a descriptor on the poller in this round, for the thread dump, and
+     * how many of those a signal's. */
     sockets: usize
+    signals: usize
 
 /** A select's link on a condition's queue, or on the poller for a `readable()` arm: a waiter that
  * stands for the select, the select it belongs to, its arm, the queue it is enlisted on, or null, and
@@ -78,7 +80,7 @@ select_new(ctx: *Context, arms: long) -> *u8
     val n: usize = if arms < 0 then 0 else usize(arms)
     val p = allocate_sized(ctx, &select_descriptor, sizeof(SelectWait) + n * sizeof(SelectLink))
     val s: *SelectWait = ptr_cast(p)
-    *s = SelectWait(SleepLock.new(), new_waiter(), false, -1, false, n, 0)
+    *s = SelectWait(SleepLock.new(), new_waiter(), false, -1, false, n, 0, 0)
     for i in 0..<n
         val l = link_at(s, i)
         *l = SelectLink(new_waiter(), s, i64(i), null, 0, -1)
@@ -97,6 +99,8 @@ select_reset(ctx: *Context, p: *u8)
     s.woken_by = -1
     s.claimable = false
     s.sockets = 0
+    s.signals = 0
+    s.primary.aside = false
     s.guard.unlock()
 
 /** Watches the descriptor `fd` for arm `index` of the select `p`, a `readable()` arm the calling
@@ -112,11 +116,16 @@ select_watch(ctx: *Context, p: *u8, index: long, fd: int, writing: int) -> long
     val l = link_at(s, usize(index))
     if fd == 0 && writing == 0 then return watch_input(ctx, s, l)
     if l.token != 0 then return 1
-    val token = watch_fd(&l.waiter, fd, if writing != 0 then Writable else Readable)
+    val mark = signal_mark(fd)
+    // The main thread's own wait for a signal is never left out of the deadlock check.
+    val aside = mark == BackgroundSignal && runs_lightweight(ctx)
+    val token = watch_fd(&l.waiter, fd, if writing != 0 then Writable else Readable, aside)
     if token == 0 then return 0
     l.token = token
     l.fd = fd
     s.sockets += 1
+    if mark != NoSignal then s.signals += 1
+    if aside then s.primary.aside = true
     1
 
 /** Watches standard input, descriptor 0, for the arm whose link is `l` in the select `s` (`input.sysl`):
@@ -138,7 +147,7 @@ private watch_input(ctx: *Context, s: *SelectWait, l: *SelectLink) -> long
         return 0
     var answer: long = 1
     if l.token == 0 && input_watch_take(l)
-        val token = watch_fd(&l.waiter, 0, Readable)
+        val token = watch_fd(&l.waiter, 0, Readable, false)
         if token == 0
             input_watch_give(l)
             answer = 0
@@ -242,7 +251,7 @@ select_park(ctx: *Context, p: *u8, deadline: long) -> long
         s.parked = true
         // A select with no time limit waits without one, so it is a wait the deadlock check counts;
         // one with a limit, as for an `after` or a channel's clock, has a timer, which can always end it.
-        begin_waiting(ctx, select_waits(s.count - s.sockets, s.sockets), deadline > 0)
+        begin_waiting(ctx, select_waits(s.count - s.sockets, s.sockets - s.signals, s.signals, w.aside), deadline > 0)
         if runs_lightweight(ctx)
             park_as(ctx, &s.guard, if deadline > 0 then w else null, deadline, if may_cancel(ctx, 0) then w else null)
             if deadline > 0 then cancel_timer(w)

@@ -841,17 +841,59 @@ every program it started in the group together. A status a signal ended names ea
 
 | Function | Meaning |
 | --- | --- |
-| `watch(sig: int) -> Result[Watch, IoError]` | Starts watching `sig`. A number the platform does not have, `Kill` and `Stop` are `Err(Other("Invalid argument"))`. |
+| `watch(sig: int, background = false, evenIfIgnored = false) -> Result[Watch, IoError]` | Starts watching `sig`. A number the platform does not have, `Kill` and `Stop` are `Err(Other("Invalid argument"))`. |
+| `isWatched(sig: int) -> bool` | Whether an open watch that is not in the background hears `sig`, which is then the program's own to answer. |
 | `w.take() -> bool` | Whether it arrived since the last `take` or since the watch began, marking it seen. Arrivals between two takes are one `true`. |
-| `w.wait()` | Parks until it arrives, then takes it. |
+| `w.wait()` | Parks until it arrives, then takes it. On a closed watch a wait traps, once nothing is left to take. |
 | `w.wait(limit: Duration) -> bool` | The same, giving up after `limit`, and answering whether it arrived. |
+| `w.readable() -> bool` | Whether it has arrived, leaving it to be taken. A `Watch` is a `Readiness`, so a [`select`](/spec/threads/#select) waits for it beside channels and an `after`: `w.readable() -> …`. |
+| `w.defaultAction() -> bool` | Does to the program now what the signal does to one that does not watch it, and answers whether it did. |
+| `w.close() -> Result[unit, IoError]` | Stops watching. What arrived before it is still there to `take`. |
 | `w.signal() -> int` | The signal watched. |
 
 **Two watches of one signal each see every arrival**, so a library watching for its own reasons
-takes nothing from the program. When every watch of a signal has been collected, the signal does
-again what it did before the first. **A wait looks every 20 milliseconds** ([proposed](/spec/decisions/#proposed)),
-its lightweight thread parked between looks, so it answers at most that late. A `Watch` is sendable,
-belonging to one thread at a time as a connection does, so a thread of its own may wait on it.
+takes nothing from the program. When every watch of a signal has been closed or collected, the signal
+does again what it did before the first. **A signal wakes its waiter at once, and nothing runs until it
+comes**, so an idle program rests; it is heard while the main thread computes or waits in a callback. A
+`Watch` is sendable, belonging to one thread at a time as a connection does, so a thread of its own may
+wait on it, and holds a descriptor of the platform's until it is closed or collected.
+
+**A wait for a signal is no [deadlock](/spec/threads/#deadlock)**, since the signal can still come. A
+watch that the program's work does not depend on, such as a library's own, is made with
+`background = true`: a thread waiting on it does not keep the program from being reported once
+everything else waits for ever.
+
+**A signal the program ignores as a watch starts stays ignored**, and the watch never hears it: a
+script's `program &` starts its program with `Interrupt` ignored, and `nohup` with `Hangup`, so that
+neither ends it. `evenIfIgnored = true` hears it all the same, for a program that gives the signal a
+meaning of its own, as a server that reads its settings again on `Hangup` does. A program this one
+starts ignores what this one ignores, and does with a signal watched here what it does with any other.
+
+**`defaultAction` ends the program by the signal**, for `Terminate`, `Interrupt` and most others: the
+shell sees the status it always sees, no [exit hook](#exit-hooks) runs, and output still held is lost.
+`TerminalStop` stops the program, and the call returns once it is continued. It answers `false`, having
+done nothing, where the signal is ignored or the watch closed, and for a watch in the background while
+the program watches the signal itself:
+
+```avin
+import avin.io.IoError
+import avin.signal
+import avin.threads.spawn
+import avin.time.seconds
+
+// Ends the program by Ctrl-C where `asked`, told of it, has not ended it within two seconds, or by a
+// second Ctrl-C, whatever the main thread is doing.
+endOnInterrupt(asked: @sendable () -> unit) -> Result[unit, IoError]
+  val w = signal.watch(signal.Interrupt, background = true)?
+  _ = spawn(() ->
+    while true
+      w.wait()
+      if not signal.isWatched(signal.Interrupt)
+        asked()
+        _ = w.wait(seconds(2))
+        _ = w.defaultAction())
+  Ok(())
+```
 
 ## `avin.io`
 
@@ -3938,7 +3980,7 @@ stops the program it reports on.
 | `DefaultLogger` | `Logger()`: `Info` and above, as text, to standard error. |
 | `Sink(write, colours = false, again = () -> ())` | A sink calling `write: @sendable (string) -> unit` once a line, the line ending in `\n`; `colours` says it takes colour; `again` is what `reopen` runs. |
 | `sink.reopen()` | Makes the sink look at where it writes afresh: a file sink opens its file again at once, whatever its `recheck`, making the file where a rotator moved it away; any other sink does nothing. |
-| `reopenOnSignal(sink, sig = signal.Hangup) -> Result[Reopener, IoError]` | Watches `sig` on a thread of its own and `reopen`s `sink` each time it arrives, which is what a log rotator asks for after moving the log. An `Err` for a signal that cannot be watched. While it runs the signal no longer ends the program. |
+| `reopenOnSignal(sink, sig = signal.Hangup) -> Result[Reopener, IoError]` | Watches `sig` on a thread of its own and `reopen`s `sink` each time it arrives, which is what a log rotator asks for after moving the log. An `Err` for a signal that cannot be watched. While it runs the signal no longer ends the program, and is heard under `nohup` too; it watches [in the background](#avinsignal). |
 | `reopener.stop()` | Stops watching and waits for the thread to end; stopping again does nothing. |
 | `stderrSink()`, `stdoutSink()` | The standard streams, each line in one write, taking colour on a colour terminal. |
 | `fileSink(path, recheck = seconds(1)) -> Result[Sink, IoError]` | Appends to `path`, creating it; an `Err` where it cannot be opened. The file stays open behind a lock, and each line is one write, handed to the platform before the record's call returns. At most once every `recheck` (before every line where it is zero or less) the sink looks at what `path` names, and opens it again where a rotator moved the file away or put another in its place. |
@@ -5068,7 +5110,7 @@ main() -> Result[unit, TlsError | IoError]
   val tls = ReloadableTlsServer(identity.offer(["http/1.1"]))
   _ = http.serve("0.0.0.0", 8443, r -> Response.text(200, "hello"), tls = Some(tls))?
   // A hangup reads the certificate and key again; the connections open go on as they were.
-  val hangup = signal.watch(signal.Hangup)?
+  val hangup = signal.watch(signal.Hangup, evenIfIgnored = true)?
   while true
     hangup.wait()
     tls.reload(fs.readText("cert.pem")?, fs.readText("key.pem")?) match

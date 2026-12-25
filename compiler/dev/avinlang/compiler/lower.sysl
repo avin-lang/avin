@@ -5217,6 +5217,8 @@ private binding_body(l: *Lowering, symbol: FunctionSymbol, shim: string)
     // The arguments that are handles, and their classes: each must still hold its Sysl value.
     var passed: Buf[usize] = buf()
     var passed_classes: Buf[usize] = buf()
+    // The arguments that are views, whose bytes the shim lends: each must be open.
+    var views: Buf[usize] = buf()
     // A method's declared parameters follow its receiver.
     val skipped = symbol.params.len() - symbol.decl.params.len()
     for i in 0..<symbol.params.len()
@@ -5234,6 +5236,7 @@ private binding_body(l: *Lowering, symbol: FunctionSymbol, shim: string)
         if !(c.form is Bytes) && !(c.form is Handle(_))
             for operand in own
                 layouts.push(operand)
+        if c.form is View then views.push(args.len())
         if l.param_values[i] is Some(v)
             args.push(Value(v))
             params.push(l.values[v])
@@ -5297,6 +5300,10 @@ private binding_body(l: *Lowering, symbol: FunctionSymbol, shim: string)
         l.blocks[stop].term = CallerTrap(site)
         val next = new_block(l)
         finish_into(l, Branch(closed, stop, next), next)
+    // A view passed belongs to the code running, as its lender does, and is open, checked where the
+    // program called the binding.
+    for j in views
+        c_memory_checked(l, args[j], symbol.decl.name_span)
     val result = machine(l, symbol.result.unwrap_or(Unit))
     val dest = result match
         Some(t) -> Some(fresh(l, t))
@@ -5559,7 +5566,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
     // A method of a handle is a use of it, which closes the view it lent last before C is called.
     if symbol.owner_class is Some(k) && skipped > 0
         if c_handle_type(l.program.classes[k].decl) is Some(_)
-            if objects[0] is Some(o) then c_close_lent(l, o)
+            if objects[0] is Some(o) then c_close_lent(l, o, k, at)
     var answers_handle = c_handle_form(parts.result, l.program.data, l.program.classes) is Some(_)
     for o in outs
         if c_handle_form(o.t, l.program.data, l.program.classes) is Some(_) then answers_handle = true
@@ -5908,9 +5915,8 @@ private c_give_end(l: *Lowering, given: CGiven)
             args.push(load(l, given.refused).unwrap())
             l.insts.push(Call(None, Runtime("avin_rt_c_give_end", l.signatures.plain(types, None)), args))
 
-// The block `x` passed to C: checked to belong to the code running, then its address and its length,
-// an `int` and a `long`, no `int` being too short for it.
-private c_block_in(l: *Lowering, x: Operand, at: Span) -> CArrayIn
+// Stops the program at the call unless the code running may use the view or block `x` and it is open.
+private c_memory_checked(l: *Lowering, x: Operand, at: Span)
     var types: Buf[MirType] = buf()
     types.push(MRef)
     types.push(MPtr)
@@ -5918,6 +5924,11 @@ private c_block_in(l: *Lowering, x: Operand, at: Span) -> CArrayIn
     args.push(x)
     args.push(TrapSiteAddress(trap_site(l, "", at)))
     l.insts.push(Call(None, Runtime("avin_rt_c_memory_check", l.signatures.plain(types, None)), args))
+
+// The block `x` passed to C: checked to belong to the code running, then its address and its length,
+// an `int` and a `long`, no `int` being too short for it.
+private c_block_in(l: *Lowering, x: Operand, at: Span) -> CArrayIn
+    c_memory_checked(l, x, at)
     val pointer = load_field(l, x, FieldSlot(0, MPtr))
     val limit = load_field(l, x, FieldSlot(CMemoryLength, MInt(64)))
     val length = resize(l, limit, 64, 32, true)
@@ -6527,24 +6538,36 @@ private c_view_made(l: *Lowering, lent: CViewLender, m: CMemoryForm, pointer: Op
         None -> l.insts.push(Publish)
     v
 
-// Closes the view `view`, unless it is null: what lent it has ended, and C may free the memory.
-private c_close_view(l: *Lowering, view: Operand)
+// Closes the view `view`, unless it is null: what lent it has ended, and C may free the memory. One
+// Sysl is still reading stops the program with `reason`.
+private c_close_view(l: *Lowering, view: Operand, reason: string, at: Span)
     val open = new_block(l)
     val join = new_block(l)
     finish_into(l, Branch(compare(l, CmpEq, view, NullAddress), join, open), open)
-    l.insts.push(Store(field_address(l, view, FieldSlot(CMemoryClosed, MInt(64))), ConstInt(64, 1)))
+    c_view_closed(l, view, reason, at)
     finish_into(l, Jump(join), join)
 
-// Closes the view the handle `object` lent last, if it is open: the handle is being used, and the
-// use may free or replace the memory the view reads.
-private c_close_lent(l: *Lowering, object: Operand)
+// Marks the view `view` closed, or stops the program with `reason` where Sysl is reading it.
+private c_view_closed(l: *Lowering, view: Operand, reason: string, at: Span)
+    var types: Buf[MirType] = buf()
+    types.push(MRef)
+    types.push(MPtr)
+    var args: Buf[Operand] = buf()
+    args.push(view)
+    args.push(TrapSiteAddress(trap_site(l, reason, at)))
+    l.insts.push(Call(None, Runtime("avin_rt_c_view_close", l.signatures.plain(types, None)), args))
+
+// Closes the view the handle `object`, of class `k`, lent last, if it is open: the handle is being
+// used, and the use may free or replace the memory the view reads. A use while Sysl reads the view
+// stops the program at the call.
+private c_close_lent(l: *Lowering, object: Operand, k: usize, at: Span)
     val slot = field_address(l, object, FieldSlot(CHandleLent, MRef))
     val lent = fresh(l, MRef)
     l.insts.push(Load(lent, slot))
     val open = new_block(l)
     val join = new_block(l)
     finish_into(l, Branch(compare(l, CmpEq, Value(lent), NullAddress), join, open), open)
-    l.insts.push(Store(field_address(l, Value(lent), FieldSlot(CMemoryClosed, MInt(64))), ConstInt(64, 1)))
+    c_view_closed(l, Value(lent), s"`${trap_name(l, k)}` was used while Sysl was reading the view it lent", at)
     l.insts.push(Store(field_address(l, object, FieldSlot(CHandleLent, MRef)), NullAddress))
     finish_into(l, Jump(join), join)
 
@@ -6712,11 +6735,11 @@ private c_close_body(l: *Lowering, symbol: FunctionSymbol, k: usize)
     l.library = true
     val object = Value(l.param_values[0].unwrap())
     if c_class_shared(l.program.classes[k].decl)
-        c_close_lent(l, object)
+        c_close_lent(l, object, k, symbol.decl.name_span)
         c_shared_step(l, s"avin_c_close_$k", object)
     else
         check_owner(l, object, k, symbol.decl.name_span)
-        c_close_lent(l, object)
+        c_close_lent(l, object, k, symbol.decl.name_span)
         c_shared_step(l, s"avin_c_give_back_$k", object)
     l.library = outer
     finish(l, Return(None))
@@ -6832,7 +6855,7 @@ private c_field_body(l: *Lowering, symbol: FunctionSymbol, n: usize, field: CFie
     var shares: Buf[CShare] = buf()
     if c_class_shared(l.program.classes[k].decl) then shares.push(CShare(object, k, false))
     // Reading or writing a field is a use of the handle, which closes the view it lent last.
-    c_close_lent(l, object)
+    c_close_lent(l, object, k, at)
     val result_type = concrete(l, symbol.result.unwrap_or(Unit))
     val writer = *result_type is Unit
     val last = if writer then symbol.params.len() - 1 else symbol.params.len()
@@ -7337,7 +7360,7 @@ private c_callback_body(l: *Lowering, k: usize) -> MirFunction
     push_call(l, dest, Indirect(Value(code), l.signatures.plain(types, answer)), operands)
     // The memory was lent for the call, so each view is closed once the function returns.
     for raw in lent
-        c_close_view(l, load(l, raw).unwrap())
+        c_close_view(l, load(l, raw).unwrap(), s"the function given to `${plan.name}` returned while Sysl was reading the view lent to it", at)
     var result: Option[CScalar] = None
     var answered: Option[Operand] = None
     if !(plan.f.result is CVoidType)
@@ -7725,6 +7748,8 @@ private crossing(l: *Lowering, t: &Type, layouts: *Buf[Operand]) -> &Crossing
             if handle_target(l.program.classes[id].decl) is Some(_)
                 layouts.push(DescriptorAddress(layout(l, t).variants[0].descriptor))
                 return Crossing(t, Handle(handle_finalizer(id, args)), buf(), 1)
+            // A view goes into Sysl as its bytes, where they are.
+            if c_memory_class(l.program.classes, id) is Some(_) then return Crossing(t, View, buf(), 0)
             val array = is_array_class(l.program.classes[id])
             if array && *args[0] is Byte
                 layouts.push(DescriptorAddress(layout(l, t).variants[0].descriptor))
