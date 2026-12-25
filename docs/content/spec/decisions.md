@@ -16768,7 +16768,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
   `partNames: Vector[string] = []`, the names of a tuple's parts, which `text()` writes and `==`
   compares.** WHY: a codec writing a field's row as an object needs the names, and the default leaves
-  every `FieldType(…)` written before compiling. COST: each description is one reference longer, and a
+  every `FieldType(…)` written before compiling. COST: each description is one reference longer, every
+  program carries the code of a `Vector[string]` (18 functions more in one printing a line, 407 for 389), and a
   field's `(name: string, age: int)` is not `==` to what `typeOf` answers for the tuple, which has no
   names. ALTERNATIVES: the name kept in each argument (every type would have an empty one); names left
   out of `==` (two descriptions that write differently would be equal).

@@ -1158,8 +1158,8 @@ extent(xs: Vector[int]) -> (low: int, high: int) = (low = xs.min, high = xs.max)
 main()
   val e = extent([3, 1, 2])
   println(e.high - e.low)
-  println(e.0)            // a part is still read by its position
-  val low, high = e       // and the tuple taken apart by position
+  println(e.0) // a part is still read by its position
+  val low, high = e // and the tuple taken apart by position
   println(s"$low to $high")
 ```
 
