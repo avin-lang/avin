@@ -7888,7 +7888,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   converts, and such a call read the one layout as the other. *Alternatives*: refusing the value
   itself too (a number at the head of a `List[Any]` is what `::` is for); rebuilding the collection (an
   allocation and a copy nothing in the source shows).
-- Proposed 2026-12-24 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
   **an instance of a generic type is seen as another only where every union the type makes with its
   parameter keeps its layout.** With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a
   `D[string]` is no `D[Any]`; the unions counted are those of the fields, the parents, the methods in the
@@ -7898,15 +7898,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the source shows, and impossible inside a collection or behind a trait); refusing `T | X` in a
   covariant type (refuses the many views that are sound); one layout for every instance of such a union
   (every scalar in it boxed).
-- Proposed 2026-12-24 (built on branch `covariant-unions`): **the scalar members of a union are numbered by
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`): **the scalar members of a union are numbered by
   what each is laid out as, then by its own type**, so `Percent | long` and `int | long` have one layout
   and a `Vector[Percent | string]` is a `Vector[int | string]`. *Why*: a ranged type is laid out as its
   base everywhere else, and the order of two type names decided whether a view was sound.
   *Alternatives*: refusing every such view (a rebuild for no change of a bit).
-- Proposed 2026-12-24 (built on branch `covariant-unions`): **a union of ranged or predicate types over one
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`): **a union of ranged or predicate types over one
   type is that type where it is expected**, `val n: int = u` with `u: Percent | Score`. *Why*: the
   chapter's rule that a union converts where each member does; it was refused.
-- Proposed 2026-12-24 (built on branch `covariant-unions`): **a class whose field or table method has an
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`): **a class whose field or table method has an
   inferred type holding a union with the class's parameter, which no written type of it has, must write
   that type.** *Why*: how the class's instances are laid out must be known before any body using them is
   checked, and an inferred result is known only after. *Alternatives*: checking every view again at the
@@ -20237,13 +20237,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
   REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs
   from what `%?` writes.
-- Proposed (branch `tour-leftovers`): **the message for a missing bound shows the type parameter as
+- Settled on the user's delegation 2026-12-25 (branch `tour-leftovers`): **the message for a missing bound shows the type parameter as
   it is then written**, `` `+` on `T` needs `T` to have the bound `Add`; write `[T: Ord & Add]` ``,
   the bounds and the variance it has kept, and only where the bound may be added: not on a method's
   own parameter where the method may override or implement another, nor on one bounded by another
   parameter. A trait's `Self` is told to have the trait require it. ALTERNATIVES: always show
   `[T: Add]` (drops a bound the parameter has, and is refused on an override).
-- Proposed (branch `tour-leftovers`;
+- Settled on the user's delegation 2026-12-25 (branch `tour-leftovers`;
   [the interactive session](/getting-started/#the-interactive-session)): **that echo has the shape of a derived `Debug`**,
   `hall: Light = Light(false)`, no longer `Light(on = false)`, with `_` in the place of a
   constructor parameter the session cannot read (one that is no `val` or `var`, or is private).
@@ -21465,7 +21465,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
   a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
   own, a second meaning of "equal" that every key type would have to define.
-- Proposed 2026-12-24 (branch `real-order`): **on a type parameter `<`, `<=`, `>` and `>=` go by `Ord`'s
+- Settled on the user's delegation 2026-12-25 (branch `real-order`): **on a type parameter `<`, `<=`, `>` and `>=` go by `Ord`'s
   order whatever the type is, `real` included, and so do `real`'s `less`, `lessOrEqual`, `greater` and
   `greaterOrEqual`; between two values written as `real`s, or as a distinct type of it, the operators
   stay IEEE 754's** ([equality](/spec/equality-and-memory/#equality)). It replaces point (3) above. WHY:
@@ -21660,7 +21660,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
   what a call answers (misses a call short of its last argument list). Review with the user: whether a
   call that answers a function should be exempt, for functions called for their effect.
-- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-data-types)): **how a data type's
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#on-data-types)): **how a data type's
   invariants are read and checked, where the chapter was silent.** (1) A variant's clauses are checked
   before the whole type's, which may rest on them; each list goes top to bottom. (2) One for the whole
   type is checked for a variant with no fields too, so that it holds of every value. (3) A value made
@@ -21671,14 +21671,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: `called at` (a `with` calls nothing). (5) A mirror of a Sysl or C type takes no
   invariant. ALTERNATIVES: checking the values a binding answers with (those inside a collection or
   passed to a callback would come through unchecked, as a ranged type's would).
-- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
   `build` reports the first invariant broken, as an overload of the builder's `invalid` that takes the
   variant's shape, and a builder without it cannot build a type with invariants**, an error at the
   `derives` entry. The core library's decoders have it. WHY: it is the form the chapter gave, found as
   the field's overload is; a builder written before still compiles until a type with invariants
   derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
   earlier); trapping where the hook is missing (a decoder its input could stop).
-- Proposed (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
   `build` makes a class's object with its whole constructor, unchecked, and then asks each clause the
   object is held to, answering the first one broken; what the program's own code makes on the way still
   traps.** The constructor of a class some `build` makes checks nothing, and every other call of it goes
@@ -21687,7 +21687,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   asking before the constructor runs (a clause on a field the body sets cannot be); telling the
   constructor at run time (a word every construction would write and read); answering the trap of an
   object the body or a default makes (it is the code's mistake, and says so where it is).
-- Proposed (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
   read and checked, where the chapter was silent.** (1) Traits and objects take invariants as classes do.
   A trait with one is implemented only by classes, and by every instance of a generic class or none, an
   error at the impl. WHY: a data or built-in value is made with no call of the trait's check after it, so
@@ -21707,7 +21707,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (9) An object called through a function type, `(int) -> int`, is not checked: the call names no method,
   and every call of any function value would have to ask. ALTERNATIVES: checking inside the closure made
   of the object (its own calls of itself would then be checked too).
-- Proposed (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
   type record only where the type the call sees may have a subclass held to more; otherwise it is a direct
   call.** The record holds the check only in a program that asks for it, so a program whose classes have no
   invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
@@ -21815,7 +21815,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
   - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
     mirrors' fields and collections are refused too: each may outlive the call.
-- Proposed 2026-12-24 (branch `lent-arrays`; [filled arrays](/spec/sysl-bindings/#filled-arrays)): **an
+- Settled on the user's delegation 2026-12-25 (branch `lent-arrays`; [filled arrays](/spec/sysl-bindings/#filled-arrays)): **an
   `Array[byte]` that is a binding's own parameter is lent for the call where Sysl's compiler finds that the
   call keeps nothing of it, and copied in and back where it keeps the slice or the check cannot tell.** WHY:
   the shims lent every such array in place, and a Sysl function that kept the slice read freed memory after
@@ -21830,7 +21830,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     callback-lent handle holds too, and a `ByteView` gains the same. An array beside a handle in an
     `Option`, a collection or a mirror, or one a callback is given or answers, is copied.
 
-- Proposed 2026-12-24 (branch `search-length`; [collections](/spec/collections/#methods-every-iterable-has)):
+- Settled on the user's delegation 2026-12-25 (branch `search-length`; [collections](/spec/collections/#methods-every-iterable-has)):
   **a method of `Seq` walks a sequence whose `knownSize` is `-1`, and a `Queue`, instead of reading it by
   index.** WHY: a loop that may see its sequence change asks for the length at every step, which on a
   list counts the elements every time; and `toArraySeq`, `patch`, `flatten` and others took time in the
@@ -21840,7 +21840,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: a new member of `Seq` that says whether a sequence can change (one more thing to write,
   and wrong answers where it is forgotten); a binary search that steps through a list to each element
   it looks at (no copy, but about as much time, and a second loop to keep right).
-- Proposed 2026-12-24 (branch `tour-wishes`): **`partition` of a set or a map answers the receiver's own
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **`partition` of a set or a map answers the receiver's own
   kind, wherever its `filter` does** ([collections](/spec/collections/)). `Set`, `SortedSet` and
   `SeqSet` declare it, so a set literal's or a `Set`'s parts are sets, as a `TreeSet`'s already were;
   every map has the form that takes the entry as one pair beside the one that takes a key and a
@@ -21857,7 +21857,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   are: `List`, `Array`, `ArraySeq`, `Buffer`, `Deque` and `Queue`, whose `filter` keeps their kind and
   whose `partition` answers vectors by the user's decision of 2026-11-04 on `Iterable`'s methods.
   Review with the user: whether they should follow.
-- Proposed 2026-12-24 (branch `tour-wishes`): **`minFrom(k)` and `maxTo(k)` are the nearest entries that
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **`minFrom(k)` and `maxTo(k)` are the nearest entries that
   may be `k` itself**, on `SortedMap`, `SortedSet` and the mutable tree and bit collections. The
   slices already say it: `From` is at least, `To` at most, `Until` less than. So `minFrom(k)` is the
   first of `rangeFrom(k)` and `maxTo(k)` the last of `rangeTo(k)`, which had no name. `maxBefore`
@@ -21867,21 +21867,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   one needs no change. ALTERNATIVES: `minAfter` made strict (a silent change of answers); `minAfter`
   removed (breaks programs for a name); `maxUntil` for `maxBefore` (a second name for one that is
   not wrong).
-- Proposed 2026-12-24 (branch `tour-wishes`): **A `mutable.PriorityQueue` displays its elements greatest
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **A `mutable.PriorityQueue` displays its elements greatest
   first**, `[9, 5, 3]`, the order of `dequeue` and `toSortedVector()`, from a sorted copy. WHY: that is
   the order the queue is for, and the same elements always show alike where no two compare equal.
   ALTERNATIVE: the order it iterates in, as every other collection displays: O(n) and in step with
   `mkString`, but heap order reads as a mistake and depends on the history of the queue.
-- Proposed 2026-12-24 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
   and written with parentheses as it is, a new mutable object each time.
-- Proposed (branch `tour-checks`; [declarations](/spec/declarations/#tests)): **`should_trap: "text"`
+- Settled on the user's delegation 2026-12-25 (branch `tour-checks`; [declarations](/spec/declarations/#tests)): **`should_trap: "text"`
   looks for its text in the report of the trap that stopped the test**, and no longer in everything
   the test printed. The report is whole: how it begins, an actor's name with it, the reason, the places
   and a deadlock's threads. WHY: a test that prints the text it waits for passed on any trap at all, so
   it proved nothing. ALTERNATIVES: standard error only (a test may print there too); the reason alone
   (an escalated failure's actor and a deadlock's threads are worth expecting); counting a trap that
   failed only an actor (the test did not stop by it: such a test reads the actor's end instead).
-- Proposed (branch `tour-checks`; [display](/spec/equality-and-memory/)): **a `data` type that a field
+- Settled on the user's delegation 2026-12-25 (branch `tour-checks`; [display](/spec/equality-and-memory/)): **a `data` type that a field
   leaves without `Display` or `Debug` is shown, as an `Any`, with its fields all the same**, each by the
   type it has: `Room(hall, 12, Light)`, where it was `Room`. The type still has no `Display`, so a hole of
   an interpolated string and a `[T: Display]` bound refuse it, naming the field. WHY: one field hid all
@@ -21890,7 +21890,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   would be unlike every other `Any` parameter, a collection of such values or generic code would still
   reach them, and a class with no `Display` prints today); showing a class's constructor parameters too
   (they may be private, and a class says what it shows by declaring `Display`).
-- Proposed (branch `tour-checks`; [what givens are for](/spec/contextual-parameters/#what-givens-are-for)):
+- Settled on the user's delegation 2026-12-25 (branch `tour-checks`; [what givens are for](/spec/contextual-parameters/#what-givens-are-for)):
   **the standard library's types that hold plain values are refused as a given's type and a contextual
   parameter's, as built-in types are**: every type of the core library with type arguments (the
   collections and their traits, `Option`, `Either`, `Result`), `Range`, `BitSet`, `BigInt`, `BigDecimal`,
@@ -21901,7 +21901,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   more of themselves); refusing every library type (a `Writer` or a `Logger` is what a given is for);
   leaving them allowed and saying so (the rule would then turn on how the library is written).
 
-- Proposed (branch `trap-details`; [maps](/spec/collections/)): **the trap for a key a map does not hold
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [maps](/spec/collections/)): **the trap for a key a map does not hold
   shows the key: `key not found in the map: "Cy"`.** It is shown as `debug` does, so `"1"` and `1` differ,
   in the first 60 characters and `…` where it is longer, for the immutable and the mutable maps alike.
   Whether the key's type has a `Debug` is asked where the program is compiled for it, so `Map[K, V]` keeps
@@ -21913,7 +21913,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the user: a key may be private, a session's token, and a contract's failure shows no string of its own
   accord for that reason.
 
-- Proposed (branch `trap-details`; [contracts](/spec/contracts/#a-trap-in-a-clause)): **a trap in the code of
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [contracts](/spec/contracts/#a-trap-in-a-clause)): **a trap in the code of
   a contract clause says so, on a line between its places: ``checking `require n div k > 0` ``, then `called
   at` or `returning at`, as the clause's own failure has.** The reason stays the trap's own. The clause is
   part of the trap site, constant data of the size it had, so only an operation in a clause that may trap
@@ -21922,14 +21922,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   context to say for the whole of every check that one is being made; the clause in the reason,
   which would change what a `should_trap` and an actor's `Failed` hold.
 
-- Proposed (branch `trap-details`; [deadlock](/spec/threads/#deadlock)): **a deadlock's report says how many
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [deadlock](/spec/threads/#deadlock)): **a deadlock's report says how many
   futures and tasks given to a pool were never started**, on a line after the threads: `never started: 3
   futures or tasks, every thread of their pool waiting`. They are counted by the pools as the report is
   made, so nothing is counted before. A task may be a future's body, a function given to `map` or
   `onComplete`, an actor's turn or an `execute`, which the pool does not tell apart. ALTERNATIVE: where
   each was made, which every future would have to keep.
 
-- Proposed (branch `trap-details`; [running out of stack](/spec/errors/)): **the report of a stack
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [running out of stack](/spec/errors/)): **the report of a stack
   overflow names the function the thread was in: `in Tree.depth`.** The handler reads the name from the
   program's symbol table, with loads and system calls a signal handler may make, on its own stack. Avin
   functions keep no frame records, so the function that called one of the standard library's is not
@@ -21937,12 +21937,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   of functions in the program, which keeps every function's code and grows every program; a frame record in
   every function, which costs each call.
 
-- Proposed (branch `trap-details`; [profiling](/getting-started/profiling/#what-a-row-is)): **a function whose
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [profiling](/getting-started/profiling/#what-a-row-is)): **a function whose
   name and line another function called has too is shown with its column, `lambda in main words.avin:9:38`**,
   and no other is, so the reports there are stay as they were. ALTERNATIVE: the column always, one more
   number on every line to tell apart what is rarely alike.
 
-- Proposed (branch `trap-details`; [`avin.cli`](/spec/system-library/#avincli)): **an option may hold a `Date`,
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [`avin.cli`](/spec/system-library/#avincli)): **an option may hold a `Date`,
   a `Time` or a `DateTime`: `Parser.date`, `time` and `dateTime`, read by `Args.date`, `dateOption` and
   `dates`, and so for the others.** A bad one names the option and how a date is written, `` `--today` needs a
   date written YYYY-MM-DD, not `x` ``, or the part out of its range; a TOML file gives one as its own date and
@@ -21952,7 +21952,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   required or defaulted option would have to open. An instant or a zoned time is left out: either needs an
   offset, which few type.
 
-- Proposed (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
   arguments without `--check`**: ``2 files are not formatted; `avin fmt --width 80 src` rewrites them``, each
   argument quoted as a shell needs.
 - Settled on the user's delegation 2026-12-25: **`T.walkShape` gives its hook a field of a ranged or
@@ -21962,7 +21962,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   builds a type and describes it, as a JSON decoder with a schema does, could build such a field and not
   describe it. ALTERNATIVES: always the root, as `build` does, which hides the declared type from a hook
   that had it before; refusing, as before, which leaves each such template to do without a description.
-- Proposed (branch `advice-that-works`): **the first repair a message offers, applied word for word,
+- Settled on the user's delegation 2026-12-25 (branch `advice-that-works`): **the first repair a message offers, applied word for word,
   compiles and does what the program meant; where none can be known, the message says what is wrong
   and offers nothing.** Each repair is applied in a test (`tests/run/advice_applied.avin`). So `as`
   offers a call only where the call is accepted, a test where the type is narrower, and `toString` for
@@ -21976,18 +21976,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   generators (no one loop owns its `break`s); a bound `[T: Codec[T]]` for a contextual parameter (it
   asks the type itself to be the codec, another program); every grouping of a chain offered (most
   compare a `bool` with a number).
-- Proposed 2026-12-24 (branch `messages-say-more`; [a `Result` kept and never
+- Settled on the user's delegation 2026-12-25 (branch `messages-say-more`; [a `Result` kept and never
   read](/spec/errors/#a-result-kept-and-never-read-is-warned-of)): **a `val` holding a `Result` that no
   code reads is a warning**, but for `val _` and a name that begins with `_`. WHY: `val r = save()`
   hides a failure as well as `save()` alone, which is an error. ALTERNATIVES: an error as for a dropped one (a value half used while a program is being
   written would stop it compiling); every unread `val` (most hide nothing); a `Future` too (one is
   often started and left to run on purpose, so the warning would fire on good code).
-- Proposed 2026-12-24 (branch `messages-say-more`; [Numbers](/spec/types/)): **a conversion of a literal
+- Settled on the user's delegation 2026-12-25 (branch `messages-say-more`; [Numbers](/spec/types/)): **a conversion of a literal
   its type does not hold is a compile error**: `i8(300)`, `byte(-1)`, `int(3e10)`, `char(0xd800)`. WHY:
   it could only trap, and `val x: i8 = 300` is refused already. `wrap` takes any. ALTERNATIVES: leaving
   it to trap as the program runs; refusing a sum of literals too, `i8(100 + 100)` (`val x: i8 = 100 + 100`
   traps as it runs as well, so the two would have to change together).
-- Proposed 2026-12-24 (branch `messages-say-more`): **a message writes a repair only where it is known to
+- Settled on the user's delegation 2026-12-25 (branch `messages-say-more`): **a message writes a repair only where it is known to
   check and to mean the same**, and says nothing more otherwise: the guard for an arm that binds the name
   of a value in scope, only where the two have one type and the arms left cover every value;
   `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
@@ -22024,7 +22024,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   runtime's callback marks, so a parked lightweight thread's context keeps its exact shadow stack
   and is walked as an attached thread's is, and switching stacks happens only at the runtime's own
   safepoints, so no collection sees one half done.
-- Proposed (branch `indic-categories`): **the Indic syllabic and positional categories are character
+- Settled on the user's delegation 2026-12-25 (branch `indic-categories`): **the Indic syllabic and positional categories are character
   properties of [`avin.unicode`](/spec/system-library/#character-properties)**,
   `indicSyllabicCategory(c)` and `indicPositionalCategory(c)`, in the form of the other enumerated
   properties: enumerations of every value the database names, by its long names, `NA`'s variant
@@ -22036,7 +22036,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spares its other users the 29 kilobytes until the compiler leaves out descriptions nothing reads;
   only the values the Indic scripts of today use; `NA` as the variant's name.
 
-- Proposed (branch `indic-categories`): **`Modifier_Combining_Mark` is the method
+- Settled on the user's delegation 2026-12-25 (branch `indic-categories`): **`Modifier_Combining_Mark` is the method
   `isModifierCombiningMark` of `char`, added by
   [`avin.unicode`](/spec/system-library/#character-properties)**, and `avin.regex` names it
   `\p{IsModifier_Combining_Mark}`, with its underscores as the database writes it. It has no form for
