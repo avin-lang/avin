@@ -21720,7 +21720,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   WHY: `s.partition(p)` is `(s.filter(p), s.filter(x -> not p(x)))` with one pass, and what it answers
   should not depend on whether the set's static type is `Set` or `TreeSet`. BREAKS: a program that
   used the parts of a `Set`, of a mutable set or map, or of a map split by a function of one pair, as
-  vectors: indexing one, `sortBy`, comparing it with a vector, or a `map` that relied on keeping equal
+  vectors: indexing one, `sortBy`, `old.map(e -> e.0).sorted` on a map's part (now `old.keys.sorted`),
+  comparing it with a vector, or a `map` that relied on keeping equal
   results. `s.toVector.partition(p)` is the old meaning. ALTERNATIVES: leaving vectors through the
   trait (the inconsistency reported); vectors everywhere (loses the own kinds that exist). Left as they
   are: `List`, `Array`, `ArraySeq`, `Buffer`, `Deque` and `Queue`, whose `filter` keeps their kind and
