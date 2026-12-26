@@ -22585,7 +22585,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   anywhere, which types had only where another file had loaded the module; a module's own name
   bound in its files, which would make two names for each of its declarations.
 
-- Proposed (branch `test-filter-speed`): **`avin test` with a filter, a file or a directory builds an
+- Settled on the user's delegation 2026-12-26 (branch `test-filter-speed`): **`avin test` with a filter, a file or a directory builds an
   executable of the tests it selects alone**: the module-level values, the selected tests with their
   modules' hooks, and what those reach. The whole program is checked, and every Sysl and C binding of
   the program and its packages is compiled, so what is reported does not depend on the filter. An
