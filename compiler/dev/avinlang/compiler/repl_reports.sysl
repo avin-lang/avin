@@ -1,0 +1,165 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.text.chars_of
+
+// The reports of traps in what a session's program writes. The program runs the earlier inputs again
+// each time, and what they write is passed over; a report among it is not, unless the session showed it
+// before. The runtime writes a report whole, on lines of a fixed form (`report.sysl` of the runtime):
+//
+//     avin: trap in Counter#1: invariant of Counter failed: `count >= 0`;
+//                              `count` was -2
+//       at repl.avin:4:13
+//       after a message of type `int`
+//
+// so one is found in the text by its first words, and is taken only where the rest has that form.
+
+/** What every report begins with. */
+const ReplReportHead: string = "avin: "
+
+/** Text that only begins as a report does. */
+const NoReport: u8 = 0
+/** The beginning of a report whose end has not been read yet. */
+const PartReport: u8 = 1
+/** A trap an actor's failure contained, or one in an actor's code that stopped the program. */
+const ActorReport: u8 = 2
+/** The line saying that an actor is restarted after its failure. */
+const RestartReport: u8 = 3
+/** A trap outside any actor or in an exit hook, or the heap's end: the program stops. */
+const StopReport: u8 = 4
+
+/** A report at the start of a text. */
+struct ReplReport
+    kind: u8
+    /** How many bytes of the text it is. */
+    len: usize
+    /** The actor it names, `Counter#1`. */
+    who: string
+    /** Its lines that name a place or a message, in order. */
+    places: Buf[string]
+
+/** The report `text` begins with, `text` beginning with `ReplReportHead`; `all` says that nothing more
+ * will be read after it. */
+read_report(text: string, all: bool) -> ReplReport
+    val n = text.index_of("\n") match
+        Some(i) -> i
+        None -> return bare_report(if all then NoReport else PartReport, 0)
+    val line = text[0..<n]
+    val restarting = "avin: restarting "
+    if line.starts_with(restarting)
+        val who = line[restarting.bytes.len..]
+        return if numbered(who) then ReplReport(RestartReport, n + 1, who, buf()) else bare_report(NoReport, 0)
+    if line.starts_with("avin: trap:") || line.starts_with("avin: trap in an exit hook:") || line.starts_with("avin: out of memory: ")
+        // Its places, its wrapped reason, and the threads of a deadlock are all indented.
+        var at = n + 1
+        while text[at..].starts_with("  ") do at = line_end(text, at)
+        return bare_report(StopReport, at)
+    val trapped = "avin: trap in "
+    if !line.starts_with(trapped) then return bare_report(NoReport, 0)
+    val who = line[trapped.bytes.len..].index_of(": ") match
+        Some(i) -> line[trapped.bytes.len..<trapped.bytes.len + i]
+        None -> return bare_report(NoReport, 0)
+    if who == "" then return bare_report(NoReport, 0)
+    val who_end = trapped.bytes.len + who.bytes.len
+    val reason = line[who_end + 2..]
+    // The rest of the reason is under its first character, up to the place.
+    val under = " ".repeat(characters_of(line[0..<who_end]) + 2)
+    var at = n + 1
+    loop
+        if at >= text.bytes.len then return bare_report(if all then NoReport else PartReport, 0)
+        val next = line_at(text, at)
+        if next.starts_with("  at ") && names_place(next) then break
+        if next != "" && !next.starts_with(under) then return bare_report(NoReport, 0)
+        at = line_end(text, at)
+    var places: Buf[string] = buf()
+    places.push(line_at(text, at))
+    at = line_end(text, at)
+    var invariant = reason.starts_with("invariant of ")
+    val clause = line_at(text, at)
+    if clause.starts_with("  checking `") && clause.ends_with("`")
+        if clause.starts_with("  checking `invariant ") then invariant = true
+        at = line_end(text, at)
+    val second = line_at(text, at)
+    val called = (second.starts_with("  called at ") || second.starts_with("  returning at ")) && names_place(second)
+    val left = invariant && (second.starts_with("  after ") || second.starts_with("  made at ") && names_place(second))
+    if called || left
+        places.push(second)
+        at = line_end(text, at)
+    ReplReport(ActorReport, at, who, places)
+
+private bare_report(kind: u8, len: usize) -> ReplReport = ReplReport(kind, len, "", buf())
+
+// How many characters `text` has.
+private characters_of(text: string) -> usize
+    var n = 0usize
+    for _ in chars_of(text.bytes) do n += 1
+    n
+
+// Whether `who` ends as an actor's name does, `#` and its number.
+private numbered(who: string) -> bool
+    val mark = who.last_index_of("#") match
+        Some(i) -> i
+        None -> return false
+    val n = digits_at(who, mark + 1)
+    n > 0 && mark + 1 + n == who.bytes.len
+
+// The line of `text` that starts at `at`, without its end; empty past the end.
+private line_at(text: string, at: usize) -> string
+    if at >= text.bytes.len then return ""
+    val rest = text[at..]
+    rest.index_of("\n") match
+        Some(i) -> rest[0..<i]
+        None -> rest
+
+// Where the line after the one that starts at `at` starts.
+private line_end(text: string, at: usize) -> usize
+    if at >= text.bytes.len then return at
+    text[at..].index_of("\n") match
+        Some(i) -> at + i + 1
+        None -> text.bytes.len
+
+// Whether `line` ends with a place, `name:line:column`.
+private names_place(line: string) -> bool = place_named(line) is Some(_)
+
+/** The place a report's line ends with: where in the line the file's name begins, the name, the line
+ * and the column. */
+place_named(line: string) -> Option[(usize, string, usize, usize)]
+    val second = line.last_index_of(":") match
+        Some(i) -> i
+        None -> return None
+    val first = line[0..<second].last_index_of(":") match
+        Some(i) -> i
+        None -> return None
+    val line_digits = digits_at(line, first + 1)
+    val col_digits = digits_at(line, second + 1)
+    if line_digits == 0 || first + 1 + line_digits != second then return None
+    if col_digits == 0 || second + 1 + col_digits != line.bytes.len then return None
+    val at = line[0..<first].last_index_of(" at ") match
+        Some(i) -> i + 4
+        None -> return None
+    Some((at, line[at..<first], number_of(line[first + 1..<second]), number_of(line[second + 1..])))
+
+/** Where one input is written in the program: the input's number in the session, how many lines of it
+ * come before the ones there, and the place. */
+struct ReplCellPlace
+    cell: usize
+    skipped: usize
+    place: ReplPlace
+
+/** What says that two reports, of two runs of the session's program, are of the same trap: the actor and
+ * each place, given by the input it is in and its line and column there, which stay as they are while
+ * the inputs move about the program's files. The reason is no part of it, since it may show a value,
+ * such as the time, that differs from run to run. */
+report_key(r: ReplReport, cells: Buf[ReplCellPlace]) -> string
+    var key = r.kind.to_string() + r.who
+    for p in r.places
+        key = key + "\n" + steady_place(p, cells)
+    key
+
+private steady_place(line: string, cells: Buf[ReplCellPlace]) -> string
+    if place_named(line) is Some((at, file, n, col))
+        for c in cells
+            if c.place.file == file && c.place.holds(n)
+                val inside = if col > c.place.indent then col - c.place.indent else 1
+                return line[0..<at] + s"${c.cell}:${c.skipped + n - c.place.line}:$inside"
+    line

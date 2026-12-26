@@ -8,7 +8,7 @@ import sysl.fs.{File, create, is_dir, make_dir_all, make_temp_dir, open, read_te
 import sysl.io.{Reader, console_lines, stdin}
 import sysl.path.{file_name, parent}
 import sysl.posix.tty.{cooked, is_tty, raw, window_size}
-import sysl.process.{Exited, Signalled, Stdio, TimedOut}
+import sysl.process.{Exited, Signalled, Status, Stdio, TimedOut}
 import sysl.term.keys.key_decoder
 import sysl.text.{chars_of, from_utf8_lossy, str_builder}
 
@@ -17,7 +17,9 @@ import sysl.text.{chars_of, from_utf8_lossy, str_builder}
 // through the instance cache and run. Imports go to the top of the program, and everything else into
 // `main`, each input a block nested in the one before it, so an input may declare a name again and
 // hide the earlier one from the inputs after it. An earlier input's output is not shown again: what
-// the program writes before the new input begins is passed over, up to a mark it writes there. An
+// the program writes before the new input begins is passed over, up to a mark it writes there, except
+// the report of a trap the session has not shown yet (`repl_reports.sysl`), such as that of an actor
+// which was still at work when an earlier run ended. An
 // input whose program does not check, or traps, or ends the program, is not kept; the session goes on
 // without it. What each new value is, and its type, is shown after its input's own output, as
 // `res0: int = 42`.
@@ -112,6 +114,8 @@ struct ReplProgram
     end: usize
     main_start: usize
     copies: Buf[Span]
+    /** Where each input is written in the root file and the modules, the newest one's code the last. */
+    cells: Buf[ReplCellPlace] = buf()
 
 /** A session: what it builds with and what it has kept. */
 struct ReplSession
@@ -151,6 +155,9 @@ struct ReplSession
      * a session away from a terminal writes them to standard error. */
     apart: bool = false
     warned: Buf[string] = buf()
+    /** How often each report of an actor's trap (`report_key`) was written, at most, in one run of the
+     * session's program: that many of it have been shown. */
+    seen: Map[string, usize] = map()
 
 /** `avin repl [<program>]`. */
 repl_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
@@ -670,6 +677,7 @@ repl_command_line(s: *ReplSession, line: string, out: &Fn(string) -> unit) -> bo
         else
             s.imports.clear()
             s.cells.clear()
+            s.seen.clear()
             s.results = 0
             out("the session is empty\n")
     elif word == ":imports"
@@ -1581,6 +1589,7 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
     for cell in cells
         classes.push(echoed_classes(cell))
     var modules: Buf[ReplModuleFile] = buf()
+    var places: Buf[ReplCellPlace] = buf()
     var place = ReplPlace(s.file, 1, imports.len(), 0, 0)
     for k in 0..<cells.len()
         val cell = cells[k]
@@ -1593,14 +1602,18 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
         for i in 0..<upto
             before.push(imports[i])
         out.put(module_imports(before, cells, cell.upto, cell.names, false, k))
+        var skipped = 0usize
         for i in 0..<cell.texts.len()
             val t = cell.texts[i]
             if i > 0 then out.put("\n")
+            places.push(ReplCellPlace(k, skipped, ReplPlace(file_name(file).unwrap_or(""), out.line, count_lines(t), 0, 0)))
+            skipped += count_lines(t)
             if focus == FocusDecl && k == focus_cell && i + 1 == cell.texts.len() then place = ReplPlace(file, out.line, count_lines(t), 0, 0)
             out.put(t + "\n")
         out.put(echoed_class_functions(cells, classes, k))
         modules.push(ReplModuleFile(file, cell_module(cell.number), out.finish()))
     var out = ReplText(buf(), 0, 1)
+    val root = file_name(s.file).unwrap_or("")
     var none: Buf[string] = buf()
     out.put(module_imports(imports, cells, cells.len(), none, true, cells.len()))
     out.put(repl_echo_function(cells, classes))
@@ -1613,6 +1626,8 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
         val cell = cells[k]
         if cell.main == "" then continue
         val from = out.at
+        // A hoisted `val` is only read here, from its module.
+        if cell.kind != CellValue then places.push(ReplCellPlace(k, 0, ReplPlace(root, out.line, count_lines(cell.main), depth * 2, 0)))
         out.put(repl_indented(cell.main, depth * 2, 0))
         // A hoisted input, written as a module or not yet, uses no local: a use of it is none either.
         if kept[k].kind != CellCode then copies.push(Span(from, out.at))
@@ -1626,13 +1641,14 @@ repl_program(s: *ReplSession, imports: Buf[string], kept: Buf[ReplCell], code: O
             if marked then out.put(pad + s"print(${avin_string(ReplStart)})\n")
             if focus == FocusCode then place = ReplPlace(s.file, out.line, count_lines(k), depth * 2, first)
             start = out.at
+            places.push(ReplCellPlace(cells.len(), 0, ReplPlace(root, out.line, count_lines(k), depth * 2, 0)))
             out.put(repl_indented(k, depth * 2, 0))
             end = out.at
             for sh in shows
                 out.put(pad + sh + "\n")
             if marked then out.put(pad + s"print(${avin_string(ReplEnd)})\n")
         None -> out.put(pad + "()\n")
-    ReplProgram(out.finish(), modules, place, start, end, main_start, copies)
+    ReplProgram(out.finish(), modules, place, start, end, main_start, copies, places)
 
 /** The imports at the top of one of the program's files, followed by an empty line when there are
  * any: the session's `imports`; each module of the session's before cell `upto`, imported whole; and,
@@ -1940,27 +1956,46 @@ repl_run(s: *ReplSession, program: ReplProgram, out: &Fn(string) -> unit) -> boo
         Err(e) ->
             out(s"avin: $path: ${e.to_string()}\n")
             return false
-    var output = ReplOutput(false, false, "", 0, false, file_name(s.file).unwrap_or(""), program.place)
+    var output = ReplOutput(false, false, "", 0, false, file_name(s.file).unwrap_or(""), program.place, program.cells, s.seen)
     var chunk: []u8 = [0; 4096]
     val ran = run_attended_ticking(built.program, [], Stdio.ToFile(sink), Stdio.ToFile(sink), () -> output.drain(&source, chunk, out))
     _ = sink.close()
     _ = source.close()
-    output.finish(out)
     val state = ran match
         Ok(st) -> st
         Err(e) ->
+            output.finish(out, false)
             out(s"avin: could not run the session: ${e.to_string()}\n")
             return false
+    output.finish(out, stopped_by_trap(state))
+    val kept = state is Exited(0) && output.ended
+    output.remember(&s.seen, kept)
+    if !kept then out(run_ending(state, output))
+    kept
+
+// Whether a program ended as the runtime ends one that trapped: by the signal of a trap instruction,
+// `SIGTRAP` or `SIGILL` as the processor has it.
+private stopped_by_trap(state: Status) -> bool = state match
+    Signalled(signal) -> signal == 5 || signal == 4
+    _ -> false
+
+/** What the session says of a run that ended as `state`, whose newest input is therefore not kept, after
+ * the output `o`: nothing where the report shown last says it. */
+run_ending(state: Status, o: ReplOutput) -> string
+    val again = "when the session ran again, so the input is not kept\n"
     state match
         Exited(code) ->
-            if code == 0 && output.ended then return true
-            if code == 0 then out("the input ended the program, so it is not kept\n")
-            elif !output.trapped then out(s"the program exited with status $code, so the input is not kept\n")
+            if !o.started then return s"an earlier input ended the program with status $code $again"
+            if code == 0 then return "the input ended the program, so it is not kept\n"
+            if !o.trapped then return s"the program exited with status $code, so the input is not kept\n"
         Signalled(signal) ->
-            if signal == 2 then out("interrupted\n")
-            elif !output.trapped then out(s"the program was stopped by signal $signal, so the input is not kept\n")
-        TimedOut -> out("the program took too long\n")
-    false
+            if signal == 2 then return "interrupted\n"
+            if !o.started && stopped_by_trap(state) then return "an earlier input failed " + again
+            if !o.started then return s"an earlier input was stopped by signal $signal $again"
+            if o.ended && stopped_by_trap(state) then return "the program failed after the input had run, so the input is not kept\n"
+            if !o.trapped then return s"the program was stopped by signal $signal, so the input is not kept\n"
+        TimedOut -> return "the program took too long\n"
+    ""
 
 /** What a run of the session's program has written so far, and how much of it has been passed on. */
 struct ReplOutput
@@ -1978,6 +2013,22 @@ struct ReplOutput
      * place there is shown as a place in the input. */
     name: string
     place: ReplPlace
+    /** Where the inputs are written in the program, which tells one report from another. */
+    cells: Buf[ReplCellPlace] = buf()
+    /** How many of each report of an actor's trap the session has shown (`report_key`). */
+    seen: Map[string, usize] = map()
+    /** How many of each this run has written, and the keys, in the order they were first read. */
+    counts: Map[string, usize] = map()
+    keys: Buf[string] = buf()
+    /** How many of each came before the newest input began. */
+    early: Map[string, usize] = map()
+    /** What was written before the newest input began of a trap that stops the program. */
+    cause: string = ""
+    /** The newest report of an actor's trap, where it was passed over because it has been shown. */
+    passed_over: string = ""
+    /** Whether the newest report of an actor's trap has been shown in this run: where the program was
+     * stopped by a trap, it says why. */
+    reported: bool = false
 
     /** Reads what the program has written since the last call, and passes on what of it is the
      * newest input's, holding back a tail that may be the beginning of a mark. */
@@ -1991,43 +2042,101 @@ struct ReplOutput
             self.held = self.held + from_utf8_lossy(got)
         self.pass(out, false)
 
-    /** Passes on everything held: the run is over. */
-    finish(*self, out: &Fn(string) -> unit)
+    /** Passes on everything held: the run is over. `trap` says that a trap ended it: its report, the
+     * reason the newest input is not kept, is shown where nothing of it has been, whether it came
+     * before that input began or was shown for another input before. */
+    finish(*self, out: &Fn(string) -> unit, trap: bool)
         self.pass(out, true)
-        // A program that never reached the newest input failed in an earlier one: what it wrote says
-        // why, and is shown whole.
-        if !self.started && self.held != ""
-            out("an earlier input failed when the session ran again:\n" + self.held)
-            self.held = ""
+        if trap && self.reported then self.trapped = true
+        if !trap || self.trapped then return
+        val why = if self.cause != "" then self.cause else self.passed_over
+        if why == "" then return
+        self.trapped = true
+        out(self.relocated(why))
+
+    /** Adds the reports this run has shown to `seen`. Of an input that is not kept nothing stays, so only
+     * the reports from before it began count: entered again, it shows its own again. */
+    remember(self, seen: *Map[string, usize], kept: bool)
+        for k in self.keys
+            val n = (if kept then self.counts.get(k) else self.early.get(k)).unwrap_or(0)
+            if n > seen.get(k).unwrap_or(0) then seen.put(k, n)
 
     pass(*self, out: &Fn(string) -> unit, all: bool)
         if !self.started
-            val at = self.held.index_of(ReplStart) match
-                Some(i) -> i
-                None -> return
-            self.held = self.held[at + ReplStart.bytes.len..]
-            self.started = true
+            self.held.index_of(ReplStart) match
+                Some(i) ->
+                    _ = self.scan(self.held[0..<i], false, true, out)
+                    self.held = self.held[i + ReplStart.bytes.len..]
+                    self.started = true
+                None ->
+                    self.pass_lines(out, false, all)
+                    return
         if !self.ended
             self.held.index_of(ReplEnd) match
                 Some(i) ->
-                    self.emit(self.held[0..<i], out)
+                    _ = self.scan(self.held[0..<i], true, true, out)
                     self.held = self.held[i + ReplEnd.bytes.len..]
                     self.ended = true
                 None -> ()
-        if self.ended || all
-            self.emit(self.held, out)
-            self.held = ""
-            return
-        // Every whole line is passed on now; a line still being written may hold the start of
-        // `ReplEnd`, or a place a trap names, and waits for its end.
+        if self.ended then self.held = self.scan(self.held, true, all, out) else self.pass_lines(out, true, all)
+
+    /** Passes on every whole line held, or, with `all`, everything; a line still being written may hold
+     * the start of a mark, or a place a trap names, and waits for its end. */
+    private pass_lines(*self, out: &Fn(string) -> unit, showing: bool, all: bool)
         var cut = self.held.bytes.len
-        while cut > 0 && self.held.bytes[cut - 1] != u8('\n')
+        while !all && cut > 0 && self.held.bytes[cut - 1] != u8('\n')
             cut -= 1
         if cut > 0
-            self.emit(self.held[0..<cut], out)
-            self.held = self.held[cut..]
+            val left = self.scan(self.held[0..<cut], showing, all, out)
+            self.held = left + self.held[cut..]
 
-    emit(*self, text: string, out: &Fn(string) -> unit)
+    /** Passes on what of `text` is to be shown, and answers the beginning of a report at its end, which
+     * waits for the rest unless `all` says there is none. `showing` says that `text` is the newest
+     * input's; of an earlier input's only the reports of traps are shown. A report of an actor's trap,
+     * whichever input it is of, is shown only when this run has written it more often than the session
+     * has shown it: the earlier inputs write theirs in every run. */
+    private scan(*self, text: string, showing: bool, all: bool, out: &Fn(string) -> unit) -> string
+        var shown = str_builder()
+        var rest = text
+        var left = ""
+        loop
+            val i = rest.index_of(ReplReportHead) match
+                Some(i) -> i
+                None ->
+                    if showing then shown.push(rest)
+                    break
+            if showing then shown.push(rest[0..<i])
+            rest = rest[i..]
+            val r = read_report(rest, all)
+            if r.kind == PartReport
+                left = rest
+                break
+            if r.kind == NoReport
+                if showing then shown.push(ReplReportHead)
+                rest = rest[ReplReportHead.bytes.len..]
+                continue
+            val said = rest[0..<r.len]
+            rest = rest[r.len..]
+            if r.kind == StopReport
+                self.reported = false
+                if !showing then self.cause = self.cause + said
+                else
+                    shown.push(said)
+                    if said.starts_with("avin: trap") then self.trapped = true
+                continue
+            val key = report_key(r, self.cells)
+            val n = self.counts.get(key).unwrap_or(0) + 1
+            if n == 1 then self.keys.push(key)
+            self.counts.put(key, n)
+            if !self.started then self.early.put(key, n)
+            val new = n > self.seen.get(key).unwrap_or(0)
+            if new then shown.push(said)
+            self.passed_over = if new || r.kind == RestartReport then "" else said
+            self.reported = new && r.kind == ActorReport
+        self.emit(shown.finish(), out)
+        left
+
+    private emit(*self, text: string, out: &Fn(string) -> unit)
         if text == "" then return
         if text.contains("trap: ") || text.starts_with("trap") then self.trapped = true
         out(self.relocated(text))
@@ -2093,15 +2202,15 @@ struct ReplOutput
         out.finish()
 end ReplOutput
 
-// How many decimal digits `text` holds from `from` on.
-private digits_at(text: string, from: usize) -> usize
+/** How many decimal digits `text` holds from `from` on. */
+digits_at(text: string, from: usize) -> usize
     var n = 0usize
     while from + n < text.bytes.len && u8('0') <= text.bytes[from + n] && text.bytes[from + n] <= u8('9')
         n += 1
     n
 
-// The number the decimal digits `text` write.
-private number_of(text: string) -> usize
+/** The number the decimal digits `text` write. */
+number_of(text: string) -> usize
     var n = 0usize
     for b in text.bytes
         n = n * 10 + usize(b - u8('0'))

@@ -1,0 +1,232 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.{make_temp_dir, remove_dir_all}
+import sysl.process.{Exited, Signalled}
+
+// The reports of traps at the prompt that come while a later input runs the earlier ones again: each is
+// shown once, and nothing else the earlier inputs write is.
+
+// ---- reading a report ----
+
+private const Contained: string = "avin: trap in Late#1: division by zero\n  at repl.avin:12:9\n"
+
+private read(text: string) -> (u8, usize)
+    val r = read_report(text, false)
+    (r.kind, r.len)
+
+@test("a report is read to its end, whatever follows it: a wrapped reason, a clause, a second place")
+reports_read()
+    for t in [
+        Contained,
+        "avin: trap in Counter#1: invariant of Counter failed: `count >= 0`;\n                         `count` was -2\n  at repl.avin:4:13\n  after a message of type `int`\n",
+        "avin: trap in A#2: invariant of S failed: x\n  at repl.avin:4:13\n  after assigning S.at at repl-c2.avin:5:1\n",
+        "avin: trap in A#2: invariant of S failed: x\n  at repl.avin:4:13\n  made at repl.avin:5:1\n",
+        "avin: trap in A#2: requirement failed: `n >= 0`\n  at repl.avin:4:13\n  called at repl.avin:5:1\n",
+        "avin: trap in A#2: guarantee failed\n  at repl.avin:4:13\n  returning at repl.avin:5:1\n",
+        "avin: trap in A#2: division by zero\n  at repl.avin:4:13\n  checking `require n / k > 0`\n  called at repl.avin:5:1\n",
+        "avin: trap in Élan#2: first\n                      second\n\n                      fourth\n  at repl.avin:4:13\n"
+    ]
+        assert_eq(read(t + "ordinary\n"), (ActorReport, t.bytes.len), t)
+        assert_eq(read(t + "  indented\n"), (ActorReport, t.bytes.len), t)
+        assert_eq(read(t), (ActorReport, t.bytes.len), t)
+    // What only a broken invariant's report says is not taken after another's.
+    assert_eq(read(Contained + "  after lunch\n"), (ActorReport, Contained.bytes.len))
+    assert_eq(read_report(Contained, false).who, "Late#1")
+
+@test("a report of a trap that stops the program is read with its places and a deadlock's threads")
+stopping_reports_read()
+    for t in [
+        "avin: trap: division by zero\n  at repl.avin:3:1\n",
+        "avin: trap in an exit hook: division by zero\n  at repl.avin:3:1\n",
+        "avin: trap: stack overflow\n",
+        "avin: trap: deadlock: all threads are waiting\n  main: waiting for a future\n    at repl.avin:19:11\n  idle actors: Silent#1\n",
+        "avin: out of memory: the heap limit is 9 bytes; set AVIN_HEAP_LIMIT to raise it\n"
+    ]
+        assert_eq(read(t + "ordinary\n"), (StopReport, t.bytes.len), t)
+
+@test("text that only begins as a report does is none, and one not written whole waits for its end")
+no_reports_read()
+    for t in ["avin: hello\n", "avin: trap in progress\n", "avin: trap in A#1: x\nordinary\n", "avin: trap in A#1: x\n  indented\n", "avin: trap in : x\n  at a:1:1\n", "avin: restarting the engine\n", "avin: restarting A#\n", "avin: trapdoor\n"]
+        assert_eq(read(t).0, NoReport, t)
+    for t in ["avin: tr", "avin: trap in A#1: x\n", "avin: trap in A#1: x\n                    y\n"]
+        assert_eq(read(t).0, PartReport, t)
+        assert_eq(read_report(t, true).kind, NoReport, t)
+    assert_eq(read("avin: restarting Worker#4\nmore\n"), (RestartReport, "avin: restarting Worker#4\n".bytes.len))
+
+// ---- what a run shows ----
+
+// The output of a run whose program is `pieces`, read one at a time, the session having shown `seen`,
+// which gets what this run adds; the input is kept as `kept` says and a trap ended it as `trap` does.
+private run_shows(pieces: []const string, seen: *Map[string, usize], kept: bool, trap: bool) -> string
+    // The earlier inputs are lines 10 to 19, the newest lines 20 to 29.
+    var cells: Buf[ReplCellPlace] = buf()
+    cells.push(ReplCellPlace(0, 0, ReplPlace("repl.avin", 10, 10, 2, 0)))
+    cells.push(ReplCellPlace(1, 0, ReplPlace("repl.avin", 20, 10, 4, 0)))
+    var o = ReplOutput(false, false, "", 0, false, "repl.avin", ReplPlace("repl.avin", 20, 10, 4, 0), cells, *seen)
+    var said = ""
+    val out: &Fn(string) -> unit = t -> said = said + t
+    for p in pieces
+        o.held = o.held + p
+        o.pass(out, false)
+    o.finish(out, trap)
+    o.remember(seen, kept)
+    said
+
+private const Shown: string = "avin: trap in Late#1: division by zero\n  at an earlier input\n"
+
+@test("an earlier input's report is shown in the run it first comes in and in no later one, without what is written around it")
+replayed_report_once()
+    var seen: Map[string, usize] = map()
+    assert_eq(run_shows(["old\n", ReplStart, "new\n", ReplEnd], &seen, true, false), "new\n")
+    assert_eq(run_shows(["old\nhalf" + Contained + "old\n", ReplStart, "new\n", ReplEnd], &seen, true, false), Shown + "new\n")
+    assert_eq(run_shows(["old\n" + Contained, ReplStart, "new\n", ReplEnd], &seen, true, false), "new\n")
+    // Late in the run it is the same report, while the newest input runs or after it.
+    assert_eq(run_shows([ReplStart, "a\n", Contained, "b\n", ReplEnd], &seen, true, false), "a\nb\n")
+    assert_eq(run_shows([ReplStart, "a\n", ReplEnd, Contained], &seen, true, false), "a\n")
+    // One more of it is another trap.
+    assert_eq(run_shows([Contained, ReplStart, Contained, ReplEnd], &seen, true, false), Shown)
+    assert_eq(run_shows([Contained + Contained, ReplStart, ReplEnd], &seen, true, false), "")
+
+@test("a report split across reads is shown whole, and one that never ends is what it is: text")
+split_reports()
+    var seen: Map[string, usize] = map()
+    assert_eq(run_shows(["old\navin: trap in La", "te#1: division by zero\n", "  at repl.avin:12:9\n", ReplStart, ReplEnd], &seen, true, false), Shown)
+    var fresh: Map[string, usize] = map()
+    assert_eq(run_shows([ReplStart, "avin: trap in Late#1: division by zero\n", "  at repl.avin:12:9\n", ReplEnd], &fresh, true, false), Shown)
+    assert_eq(run_shows([ReplStart, "avin: trap in progress: no\n", "x\n", ReplEnd], &fresh, true, false), "avin: trap in progress: no\nx\n")
+    assert_eq(run_shows(["avin: trap in progress: no\n", ReplStart, ReplEnd], &fresh, true, false), "")
+
+@test("a report is known again by its actor and places, wherever the inputs have moved to, and not by its reason")
+report_keys()
+    var at_first: Buf[ReplCellPlace] = buf()
+    at_first.push(ReplCellPlace(3, 0, ReplPlace("repl.avin", 10, 4, 8, 0)))
+    var moved: Buf[ReplCellPlace] = buf()
+    moved.push(ReplCellPlace(3, 0, ReplPlace("repl-c2.avin", 5, 4, 0, 0)))
+    moved.push(ReplCellPlace(3, 5, ReplPlace("repl-c2.avin", 10, 4, 0, 0)))
+    val key = report_key(read_report("avin: trap in A#1: at 9:41\n  at repl.avin:12:11\n", true), at_first)
+    assert_eq(report_key(read_report("avin: trap in A#1: at 9:42\n  at repl-c2.avin:7:3\n", true), moved), key)
+    for t in ["avin: trap in A#2: at 9:41\n  at repl-c2.avin:7:3\n", "avin: trap in A#1: at 9:41\n  at repl-c2.avin:7:4\n", "avin: trap in A#1: at 9:41\n  at repl-c2.avin:12:3\n", "avin: trap in A#1: at 9:41\n  at other.avin:7:3\n"]
+        assert(report_key(read_report(t, true), moved) != key, t)
+
+@test("an input that is not kept leaves no report behind: entered again it shows its own again, and the earlier inputs' are not repeated")
+refused_input_reports()
+    var seen: Map[string, usize] = map()
+    val early = "avin: trap in Late#1: division by zero\n  at repl.avin:13:9\n"
+    for _ in 0..<2
+        val said = run_shows([early, ReplStart, Contained, "avin: trap: division by zero\n  at repl.avin:20:5\n"], &seen, false, true)
+        assert(said.ends_with(Shown + "avin: trap: division by zero\n  at <input>:1:1\n"), said)
+    assert_eq(run_shows([early, ReplStart, Contained, ReplEnd], &seen, true, false), Shown)
+
+@test("a trap that stops the program before the newest input is shown for every input it refuses, without what the earlier ones write")
+stopped_in_a_replay()
+    val thread = "avin: trap: division by zero\n  at repl.avin:12:9\n"
+    var seen: Map[string, usize] = map()
+    for _ in 0..<2
+        assert_eq(run_shows(["old\n" + thread + "a hook's\n"], &seen, false, true), "avin: trap: division by zero\n  at an earlier input\n")
+        // An actor's failure that nothing contains.
+        assert_eq(run_shows(["old\n" + Contained + "a hook's\n"], &seen, false, true), Shown)
+        // The input's code may begin while the program is being stopped.
+        assert_eq(run_shows([thread, ReplStart, "new\n"], &seen, false, true), "new\navin: trap: division by zero\n  at an earlier input\n")
+    // Text like it, of a program that goes on, is an earlier input's output.
+    assert_eq(run_shows([thread, ReplStart, "new\n", ReplEnd], &seen, true, false), "new\n")
+
+@test("a run that does not keep its input says whose ending it was")
+run_endings()
+    val before = ReplOutput(false, false, "", 0, false, "", ReplPlace("", 1, 0, 0, 0))
+    val during = ReplOutput(true, false, "", 0, false, "", ReplPlace("", 1, 0, 0, 0))
+    val told = ReplOutput(true, false, "", 0, true, "", ReplPlace("", 1, 0, 0, 0))
+    val after = ReplOutput(true, true, "", 0, true, "", ReplPlace("", 1, 0, 0, 0))
+    val again = " when the session ran again, so the input is not kept\n"
+    assert_eq(run_ending(Signalled(5), before), "an earlier input failed" + again)
+    assert_eq(run_ending(Signalled(4), before), "an earlier input failed" + again)
+    assert_eq(run_ending(Signalled(9), before), "an earlier input was stopped by signal 9" + again)
+    assert_eq(run_ending(Exited(3), before), "an earlier input ended the program with status 3" + again)
+    assert_eq(run_ending(Exited(0), before), "an earlier input ended the program with status 0" + again)
+    assert_eq(run_ending(Signalled(2), before), "interrupted\n")
+    assert_eq(run_ending(Exited(0), during), "the input ended the program, so it is not kept\n")
+    assert_eq(run_ending(Exited(3), during), "the program exited with status 3, so the input is not kept\n")
+    assert_eq(run_ending(Signalled(9), during), "the program was stopped by signal 9, so the input is not kept\n")
+    assert_eq(run_ending(Signalled(5), told), "")
+    assert_eq(run_ending(Signalled(5), after), "the program failed after the input had run, so the input is not kept\n")
+
+// ---- sessions ----
+
+// How many times `text` holds `part`.
+private occurrences(text: string, part: string) -> int
+    var n = 0
+    var rest = text
+    loop
+        rest.index_of(part) match
+            Some(i) ->
+                n += 1
+                rest = rest[i + part.bytes.len..]
+            None -> return n
+
+// What `script` writes in a session, `FLAG` in it being the name, quoted, of a file that is not there.
+private flagged(script: string) -> string
+    val dir = make_temp_dir("avin-repl-flag").unwrap()
+    defer _ = remove_dir_all(dir)
+    transcript(script.replace_all("FLAG", avin_string(dir + "/flag")))
+
+// An actor that traps where the file it is told of exists, and a function that has one do so and waits
+// for its end, so an input that calls it traps in a run after the file is made and in none before.
+private const Late: string = "import avin.actors.{Restart, Stop, spawn}\nimport avin.{fs, process, threads}\nimport avin.time.millis\nval zero = 0\nactor Late receives string\n  receive\n    \"\" -> stop()\n    file -> if fs.exists(file) then println(1 / (file.charCount - file.charCount))\n\ncheck(file: string)\n  println(\"ordinary\")\n  val a = spawn(Late(), onFailure = Stop)\n  a.tell(file)\n  a.tell(\"\")\n  println(a.ended().await())\n\n"
+
+private const LateTrap: string = "avin: trap in Late#1: division by zero\n  at an earlier input\n"
+
+@test("an actor's trap that first happens while a later input runs the earlier ones again is reported, once, two of them each once, and nothing they print is")
+session_late_actor_traps()
+    val said = flagged(Late + "check(FLAG)\ncheck(FLAG)\nfs.writeText(FLAG, \"x\").isOk\n1 + 1\ndata After(n: int)\n\n2 + 2\nAfter(3).n\n")
+    assert(said.ends_with("res3: int = 3\n"), said)
+    assert_eq(occurrences(said, "ordinary\nStopped\n"), 2, said)
+    assert_eq(occurrences(said, "ordinary"), 2, said)
+    assert_eq(occurrences(said, "Failed"), 0, said)
+    assert_eq(occurrences(said, LateTrap), 1, said)
+    assert_eq(occurrences(said, "Late#2"), 1, said)
+    assert(said.contains(LateTrap + LateTrap.replace_all("#1", "#2") + "res1: int = 2\n"), said)
+
+@test("an actor's trap in an input's own run is reported then and not when the input runs again; the same call entered again reports its own")
+session_actor_trap_twice()
+    val said = flagged(Late + "fs.writeText(FLAG, \"x\").isOk\ncheck(FLAG)\n1 + 1\ncheck(FLAG)\n2 + 2\nif true\n  check(FLAG)\n  println(1 / zero)\n\nif true\n  check(FLAG)\n  println(1 / zero)\n\n3 + 3\n")
+    assert_eq(occurrences(said, "avin: trap in Late#1: "), 1, said)
+    assert_eq(occurrences(said, "avin: trap in Late#2: "), 1, said)
+    // The input refused twice shows its actor's trap both times.
+    assert_eq(occurrences(said, "avin: trap in Late#3: "), 2, said)
+    assert_eq(occurrences(said, "avin: trap: division by zero\n  at <input>:3:"), 2, said)
+    assert_eq(occurrences(said, "ordinary\n"), 4, said)
+    assert(said.ends_with("res3: int = 6\n"), said)
+
+@test("an actor's trap that comes after its input has ended is reported once, by the input that runs long enough")
+session_delayed_actor_trap()
+    val said = transcript(Late + "actor Slow receives int\n  receive\n    n ->\n      threads.sleep(millis(300))\n      println(1 / (n - n))\n\nval slow = spawn(Slow(), onFailure = Stop)\nslow.tell(1)\n1 + 1\nif true\n  println(slow.ended().await())\n\nif true\n  println(slow.ended().await())\n\n2 + 2\n")
+    assert_eq(occurrences(said, "avin: trap in Slow#1: division by zero\n  at an earlier input\n"), 1, said)
+    assert_eq(occurrences(said, "avin: trap"), 1, said)
+    assert_eq(occurrences(said, "Failed(division by zero)\n"), 2, said)
+    assert(said.ends_with("res1: int = 4\n"), said)
+
+@test("a thread's trap in an earlier input that runs again says why each input after it is refused, and none of what it printed")
+session_late_thread_trap()
+    val said = flagged(Late + "if true\n  println(\"ordinary\")\n  threads.spawn(() -> if fs.exists(FLAG) then println(1 / zero)).join()\n\nfs.writeText(FLAG, \"x\").isOk\n1 + 1\n2 + 2\n:reset\n3 + 3\n")
+    val refused = "avin: trap: division by zero\n  at an earlier input\nan earlier input failed when the session ran again, so the input is not kept\n"
+    assert(said.ends_with("res0: bool = true\n" + refused + refused + "the session is empty\nres0: int = 6\n"), said)
+    assert_eq(occurrences(said, "ordinary"), 1, said)
+
+@test("an actor's failure that nothing contains, in an earlier input that runs again, says why each input after it is refused")
+session_late_escalation()
+    val said = flagged(Late + "if true\n  val a = spawn(Late())\n  a.tell(FLAG)\n  a.tell(\"\")\n  println(a.ended().await())\n\nfs.writeText(FLAG, \"x\").isOk\n1 + 1\n2 + 2\n")
+    val refused = LateTrap + "an earlier input failed when the session ran again, so the input is not kept\n"
+    assert(said.ends_with("res0: bool = true\n" + refused + refused), said)
+
+@test("an exit hook's trap is reported by each input it refuses, and says that the input had run")
+session_late_exit_hook_trap()
+    val said = flagged(Late + "process.onExit(() -> if fs.exists(FLAG) then println(1 / zero))\n1 + 1\nfs.writeText(FLAG, \"x\").isOk\n2 + 2\n")
+    val refused = "avin: trap in an exit hook: division by zero\n  at an earlier input\nthe program failed after the input had run, so the input is not kept\n"
+    assert(said.ends_with("res1: int = 2\nres2: bool = true\n" + refused + "res2: int = 4\n" + refused), said)
+
+@test("an actor restarted after a trap in an earlier input that runs again is said to be, once")
+session_late_restart()
+    val said = flagged(Late + "if true\n  val a = spawn(Late(), onFailure = Restart(2, millis(60000)))\n  a.tell(FLAG)\n  a.tell(\"\")\n  println(a.ended().await())\n\nfs.writeText(FLAG, \"x\").isOk\n1 + 1\n2 + 2\n")
+    assert(said.ends_with("res0: bool = true\n" + LateTrap + "avin: restarting Late#1\nres1: int = 2\nres2: int = 4\n"), said)

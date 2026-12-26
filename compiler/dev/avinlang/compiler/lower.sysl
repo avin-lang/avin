@@ -1517,7 +1517,7 @@ private fill_used_slots(l: *Lowering) -> bool
  * so these facts are the same at every call, and the answers worked out from them are kept for the
  * whole lowering. */
 private lowering_conformances(l: *Lowering) -> Conformances =
-    Conformances(l.program.classes, l.program.data, l.program.builtins, l.program.conditional, l.program.instances, l.program.core, l.program.bounds, None, map(), None, buf(), l.program.laid, l.memo.answers)
+    Conformances(l.program.classes, l.program.data, l.program.builtins, l.program.conditional, l.program.instances, l.program.core, l.program.bounds, None, map(), None, buf(), l.program.laid, l.program.narrowing, l.memo.answers)
 
 // Whether variant `v` of data type `id`, at its arguments `full` (its type's, then its own), meets
 // the bounds it declares on its own parameters that its result names. A value is made only at
@@ -1590,9 +1590,14 @@ private unheld_positions(l: *Lowering, known: KnownType) -> Buf[bool]
             if symbol.base + j < out.len() then out[symbol.base + j] = true
     out
 
+/** `t`, or its root where it is a ranged or predicate type over a data type or a class: its values are
+ * objects of the root, whose methods they run. */
+private rooted(l: *Lowering, t: &Type) -> &Type = object_root(l.program.narrowing, t).unwrap_or(t)
+
 /** The checker's method table of class, data or built-in type `t`: the method at each position, and
  * at the positions of a trait an impl for instances of the type makes it conform to, that impl's. */
-private checker_table(l: *Lowering, t: &Type) -> Buf[Option[usize]]
+private checker_table(l: *Lowering, given: &Type) -> Buf[Option[usize]]
+    val t = rooted(l, given)
     val own = *t match
         Class(k, _, _) -> l.program.classes[k].table
         Data(d, _, _) -> l.program.data[d].table
@@ -1664,7 +1669,8 @@ private builtin_table(l: *Lowering, t: &Type) -> Buf[Option[usize]]
 /** The type arguments of the class or trait declaring method `m` as a value of `t` sees them, or for
  * a method an impl adds to a data type, the value's own: the leading type arguments of the instance
  * of `m` that `t`'s table holds. A method of an impl for every integer width takes the width. */
-private implementation_args(l: *Lowering, t: &Type, m: usize) -> Buf[&Type]
+private implementation_args(l: *Lowering, given: &Type, m: usize) -> Buf[&Type]
+    val t = rooted(l, given)
     if l.program.symbols[m].type_owner == integer_owner()
         // A distinct type of an integer holds its base's methods, compiled at the base.
         var width: Buf[&Type] = buf()
@@ -4460,6 +4466,12 @@ private bound_call(l: *Lowering, e: &TExpr, function: usize, slot: Option[usize]
         Some(s) -> s
         None -> return direct_call(l, e, function, args, type_args)
     var receiver = concrete(l, args[0].ty)
+    // A value of a ranged or predicate type over a data type or a class is an object of its root.
+    if object_root(l.program.narrowing, receiver) is Some(root)
+        var seen: Buf[&TExpr] = buf()
+        for i in 0..<args.len()
+            seen.push(if i > 0 then args[i] else TExpr(args[0].span, root, if args[0].kind is TypeReceiver then args[0].kind else Reveal(args[0])))
+        return bound_call(l, e, function, slot, seen, type_args)
     // A static member called on a constructor is its type's, at any arguments for the holes, since
     // a constructor trait's static member names none of them: `Nothing`, so each constructor has
     // one instance.
@@ -10488,7 +10500,8 @@ private operator_call(l: *Lowering, t: &Type, name: string, args: []Operand, res
     for a in args do values.push(a)
     operator_values(l, t, name, values, result)
 
-private operator_values(l: *Lowering, t: &Type, name: string, values: Buf[Operand], result: Option[MirType]) -> Option[Operand]
+private operator_values(l: *Lowering, given: &Type, name: string, values: Buf[Operand], result: Option[MirType]) -> Option[Operand]
+    val t = rooted(l, given)
     val m = l.program.core.method_named(name).unwrap()
     // A default body is compiled for the instance a value of a type with a covariant or
     // contravariant parameter is seen as (`variant_view`), whose table an open class's static
@@ -10618,6 +10631,8 @@ private equals_values(l: *Lowering, t: &Type, a: Operand, b: Operand) -> Operand
     Union(_) -> if is_scalar_union(t) then union_equals(l, t, a, b) else call_instance(l, generated(l, AnyEquals, AnyType), two(a, b), Some(MBool)).unwrap()
     // An opaque type's values are equal by its impl of `Eq`, or else as their representations are.
     Opaque(_, _, _, repr) ->
+        // An object of an open class a predicate type narrows may be of a subclass with its own.
+        if object_root(l.program.narrowing, t) is Some(root) then return equals_values(l, root, a, b)
         if l.program.core.method_named("equals") is Some(eq)
             if explicit_implementation(l, t, eq) is Some(i) then return call_instance(l, i, two(a, b), Some(MBool)).unwrap()
         equals_values(l, repr, a, b)
@@ -10652,6 +10667,7 @@ private hash_value(l: *Lowering, t: &Type, a: Operand) -> Operand = *t match
     Union(_) -> if is_scalar_union(t) then union_hash(l, t, a) else call_instance(l, generated(l, AnyHash, AnyType), one(a), Some(MInt(64))).unwrap()
     // An opaque type's values hash by its impl of `Hash`, or else as their representations do.
     Opaque(_, _, _, repr) ->
+        if object_root(l.program.narrowing, t) is Some(root) then return hash_value(l, root, a)
         if l.program.core.method_named("hash") is Some(h)
             if explicit_implementation(l, t, h) is Some(i) then return call_instance(l, i, one(a), Some(MInt(64))).unwrap()
         hash_value(l, repr, a)
