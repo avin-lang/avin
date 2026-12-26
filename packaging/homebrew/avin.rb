@@ -38,13 +38,13 @@ class Avin < Formula
   # 0.9.6, with a stack's real bounds from 0.9.7; and a command's `detach`, the memory a process holds
   # and descriptors closed across a program's start come from Sysl 0.9.8; `exec` and
   # waiting for a child by its pid, and a missing process told as not found, from Sysl 0.9.9; and the
-  # members of a process group and the children of a process from Sysl 0.9.10. The runtime's
-  # package is built with Sysl 0.21.0 and names that release (Sysl 0.21 tells a pointer that is only
-  # read, `*const T`, from one that writes: `as_ptr` answers the first and `as_mut_ptr` the second;
-  # Sysl 0.20 made `to_string` need `Display`, `print` print no newline, and `Cli` `Options`); the
-  # collector it links is gc 0.6.1.
+  # members of a process group and the children of a process from Sysl 0.9.10. Sysl 0.20 made
+  # `to_string` need `Display`, `print` print no newline, and `Cli` `Options`, and Sysl 0.21 tells a
+  # pointer that is only read, `*const T`, from one that writes: `as_ptr` answers the first and
+  # `as_mut_ptr` the second. The least version is the oldest Avin is tested with, and the one the
+  # runtime's package names; the collector it links is gc 0.6.1.
   # A dependency cannot name a least version, so it is checked here.
-  MINIMUM_SYSL = "0.21.0".freeze
+  MINIMUM_SYSL = "0.23.3".freeze
 
   def install
     sysl = Formula["sysl-lang/tap/sysl"]
