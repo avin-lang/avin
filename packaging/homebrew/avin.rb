@@ -44,7 +44,7 @@ class Avin < Formula
   # `as_mut_ptr` the second. The least version is the oldest Avin is tested with, and the one the
   # runtime's package names; the collector it links is gc 0.6.1.
   # A dependency cannot name a least version, so it is checked here.
-  MINIMUM_SYSL = "0.24.1".freeze
+  MINIMUM_SYSL = "0.24.2".freeze
 
   def install
     sysl = Formula["sysl-lang/tap/sysl"]
