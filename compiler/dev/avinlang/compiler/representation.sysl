@@ -5,10 +5,11 @@ import sysl.buf.{Buf, buf}
 // Which instances of the core library's `Option` are kept as one pointer.
 //
 // An `Option[T]` whose `T` is always a non-null reference to an object (a class, a trait, `Any`, a
-// string, a tuple, a function, or a data type other than `Option`) is the pointer itself: `Some(x)` is
-// `x` and `None` is null, so making a `Some` allocates nothing. Such an option is no object, so where
-// it becomes one (an `Any`, or the receiver of a trait's default body) lowering makes the `Some` or
-// `None` object it stands for, and takes the pointer back out where an object becomes such an option.
+// string, a tuple, a function, a data type other than `Option`, or a ranged or predicate type over one
+// of these, which is laid out as its root) is the pointer itself: `Some(x)` is `x` and `None` is null,
+// so making a `Some` allocates nothing. Such an option is no object, so where it becomes one (an `Any`,
+// or the receiver of a trait's default body) lowering makes the `Some` or `None` object it stands for,
+// and takes the pointer back out where an object becomes such an option.
 //
 // A value is taken as another type with no conversion in two places, and the pointer must not meet
 // either where an object is expected: a view through variance, where an `Option[Dog]` inside a
@@ -54,6 +55,9 @@ struct OptionPlan
     nothing_as_pointer: bool
     /** Whether one is seen as an option kept as an object. */
     nothing_as_object: bool
+    /** Whether each alias, by the index an `Opaque` type names, is a ranged or predicate type, which is
+     * laid out as its root and so gives an option its root's form. */
+    narrowing: Buf[bool]
 
     /** Keeps every option an object, for `why`. */
     objects(*self, why: string)
@@ -68,7 +72,7 @@ option_plan(program: TProgram) -> OptionPlan
     var option: Option[usize] = None
     for i in 0..<program.data.len()
         if program.data[i].module_name == "avin" && program.data[i].name == "Option" then option = Some(i)
-    var plan = OptionPlan(option, option is Some(_), "", true, false, false)
+    var plan = OptionPlan(option, option is Some(_), "", true, false, false, program.narrowing)
     if !plan.pointers then return plan
     if nests_self(program, option.unwrap()) then plan.objects("a trait `Option` conforms to takes `Self` inside another type")
     for v in program.views
@@ -76,11 +80,12 @@ option_plan(program: TProgram) -> OptionPlan
         // A union of references is laid out as an `Any`, so a view of a value as one is a view as
         // an `Any`; one with a scalar member is seen as no other type inside another, so taking it
         // as an `Any` here can only keep options objects where they could have been pointers.
-        walk_view(program, &plan, erase_unions(v.from), erase_unions(v.to), true, 0)
+        // A ranged or predicate type is laid out as its root, so a view of it is a view of that.
+        walk_view(program, &plan, erase_unions(as_roots(program.narrowing, v.from)), erase_unions(as_roots(program.narrowing, v.to)), true, 0)
         if !plan.pointers then plan.reason = s"${plan.reason}: ${type_name(v.from)} as ${type_name(v.to)}"
     for t in program.type_tests
         if !plan.pointers then break
-        walk_test(program, &plan, erase_unions(t.from), erase_unions(t.to))
+        walk_test(program, &plan, erase_unions(as_roots(program.narrowing, t.from)), erase_unions(as_roots(program.narrowing, t.to)))
         if !plan.pointers then plan.reason = s"${plan.reason}: a type pattern ${type_name(t.to)} on ${type_name(t.from)}"
     // `Option[Nothing]`'s one value, `None`, is null and is the object alike, so it takes the form of
     // the options it is seen as inside other values; only seen as both it cannot be either.
@@ -112,7 +117,27 @@ private pointer_shaped(plan: OptionPlan, t: &Type) -> bool = *t match
     Function(_, _, _) -> true
     Class(_, _, _) -> true
     Data(_, _, _) -> option_argument(plan, t) is None
+    Opaque(id, _, _, base) -> id < plan.narrowing.len() && plan.narrowing[id] && pointer_shaped(plan, base)
     _ -> false
+
+/** `t` with every ranged or predicate type in it, by `narrowing`, taken as its root. */
+private as_roots(narrowing: Buf[bool], t: &Type) -> &Type = *t match
+    Opaque(id, name, args, base) ->
+        if id < narrowing.len() && narrowing[id] then as_roots(narrowing, base) else Opaque(id, name, all_as_roots(narrowing, args), base)
+    Union(members) -> Union(all_as_roots(narrowing, members))
+    Labeled(names, tuple) -> Labeled(names, as_roots(narrowing, tuple))
+    Tuple(items) -> Tuple(all_as_roots(narrowing, items))
+    Function(params, result, sendable) -> Function(all_as_roots(narrowing, params), as_roots(narrowing, result), sendable)
+    ByName(inner) -> ByName(as_roots(narrowing, inner))
+    Contextual(inner) -> Contextual(as_roots(narrowing, inner))
+    Data(id, name, args) -> Data(id, name, all_as_roots(narrowing, args))
+    Class(id, name, args) -> Class(id, name, all_as_roots(narrowing, args))
+    _ -> t
+
+private all_as_roots(narrowing: Buf[bool], items: Buf[&Type]) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for item in items do out.push(as_roots(narrowing, item))
+    out
 
 private walk_view(program: TProgram, plan: *OptionPlan, x: &Type, to: &Type, top: bool, depth: usize)
     if depth > 32 || !plan.pointers || same_type(x, to) then return

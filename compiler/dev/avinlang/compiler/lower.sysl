@@ -1517,7 +1517,7 @@ private fill_used_slots(l: *Lowering) -> bool
  * so these facts are the same at every call, and the answers worked out from them are kept for the
  * whole lowering. */
 private lowering_conformances(l: *Lowering) -> Conformances =
-    Conformances(l.program.classes, l.program.data, l.program.builtins, l.program.conditional, l.program.instances, l.program.core, l.program.bounds, None, map(), None, buf(), l.program.laid, l.program.narrowing, l.memo.answers)
+    Conformances(l.program.classes, l.program.data, l.program.builtins, l.program.conditional, l.program.instances, l.program.core, l.program.bounds, None, map(), None, buf(), l.program.laid, l.program.narrowing, l.program.literals, l.memo.answers)
 
 // Whether variant `v` of data type `id`, at its arguments `full` (its type's, then its own), meets
 // the bounds it declares on its own parameters that its result names. A value is made only at
@@ -2908,7 +2908,7 @@ private supertypes(l: *Lowering, t: &Type) -> Buf[&Type]
                 if id < l.program.literals.len() && l.program.literals[id].0.len() > 0
                     for j in 0..<l.program.literals.len()
                         val wider: &Type = Opaque(j, l.program.opaques[j], buf(), base)
-                        if j != id && literal_subset(l.program, t, wider) then out.push(wider)
+                        if j != id && literal_subset(l.program.literals, t, wider) then out.push(wider)
         _ -> ()
     out
 
@@ -3424,7 +3424,7 @@ private seen_as(l: *Lowering, from: KnownType, target: KnownType) -> bool
     // For a reference that is not boxed to be seen as a trait, `always_is` has already looked
     // through `view_as`, and its no stands.
     val boxed = (is_builtin_or_opaque(from.ty) || *from.ty is Tuple(_)) && *to is Class(_, _, _)
-    if is_reference(from.ty) && !boxed then return false
+    if held_as_reference(l.program.narrowing, from.ty) && !boxed then return false
     same_type(view_as(lowering_conformances(l), from.ty, to), to)
 
 /** The value of type `t` an object that has that type holds: a built-in value is in its box, and an
@@ -3505,7 +3505,7 @@ value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
     if *to is AnyType || same_type(from, to) then return true
     // A built-in value or a tuple is a value of each trait it conforms to, once boxed as one.
     if (is_builtin_or_opaque(from) || *from is Tuple(_)) && *to is Class(_, _, _) then return meets_bound(f, from, to)
-    if !is_reference(from) then return false
+    if !held_as_reference(f.narrowing, from) then return false
     same_type(view_as(f, from, to), to)
 
 /** `always_is` of two types with their numbers, remembered. */
@@ -3526,7 +3526,7 @@ private narrow_always_is(l: *Lowering, from: &Type, to: &Type) -> bool
     val f = lowering_conformances(l)
     val seen = narrow_widened(l, from, to).unwrap_or(from)
     if !same_type(seen, from) && value_always_is(f, seen, to) then return true
-    if !is_reference(seen) then return false
+    if !held_as_reference(l.program.narrowing, seen) then return false
     narrow_widened(l, view_as(f, seen, to), to) match
         Some(w) -> same_type(w, to)
         None -> false
@@ -3578,7 +3578,7 @@ private narrow_root_of(l: *Lowering, t: &Type) -> &Type = narrow_base_of(l, t) m
 
 /** Whether `t` is on the chain of bases of `from`, `from` itself included. */
 private on_narrow_chain(l: *Lowering, from: &Type, t: &Type) -> bool
-    if same_type(from, t) || literal_subset(l.program, from, t) then return true
+    if same_type(from, t) || literal_subset(l.program.literals, from, t) then return true
     *from match
         Opaque(id, _, _, base) -> narrows_alias(l, id) && on_narrow_chain(l, base, t)
         _ -> false
@@ -11073,8 +11073,10 @@ private rendering_through_any(l: *Lowering, t: &Type, m: usize) -> Option[(usize
     var replaced: Buf[&Type] = buf()
     var changed = false
     for a in args
-        if is_reference(a) && !(*a is AnyType) && !meets_bound(f, a, bound)
-            replaced.push(rendered_in_place(l, a))
+        // A ranged or predicate type is laid out as its root, and rendered as it.
+        val root = narrow_root_of(l, a)
+        if is_reference(root) && !(*root is AnyType) && !meets_bound(f, a, bound)
+            replaced.push(rendered_in_place(l, root))
             changed = true
         else replaced.push(a)
     if !changed then return None

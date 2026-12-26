@@ -1044,6 +1044,9 @@ struct Checker
     literal_types: Map[string, usize] = map()
     /** Whether each alias, by its index, is a ranged or predicate type. */
     narrowing: Buf[bool] = buf()
+    /** Each literal type's values and its root, by its index among the aliases; no values for any other
+     * alias. */
+    literals: Buf[(Buf[string], &Type)] = buf()
     /** Whether the ranged and predicate types' conformances are declared, and whether the method
      * tables are built: a literal type written later is given its own then. */
     narrow_declared: bool = false
@@ -2044,18 +2047,16 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var narrow_entries: Buf[Option[usize]] = buf()
     var narrow_tests: Buf[Option[usize]] = buf()
     var narrow_rules: Buf[NarrowRule] = buf()
-    var literals: Buf[(Buf[string], &Type)] = buf()
     for a in c.aliases
         opaques.push(qualified(a.module_name, alias_symbol(a)))
         narrow_entries.push(a.entry)
         narrow_tests.push(a.test)
         narrow_rules.push(NarrowRule(a.interval, a.predicate is Some(_)))
-        literals.push((a.literals, a.body))
     var sites: Buf[RefineSite] = buf()
     for s in c.sites
         sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
     forget_part_names(&c)
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, literals, c.laid, c.narrowing)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions)
 
 /** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
  * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
@@ -2878,6 +2879,7 @@ private declare_aliases(c: *Checker, unit: usize)
             c.alias_names.put(key, c.aliases.len())
             c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None, None, None))
             c.narrowing.push(narrows(d))
+            c.literals.push((buf(), ErrorType))
 
 // Every alias's expansion, resolved once every alias is named, so one alias may name another
 // declared after it; naming itself, directly or through others, is reported where it does.
@@ -5806,21 +5808,34 @@ private add_function_type(out: *Buf[&Type], f: &Type)
 // function's parameters are contravariant and its result covariant. Where `x` is not such a view of
 // `to`, the result is `x` itself or a type that differs from `to`. Both types are solved. A
 // conformance an impl with bounds of its own states is a view only where `x`'s arguments meet them.
-// A type parameter with a lower bound is a view of what the bound is.
+// A type parameter with a lower bound is a view of what the bound is. A ranged or predicate type whose
+// root is a reference is seen as every type its base is, and a literal type as a set holding its values.
 view_as(f: Conformances, x: &Type, to: &Type) -> &Type
     // A union is seen as `to` where each of its members is, and a value as a union where it is seen
     // as one of its members. Inside another type the layouts must also agree, which `view_part`
     // asks first.
     if *to is Union(ys)
+        var each = true
         for m in members_of(x)
-            if !into_union(f, m, ys) then return x
-        return to
+            if each && !into_union(f, m, ys) then each = false
+        if each then return to
+    if reference_base(f, x) is Some(base)
+        if same_type(x, to) || *to is Var(_) || *to is ErrorType then return x
+        if literal_subset(f.literals, x, to) then return to
+        val up = view_as(f, base, to)
+        return if conforms(up, to) then up else x
+    if *to is Union(_) then return x
     if *x is Union(xs)
         if *to is Var(_) || *to is ErrorType then return x
         for m in xs
             if !into_member(f, m, to) then return x
         return to
     view_as_type(f, x, to)
+
+/** The base of `t` where it is a ranged or predicate type whose root is a reference. */
+private reference_base(f: Conformances, t: &Type) -> Option[&Type] = *t match
+    Opaque(_, _, _, base) -> if held_as_reference(f.narrowing, t) then Some(base) else None
+    _ -> None
 
 // Whether a value of type `m` is seen as one of `members`.
 private into_union(f: Conformances, m: &Type, members: Buf[&Type]) -> bool
@@ -5946,9 +5961,9 @@ private view_part(f: Conformances, x: &Type, to: &Type) -> &Type
     // So is one bounded by a type parameter, `J` in `[J: I]`, given only types seen as the bounding
     // parameter's with no conversion.
     if under_upper(f, x, to) then return to
-    if !is_reference(x) then return x
+    if !held_as_reference(f.narrowing, x) then return x
     // A union with a scalar member is laid out by its tag, so no other type is one inside another.
-    if *to is Union(_) && !is_reference(to) then return x
+    if *to is Union(_) && !held_as_reference(f.narrowing, to) then return x
     if *to is AnyType then return AnyType
     view_as(f, x, to)
 
@@ -5981,6 +5996,17 @@ is_reference(t: &Type) -> bool = *t match
             if !is_reference(m) then return false
         true
     _ -> false
+
+/** Whether a value of type `t` is a reference as `is_reference` says, a ranged or predicate type, by
+ * `narrowing`, being laid out as its root: a predicate type over `string` is one and a ranged `int` is
+ * not. An opaque type is none, whatever it is over: its value is an `Any` only in a box that says so. */
+held_as_reference(narrowing: Buf[bool], t: &Type) -> bool = *t match
+    Opaque(id, _, _, base) -> id < narrowing.len() && narrowing[id] && held_as_reference(narrowing, base)
+    Union(members) ->
+        for m in members
+            if !held_as_reference(narrowing, m) then return false
+        true
+    _ -> is_reference(t)
 
 /** Whether the code being checked belongs to module `module_name`, so it may use what the module
  * declares `private`: a declaration, or a member of one of its types. */
@@ -9251,7 +9277,7 @@ private declared_site(c: *Checker, owner: usize, index: usize) -> string
     ""
 
 /** The conformances as a meeting asks of them: of types alone, with no generic scope. */
-private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, c.narrowing, conformance_answers())
+private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, c.narrowing, c.literals, conformance_answers())
 
 /** Whether a value of type `x` is one of type `to` with no conversion: the same type, or a reference
  * seen as a supertype of it, as a covariant part is. */
@@ -10500,7 +10526,7 @@ private result_mismatch(c: *Checker, self_type: &Type, m: usize, base: usize) ->
     // A result is a covariant position: a type seen as the base's with no conversion fits, such as
     // a tuple of subclasses, an instance of a covariant generic type or a function with a narrower
     // result. A value that would need a box, such as an `int` for an `Any`, does not.
-    if !fits && is_reference(own) then fits = conforms(view_part(conformances(c), zonk(c, own), zonk(c, want)), zonk(c, want))
+    if !fits && held_as_reference(c.narrowing, zonk(c, own)) then fits = conforms(view_part(conformances(c), zonk(c, own), zonk(c, want)), zonk(c, want))
     if fits then None else Some(s"which yields ${type_name_quoted(want)}, not ${type_name_quoted(own)}")
 
 // A class, trait or data type that is a function is one function type, and has an `apply` taking
@@ -11909,12 +11935,14 @@ struct Conformances
     laid: UnionLayouts
     /** Whether each alias, by the index an `Opaque` type names, is a ranged or predicate type. */
     narrowing: Buf[bool]
+    /** Each literal type's values and its root, by the same index: see `literal_subset`. */
+    literals: Buf[(Buf[string], &Type)]
     /** The answers already worked out from these facts. They hold for these facts alone, so a
      * `Conformances` with any fact changed starts fresh ones (`without_instances`). */
     answers: ConformanceAnswers
 
     /** These conformances without the instance impls, which answer from scratch. */
-    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, conformance_answers())
+    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, self.literals, conformance_answers())
 
 /** What `holding_ancestors` answered of a closed type and a target, by `answer_key`, worked out from
  * one `Conformances`'s facts. Whether a type meets an impl's bounds asks the same of each of its type
@@ -12036,7 +12064,7 @@ private rebuilt(t: &Type, parts: Buf[&Type]) -> &Type = *t match
     _ -> t
 
 /** The conformances as the code being checked sees them. */
-private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, c.narrowing, conformance_answers())
+private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, c.narrowing, c.literals, conformance_answers())
 
 // In an arm of a refined variant, a type parameter of the enclosing code that an equality in scope
 // equates with a bounded parameter of the variant has that parameter's bounds there: the value was
@@ -19454,6 +19482,7 @@ private literal_type_of(c: *Checker, unit: usize, at: Span, root: &Type, keys: B
     val decl = AliasDecl(at, at, name, buf(), TypeExpr(at, InvalidType), true, false, true, None, None)
     c.aliases.push(AliasSymbol(unit, CoreModule, decl, root, 2, None, None, None, None, keys))
     c.narrowing.push(narrows(decl))
+    c.literals.push((keys, root))
     c.alias_names.put(qualified(CoreModule, name), id)
     if c.narrow_declared
         val first = c.builtins.len()
@@ -30970,7 +30999,7 @@ private join_expected(c: *Checker, a: &Type, b: &Type, expected: Option[&Type]) 
         if !has_unknowns(w)
             if joined(c, a, b) is Some(t)
                 val x = zonk(c, t)
-                if is_reference(x) && !conforms(view_part(conformances(c), x, w), w) && fits(c, a, w) && fits(c, b, w) then return Some(w)
+                if held_as_reference(c.narrowing, x) && !conforms(view_part(conformances(c), x, w), w) && fits(c, a, w) && fits(c, b, w) then return Some(w)
     if join(c, a, b) is Some(t) then return Some(t)
     val want = expected?
     if fits(c, a, want) && fits(c, b, want) then Some(want) else None
@@ -31004,8 +31033,13 @@ private joined(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
     if forgets_sendable(current, zonk(c, b)) then return Some(zonk(c, b))
     if forgets_sendable(zonk(c, b), current) then return Some(current)
     // A ranged or predicate type is a subtype of its base, so it agrees with a type down its chain of
-    // bases on that type, and with another such type on the nearest base the two chains share.
-    if narrow_base(c, current) is Some(_) || narrow_base(c, zonk(c, b)) is Some(_) then return narrow_join(c, current, zonk(c, b))
+    // bases on that type, and with another such type on the nearest base the two chains share. Where they
+    // share none, references agree as their roots do: a predicate type over `Dog` and a `Cat` on `Animal`.
+    if narrow_base(c, current) is Some(_) || narrow_base(c, zonk(c, b)) is Some(_)
+        val other = zonk(c, b)
+        if narrow_join(c, current, other) is Some(t) then return Some(t)
+        if !held_as_reference(c.narrowing, current) || !held_as_reference(c.narrowing, other) then return None
+        return joined(c, narrow_root(c, current), narrow_root(c, other))
     if *current is Data(_, _, _) then return join_args(c, current, zonk(c, b))
     // Tuples whose parts' names differ agree on the tuple without them.
     if *plain(current) is Tuple(xs)
@@ -31132,8 +31166,9 @@ private join_args(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
             // A ranged or predicate type is laid out as its base, so instances agree on the nearest
             // base the two arguments share: `Option[Month]` and `Option[int]` on `Option[int]`.
             if narrow_base(c, zonk(c, xs[i])) is Some(_) || narrow_base(c, zonk(c, ys[i])) is Some(_)
-                args.push(narrow_join(c, zonk(c, xs[i]), zonk(c, ys[i]))?)
-                continue
+                if narrow_join(c, zonk(c, xs[i]), zonk(c, ys[i])) is Some(t)
+                    args.push(t)
+                    continue
         // A contravariant argument is passed in, so the instances agree on the narrower argument:
         // `In[A]` and `In[B]` for `In[-T]` agree on `In[B]`.
         if params[i].variance is Contravariant
@@ -31145,7 +31180,7 @@ private join_args(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
             if !unify(c, xs[i], ys[i]) then return None
             args.push(zonk(c, xs[i]))
             continue
-        if !(params[i].variance is Covariant) || !is_reference(xs[i]) || !is_reference(ys[i]) then return None
+        if !(params[i].variance is Covariant) || !held_as_reference(c.narrowing, zonk(c, xs[i])) || !held_as_reference(c.narrowing, zonk(c, ys[i])) then return None
         args.push(join(c, xs[i], ys[i])?)
     // Neither is an instance that lays out a union in it otherwise.
     if *a is Data(d, _, _)
@@ -31196,7 +31231,7 @@ private join_functions(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
     elif *x is Var(_) || *y is Var(_)
         if !unify(c, x, y) then return None
         result = zonk(c, x)
-    elif is_reference(x) && is_reference(y) then result = join(c, x, y)?
+    elif held_as_reference(c.narrowing, x) && held_as_reference(c.narrowing, y) then result = join(c, x, y)?
     else return None
     Some(Function(params, result, m && n))
 
@@ -31302,10 +31337,11 @@ private viewed(c: *Checker, x: &Type, to: &Type) -> &Type
     // A ranged or predicate value is a value of its base.
     val target = zonk(c, to)
     if literals_within(c, x, target) then return target
-    // A literal type is a value of a union holding it as itself, not only as its base is.
-    if *target is Union(members) && literal_values(c, x) is Some(_)
+    // A ranged, predicate or literal type is a value of a union holding it, or a type down its chain of
+    // bases, as itself, not only as its root is.
+    if *target is Union(members) && narrow_base(c, x) is Some(_)
         for m in members
-            if same_type(x, zonk(c, m)) || literals_within(c, x, zonk(c, m)) then return narrow_parts_widened(c, view_as(conformances(c), zonk(c, m), target), target)
+            if on_narrow_chain(c, x, zonk(c, m)) then return narrow_parts_widened(c, view_as(conformances(c), zonk(c, m), target), target)
     if narrow_base(c, x) is Some(b)
         if !(*target is Var(_)) && !same_type(x, target) then return viewed(c, b, to)
     // So is a member of a union, which is put in the other union where it is written.
@@ -31512,11 +31548,11 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
 // expected names `cIn()`, an `In[C]`, not the trait the two share.
 private misses_expected(c: *Checker, agreed: &Type, branch: &Type, expected: Option[&Type]) -> bool
     val w = zonk(c, expected.unwrap_or(ErrorType))
-    if *w is ErrorType || *w is AnyType || has_unknowns(w) || !is_reference(w) then return false
+    if *w is ErrorType || *w is AnyType || has_unknowns(w) || !held_as_reference(c.narrowing, w) then return false
     if c.body.equalities.len() > 0 then return false
     val t = zonk(c, agreed)
     val x = zonk(c, branch)
-    if !is_reference(t) || !is_reference(x) || has_unknowns(t) || has_unknowns(x) then return false
+    if !held_as_reference(c.narrowing, t) || !held_as_reference(c.narrowing, x) || has_unknowns(t) || has_unknowns(x) then return false
     val f = conformances(c)
     !conforms(view_part(f, t, w), w) && !conforms(view_part(f, x, w), w)
 
@@ -38862,8 +38898,8 @@ private other_layout(c: *Checker, x: &Type, y: &Type) -> bool
     if same_type(w, v) || !lays_out(w) || !lays_out(v) then return false
     // A ranged or predicate type is laid out as each type down its chain of bases.
     if on_narrow_chain(c, v, w) then return false
-    if *w is Union(_) && !is_reference(w) then return !(*v is Union(_) && fits(c, v, w) && unions_laid_alike(v, w))
-    is_reference(w) != is_reference(v) || other_layout_inside(c, w, v)
+    if tagged_union(c, w) then return !(*v is Union(_) && fits(c, v, w) && unions_laid_alike(v, w))
+    held_as_reference(c.narrowing, w) != held_as_reference(c.narrowing, v) || other_layout_inside(c, w, v)
 
 // Whether `t` says by itself how its values are laid out: a type still unknown and a type parameter
 // do not, and `Nothing` has no values.
@@ -40109,7 +40145,7 @@ private type_argument_union_hint(c: *Checker, i: usize, b: &Type, undecided: *Bu
 /** Whether type argument `i` of the call being checked may be `union`: its lower bound is seen as that,
  * as a reference is, and no argument checked so far holds inside it a value laid out otherwise. */
 private takes_union(c: *Checker, i: usize, union: &Type) -> bool
-    if contains_id(c.widening, i) && !is_reference(union) then return false
+    if contains_id(c.widening, i) && !held_as_reference(c.narrowing, union) then return false
     val call = c.advised match
         Some(call) -> call
         None -> return true
@@ -40218,7 +40254,7 @@ private clash_hint(c: *Checker, p: &Type, actual: &Type, clash: WidenedClash, be
     val union = union_of(both)
     val u = type_name(union)
     val apart = s"; `${type_name(held)}` and `${type_name(given)}` have no common type"
-    if is_reference(union)
+    if held_as_reference(c.narrowing, union)
         if same_type(union, held) || same_type(union, given) then return ""
         if before == "" then return s"$apart, and a type argument is never inferred as a union"
         return s"$apart, and a type argument is never inferred as a union: to keep either, $before `$u` $after"
@@ -40309,7 +40345,7 @@ private widened_clash(c: *Checker, p: &Type, actual: &Type) -> Option[WidenedCla
         val held = zonk(c, p)
         if !contains_id(c.widening, i) || has_unknowns(held) || has_unknowns(given) || holds_error(held) || holds_error(given) then return None
         val apart = !fits(c, given, held) && !fits(c, held, given)
-        val laid_apart = !same_type(held, given) && (tagged_union(held) || tagged_union(given))
+        val laid_apart = !same_type(held, given) && (tagged_union(c, held) || tagged_union(c, given))
         return if apart || laid_apart then Some(WidenedClash(i, held, given, None, 0)) else None
     *p match
         Function(_, r, _) -> *given match
@@ -40337,7 +40373,7 @@ private held_by(holder: &Type, clash: Option[WidenedClash]) -> Option[WidenedCla
     Some(WidenedClash(inner.id, inner.held, inner.given, if inner.depth == 0 then Some(holder) else None, inner.depth + 1))
 
 /** Whether `t` is a union laid out by its tag, having a member that is no reference. */
-private tagged_union(t: &Type) -> bool = *t is Union(_) && !is_reference(t)
+private tagged_union(c: *Checker, t: &Type) -> bool = *t is Union(_) && !held_as_reference(c.narrowing, t)
 
 private widened_clash_among(c: *Checker, xs: Buf[&Type], ys: Buf[&Type]) -> Option[WidenedClash]
     if xs.len() != ys.len() then return None
@@ -40397,7 +40433,7 @@ private scalar_union_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[
     if a.len() != b.len() then return None
     for i in 0..<a.len()
         val u = zonk(c, a[i])
-        if *u is Union(_) && !is_reference(u) && !same_type(u, zonk(c, b[i])) && fits(c, zonk(c, b[i]), u) then return Some(u)
+        if tagged_union(c, u) && !same_type(u, zonk(c, b[i])) && fits(c, zonk(c, b[i]), u) then return Some(u)
     None
 
 // How a tuple already made is given the names of the tuple wanted: by writing one, since nothing says
@@ -40430,7 +40466,7 @@ private rebuilding_call(c: *Checker, wanted: &Type, found: &Type, at: Span, open
     for i in 0..<a.len()
         val u = zonk(c, a[i])
         val had = zonk(c, b[i])
-        val changes = *u is Union(_) && !is_reference(u) && !same_type(u, had) && fits(c, had, u)
+        val changes = tagged_union(c, u) && !same_type(u, had) && fits(c, had, u)
         if changes then unions.push(i)
         parts.push(if changes then u else had)
     val made: &Type = *found match
@@ -40476,7 +40512,7 @@ private boxed_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[string]
     for i in 0..<a.len()
         val w = zonk(c, a[i])
         val f = zonk(c, b[i])
-        if (*w is AnyType || is_trait_type(c, w)) && !is_reference(f) && !(*f is Nothing) && (fits(c, f, w) || boxes_to(c, f, w)) then return Some(type_name(w))
+        if (*w is AnyType || is_trait_type(c, w)) && !held_as_reference(c.narrowing, f) && !(*f is Nothing) && (fits(c, f, w) || boxes_to(c, f, w)) then return Some(type_name(w))
     None
 
 /** The ordinal word of a 1-based position from "first" to "tenth", and `None` past that. */
@@ -40784,7 +40820,7 @@ private mismatch_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr, op
         if stored != "" then return stored
     if scalar_union_inside(c, w, f) is Some(u)
         val why = if is_scalar_union(u) then s"`${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
-        else s"a value of a literal type inside another type becomes one of `${type_name(u)}` only when rebuilt"
+        else s"`${type_name(u)}` has a member of an opaque type, so a value inside another type becomes one of it only when rebuilt"
         return rebuilding_call(c, w, f, yield_site(value), open) match
             Some(form) -> s"; write `$form`: $why"
             None -> s"; $why"
@@ -40906,7 +40942,7 @@ private loosen(c: *Checker, t: &Type, open: *Buf[usize], covariant: bool) -> &Ty
 private loosen_for(c: *Checker, t: &Type, open: *Buf[usize], covariant: bool, literals: bool) -> &Type = *t match
     Var(i) ->
         val now = zonk(c, t)
-        if covariant && open_index(open, i) is Some(_) && is_reference(now)
+        if covariant && open_index(open, i) is Some(_) && held_as_reference(c.narrowing, now)
             if literals then literal_hint(c, now) else fresh_var(c)
         // One decided so far as a ranged or predicate type is widened by a later argument of a type
         // down its chain of bases, or by a literal, which is a value of its root, to the base they
@@ -40964,7 +41000,7 @@ private literal_hint(c: *Checker, t: &Type) -> &Type
             Tuple(parts)
         Data(d, name, args) -> if args.len() == 0 then fresh_var(c) else Data(d, name, literal_hint_args(c, c.data[d].decl.type_params, args))
         Class(k, name, args) -> if args.len() == 0 then fresh_var(c) else Class(k, name, literal_hint_args(c, c.classes[k].decl.type_params, args))
-        _ -> if is_reference(now) then fresh_var(c) else now
+        _ -> if held_as_reference(c.narrowing, now) then fresh_var(c) else now
 
 // A type argument no later argument can widen, one that is not covariant, is kept whole.
 private literal_hint_args(c: *Checker, params: Buf[TypeParam], args: Buf[&Type]) -> Buf[&Type]
@@ -41084,7 +41120,7 @@ private constrain(c: *Checker, p: &Type, actual: &Type, open: *Buf[usize], covar
                         if hole_variance(conformances(c), head, k) is Contravariant
                             if !constrain_contra(c, xs[k], ys[k], open) then return false
                             continue
-                        val reads = covariant && hole_variance(conformances(c), head, k) is Covariant && is_reference(y)
+                        val reads = covariant && hole_variance(conformances(c), head, k) is Covariant && held_as_reference(c.narrowing, y)
                         if !constrain(c, xs[k], ys[k], open, reads) then return false
                     return true
         _ -> ()
@@ -41118,7 +41154,7 @@ private constrain_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: 
         if params[i].variance is Contravariant
             if !constrain_contra(c, xs[i], ys[i], open) then return false
             continue
-        val reads = covariant && params[i].variance is Covariant && (is_reference(y) || *y is TypeVar(_, _, _) && scope_has_lowers(c))
+        val reads = covariant && params[i].variance is Covariant && (held_as_reference(c.narrowing, y) || *y is TypeVar(_, _, _) && scope_has_lowers(c))
         var given = ys[i]
         if covariant && params[i].variance is Covariant
             given = root_for_bounds(c, xs[i], y)
@@ -41176,7 +41212,7 @@ private lower_bound(c: *Checker, i: usize, v: &Type, open: *Buf[usize], covarian
             // is of an `Any` given: it is then `v`, passed with no conversion, as a part of a tuple
             // is. Two references of no common type are never widened to `Any`.
             val given = zonk(c, v)
-            if !contains_id(c.widening, i) || !is_reference(now) || !is_reference(given) then return false
+            if !contains_id(c.widening, i) || !held_as_reference(c.narrowing, now) || !held_as_reference(c.narrowing, given) then return false
             if has_unknowns(now) || has_unknowns(given) || !conforms(upcast(c, now, given), given) then return false
             c.views.push(TypeView(one_part(now), one_part(given)))
             settle(c, i, given)
@@ -42898,7 +42934,7 @@ private may_match(c: *Checker, from: &Type, to: &Type) -> bool
                     val part = zonk(c, xs[i])
                     val wanted = zonk(c, ys[i])
                     val open = *part is TypeVar(_, _, _) || *wanted is TypeVar(_, _, _) || !settled(part) || !settled(wanted) || *part is Nothing || *part is ErrorType || *wanted is ErrorType
-                    if !open && (!is_reference(part) || !is_reference(wanted)) && !same_type(part, wanted) then return false
+                    if !open && (!held_as_reference(c.narrowing, part) || !held_as_reference(c.narrowing, wanted)) && !same_type(part, wanted) then return false
                     if !may_match(c, xs[i], ys[i]) then return false
                 true
             _ -> false
@@ -42921,7 +42957,7 @@ private variant_instances(c: *Checker, x: &Type, y: &Type) -> bool
     if xs.len() != ys.len() || xs.len() != params.len() then return false
     for i in 0..<xs.len()
         if same_type(xs[i], ys[i]) then continue
-        if params[i].variance is Invariant || !is_reference(xs[i]) || !is_reference(ys[i]) then return false
+        if params[i].variance is Invariant || !held_as_reference(c.narrowing, zonk(c, xs[i])) || !held_as_reference(c.narrowing, zonk(c, ys[i])) then return false
         if !may_match(c, xs[i], ys[i]) && !may_match(c, ys[i], xs[i]) then return false
     true
 
@@ -44205,7 +44241,7 @@ private widened_constructor(c: *Checker, made: &Type, open: *Buf[usize]) -> &Typ
     var changed = false
     for i in 0..<xs.len()
         val x = xs[i]
-        if !is_hole(x) && i < params.len() && params[i].variance is Covariant && is_reference(x) && !has_unknowns(x)
+        if !is_hole(x) && i < params.len() && params[i].variance is Covariant && held_as_reference(c.narrowing, x) && !has_unknowns(x)
             val w = fresh_var(c)
             if *w is Var(id)
                 open.push(id)
