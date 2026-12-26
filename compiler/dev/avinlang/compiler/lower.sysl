@@ -384,6 +384,12 @@ private struct Lowering
     /** The receivers `slot_receivers` holds that have a number (`KnownType`), by position, method name
      * and number, so one recorded already is found at once however many a method has. */
     slots_seen: Map[string, bool] = map()
+    /** The checker's method table of each type with a number (`checker_table`), by that number. */
+    checker_tables: Map[usize, Buf[Option[usize]]] = map()
+    /** Whether the program declares a ranged or predicate type, and what `always_is_known` answers in one
+     * that does of two types with numbers, by the pair of them (`pair_key`). */
+    narrows: bool = false
+    always_known: Map[usize, bool] = map()
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -562,6 +568,8 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
     var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), map(), map(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
+    for e in program.narrow_entries
+        if e is Some(_) then l.narrows = true
     for i in 0..<program.sources.len()
         val name = program.sources[i].name
         l.trap_files.push(if i < files.len() then files[i] else file_name(name).unwrap_or(name))
@@ -1621,7 +1629,18 @@ private rooted(l: *Lowering, t: &Type) -> &Type = object_root(l.program.narrowin
 
 /** The checker's method table of class, data or built-in type `t`: the method at each position, and
  * at the positions of a trait an impl for instances of the type makes it conform to, that impl's. */
+//
+// Each type's table is asked for once for every slot a call makes and every descriptor filled, and
+// making one weighs the type against every impl of the program, so it is kept by the type's number.
 private checker_table(l: *Lowering, given: &Type) -> Buf[Option[usize]]
+    if known_type(l, given).id is Some(id)
+        if l.checker_tables.get(id) is Some(made) then return made
+        val made = made_checker_table(l, given)
+        l.checker_tables.put(id, made)
+        return made
+    made_checker_table(l, given)
+
+private made_checker_table(l: *Lowering, given: &Type) -> Buf[Option[usize]]
     val t = rooted(l, given)
     val own = *t match
         Class(k, _, _) -> l.program.classes[k].table
@@ -3557,9 +3576,16 @@ value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
 
 /** `always_is` of two types with their numbers, remembered. */
 private always_is_known(l: *Lowering, from: KnownType, to: KnownType) -> bool
-    val f = lowering_conformances(l)
-    if l.memo.always_is(f, from, to) then return true
-    narrow_always_is(l, from.ty, to.ty)
+    if !l.narrows then return l.memo.always_is(lowering_conformances(l), from, to)
+    var key: Option[usize] = None
+    if from.id is Some(a)
+        if to.id is Some(b) then key = Some(pair_key(a, b))
+    if key is Some(k)
+        if l.always_known.get(k) is Some(known) then return known
+    // Kept here and not in the memo too: a large program asks of tens of millions of pairs.
+    val answer = value_always_is(lowering_conformances(l), from.ty, to.ty) || narrow_always_is(l, from.ty, to.ty)
+    if key is Some(k) then l.always_known.put(k, answer)
+    answer
 
 // Whether a value of type `from`, where `value_always_is` says no, still always has type `to` through a
 // ranged or predicate type in it: `from` is such a type and `to` is down its chain of bases, or `from`
