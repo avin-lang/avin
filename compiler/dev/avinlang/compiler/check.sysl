@@ -867,8 +867,12 @@ struct Checker
     pending: Buf[PendingBound]
     /** For each unit, its module and the names its imports bring in. */
     files: Buf[FileScope]
-    /** The declarations marked `private`, by qualified name: seen only inside their modules. */
-    private_names: Map[string, bool]
+    /** The types marked `private`, data types, classes, objects and aliases, and the module-level values
+     * marked so, each by qualified name: seen only inside their modules. A type may share its name with
+     * a value, a function or another type's variant, so what each keeps private is kept apart. A
+     * function's privacy is its symbol's, and a variant's is its type's. */
+    private_types: Map[string, bool]
+    private_values: Map[string, bool]
     /** The program's root module, which declares `main`. */
     root_module: string
     /** The built-in types' conformances to traits, one for each impl of a trait for a built-in
@@ -1386,20 +1390,33 @@ declared(c: *Checker, key: string) -> bool =
     c.types.get(key) is Some(_) || c.class_types.get(key) is Some(_) || c.variants.get(key) is Some(_) ||
         c.global_names.get(key) is Some(_) || c.scope.get(key) is Some(_) || c.alias_names.get(key) is Some(_)
 
-/** Whether the declaration named `key` may be seen from another module: it is not `private`. A
- * function's name is while any of its overloads is public. */
+/** Whether a declaration named `key` may be seen from another module: one at least of those that share
+ * the name is not `private`. Which of them a use reaches there is asked of its own kind: a type
+ * (`exported_type`), a value (`exported_value`), a function or a variant (`exported_variant`). */
 exported(c: *Checker, key: string) -> bool
-    // A variant name several types share is seen where any of their types is.
-    if c.shared_variants.get(key) is Some(vs)
-        for v in vs
-            if exported(c, qualified(c.data[v.data].module_name, c.data[v.data].name)) then return true
-        return false
-    if c.private_names.get(key) is Some(_) then return false
+    if exported_type(c, key) || exported_value(c, key) then return true
+    // A function's name is seen while any of its overloads is public. A class's constructor is named
+    // as its class is, and seen where the class is.
     if c.scope.get(key) is Some(ids)
         for id in ids
-            if c.symbols[id].public then return true
-        return false
-    true
+            if c.symbols[id].public && !c.symbols[id].constructor then return true
+    // A variant name several types share is seen where any of their types is.
+    for v in variants_at(c, key)
+        if exported_variant(c, v) then return true
+    false
+
+/** Whether `key` names a type, a data type, a class, an object or an alias, that may be seen from
+ * another module. */
+exported_type(c: *Checker, key: string) -> bool = is_type_name(c, key) && c.private_types.get(key) is None
+
+/** Whether `key` names a module-level value or an object that may be seen from another module. An
+ * object is seen where its type is. */
+exported_value(c: *Checker, key: string) -> bool = c.global_names.get(key) match
+    Some(g) -> if c.globals[g].object is Some(_) then c.private_types.get(key) is None else c.private_values.get(key) is None
+    None -> false
+
+/** Whether variant `v` may be seen from another module: its type may. */
+exported_variant(c: *Checker, v: VariantRef) -> bool = exported_type(c, qualified(c.data[v.data].module_name, c.data[v.data].name))
 
 /** The qualified name a bare `name` denotes in a unit: its own module's declaration of that name,
  * else the one the file imports under it, else the core library's public one. The nearer hides the
@@ -1440,6 +1457,44 @@ resolve_name(c: *Checker, unit: usize, name: string) -> string
     val core = qualified(CoreModule, name)
     if declared(c, core) && exported(c, core) then return core
     own
+
+/** The qualified name the name of a type, `name`, denotes in a unit, as `resolve_name` finds it, or "",
+ * which nothing has, where the type is private to another module: the name may reach a public
+ * declaration there that shares it, as another type's variant does. */
+private resolve_type_name(c: *Checker, unit: usize, name: string) -> string
+    if hidden_type(c, unit, name) is Some(_) then "" else resolve_name(c, unit, name)
+
+/** The type `name` means in a unit, where it is private to another module: the module, and the name it
+ * is declared by. */
+private hidden_type(c: *Checker, unit: usize, name: string) -> Option[PrivatePart]
+    if name.starts_with(CorePrefix) then return None
+    val key = resolve_name(c, unit, name)
+    if c.private_types.get(key) is None then return None
+    var home = ""
+    if c.types.get(key) is Some(id) then home = c.data[id].module_name
+    elif c.class_types.get(key) is Some(id) then home = c.classes[id].module_name
+    elif c.alias_names.get(key) is Some(id) then home = c.aliases[id].module_name
+    hidden_in(c, unit, key, home)
+
+/** What `name`, which is no value, function or variant seen in a unit, means there where it is one
+ * private to another module: the module, and the name it is declared by. */
+private hidden_value(c: *Checker, unit: usize, name: string) -> Option[PrivatePart]
+    if name.starts_with(CorePrefix) then return None
+    val key = resolve_name(c, unit, name)
+    if c.global_names.get(key) is Some(g)
+        if !exported_value(c, key) then return hidden_in(c, unit, key, c.globals[g].module_name)
+    if c.scope.get(key) is Some(ids)
+        for id in ids
+            if !c.symbols[id].public && !c.symbols[id].constructor then return hidden_in(c, unit, key, c.symbols[id].module_name)
+    for v in variants_at(c, key)
+        if !exported_variant(c, v) then return hidden_in(c, unit, key, c.data[v.data].module_name)
+    None
+
+private hidden_in(c: *Checker, unit: usize, key: string, home: string) -> Option[PrivatePart] =
+    if home == c.files[unit].module_name then None else Some(PrivatePart(if home == "" then key else key[home.bytes.len + 1..], home))
+
+/** What is said of a use of `p`, which is private to another module. */
+private hidden_message(p: PrivatePart) -> string = s"`${p.name}` is private to module `${p.module_name}`"
 
 private file_scope(c: *Checker, unit: usize) -> FileScope
     val file = c.units[unit].file
@@ -1827,7 +1882,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * records what could be written there, in `Checked.completions`. `shown` says how a message numbers
  * the lines it names. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), map(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), map(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -2782,7 +2837,7 @@ private declare_types(c: *Checker, unit: usize)
             if c.types.get(key) is Some(_) || c.class_types.get(key) is Some(_)
                 note_type_duplicate(c, unit, d.span, d.name, key)
                 continue
-            if file.private_items[i] then c.private_names.put(key, true)
+            if file.private_items[i] then c.private_types.put(key, true)
             check_c_enum_declaration(c, unit, d)
             check_sysl_field_names(c, unit, d)
             for a in d.annotations
@@ -2810,7 +2865,7 @@ private declare_types(c: *Checker, unit: usize)
             if c.types.get(key) is Some(_) || c.class_types.get(key) is Some(_)
                 note_type_duplicate(c, unit, d.name_span, d.name, key)
                 continue
-            if file.private_items[i] then c.private_names.put(key, true)
+            if file.private_items[i] then c.private_types.put(key, true)
             check_handle_declaration(c, unit, d)
             check_c_handle_declaration(c, unit, d)
             for p in d.params
@@ -2850,7 +2905,7 @@ private declare_objects(c: *Checker, unit: usize)
                 c.data[t].companion = Some(id)
             else
                 c.class_types.put(key, id)
-                if file.private_items[i] then c.private_names.put(key, true)
+                if file.private_items[i] then c.private_types.put(key, true)
             c.classes.push(ClassSymbol(unit, file.module_name, d.name, d, buf(), buf(), 0, 0, None, 0, 0, buf(), buf(), 0, companion, None, buf(), buf(), 0, companion_data, buf(), None, buf(), buf(), false, None, buf()))
 
 // Each type alias of a file, named once every data type, class and object is, so a clash with any of
@@ -2886,7 +2941,7 @@ private declare_aliases(c: *Checker, unit: usize)
                 if tp.lower is Some(l) then c.note(unit, l.span, s"a lower bound is written on a function's or a method's own type parameter, not on `${tp.name}`")
                 for k in 0..<j
                     if d.type_params[k].name == tp.name then c.note(unit, tp.span, s"the type parameter `${tp.name}` is declared more than once")
-            if file.private_items[i] then c.private_names.put(key, true)
+            if file.private_items[i] then c.private_types.put(key, true)
             c.alias_names.put(key, c.aliases.len())
             c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None, None, None))
             c.narrowing.push(narrows(d))
@@ -3003,7 +3058,7 @@ private constructor_impl_written_out(c: *Checker, unit: usize, d: &ImplDecl) -> 
         Some(k) -> k
         None -> return d
     if !bounds_constructors(c, k) then return d
-    val key = resolve_name(c, unit, path)
+    val key = resolve_type_name(c, unit, path)
     var declared: Buf[TypeParam] = buf()
     if c.types.get(key) is Some(id) then declared = c.data[id].decl.type_params
     elif c.class_types.get(key) is Some(id) then declared = c.classes[id].decl.type_params
@@ -3110,7 +3165,7 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
     val target_unit = d.derived match
         Some(site) -> site.unit
         None -> unit
-    val key = resolve_name(c, target_unit, path)
+    val key = resolve_type_name(c, target_unit, path)
     if d.template then return resolve_template_impl(c, unit, module_name, d)
     if written.len() == 0 && names_type_param(d.type_params, path)
         return resolve_family_impl(c, unit, module_name, d)
@@ -3149,7 +3204,8 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
         c.note(unit, d.target.span, s"`$path` is a type alias, for ${alias_shown(c, a)}; an impl names the type itself")
         return invalid
     else
-        if !failed_use(c, unit, path) then c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
+        if hidden_type(c, target_unit, path) is Some(p) then c.note(unit, d.target.span, hidden_message(p))
+        elif !failed_use(c, unit, path) then c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
         return invalid
     // The arguments written on the type are the impl's parameters, in order.
     var in_order = written.len() == d.type_params.len()
@@ -4806,8 +4862,7 @@ private declare_variants(c: *Checker, unit: usize)
                 fields.push(resolve_type(c, unit, f.ty))
             val result = variant_result(c, unit, id, v, params, fields)
             c.generic = Some(GenericScope(data_owner(id), d.decl.type_params))
-            // A variant is a name of its type's module, private where its type is. A name several
-            // types share is seen from another module where one of them is public: see `exported`.
+            // A variant is a name of its type's module, private where its type is: see `exported`.
             val key = qualified(c.data[id].module_name, v.name)
             val made = VariantRef(id, variants.len())
             if c.variants.get(key) is Some(first)
@@ -4818,7 +4873,6 @@ private declare_variants(c: *Checker, unit: usize)
                 c.shared_variants.put(key, all)
             else
                 c.variants.put(key, made)
-                if c.private_names.get(qualified(c.data[id].module_name, c.data[id].name)) is Some(_) then c.private_names.put(key, true)
             variants.push(VariantSymbol(v.name, v.span, names, fields, field_defaults(c, unit, id, v, params, names, fields), params, result))
         c.data[id].variants = variants
         c.generic = outer_generic
@@ -5203,6 +5257,10 @@ private declare_fields(c: *Checker, unit: usize)
             if c.index is Some(_)
                 if parent_name(parent) is Some(n)
                     if c.class_types.get(resolve_name(c, unit, n)) is Some(k) then index_class(c, unit, Span(parent.span.start, parent.span.start + n.bytes.len), k)
+            if parent_name(parent) is Some(n)
+                if hidden_type(c, unit, n) is Some(p)
+                    c.note(unit, parent.span, hidden_message(p))
+                    continue
             if parent.kind is TypeParent(written)
                 val f = resolve_type(c, unit, written)
                 if *f is Function(_, _, _) then functions.push(f)
@@ -7009,7 +7067,7 @@ private home_of_type(c: *Checker, t: &Type) -> string = *t match
  * written in the type's module wherever the type is, and any other where its module is seen. */
 private conformance_seen(c: *Checker, t: &Type, m: usize, k: usize) -> bool
     val home = c.classes[k].module_name
-    if home != CoreModule && !in_module(c, home) && !exported(c, qualified(home, c.classes[k].name)) then return false
+    if home != CoreModule && !in_module(c, home) && !exported_type(c, qualified(home, c.classes[k].name)) then return false
     if c.impl_trait.get(m) is Some(_)
         val type_home = c.symbols[m].owner_class match
             Some(owner) -> c.classes[owner].module_name
@@ -7122,7 +7180,7 @@ private report_unseen(c: *Checker, at: Span, x: &Type, name: string, ms: Buf[usi
         if trait_behind(c, m) is Some(k)
             val home = c.classes[k].module_name
             // A private trait of another module is not there for the file to know of.
-            if home != CoreModule && !in_module(c, home) && !exported(c, qualified(home, c.classes[k].name)) then continue
+            if home != CoreModule && !in_module(c, home) && !exported_type(c, qualified(home, c.classes[k].name)) then continue
             val given = conformance_home(c, x, m, k)
             if !contains_name(homes, given) then homes.push(given)
     if homes.len() == 0 then return false
@@ -7645,7 +7703,7 @@ private declare_globals(c: *Checker, unit: usize)
                 c.locals.push(buf())
                 if unnamed then c.global_names.put(s"$key given ${c.globals.len()}", c.globals.len())
                 else
-                    if file.private_items[i] then c.private_names.put(key, true)
+                    if file.private_items[i] then c.private_values.put(key, true)
                     c.global_names.put(key, c.globals.len())
                 c.globals.push(GlobalSymbol(unit, file.module_name, if unnamed then UnnamedGiven + v.name else v.name, v.span, v.mutable, init, None, v.lazy, v.given))
             ClassItem(d) ->
@@ -18615,7 +18673,7 @@ private opaque_at(c: *Checker, id: usize, args: Buf[&Type]) -> &Type =
 
 /** The opaque type `name` names in `unit`, where it names one. */
 private opaque_named(c: *Checker, unit: usize, name: string) -> Option[usize]
-    val id = c.alias_names.get(resolve_name(c, unit, name))?
+    val id = c.alias_names.get(resolve_type_name(c, unit, name))?
     if c.aliases[id].decl.opaque then Some(id) else None
 
 /** Whether the code being checked is in the module that declares opaque type `id`, which alone sees
@@ -19215,7 +19273,7 @@ private core_function_at(c: *Checker, name: string, first: &Type) -> Option[usiz
     None
 
 /** The decimal `digits` as a `long`, where it fits one. */
-private decimal_i64(digits: string) -> Option[i64]
+decimal_i64(digits: string) -> Option[i64]
     if digits.bytes.len > 19 then return None
     var value = 0u64
     for b in digits.bytes
@@ -19566,7 +19624,7 @@ private literal_beside_union(c: *Checker, x: &TExpr, other: &Type) -> &TExpr
 /** The literal type the plain alias `name` stands for in `unit`, where it does: such an alias answers
  * `Method.from(s)` and converts, `Method(s)`, as a predicate type's name does. */
 private literal_alias(c: *Checker, unit: usize, name: string) -> Option[usize]
-    val id = c.alias_names.get(resolve_name(c, unit, name))?
+    val id = c.alias_names.get(resolve_type_name(c, unit, name))?
     val d = c.aliases[id].decl
     if d.opaque || d.type_params.len() > 0 then return None
     val t = alias_body(c, id)
@@ -19849,7 +19907,7 @@ private alias_shown(c: *Checker, id: usize) -> string = "`" + type_name(c.aliase
 // What a name written in `unit` as a value, a constructor or a pattern is told where it is a type
 // alias: an alias names only a type, so the type it stands for is named instead.
 private alias_not_value(c: *Checker, unit: usize, name: string) -> Option[string]
-    val id = c.alias_names.get(resolve_name(c, unit, name)) match
+    val id = c.alias_names.get(resolve_type_name(c, unit, name)) match
         Some(id) -> id
         None -> return None
     if c.aliases[id].decl.distinct then return Some(s"`$name` is a distinct type: `$name(r)` makes one of its base `r`, and `x.repr` is the base value inside one; it is not a value or a pattern")
@@ -19949,17 +20007,10 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
             c.note(unit, t.span, "`Self` is the type implementing a trait, so it is written only in a trait's methods")
             return ErrorType
         val key = resolve_name(c, unit, path)
-        // `m.T`, written for a private `T` of another module `m`.
-        if path.contains(".") && !exported(c, key)
-            var home: Option[string] = None
-            if c.types.get(key) is Some(id) then home = Some(c.data[id].module_name)
-            elif c.class_types.get(key) is Some(id) then home = Some(c.classes[id].module_name)
-            elif c.alias_names.get(key) is Some(id) then home = Some(c.aliases[id].module_name)
-            if home is Some(m)
-                if m != c.files[unit].module_name
-                    val declared_as = if m == "" then key else key[m.bytes.len + 1..]
-                    c.note(unit, t.span, s"`$declared_as` is private to module `$m`")
-                    return ErrorType
+        // A type private to another module, `m.T` or a name imported for what is public of it.
+        if hidden_type(c, unit, path) is Some(p)
+            c.note(unit, t.span, hidden_message(p))
+            return ErrorType
         if c.alias_names.get(key) is Some(id)
             index_alias(c, unit, Span(t.span.start, t.span.start + path.bytes.len), id)
             return expand_alias(c, unit, t.span, path, id, args)
@@ -20214,7 +20265,7 @@ private resolve_named_constructor(c: *Checker, unit: usize, t: &TypeExpr, path: 
         val r = resolve_type(c, unit, t)
         if !(*r is ErrorType) then c.note(unit, t.span, s"`Self` is a type; ${takes_constructor(tp)}")
         return ErrorType
-    val key = resolve_name(c, unit, path)
+    val key = resolve_type_name(c, unit, path)
     var declared: Option[Buf[TypeParam]] = None
     var alias: Option[usize] = None
     if c.alias_names.get(key) is Some(id)
@@ -20476,7 +20527,7 @@ private collect_union(c: *Checker, unit: usize, members: Buf[&TypeExpr], written
 // Whether a written type is a name of a type alias, which names its expansion: a distinct, ranged or
 // predicate type is a type of its own, and is not one.
 private names_alias(c: *Checker, unit: usize, t: &TypeExpr) -> bool = t.kind match
-    Named(path, _) -> c.alias_names.get(resolve_name(c, unit, path)) match
+    Named(path, _) -> c.alias_names.get(resolve_type_name(c, unit, path)) match
         Some(id) -> !c.aliases[id].decl.distinct && !narrows(c.aliases[id].decl)
         None -> false
     _ -> false
@@ -20523,6 +20574,7 @@ private unknown_type_message(c: *Checker, unit: usize, path: string) -> string
             val name = path[k + 1..]
             val key = through_exports(c, qualified(module_path, name))
             if !declared(c, key) then return s"module `$module_path` declares no type `$name`"
+            if is_type_name(c, key) && !exported_type(c, key) then return s"`$name` is private to module `$module_path`"
             if !exported(c, key) then return s"`$name` is private to module `$module_path`"
     s"unknown type `$path`"
 
@@ -23596,6 +23648,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
         return variant_function(c, at, name_at(at, name), name, v, None, expected)
     elif is_variant then ()
     elif conversion_value(c, at, name_at(at, name), expected) is Some(f) then return f
+    elif hidden_value(c, unit_of(c), name) is Some(p) then c.note(symbol.unit, at, hidden_message(p))
     elif tested_named(c, name) then c.note(symbol.unit, at, s"`$name` is bound by an `is` test, and is in scope only where that test is known to hold")
     elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, misnamed_variant(c, name, expected, false).unwrap_or(message))
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
@@ -24422,7 +24475,7 @@ private variant_meant(c: *Checker, name: string, wanted: &Type, suffix: string) 
     val scope = c.files[unit_of(c)]
     if scope.failed.get(name) is Some(_) then return None
     val d = c.data[v.data]
-    if d.module_name != scope.module_name && !exported(c, qualified(d.module_name, d.name)) then return None
+    if d.module_name != scope.module_name && !exported_type(c, qualified(d.module_name, d.name)) then return None
     var ways = ""
     data_written(c, v.data, name) match
         Some(written) -> ways = s": write `$written.$name$suffix`"
@@ -24492,7 +24545,7 @@ private names_no_value(c: *Checker, e: &Expr) -> bool
     if lookup_function(c, name) is Some(id)
         return c.symbols[id].constructor && is_abstract_class(c, c.symbols[id].owner_class.unwrap())
     if variants_named(c, name).len() > 0 then return false
-    if c.alias_names.get(resolve_name(c, unit_of(c), name)) is Some(id)
+    if c.alias_names.get(resolve_type_name(c, unit_of(c), name)) is Some(id)
         val decl = c.aliases[id].decl
         return !decl.distinct && !decl.opaque && !narrows(decl)
     false
@@ -26203,8 +26256,8 @@ private struct PrivatePart
     name: string
     module_name: string
 
-/** Whether module `module_name` declares the top-level `name` private. */
-private declared_private(c: *Checker, module_name: string, name: string) -> bool = c.private_names.get(qualified(module_name, name)) is Some(_)
+/** Whether module `module_name` declares the type `name` private. */
+private declared_private(c: *Checker, module_name: string, name: string) -> bool = c.private_types.get(qualified(module_name, name)) is Some(_)
 
 /** The first private type `t` mentions, anywhere inside it: itself, a type argument, a tuple's or a
  * union's member, a function type's parameter or result, by name and contextual ones included. An
@@ -26343,7 +26396,7 @@ private check_exposure(c: *Checker)
         check_signature_exposure(c, m, 1, tm.impl_params, s"${type_name(tm.target)}.${c.symbols[m].decl.name}")
     // Module-level values.
     for g in c.globals
-        if g.object is Some(_) || declared_private(c, g.module_name, g.name) then continue
+        if g.object is Some(_) || c.private_values.get(qualified(g.module_name, g.name)) is Some(_) then continue
         note_exposure(c, g.unit, g.span, g.name, "its type", c.symbols[g.init].result.unwrap_or(ErrorType), s"`${g.name}` private")
     // Type aliases: an alias is its body under another name. An opaque type's representation is its
     // module's alone, so it may be private.
@@ -26836,7 +26889,8 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
             elif global_named(c, name) is Some(g)
                 // Reached only where a member of the enclosing class hides the module's value.
                 if writable_global(c, target.span, g) then c.note(unit, target.span, s"`$name` names a member of this class, which hides the module-level value; only a `var` can be assigned")
-            elif is_type_name(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is a type, which cannot be assigned")
+            elif hidden_value(c, unit, name) is Some(p) then c.note(unit, target.span, hidden_message(p))
+            elif is_type_name(c, resolve_type_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is a type, which cannot be assigned")
             elif lookup_function(c, name) is Some(_) then c.note(unit, target.span, s"`$name` is a function, which cannot be assigned")
             elif declared(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is not a variable; only a `var` can be assigned")
             elif !failed_name(c, name) then c.note_with(unit, target.span, s"`$name` is not defined", value_name_note(c, name))
@@ -27129,7 +27183,11 @@ private update_field(c: *Checker, e: &Expr, target: &Expr, increment: bool, post
 // it or a declaration of a nearer module, the file's own over the core library's, shadows it.
 global_named(c: *Checker, name: string) -> Option[usize]
     if local_function(c, name) is Some(_) then return None
-    c.global_names.get(resolve_name(c, unit_of(c), name))
+    val key = resolve_name(c, unit_of(c), name)
+    val g = c.global_names.get(key)?
+    // The name may be imported for a type of it, while the value is private to its module.
+    if c.globals[g].module_name != c.files[unit_of(c)].module_name && !name.starts_with(CorePrefix) && !exported_value(c, key) then return None
+    Some(g)
 
 /** Every variant a name refers to in the code being checked, a bare name, a module's `m.V`, or the
  * type's own `T.V` and `m.T.V`: none, one, or, where data types of one module share the name, each
@@ -27139,12 +27197,10 @@ private variants_named(c: *Checker, name: string) -> Buf[VariantRef]
     var out: Buf[VariantRef] = buf()
     // A name another module's declaration is reached by is that module's public one.
     if c.variants.get(key) is Some(_)
-        if !name.contains(".") || exported(c, key)
-            val here = c.files[unit_of(c)].module_name
-            for v in variants_at(c, key)
-                val d = c.data[v.data]
-                if d.module_name == here || exported(c, qualified(d.module_name, d.name)) then out.push(v)
-            if out.len() > 0 then return out
+        val here = c.files[unit_of(c)].module_name
+        for v in variants_at(c, key)
+            if c.data[v.data].module_name == here || exported_variant(c, v) then out.push(v)
+        if out.len() > 0 then return out
     if qualified_variant(c, name) is Some(v) then out.push(v)
     out
 
@@ -27159,9 +27215,8 @@ private hidden_variants(c: *Checker, name: string) -> Buf[VariantRef]
     val own = qualified(scope.module_name, name)
     val core = qualified(CoreModule, name)
     if core == own || !declared(c, own) && c.exports.get(own) is None && scope.imports.get(name) is None then return out
-    if c.variants.get(core) is None || !exported(c, core) then return out
     for v in variants_at(c, core)
-        if exported(c, qualified(c.data[v.data].module_name, c.data[v.data].name)) then out.push(v)
+        if exported_variant(c, v) then out.push(v)
     out
 
 /** Every variant of the qualified name `key`: its one, or each of the types sharing it. */
@@ -27226,9 +27281,7 @@ private variant_qualifier(c: *Checker, path: string) -> Option[(usize, string)]
             first = prefix[0..<k]
             break
     if lookup_local(c, first) is Some(_) || param_index(c, first) is Some(_) || class_member(c, first) is Some(_) || local_function(c, first) is Some(_) then return None
-    val key = resolve_name(c, unit_of(c), prefix)
-    if prefix.contains(".") && !exported(c, key) then return None
-    val d = c.types.get(key)?
+    val d = c.types.get(resolve_type_name(c, unit_of(c), prefix))?
     Some((d, path[last + 1..]))
 
 /** The variant `T.V` or `m.T.V` names: data type `T`'s own variant `V`. A variant of the type comes
@@ -27258,10 +27311,9 @@ private no_such_variant(c: *Checker, at: Span, path: string) -> bool
         if !exported(c, resolve_name(c, unit, path))
             c.note(unit, at, s"`$name` is private to module `${c.data[v.data].module_name}`")
             return true
-    val type_key = resolve_name(c, unit, prefix)
-    if prefix.contains(".") && !exported(c, type_key)
-        if c.types.get(type_key) is Some(d)
-            c.note(unit, at, s"`${c.data[d].name}` is private to module `${c.data[d].module_name}`")
+    if prefix.contains(".") && c.types.get(resolve_name(c, unit, prefix)) is Some(_)
+        if hidden_type(c, unit, prefix) is Some(p)
+            c.note(unit, at, hidden_message(p))
             return true
     if variant_qualifier(c, path) is Some((d, _))
         if has_static_member(c, d, name) then return false
@@ -27278,6 +27330,14 @@ private no_such_variant(c: *Checker, at: Span, path: string) -> bool
     if lookup_local(c, prefix) is Some(_) || param_index(c, prefix) is Some(_) || class_member(c, prefix) is Some(_) || local_function(c, prefix) is Some(_) then return false
     if global_named(c, prefix) is Some(_) then return false
     val key = resolve_name(c, unit, prefix)
+    // `T.V` where the imported name `T` reaches a public declaration, and the type of that name, which
+    // has a variant `V`, is private to its module.
+    if hidden_type(c, unit, prefix) is Some(p)
+        if c.types.get(key) is Some(d)
+            for v in c.data[d].variants
+                if v.name == name
+                    c.note(unit, at, hidden_message(p))
+                    return true
     if c.class_types.get(key) is Some(k)
         if is_trait(c, k) then return false
         if members_of_type(c, own_class_type(c.classes[k], k), name).len() > 0 then return false
@@ -33063,6 +33123,9 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
         if explicit is None && own_repr(c, name) is Some(_) then return value_call(c, at, callee, args)
         if opaque_named(c, unit, name) is Some(id) then return opaque_wrap(c, at, named.span, id, args, explicit, expected)
         if literal_alias(c, unit, name) is Some(id) then return narrow_conversion(c, at, id, args)
+        if hidden_value(c, unit, name) is Some(p)
+            c.note(unit, named.span, hidden_message(p))
+            return TExpr(at, ErrorType, UnitConst)
         alias_not_value(c, unit, name) match
             Some(message) -> c.note(unit, named.span, misnamed_variant(c, name, expected, true).unwrap_or(message))
             None ->
@@ -34919,7 +34982,7 @@ static_receiver(c: *Checker, target: &Expr, member: string) -> Option[&Type]
     var names_type = builtin_type(name) is Some(_) || (name == "Self" && c.self_trait is Some(_)) || derived_alias(c, name)
     if c.generic is Some(scope)
         if names_type_param(scope.params, name) then names_type = true
-    val key = resolve_name(c, unit, name)
+    val key = resolve_type_name(c, unit, name)
     if c.types.get(key) is Some(_) then names_type = true
     if c.class_types.get(key) is Some(k)
         if is_trait(c, k) && !owns_static(c, k, member)
@@ -34961,7 +35024,7 @@ private constructor_receiver(c: *Checker, unit: usize, at: Span, name: string, w
                 return Some(TypeVar(scope.owner, i, name))
             if open == 0 then return None
             return Some(resolve_named_constructor(c, unit, TypeExpr(at, Named(name, written)), name, written, receiver_param(at, open)))
-    val key = resolve_name(c, unit, name)
+    val key = resolve_type_name(c, unit, name)
     var params: Buf[TypeParam] = buf()
     if c.alias_names.get(key) is Some(id) then params = c.aliases[id].decl.type_params
     elif !names_type then return None
@@ -35524,7 +35587,7 @@ private names_fieldless_value(c: *Checker, target: &Expr) -> Option[usize]
 // means the type's static member `member`: the companion declares no member of that name and the
 // type has a static one, as `BigInt.zero` calls `Add`'s `zero` beside `object BigInt`'s `apply`.
 private companion_leaves_static(c: *Checker, name: string, member: string) -> bool
-    val key = resolve_name(c, unit_of(c), name)
+    val key = resolve_type_name(c, unit_of(c), name)
     if c.class_types.get(key) is Some(k)
         if c.classes[k].decl.object then return false
         if c.classes[k].companion is Some(o)
@@ -37447,7 +37510,7 @@ private given_module_level(c: *Checker, want: &Type, near: bool, found: *Buf[Giv
         for e in u.file.exports
             if c.exports.get(qualified(module_name, e.binding)) is Some(key)
                 if c.global_names.get(key) is Some(g)
-                    if c.globals[g].given && c.globals[g].module_name != module_name && !holds_index(seen, g)
+                    if c.globals[g].given && c.globals[g].module_name != module_name && exported_value(c, key) && !holds_index(seen, g)
                         seen.push(g)
                         given_global_fits(c, g, e.binding, want, near, found)
     val unit = unit_of(c)
@@ -37455,7 +37518,7 @@ private given_module_level(c: *Checker, want: &Type, near: bool, found: *Buf[Giv
         for i in c.units[unit].file.imports
             if c.files[unit].imports.get(i.binding) is Some(key)
                 if c.global_names.get(key) is Some(g)
-                    if c.globals[g].given && c.globals[g].module_name != module_name && !holds_index(seen, g)
+                    if c.globals[g].given && c.globals[g].module_name != module_name && exported_value(c, key) && !holds_index(seen, g)
                         seen.push(g)
                         given_global_fits(c, g, i.binding, want, near, found)
 
@@ -37496,14 +37559,14 @@ private given_import_hint(c: *Checker, want: &Type) -> string
         var offered: Buf[(usize, string)] = buf()
         for g in 0..<c.globals.len()
             val global = c.globals[g]
-            if global.given && !is_unnamed_given(global.name) && global.module_name == module_path && exported(c, qualified(global.module_name, global.name))
+            if global.given && !is_unnamed_given(global.name) && global.module_name == module_path && exported_value(c, qualified(global.module_name, global.name))
                 offered.push((g, global.name))
         for u in c.units
             if u.file.module_name != module_path then continue
             for e in u.file.exports
                 if c.exports.get(qualified(module_path, e.binding)) is Some(key)
                     if c.global_names.get(key) is Some(g)
-                        if c.globals[g].given && exported(c, key) then offered.push((g, e.binding))
+                        if c.globals[g].given && exported_value(c, key) then offered.push((g, e.binding))
         for (g, name) in offered
             if c.files[unit].imports.get(name) is Some(_) then continue
             val init = c.globals[g].init
@@ -41023,7 +41086,7 @@ private unrelated_traits(c: *Checker, a: &Type, b: &Type) -> Buf[&Type]
         if *t is Class(k, _, _)
             val symbol = c.classes[k]
             val general = symbol.module_name == CoreModule && general_trait(symbol.name)
-            val seen = in_module(c, symbol.module_name) || exported(c, qualified(symbol.module_name, symbol.name))
+            val seen = in_module(c, symbol.module_name) || exported_type(c, qualified(symbol.module_name, symbol.name))
             if !general && seen && !mentions_self(c, k, 0) then out.push(t)
     out
 
@@ -42766,7 +42829,7 @@ private type_params_named(c: *Checker, unit: usize, name: string) -> Option[usiz
         for q in scope.params
             if q.name == name then return Some(0)
     if name == "Self" then return if c.self_trait is Some(_) then Some(0) else None
-    val key = resolve_name(c, unit, name)
+    val key = resolve_type_name(c, unit, name)
     if c.alias_names.get(key) is Some(id) then return Some(c.aliases[id].decl.type_params.len())
     if c.types.get(key) is Some(id) then return Some(c.data[id].decl.type_params.len())
     if c.class_types.get(key) is Some(id) then return Some(c.classes[id].decl.type_params.len())
@@ -43882,6 +43945,7 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
         Some(t) -> t
         None ->
             if meant is Some(message) then c.note(unit, at, message)
+            elif hidden_value(c, unit, path) is Some(p) then c.note(unit, at, hidden_message(p))
             else alias_not_value(c, unit, path) match
                 Some(message) -> c.note(unit, at, message)
                 None -> if !failed_use(c, unit, path) then c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
@@ -45182,7 +45246,8 @@ private field_type_value(c: *Checker, at: Span, owner: string, variant: usize, f
 // A type as a `FieldType` value: a named type by its name and the module declaring it, a built-in one
 // with no module, a type parameter marked as one, and a tuple, a function type or a union named for
 // its form with its parts as arguments, a tuple's with the names of its parts where they have them. A
-// ranged or predicate type says what it narrows (`narrowing_code`).
+// literal type is named by its values, in one order wherever it is written. A ranged, predicate or
+// literal type says what it narrows (`narrowing_code`).
 private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     var name = type_name(t)
     var home = ""
@@ -45216,8 +45281,8 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
             name = if c.classes[k].shape_parts is Some(_) then "generic function" else c.classes[k].name
             home = c.classes[k].module_name
             parts = xs
-        Opaque(a, n, xs, _) ->
-            name = n
+        Opaque(a, n, xs, repr) ->
+            name = if c.aliases[a].literals.len() > 0 then literals_text(repr, c.aliases[a].literals) else n
             home = c.aliases[a].module_name
             parts = xs
         TypeVar(_, _, _) -> parameter = true
@@ -45238,8 +45303,9 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     args.push(part_names)
     plain_call(at, core_path("FieldType"), args)
 
-/** The `Option[TypeNarrowing]` of the `FieldType` value describing `t`: a ranged or predicate type's
- * base, its own interval and whether it has a predicate, and `None` for any other type. */
+/** The `Option[TypeNarrowing]` of the `FieldType` value describing `t`: a ranged, predicate or literal
+ * type's base, its own interval, whether it has a predicate and its values, and `None` for any other
+ * type. */
 private narrowing_code(c: *Checker, at: Span, t: &Type) -> &Expr
     val none: &Expr = Expr(at, Name(core_path("None")))
     val id = narrow_id(c, t) match
@@ -45252,7 +45318,16 @@ private narrowing_code(c: *Checker, at: Span, t: &Type) -> &Expr
     args.push(field_type_code(c, at, zonk(c, narrow_base(c, t).unwrap())))
     args.push(interval)
     args.push(Expr(at, BoolLit(c.aliases[id].predicate is Some(_))))
+    var values: Buf[&Expr] = buf()
+    for key in c.aliases[id].literals
+        values.push(literal_code(c, at, c.aliases[id].body, key))
+    args.push(Expr(at, ListLit(values)))
     plain_call(at, core_path("Some"), one(plain_call(at, core_path("TypeNarrowing"), args)))
+
+/** The value `key` of a literal type over `root` as a `TypeLiteral` value, an integer as a `long`. */
+private literal_code(c: *Checker, at: Span, root: &Type, key: string) -> &Expr
+    val held: &Type = if *root is Int(_) then Int(64) else root
+    plain_call(at, core_path(literal_variant(root)), one(checked_slot(c, literal_constant(held, key, at))))
 
 /** Interval `v` over `root` as a `TypeInterval` value. An end is a constant already, a negative one
  * included, so the value is made at compile time. */
@@ -45977,7 +46052,7 @@ private names_value_of_scope(c: *Checker, name: string) -> bool
         None -> ()
     if type_value_named(c, name) is Some(_) then return true
     // An object's name is its type's too, and a call of it is one of a constructor or of the object.
-    val key = resolve_name(c, unit_of(c), name)
+    val key = resolve_type_name(c, unit_of(c), name)
     if lookup_functions(c, name).len() > 0 || c.class_types.get(key) is Some(_) || c.types.get(key) is Some(_) then return false
     global_named(c, name) is Some(_)
 

@@ -665,6 +665,12 @@ not have a name another type's variant has. From another module a shared name is
 variant is, `fonts.Normal` or by `import fonts.Normal`, and decided the same way; a private type's
 variant is not seen there, so where only one of the types is public its variant needs no deciding.
 
+A data type or a type alias may also have the name of another type's variant: a name written as a
+type is the type, and one written as a value or a pattern is the variant. `import shapes.Stop`
+brings in both, and an export of the name presents both. A name may be imported where at least one
+declaration of it is public, and reaches only the public ones; a use that needs a private one is
+told that it is private to its module. The order they are declared in never matters.
+
 The same expected type also reaches past a nearer declaration to the core library's variants, which
 a module's own variant or an imported one of the same name hides (`None`, `Some`, `Ok`, `Err`,
 `Left`, `Right`). A mirror of a C enum with an enumerator `NONE` declares a variant `None`, and
