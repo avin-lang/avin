@@ -22544,6 +22544,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   file** beside the version it says. WHY: two builds of one version made different shims and shared
   their archives; reading a file's size and date costs one call to the system. ALTERNATIVES: the
   version alone; a hash of the command's file, tens of megabytes at every build.
+- Proposed (branch `whole-import`): **a type is written through a module only where the file imports
+  the module whole**, as a value is. `shapes.Mark` with only `import shapes.Stop`, `a.b.T` with only
+  `import a`, a module's own path inside it and a path the import renames are errors, in every place
+  of a type, a pattern or a `derives` entry, with the error an expression has: the import, or the
+  name, to write. Where the module's last name is taken, the import it gives renames the module.
+  Inside the module itself the error says to write the bare name. WHY: one rule for each name of a
+  module, and a file's imports say all it uses. ALTERNATIVES: a whole path as a name of a type
+  anywhere, which types had only where another file had loaded the module; a module's own name
+  bound in its files, which would make two names for each of its declarations.
 
 ## Open
 
