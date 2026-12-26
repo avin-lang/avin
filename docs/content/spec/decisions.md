@@ -22536,8 +22536,10 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   reference to a copy where it is given a value and takes a `&T`, so a choice with fewer values is
   always tried first, and a `shared` handle where Sysl takes an ordinary reference is refused, never
   copied. A binding with more than three such handles has them given as references only, since each
-  choice is a build. ALTERNATIVES: functions of the runtime's own that are not generic, which mend
-  only the library's bindings; the form written in the binding.
+  choice is a build. Each form tried is a build of the shims, so the library itself
+  binds no such function: `avin.net` listens and connects at a Unix address through functions of the
+  runtime's that are not generic. ALTERNATIVES: refusing such a binding; the form written in the
+  binding.
 - Proposed (branch `sysl-0241`): **a shim archive's key holds the size and date of the `sysl` command's
   file** beside the version it says. WHY: two builds of one version made different shims and shared
   their archives; reading a file's size and date costs one call to the system. ALTERNATIVES: the
