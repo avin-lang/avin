@@ -1013,6 +1013,9 @@ struct Checker
      * generator's source takes from the rest of the comprehension, so the generator after it names
      * itself when what it gives is not that. */
     yield_frames: Buf[YieldFrame]
+    /** What the value yielded after a guard that binds names is checked against: by its unit and the
+     * parameter of the function it is in, the result expected of that function. */
+    yield_results: Map[string, &Type]
     /** The inference variables of type arguments bounded by a type parameter, `J` for `[J: I]`, each
      * with the type the call gives that parameter: see `lower_bound`. */
     capped: Buf[CappedVar]
@@ -1824,7 +1827,7 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * records what could be written there, in `Checked.completions`. `shown` says how a message numbers
  * the lines it names. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
-    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
+    var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), map(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -31860,7 +31863,12 @@ private after_binding_guard(c: *Checker, e: &Expr, generators: Buf[Generator], s
     val ty = zonk(c, source.ty)
     val direct = iterable_source(c, ty) || is_core_option(c, ty)
     val at = rest.span
-    val held: &Expr = if direct then rest else Expr(at, Lambda(unit_param(at, item), rest))
+    val left = item + " rest"
+    val held: &Expr = if direct then rest else Expr(at, Lambda(unit_param(at, left), rest))
+    if !more
+        if yielded_expected(c, expected) is Some(t)
+            val unit = unit_of(c)
+            if direct then c.yield_results.put(s"$unit:$item", option_of(c, t)) else c.yield_results.put(s"$unit:$left", t)
     var inner = call_of_one(at, core_path("Some"), held)
     var i = g.definitions.len()
     while i > after
@@ -31889,6 +31897,20 @@ private after_binding_guard(c: *Checker, e: &Expr, generators: Buf[Generator], s
     steps.push(call_of_one(at, go, Expr(at, UnitLit)))
     val made = comprehension_call(c, e.span, g.source.span, kept, if more then "flatMap" else "map", option_function(at, whole, Expr(at, Block(steps, false))), expected)
     taken_by_frame(c, e.span, g, made)
+
+/** The type a `for` with `yield` yields values of where it is expected to make an `expected`: the
+ * element of an `Iterable`, or the one type argument of another type. */
+private yielded_expected(c: *Checker, expected: Option[&Type]) -> Option[&Type]
+    val t = zonk(c, expected?)
+    if has_unknowns(t) then return None
+    if c.class_types.get(qualified(CoreModule, "Iterable")) is Some(k)
+        if holding_ancestor(conformances(c), t, k) is Some(up)
+            if *up is Class(_, _, args) && args.len() == 1 then return Some(args[0])
+    *t match
+        Class(_, _, args) -> if args.len() == 1 then Some(args[0]) else None
+        Data(_, _, args) -> if args.len() == 1 then Some(args[0]) else None
+        Applied(_, args) -> if args.len() == 1 then Some(args[0]) else None
+        _ -> None
 
 /** `inner` under each of `guards` from number `k` on, the first outermost: `None` where one fails. */
 private under_guards(guards: Buf[&Expr], k: usize, inner: &Expr) -> &Expr
@@ -39736,6 +39758,8 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
             if may_be_left(c, known) then c.undecided_lambdas.put(span_key(unit, e.span), true)
             else c.unleavable_lambdas.put(span_key(unit, e.span), known)
             if !(*known is Var(_)) then hint = Some(known)
+    if result is None && params.len() == 1 && c.yield_results.len() > 0
+        if c.yield_results.get(s"$unit:${params[0].name}") is Some(t) then hint = Some(t)
     // A body written with its type, `p -> (Ok(read(p)?): Result[int, E])`, declares the lambda's
     // result as a function type expected of it does, so a `?` or a `return` in it checks against that.
     var ascribed = false
