@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 
 import sysl.{MacOS, os}
 import sysl.buf.{Buf, buf}
-import sysl.fs.{canonicalize, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, set_permissions, write_text}
+import sysl.fs.{canonicalize, entries, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, set_permissions, write_text}
 import sysl.path.parent
 import sysl.process.{Stdio, capture}
 
@@ -412,6 +412,37 @@ source_shared_by_two_packages()
     val built = build(repository_toolchain(), ["avin", "build", dir + "/app", "-o", dir + "/program"])
     assert_eq(built.status, 0, built.noted)
     prints(dir + "/program", "42\n")
+
+@test("where a source does not compile the first in order is reported and those that compiled are kept, so the next build compiles only the rest")
+failed_source_keeps_the_others()
+    val dir = make_temp_dir("avin-csrc").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = own_cache(dir)
+    vend_package(dir, "app", "sources = [\"vendor/a.c\", \"vendor/b.c\", \"vendor/c.c\", \"vendor/d.c\"]", "")
+    put(dir + "/app/vendor/a.c", "int vend_a(void) { return 1; }\n")
+    put(dir + "/app/vendor/b.c", "int vend_b(void) { return wrong_b; }\n")
+    put(dir + "/app/vendor/c.c", "int vend_c(void) { return wrong_c; }\n")
+    put(dir + "/app/vendor/d.c", "int vend_d(void) { return 4; }\n")
+    // Room for all: all are started, and the good ones on either side of the bad are kept.
+    val said = ensure_c_sources_with(tc, loaded_c(dir + "/app"), 4) match
+        Ok(_) -> "compiled"
+        Err(message) -> message
+    assert(said.contains("the source `vendor/b.c` of the C library"), said)
+    assert(said.contains("wrong_b"), said)
+    assert(!said.contains("wrong_c"), said)
+    for name in entries(dir + "/cache/csources").unwrap()
+        assert(!is_pending_name(name), name)
+    put(dir + "/app/vendor/b.c", "int vend_b(void) { return 2; }\n")
+    put(dir + "/app/vendor/c.c", "int vend_c(void) { return 3; }\n")
+    val mended = ensure_c_sources_with(tc, loaded_c(dir + "/app"), 4).unwrap()
+    assert_eq(mended.compiled, 2)
+    assert_eq(mended.objects.len(), 4)
+    // One at a time, none is started after the first that fails.
+    val one = own_cache(dir + "/one")
+    put(dir + "/app/vendor/b.c", "int vend_b(void) { return wrong_b; }\n")
+    assert(ensure_c_sources_with(one, loaded_c(dir + "/app"), 1).is_err())
+    put(dir + "/app/vendor/b.c", "int vend_b(void) { return 2; }\n")
+    assert_eq(ensure_c_sources_with(one, loaded_c(dir + "/app"), 1).unwrap().compiled, 3)
 
 @test("`avin run` builds the program anew when a source, or a header it includes, is edited")
 run_sees_edits()

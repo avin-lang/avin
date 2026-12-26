@@ -1,0 +1,78 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.IoError
+import sysl.io.wait.{Readable, ready}
+import sysl.process.{Child, Output, start}
+import sysl.signal
+import sysl.time.seconds
+
+// **How a build runs the clangs it needs several of**: the codegen units of a program, and the C
+// sources of its packages. No more run at once than the build asks for, one per processor, so a
+// machine of few processors, or a busy one, gives each the time and memory it needs, and the next
+// starts as soon as any of them ends.
+//
+// **No program that compiles, links or assembles for a build has a time limit**, here or where a
+// build runs one alone. Each reads files and writes one, and waits for nothing else, so it ends by
+// itself; how long that takes is the machine's affair, and a limit can only stop work that is
+// healthy. Whoever started the build can stop it, and its clangs are stopped by the same Ctrl-C.
+// Only a question a tool answers at once (`--version`, `pkg-config`) has a limit.
+
+/** Runs `program` once with each of `commands`, at most `jobs` at once (at least one), the next
+ * started when any ends, and answers what each said, in the order of `commands`. Every one started
+ * has been waited for. With `stop_at_failure`, none is started once one has failed; and none is, ever,
+ * once one could not be. One not started is `None`. They are started in order, so every one before
+ * the first failure was, and the first failure in order is the same however the runs fell. */
+run_at_once(program: string, commands: Buf[Buf[string]], jobs: int, stop_at_failure: bool) -> Buf[Option[Result[Output, IoError]]]
+    var said: Buf[Option[Result[Output, IoError]]] = buf()
+    for _ in 0..<commands.len()
+        said.push(None)
+    val room = if jobs < 1 then 1usize else usize(jobs)
+    // A child that ends is heard of by its signal, which wakes the wait below. One child is waited
+    // for as it is, and where there is room for all there is nothing to start when one ends.
+    val ends = if room > 1 && commands.len() > room then signal.listen(signal.CHLD).ok() else None
+    var running: Buf[&Child] = buf()
+    var which: Buf[usize] = buf()
+    var next = 0usize
+    var stopped = false
+    loop
+        while !stopped && next < commands.len() && running.len() < room
+            start(program, commands[next].view(), stderr = true) match
+                Ok(child) ->
+                    running.push(child)
+                    which.push(next)
+                Err(e) ->
+                    said[next] = Some(Err(e))
+                    stopped = true
+            next += 1
+        if running.len() == 0 then return said
+        // The signal is marked as heard before the children are asked: one that ends after it was
+        // asked wakes the next wait.
+        if ends is Some(l) then _ = l.take()
+        var ended = false
+        var i = 0usize
+        while i < running.len()
+            val answer: Option[Result[Output, IoError]] = running[i].try_wait() match
+                Ok(Some(output)) -> Some(Ok(output))
+                Ok(None) -> None
+                Err(e) -> Some(Err(e))
+            if answer is Some(a)
+                if stop_at_failure && !succeeded(a) then stopped = true
+                said[which[i]] = Some(a)
+                running.remove(i)
+                which.remove(i)
+                ended = true
+            else
+                i += 1
+        if ended then continue
+        val more = !stopped && next < commands.len()
+        val heard = ends match
+            Some(l) -> more && ready(l.fd(), Readable, seconds(60)).is_ok()
+            None -> false
+        // Its answer is kept, and is what `try_wait` gives next.
+        if !heard then _ = running[0].wait()
+
+// Whether a program ran and exited with zero.
+private succeeded(answer: Result[Output, IoError]) -> bool = answer match
+    Ok(output) -> output.status.ok()
+    Err(_) -> false

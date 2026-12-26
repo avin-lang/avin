@@ -507,7 +507,8 @@ constructor passed, not a variance of the parameter.
 - Mutable collections are invariant: `Array[T]`, `Buffer[T]`. A covariant mutable collection would
   accept a store that is only checkable at run time.
 - Variance applies where the arguments are reference types: `Any`, strings, tuples, functions,
-  `data` types, classes and traits. Because reference types share one representation (a pointer to
+  `data` types, classes and traits, and the [predicate types](/spec/contracts/#generics-collections-and-unions)
+  and unions over them. Because reference types share one representation (a pointer to
   an object whose header carries its type), `List[Dog]` is a `List[Animal]` with no conversion at
   all, and `List[string]` is a `List[Any]`. A value of a value type becomes an `Any` or a trait only
   by boxing, which never happens inside a container, so `List[int]` is not a `List[Any]`.
