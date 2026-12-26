@@ -4054,6 +4054,14 @@ spelling is better, as each entry says.
   - **Visibility**: a shared name is seen from another module where any of its types is public, and
     a private type's variant is left out there, so where only one type is public its variant needs
     no deciding (`signals.Stop`). Where all are private the name is private to its module.
+    Proposed (branch `shared-variant-names`): the same holds of a name declarations of different
+    kinds share, a type and another type's variant, or a type and a module-level value or function:
+    it is importable where one of them is public, reaches only the public ones, and a use that needs
+    a private one is told so. Each kind's privacy is its own, so the order of declaration never
+    matters. Why: a private declaration should not take a public one's name from the module's
+    readers, nor a public one uncover a private one. *Alternative*: refusing the shared name in one
+    module, which would break mirrors that need it. An import of such a name means each public
+    declaration of it to an editor.
   - Machines: two machines' states, and a state and an event's variant, may share a name, by the same
     rule (amending the settled machine entry above). An arm's result is its own `State`, `handle`'s
     argument the event type, so machine code needs nothing written.
