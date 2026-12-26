@@ -22385,6 +22385,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `T.typeOf()` reaches it. ALTERNATIVES: a function answering only the interval (a second description of a
   type beside `FieldType`); keeping it to templates.
 
+- Proposed 2026-12-25 (branch `prompt-actor-trap`; [the interactive
+  session](/getting-started/#the-interactive-session)): **a trap an actor's failure contains is
+  reported at the prompt once, by the first run it happens in, whichever input that run is for**;
+  nothing else an earlier input writes is shown again. Two reports are of one trap where they name the
+  same actor, number included, and the same places, counted in the inputs as typed; the reason is no
+  part of it, since it may show a value that changes from run to run. What one run writes more often
+  than any before it is new. A trap that stops the program refuses the newest input, and is reported
+  for every input it refuses, with the line `an earlier input failed when the session ran again, so
+  the input is not kept`; what the earlier inputs printed, which that line used to bring with it, is
+  not. An input that is not kept leaves no memory of its reports: entered again, it shows them again.
+  WHY: such a report was passed over with the output of the replay, and then lost for good. LIMITS: the
+  session finds a report by its form in what the program writes, so an earlier input that prints, itself,
+  a text of that exact form for the first time in a later run has it shown; an actor whose number
+  depends on which of two threads starts one first may be reported once under each; and a trap of an
+  earlier actor that first comes while an input that is then refused is running is reported once more.
+  ALTERNATIVES: the runtime marking its reports, or writing them to a descriptor of their own, which is
+  exact but is code every program carries; showing a stopping trap for the first refused input only,
+  which leaves the next refusal unexplained.
+
 - Proposed 2026-12-25 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
   description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
   them, since the declaration is public in the module's page.
