@@ -298,6 +298,32 @@ lsp_diagnostics_across_files()
     assert_eq(lsp_one(&server, lsp_change(geo_uri, "module geo\n\narea(w: int, h: int) -> int = w * h\n")), lsp_publish_of(geo_uri, ""))
     remove_dir_all(dir).unwrap_or(())
 
+@test("lsp: a variant removed from another module is an error at each pattern naming it, cleared when it is back")
+lsp_removed_variant()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    make_dir_all(dir + "/geo").unwrap()
+    val both = "module geo\n\ndata Shape\n  Round\n  Square\n"
+    write_text(dir + "/geo/shapes.avin", both).unwrap()
+    write_text(dir + "/main.avin", "").unwrap()
+    val main_uri = lsp_file_uri(dir + "/main.avin")
+    val geo_uri = lsp_file_uri(dir + "/geo/shapes.avin")
+    val using = "import geo.{Shape, Round}\n\nboth(s: Shape, o: Option[Shape]) -> bool = s is Shape.Round or o is Some(Round)\n\nmain() = println(both(Round, None))\n"
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(main_uri, using)), lsp_publish_of(main_uri, ""))
+    // The file with no import of the variant: the error is at the name, with the import that brings it.
+    val bare = "import geo.Shape\n\nround(o: Option[Shape]) -> bool = o is Some(Round)\n\nmain() = println(round(None))\n"
+    val meant = "`Round` is not in scope here, but `Shape` has a variant of that name: write `Shape.Round`, or import the variant, `import geo.Round`"
+    assert_eq(lsp_one(&server, lsp_change(main_uri, bare)), lsp_publish_of(main_uri, lsp_error_of(2, 44, 2, 49, meant)))
+    // One the module no longer declares, in the editor's copy of its file, is in no scope.
+    val gone = "no variant or type `Round` is in scope for this pattern to test for; a name a pattern binds starts with a small letter"
+    lsp_answer(&server, lsp_open(geo_uri, "module geo\n\ndata Shape\n  Square\n"))
+    val out = lsp_every(&server, lsp_change(main_uri, bare + "\n"))
+    assert(out.contains(lsp_error_of(2, 44, 2, 49, gone)), out)
+    lsp_answer(&server, lsp_change(geo_uri, both))
+    val back = lsp_every(&server, lsp_change(main_uri, bare))
+    assert(back.contains(lsp_error_of(2, 44, 2, 49, meant)), back)
+    remove_dir_all(dir).unwrap_or(())
+
 @test("lsp: a file of a library package has no `main` to need, and a directory without a manifest does")
 lsp_library_package()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -1847,6 +1873,69 @@ lsp_rename_methods()
     assert_eq(lsp_rename_at(&o, 3, 3, 5, "area"), lsp_changes(3, o.uri, edits))
     assert_eq(lsp_rename_at(&o, 4, 12, 26, "area"), lsp_changes(4, o.uri, edits))
     remove_dir_all(o.dir).unwrap_or(())
+
+// Two traits with a default of one name, a class adding to one of them, and a class choosing.
+private lsp_super_text() -> string =
+    "trait Shape\n" +
+    "  // What it is.\n" +
+    "  describe(deep: bool) -> string = \"shape\"\n" +
+    "  area() -> int\n" +
+    "trait Round\n" +
+    "  describe(deep: bool) -> string = \"round\"\n" +
+    "  corners() -> int = 0\n" +
+    "class Box: Shape\n" +
+    "  override area() -> int = 1\n" +
+    "  override describe(deep: bool) -> string = super.describe(deep)\n" +
+    "class Both: Shape, Round\n" +
+    "  override area() -> int = 1\n" +
+    "  override describe(deep: bool) -> string = super[Shape].describe(deep) + super[Round].describe(deep)\n"
+
+@test("lsp: `super` before a trait's default shows and leads to the default, `super[Name]` to the trait, and rename changes both")
+lsp_super_of_traits()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val text = lsp_super_text() + "main() = ()\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    var o = Kinds(dir, uri, uri, server)
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 9, 52))),
+        lsp_hover_of(2, "Shape.describe(deep: bool) -> string", "What it is.", 9, 50, 9, 58))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/definition", lsp_test_at(uri, 9, 52))),
+        lsp_location_of(3, uri, 2, 2, 2, 10))
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/definition", lsp_test_at(uri, 12, 90))),
+        lsp_location_of(4, uri, 5, 2, 5, 10))
+    assert_eq(lsp_one(&o.server, lsp_request(5, "textDocument/definition", lsp_test_at(uri, 12, 82))),
+        lsp_location_of(5, uri, 4, 6, 4, 11))
+    val shows = s"${lsp_edit(2, 2, 2, 10, "show")},${lsp_edit(5, 2, 5, 10, "show")},${lsp_edit(9, 11, 9, 19, "show")},${lsp_edit(9, 50, 9, 58, "show")},${lsp_edit(12, 11, 12, 19, "show")},${lsp_edit(12, 57, 12, 65, "show")},${lsp_edit(12, 87, 12, 95, "show")}"
+    assert_eq(lsp_rename_at(&o, 6, 9, 52, "show"), lsp_changes(6, uri, shows))
+    assert_eq(lsp_rename_at(&o, 7, 2, 4, "show"), lsp_changes(7, uri, shows))
+    val named = s"${lsp_edit(0, 6, 0, 11, "Form")},${lsp_edit(7, 11, 7, 16, "Form")},${lsp_edit(10, 12, 10, 17, "Form")},${lsp_edit(12, 50, 12, 55, "Form")}"
+    assert_eq(lsp_rename_at(&o, 8, 12, 52, "Form"), lsp_changes(8, uri, named))
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: completion after `super` offers the implementations it calls, and inside its brackets the parents it may name")
+lsp_completion_super()
+    // The one default of `Shape`; its abstract method has nothing to call.
+    val one = lsp_complete_in("t.avin", lsp_super_text().split("class Both")[0] + "  more() -> string = super.\n", 10, 27, false)
+    assert_eq(lsp_item(one, "describe").detail, "Shape.describe(deep: bool) -> string")
+    assert_eq(lsp_item(one, "describe").doc, "What it is.")
+    assert(!lsp_offers(one, "area") && !lsp_offers(one, "more"))
+    // Two defaults of one name are neither's until one is named.
+    val either = lsp_complete_in("t.avin", lsp_super_text() + "  more() -> string = super.\n", 13, 27, false)
+    assert(!lsp_offers(either, "describe") && lsp_offers(either, "corners"))
+    val chosen = lsp_complete_in("t.avin", lsp_super_text() + "  more() -> string = super[Round].\n", 13, 34, false)
+    assert_eq(lsp_item(chosen, "describe").detail, "Round.describe(deep: bool) -> string")
+    assert(lsp_offers(chosen, "corners") && !lsp_offers(chosen, "area"))
+    val parents = lsp_complete_in("t.avin", lsp_super_text() + "  more() -> string = super[\n", 13, 27, false)
+    assert(lsp_offers(parents, "Shape") && lsp_offers(parents, "Round"))
+    assert(!lsp_offers(parents, "Box") && !lsp_offers(parents, "int") && !lsp_offers(parents, "describe"))
+    // In an impl, a trait apart from the impl's has a method of its own, which its name alone reaches.
+    val impls = lsp_super_text() + "data Dot(n: int)\nimpl Shape for Dot\n  area() -> int = 1\nimpl Round for Dot\n"
+    val own = lsp_complete_in("t.avin", impls + "  describe(deep: bool) -> string = super.\n", 17, 41, false)
+    assert_eq(lsp_item(own, "describe").detail, "Round.describe(deep: bool) -> string")
+    val other = lsp_complete_in("t.avin", impls + "  describe(deep: bool) -> string = super[Shape].\n", 17, 48, false)
+    assert_eq(lsp_item(other, "describe").detail, "Shape.describe(deep: bool) -> string")
 
 @test("lsp: rename of a function in another module changes both files")
 lsp_rename_across_modules()
