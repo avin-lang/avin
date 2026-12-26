@@ -317,7 +317,9 @@ hour old. A build that finds a file trimmed under it writes it again.
 build`, `avin run`, `avin test` and `avin emit-llvm`. It is kept in
 `incremental/<kind><level>/` in the program's build cache, beside the executables `run` and `test`
 build ([running and testing](#running-and-testing)): `program-O2` or `tests-O0`, since a build for
-tests is another program, with keys of its own, and the two kinds never share a file. Every program,
+tests is another program, with keys of its own, and the two kinds never share a file. A build of some of
+a program's tests, which `avin test` makes for a filter, keeps `tests-O2-some`, so it leaves the
+instances of the whole program's tests as they are. Every program,
 a program of one file too, has a build cache of its own, so two programs never trim each other's
 entries. On a machine with no cache directory, where a program of one file shares its directory's
 `.avin/build` with every other file there, its directories are named after it (`hello-program-O2`

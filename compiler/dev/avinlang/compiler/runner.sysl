@@ -36,6 +36,8 @@ struct Built
     slot: Option[Slot]
     /** What holds the program's directory in the cache against a sweep (`hold_entry`). */
     entry: Option[File]
+    /** The program's directory in the cache. */
+    home: string
 
     /** Gives up the name `program` and the program's directory, once nothing more is to be started. */
     release(*self)
@@ -88,8 +90,13 @@ private path_key(full: string, target: string) -> string
  * `warn` is told the warnings of the program's own files, once: before the link by a build that
  * compiles, and from what the cache keeps with the executable by one that finds it there. With
  * `profile` other than `NotProfiled` it is the program with that profile built in, kept beside the one
- * without. */
-cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled) -> Result[Built, string]
+ * without.
+ *
+ * With `wanted`, an executable that holds the tests it answers true of is enough: the one that holds
+ * every test, where the cache has it, or else one of some of them (`SomeDir`), kept from an earlier
+ * call or built now. One built where the cache keeps one of the same inputs without a test wanted
+ * holds that one's tests too, so filters used in turn on the same sources come to need no build. */
+cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
     // Held and touched before anything in it is read, so a sweep of the cache leaves it (`cache.sysl`).
     // One that is not there yet is made, and held, once the program has compiled. A directory beside
@@ -99,23 +106,32 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     val kind = if testing then "-tests" elif profile != NotProfiled then s"-profile$profile" else ""
     // A program named `.` is named by the directory it is.
     val name = stem(canonicalize(program).unwrap_or(program)).unwrap_or("program")
-    val binary = cache + "/" + name + kind + optimization
-    val record = binary + ".key"
+    val whole = cache + "/" + name + kind + optimization
+    val part = cache + "/" + SomeDir + "/" + name + kind + optimization
     // A program's resources are part of what it is built from: each one's file, size and time.
     val plain = build_key(tc, files, testing, optimization, sysl, c)
     val built_from = if profile == NotProfiled then plain else content_key(plain + s"\nprofile $profile")
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
-    if exists(binary)
+    // The tests an executable of some of them, built from the same inputs, holds.
+    var held_already: Map[string, bool] = map()
+    for binary in [whole, part]
+        if !exists(binary) || (binary == part && wanted is None) then continue
         // Named before its stamp is read, so what is run is what the record was compared with.
-        var found = run_as_own(binary, binary)
-        if read_text(record) is Ok(text)
+        var found = run_as_own(binary, binary, cache)
+        if read_text(binary + ".key") is Ok(text)
             if read_record(text, key + executable_stamp(found.program)) is Some(kept)
-                _ = phase_done("cached", phase_start(), "built=0")
-                if kept.warnings != "" then warn(kept.warnings)
-                found.tests = kept.tests
-                found.entry = held
-                return Ok(found)
+                if holds_wanted(kept.tests, wanted)
+                    _ = phase_done("cached", phase_start(), "built=0")
+                    if kept.warnings != "" then warn(kept.warnings)
+                    found.tests = kept.tests
+                    found.entry = held
+                    return Ok(found)
+                for t in kept.tests
+                    if t.built then held_already.put(test_place(t), true)
         found.release()
+    val taken: Option[&Fn(TestEntry) -> bool] = wanted match
+        Some(want) -> Some(t -> want(t) || held_already.get(test_place(t)) is Some(_))
+        None -> None
     // A compiler the build was handed to has the compilation already (`link_handoff.sysl`).
     // It read the sources before this one did, so what it compiled is taken only for the same key.
     // It has told the warnings too, which are here to be kept.
@@ -124,18 +140,21 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
         Some(handed) ->
             told = true
             handed
-        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile)
+        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" && !told then warn(compiled.warnings)
-    make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
+    val binary = if holds_wanted(compiled.tests, None) then whole else part
+    val record = binary + ".key"
+    val dir = parent(binary).unwrap_or(cache)
+    make_dir_all(dir).map_err(e -> s"avin: $dir: ${e.to_string()}")?
     if tc.builds != "" && held is None then held = hold_entry(cache, program, true)
     hand_off_link(compiled, key)
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
     defer _ = remove_file(linked)
-    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile), linked, optimization).map_err(message -> "avin: " + message)?
+    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken), linked, optimization).map_err(message -> "avin: " + message)?
     val stamp = executable_stamp(linked)
-    var made = run_as_own(linked, binary)
+    var made = run_as_own(linked, binary, cache)
     made.tests = compiled.tests
     made.built = true
     made.entry = held
@@ -143,13 +162,30 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     write_text_atomic(record, write_record(key + stamp, compiled.tests, compiled.warnings)).map_err(e -> s"avin: $record: ${e.to_string()}")?
     Ok(made)
 
+/** The directory, in a program's own, of the executable that holds some of its tests. */
+private const SomeDir: string = "some"
+
+// Whether an executable whose tests are `tests` holds every one `wanted` answers true of, or with none
+// every one there is.
+private holds_wanted(tests: Buf[TestEntry], wanted: Option[&Fn(TestEntry) -> bool]) -> bool
+    for t in tests
+        if t.built then continue
+        val missed = wanted match
+            Some(want) -> want(t)
+            None -> true
+        if missed then return false
+    true
+
+// What tells a test from the program's others.
+private test_place(t: TestEntry) -> string = s"${t.file}:${t.line}:${t.function}"
+
 /** What the names of the slots an executable is run from add to its own, before their number. */
 const RunningSuffix: string = ".running-"
 
 // The executable now at `file`, which the cache keeps or is about to keep as `binary`, given a name of
 // this process's own to be started by. It keeps the executable's own name, in a slot beside it.
-private run_as_own(file: string, binary: string) -> Built
-    val shared = Built(binary, buf(), false, binary, None, None)
+private run_as_own(file: string, binary: string, home: string) -> Built
+    val shared = Built(binary, buf(), false, binary, None, None, home)
     val slot = take_slot(binary + RunningSuffix) match
         Some(s) -> s
         None -> return shared
@@ -159,7 +195,7 @@ private run_as_own(file: string, binary: string) -> Built
     if hard_link(file, program).is_err()
         slot.release()
         return shared
-    Built(binary, buf(), false, program, Some(slot), None)
+    Built(binary, buf(), false, program, Some(slot), None, home)
 
 // What tells the executable at `file` from another build's: its size and the time it was written, which
 // renaming it keeps. Empty for no file.
@@ -223,13 +259,14 @@ private push_files(text: *StrBuilder, files: Buf[ProgramFile])
 // warnings of its program on the second, rendered and escaped as a test's fields are, then
 // a line for each test, its fields separated by tabs, each with its backslashes, tabs and line breaks escaped: the line
 // number, file, module, `should_trap`, `ignore` and `timeout` (empty for none, and otherwise the
-// value after `=`), the module's four hooks, the function's name, and the name.
+// value after `=`), the module's four hooks, the function's name, the name, and `-` for one the
+// executable does not hold.
 private write_record(key: string, tests: Buf[TestEntry], warnings: string) -> string
     var out = str_builder()
     out.push(key + "\n")
     out.push(escaped(warnings) + "\n")
     for t in tests
-        val fields = [t.line.to_string(), t.file, t.module_name, optional(t.should_trap), optional(t.ignore), optional(seconds_of(t.timeout)),t.setup, t.teardown, t.setup_all, t.teardown_all, t.function, t.name]
+        val fields = [t.line.to_string(), t.file, t.module_name, optional(t.should_trap), optional(t.ignore), optional(seconds_of(t.timeout)),t.setup, t.teardown, t.setup_all, t.teardown_all, t.function, t.name, if t.built then "" else "-"]
         for j in 0..<fields.len
             if j > 0 then out.push("\t")
             out.push(escaped(fields[j]))
@@ -285,7 +322,7 @@ private read_record(text: string, key: string) -> Option[BuildRecord]
     var tests: Buf[TestEntry] = buf()
     for i in 2..<lines.len
         val raw = lines[i].split("\t")
-        if raw.len != 12 then return None
+        if raw.len != 13 then return None
         var f: Buf[string] = buf()
         for field in raw
             f.push(unescaped(field))
@@ -297,7 +334,7 @@ private read_record(text: string, key: string) -> Option[BuildRecord]
             timeout = parse_int(seconds) match
                 Ok(n) -> Some(int(n))
                 Err(_) -> return None
-        tests.push(TestEntry(f[11], f[10], f[1], line, f[2], read_optional(f[3]), read_optional(f[4]), timeout, f[6], f[7], f[8], f[9]))
+        tests.push(TestEntry(f[11], f[10], f[1], line, f[2], read_optional(f[3]), read_optional(f[4]), timeout, f[6], f[7], f[8], f[9], f[12] == ""))
     Some(BuildRecord(tests, unescaped(lines[1])))
 
 /** Runs `binary` with `args`, its output going where `stdout` and `stderr` say, and answers the
@@ -426,7 +463,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
         val slot = live_begin(s"$shown  ${t.name}", PhaseRun)
         // Each test starts the executable again, so its directory is kept in use for as long as the
         // tests run, however long that is.
-        _ = touch_entry(parent(built.path).unwrap_or("."))
+        _ = touch_entry(built.home)
         if t.setup_all != "" && set_up.get(t.module_name) is None
             val ran = run_part(built, i, "a", TestTimeout)
             set_up.put(t.module_name, if ran.status == Exited(0) then "" else ran.reason)

@@ -527,8 +527,11 @@ private layouts_text(program: TProgram) -> string
  * declares carries where its code comes from and its variables, and the program each function's
  * `FunctionDebug`. With `profile` other than `NotProfiled`, the program counts and times the calls of
  * its own functions (`profile.sysl`). A trap names a file by its name alone, or as `files` does, by its unit's index,
- * where that is not empty. */
-lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf(), profile: int = NotProfiled) -> MirProgram
+ * where that is not empty. With `picked` not empty, a program built for its tests holds only those it is true
+ * of, by their place among the program's tests: only what they, their modules' hooks and the module-level
+ * values reach is compiled, and the program's bindings, which Sysl or the C compiler checks. */
+lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf(), profile: int = NotProfiled, picked: Buf[bool] = buf()) -> MirProgram
+    val some = picked.len() > 0
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
         // A union with a scalar member keeps its tag and bits here, and its reference word apart.
@@ -596,6 +599,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     // against several overloads makes a lambda for each try, and only the one the call keeps is ever
     // reached.
     for i in 0..<program.symbols.len()
+        if some && program.functions[i].body is Some(_) then continue
         var inside_generic_local = false
         if program.symbols[i].root is Some(r) then inside_generic_local = generic_locals[r]
         // A local function written in an arm on a variant hiding types is compiled for each pack,
@@ -604,11 +608,13 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         // taking it, through the calls that reach it with that type.
         val in_static_default = static_default(&l, program.symbols[program.symbols[i].root.unwrap_or(i)])
         if !inside_generic_local && !in_static_default && !program.symbols[i].lambda && !is_generic(program, i) && !never_compiled(program, i) && !in_core_library(program, i) && !implementing[i] && !in_pack_scope(&l, i) then instance(&l, i, buf())
-    val entry: Option[usize] = program.entry match
+    // A program built for some of its tests never runs `main`, which most often reaches all of it.
+    val main = if some then None else program.entry
+    val entry: Option[usize] = main match
         Some(id) -> Some(instance(&l, id, buf()))
         None -> None
     var entry_arguments: Option[usize] = None
-    if program.entry is Some(id) && program.symbols[id].params.len() == 1
+    if main is Some(id) && program.symbols[id].params.len() == 1
         for i in 0..<program.symbols.len()
             val s = program.symbols[i]
             if s.module_name == "avin.process" && s.name == "args" && s.params.len() == 0 && s.owner_class is None && s.receiver is None
@@ -617,7 +623,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     // An entry answering with a `Result` hands its answer to the library's reader, which answers the
     // exit status.
     var entry_answer: Option[usize] = None
-    if program.entry is Some(_) && program.entry_answer.len() == 2
+    if main is Some(_) && program.entry_answer.len() == 2
         val reader_name = if *program.entry_answer[0] is Int(_) then "mainAnsweredStatus" else "mainAnswered"
         for i in 0..<program.symbols.len()
             val s = program.symbols[i]
@@ -635,7 +641,9 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if s.module_name == CoreModule && s.name == "testAnswered" && s.owner_class is None && s.receiver is None
             answered = Some(i)
             break
-    for t in program.tests
+    for number in 0..<program.tests.len()
+        if some && !picked[number] then continue
+        val t = program.tests[number]
         var answer: Option[usize] = None
         var site = 0usize
         if t.answers is Some(e)
@@ -649,7 +657,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
                 l.unit = program.symbols[t.symbol].unit
                 site = trap_site(&l, "", program.symbols[t.symbol].decl.name_span)
                 l.unit = saved
-        tests.push(MirTest(instance(&l, t.symbol, buf()), answer, site, hook_instance(&l, t.setup), hook_instance(&l, t.teardown), hook_instance(&l, t.setup_all), hook_instance(&l, t.teardown_all)))
+        tests.push(MirTest(instance(&l, t.symbol, buf()), answer, site, hook_instance(&l, t.setup), hook_instance(&l, t.teardown), hook_instance(&l, t.setup_all), hook_instance(&l, t.teardown_all), number))
     val init: Option[usize] = program.init match
         Some(id) -> Some(instance(&l, id, buf()))
         None -> None
@@ -724,17 +732,19 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
     if !l.new_packs then return false
     l.new_packs = false
     var again = false
-    for k in 0..<l.consulted.len()
+    // The calls recorded so far of the instances lowered again, let go of together once they all are:
+    // a program has hundreds of thousands of calls, and lowers thousands of instances again.
+    val earlier = l.dispatches.len()
+    var dropped: Buf[bool] = buf()
+    for _ in 0..<l.consulted.len() do dropped.push(false)
+    for k in 0..<dropped.len()
         if k >= functions.len() then break
         var stale = false
         for r in l.consulted[k]
             if known_count(l, r.key) > r.count then stale = true
         if !stale then continue
         l.consulted[k] = buf()
-        var kept: Buf[DispatchCall] = buf()
-        for d in l.dispatches
-            if d.function != k then kept.push(d)
-        l.dispatches = kept
+        dropped[k] = true
         if l.instance_facts.len() > k then l.instance_facts[k] = ""
         l.stored[k] = ""
         l.reused[k] = false
@@ -742,6 +752,12 @@ private relower_stale(l: *Lowering, functions: *Buf[MirFunction]) -> bool
         functions[k] = lower_or_read(l, k)
         l.in_body = false
         again = true
+    if again
+        var kept: Buf[DispatchCall] = buf()
+        for i in 0..<l.dispatches.len()
+            val d = l.dispatches[i]
+            if i >= earlier || d.function >= dropped.len() || !dropped[d.function] then kept.push(d)
+        l.dispatches = kept
     again
 
 /** Records, for the key of each instance whose code was compiled for the packs of a variant, those
