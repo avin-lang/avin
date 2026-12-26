@@ -22589,3 +22589,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `x` is also a value in scope of the same type. It is silent where the name is read, `next() is x and
   x > 3`. WHY: the test decides nothing, and is mostly `==` meant. ALTERNATIVES: an error, which refuses
   a harmless program; a warning for every such test, which refuses a use that binds on purpose.
+
+- Proposed 2026-12-26 (branch `guard-bindings`; [is](/spec/operators-and-control-flow/#is)): **what a
+  guard's `is` tests bind for holding is in scope in what the guard stands before**: an arm's body
+  (`match`, `match` functions, `receive`, a machine's state, lambdas written as clauses), the one body
+  of a clause it selects, a `select` arm's operation and body, and everything after it in a `for`. The
+  type equalities a refined variant's test gives go with the names. WHY: the body runs only where the
+  guard held, which is the chapter's rule for an `if`'s `then`, and without it the test is written
+  twice. ALTERNATIVES: extractors or nested matches, which cannot go on to the next arm where the inner
+  test fails.
+
+- Proposed 2026-12-26 (branch `guard-bindings`): **a guard may bind a name its own arm's pattern
+  binds**, and the body reads the guard's. In a `select` the guard is tested before the arm receives, so
+  there the arm's name is the later one, and is what the body reads. WHY: an `if` written in the arm's
+  body may shadow the arm's names, a loop's guard is such an `if`, and one rule serves every form; a
+  guard written so before kept compiling. ALTERNATIVES: an error, as for a name bound twice in one
+  pattern, which refuses guards that compile today and makes a `for`'s guard differ from the `if` it is.
+
+- Proposed 2026-12-26 (branch `guard-bindings`; [for
+  comprehensions](/spec/collections/#generators-guards-and-yield)): **from the first guard that binds a
+  name, a `for` with `yield` passes the rest of the generator's clauses to `flatMap` as one function**
+  answering an option, or the next generator's elements, so nothing is tested twice; a source that is no
+  `Iterable` and no `Option` is mapped to an option of what is left to do, filtered and mapped again.
+  Guards that bind nothing are `withFilter` as before. WHY: it needs nothing of a set's or a sorted
+  collection's elements beyond what the yielded value does, keeps the kind of the result, and runs
+  element by element. ALTERNATIVES: pairing each element with the names through `map`, as a definition
+  before a guard is, which evaluates every guard first and asks a set to hash the pairs; refusing the
+  names on a source that is only a `Filter`, which makes the rule depend on the source.

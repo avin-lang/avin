@@ -496,6 +496,10 @@ struct BodyState
     early: Buf[EarlyCall]
     /** The locals bound by `is` tests, which are in scope only where their test is known to hold. */
     tested: Buf[usize]
+    /** What the condition of the last `if` checked binds for holding. */
+    taken_names: Buf[usize]
+    /** For each guarded arm of a `select`, by the name of its hidden binding, what its guard bound. */
+    held_guards: Buf[HeldGuard]
     /** The functions the body passes to `@threaded` parameters, checked once its captures are known. */
     threaded: Buf[ThreadedArgument]
     /** Inside a deferred statement, how many loops enclosed it: a `break` or `continue` of one of
@@ -516,7 +520,12 @@ struct BodyState
      * call fills a contextual parameter from those of them in scope. */
     givens: Buf[GivenLocal]
 
-fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
+fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
+
+/** The locals the guard of a `select`'s arm bound, and the hidden binding its test is in. */
+struct HeldGuard
+    name: string
+    names: Buf[usize]
 
 /** A given declared in a block, or a contextual parameter of a local function or a lambda: its local,
  * where it is declared, and its scope, the position in `visible` where its block, or the function's
@@ -21110,17 +21119,16 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
         c.pattern_row = outer_row
         var bodies: Buf[TGuarded] = buf()
         for b in clause.bodies
-            var guard: Option[&TExpr] = None
-            if b.guard is Some(g)
-                val t = check_expr(c, g, Some(Bool))
-                expect_bool(c, t)
-                guard = Some(t)
+            // What a guard binds is in scope in its own body only: the next one runs where it failed.
+            val body_mark = c.body.visible.len()
+            val guard = check_guard(c, b.guard)
             if deferring && open_collection(c, b.body, false) && !holds_equalities_from(c, mark)
                 var kept: Buf[usize] = buf()
                 for i in mark..<c.body.visible.len()
                     kept.push(c.body.visible[i])
                 waiting.push(DeferredBody(written_at, typed.len(), bodies.len(), kept))
                 bodies.push(TGuarded(guard, TExpr(b.body.span, Nothing, UnitConst)))
+                c.body.visible.truncate(body_mark)
                 continue
             var body = check_expr(c, b.body, symbol.result)
             symbol.result match
@@ -21142,6 +21150,7 @@ private check_clauses(c: *Checker, id: usize, subjects: Buf[&TExpr])
                                 elif c.body.equalities.len() > 0 then clause_clash = Some(ArmClash(b.body.span, typed.len(), refined_clauses.len(), body.ty, ty, written))
                                 else c.note(unit, b.body.span, written)
                                 agreed = false
+            c.body.visible.truncate(body_mark)
             bodies.push(TGuarded(guard, body))
         c.body.visible.truncate(mark)
         c.body.block_start = outer_start
@@ -23141,6 +23150,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     GivenBinding(name, declared, value) -> given_binding_expr(c, e, name, declared, value)
     Destructure(pattern, declared, value, mutable) -> destructure_expr(c, e, pattern, declared, value, mutable)
     LazyBinding(name, declared, value) -> lazy_binding_expr(c, e, name, declared, value)
+    GuardHeld(_) -> unsupported(c, e, "a guard outside an arm")
     Assign(target, op, value, yields, op_span) -> assign_expr(c, e, target, op, value, yields, op_span)
     SymbolAssign(target, spelling, value, op_span) -> compound_assign(c, e, target, spelling, None, value, op_span)
     MultiAssign(targets, op, value, op_span) -> multi_assign_expr(c, e, targets, op, value, op_span)
@@ -26119,6 +26129,7 @@ private binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[&Type
     if declared is None then c.untyped = Some(UntypedValue(name, value))
     val typed = check_expr(c, value, want)
     c.untyped = outer_untyped
+    if value.kind is If(_, _, _) && name.ends_with(GuardedSuffix) then c.body.held_guards.push(HeldGuard(name, c.body.taken_names))
     var ty = typed.ty
     if want is Some(w)
         if !fits(c,typed.ty, w)
@@ -31447,6 +31458,7 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
     val tested = check_condition(c, condition)
     val cond = tested.expr
     expect_condition(c, condition, cond)
+    defer c.body.taken_names = tested.yes
     val other = no match
         Some(n) -> n
         None ->
@@ -31772,6 +31784,9 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
 // a guard follows, and every one before it, pairs each element with its value through `map`, so the
 // guard and everything after it take the pair apart; the definitions after the last guarded one are
 // bound in the function the elements are passed to, beside the element, as `val`s in one block.
+//
+// A guard whose `is` tests bind names cannot be `withFilter`, whose function answers only a `bool`:
+// see `after_binding_guard`.
 private for_yield_expr(c: *Checker, e: &Expr, generators: Buf[Generator], body: &Expr, expected: Option[&Type]) -> &TExpr
     val g = generators[0]
     val item = yield_param("item", g.span.start, g.pattern)
@@ -31795,7 +31810,9 @@ private for_yield_expr(c: *Checker, e: &Expr, generators: Buf[Generator], body: 
         Some(f) -> f
         None -> return TExpr(e.span, ErrorType, UnitConst)
     // A guard's function is named apart, so a diagnostic about its result names the guard.
-    for guard in g.guards
+    for k in 0 ..< g.guards.len()
+        val guard = g.guards[k]
+        if binds_for_holding(c, guard, true) then return after_binding_guard(c, e, generators, source, filter, pattern, 0, k, rest, expected)
         source = comprehension_call(c, g.span, g.source.span, source, filter, element_function(pattern, yield_param("guard", g.span.start, pattern), buf(), guard), None)
     for i in 0 ..< paired
         val d = g.definitions[i]
@@ -31808,7 +31825,9 @@ private for_yield_expr(c: *Checker, e: &Expr, generators: Buf[Generator], body: 
         shapes.push(pattern)
         shapes.push(d.pattern)
         pattern = Pattern(g.pattern.span.to(d.pattern.span), Tuple(shapes))
-        for guard in d.guards
+        for k in 0 ..< d.guards.len()
+            val guard = d.guards[k]
+            if binds_for_holding(c, guard, true) then return after_binding_guard(c, e, generators, source, filter, pattern, i + 1, k, rest, expected)
             source = comprehension_call(c, d.span, g.source.span, source, filter, element_function(pattern, yield_param("guard", d.span.start, pattern), buf(), guard), None)
     var definitions: Buf[&Expr] = buf()
     for i in paired ..< g.definitions.len()
@@ -31820,6 +31839,124 @@ private for_yield_expr(c: *Checker, e: &Expr, generators: Buf[Generator], body: 
     val result = comprehension_call(c, e.span, g.source.span, source, name, element_function(pattern, item, definitions, rest), expected)
     c.yield_frames.truncate(frames)
     taken_by_frame(c, e.span, g, result)
+
+// What the first generator's source makes from its guard `k` on, that guard being the first to bind
+// names: one of the generator's own, or, for `after` above 0, of the definition numbered `after` from
+// 1. The guard, the guards and value definitions after it and what follows the generator, `rest`, are
+// one function of the element, nested as the clauses of a loop are, so each guard is tested once and
+// everything after it is in the scope of what it bound:
+//
+//     for x in xs if f(x) is Some(y), z = g(y) if p(z) yield h(x, z)
+//     xs.flatMap(x -> if f(x) is Some(y) then { val z = g(y); if p(z) then Some(h(x, z)) else None } else None)
+//
+// `flatMap` of an `Iterable` or an `Option` takes that function, `avin.keptRest` giving the elements of
+// what a later generator makes where every guard held and none where one did not. Another source has
+// no empty value to answer with, so its `map` holds what is left to do in an option, its `filter`
+// keeps the elements whose guards held, and a last `map`, or `flatMap`, does it.
+private after_binding_guard(c: *Checker, e: &Expr, generators: Buf[Generator], source: &TExpr, filter: string, pattern: &Pattern, after: usize, k: usize, rest: &Expr, expected: Option[&Type]) -> &TExpr
+    val g = generators[0]
+    val more = generators.len() > 1
+    val item = yield_param("item", g.span.start, pattern)
+    val ty = zonk(c, source.ty)
+    val direct = iterable_source(c, ty) || is_core_option(c, ty)
+    val at = rest.span
+    val held: &Expr = if direct then rest else Expr(at, Lambda(unit_param(at, item), rest))
+    var inner = call_of_one(at, core_path("Some"), held)
+    var i = g.definitions.len()
+    while i > after
+        i = i - 1
+        val d = g.definitions[i]
+        inner = under_guards(d.guards, 0, inner)
+        var items: Buf[&Expr] = buf()
+        items.push(element_binding(d.pattern, d.value))
+        items.push(inner)
+        inner = Expr(d.span.to(at), Block(items, false))
+    inner = under_guards(if after == 0 then g.guards else g.definitions[after - 1].guards, k, inner)
+    val frames = c.yield_frames.len()
+    if more then push_yield_frame(c, source, generators[1].span.start)
+    if direct
+        val body = if more then call_of_one(inner.span, core_path("keptRest"), inner) else inner
+        val made = comprehension_call(c, e.span, g.source.span, source, "flatMap", element_function(pattern, item, buf(), body), expected)
+        c.yield_frames.truncate(frames)
+        return taken_by_frame(c, e.span, g, made)
+    val tested = comprehension_call(c, g.span, g.source.span, source, "map", element_function(pattern, item, buf(), inner), None)
+    c.yield_frames.truncate(frames)
+    val whole = yield_param("item", g.span.start, Pattern(at, Wildcard))
+    val kept = comprehension_call(c, g.span, g.source.span, tested, filter, option_function(at, whole, Expr(at, Member(name_at(at, whole), "isDefined"))), None)
+    var steps: Buf[&Expr] = buf()
+    val go = s"yield rest ${g.span.start}"
+    steps.push(Expr(at, Binding(go, None, Expr(at, Member(name_at(at, whole), "get")), false)))
+    steps.push(call_of_one(at, go, Expr(at, UnitLit)))
+    val made = comprehension_call(c, e.span, g.source.span, kept, if more then "flatMap" else "map", option_function(at, whole, Expr(at, Block(steps, false))), expected)
+    taken_by_frame(c, e.span, g, made)
+
+/** `inner` under each of `guards` from number `k` on, the first outermost: `None` where one fails. */
+private under_guards(guards: Buf[&Expr], k: usize, inner: &Expr) -> &Expr
+    var out = inner
+    var i = guards.len()
+    while i > k
+        i = i - 1
+        val g = guards[i]
+        out = Expr(g.span.to(inner.span), If(g, out, Some(name_at(g.span, core_path("None")))))
+    out
+
+private call_of_one(at: Span, function: string, argument: &Expr) -> &Expr
+    var args: Buf[Argument] = buf()
+    args.push(Argument(argument.span, None, argument, false))
+    Expr(at, Call(name_at(at, function), args))
+
+/** The parameter of the function that does what is left for an element whose guards held. */
+private unit_param(at: Span, name: string) -> Buf[LambdaParam]
+    var params: Buf[LambdaParam] = buf()
+    params.push(LambdaParam(at, name, Some(TypeExpr(at, Named("unit", buf()))), false, None))
+    params
+
+private option_function(at: Span, name: string, body: &Expr) -> &Expr
+    var params: Buf[LambdaParam] = buf()
+    params.push(LambdaParam(at, name, None, false, None))
+    Expr(at, Lambda(params, body))
+
+private is_core_option(c: *Checker, t: &Type) -> bool = *t match
+    Data(d, _, _) -> core_data(c, "Option") == Some(d)
+    _ -> false
+
+/** Whether an `is` test in condition `e` gives something to where `e` is known to have held, or, with
+ * `holding` false, to have failed: a name, or the type equalities of a refined variant. */
+private binds_for_holding(c: *Checker, e: &Expr, holding: bool) -> bool = e.kind match
+    Is(_, pattern, negated) -> negated != holding && pattern_gives(c, pattern)
+    Unary(Not, operand) -> binds_for_holding(c, operand, !holding)
+    Binary(And, left, right, _) -> holding && (binds_for_holding(c, left, true) || binds_for_holding(c, right, true))
+    Binary(Or, left, right, _) -> !holding && (binds_for_holding(c, left, false) || binds_for_holding(c, right, false))
+    _ -> false
+
+/** Whether `p` binds a name or tests for a refined variant. A name alone is a variant's where one of
+ * it is in scope. */
+private pattern_gives(c: *Checker, p: &Pattern) -> bool
+    var names: Buf[string] = buf()
+    names_bound(p, &names)
+    for n in names
+        if variants_named(c, n).len() == 0 then return true
+    names_refined(c, p)
+
+private names_refined(c: *Checker, p: &Pattern) -> bool = p.kind match
+    Name(name) -> any_refines(c, name)
+    Constructor(path, args, _) -> any_refines(c, path) || any_names_refined(c, args)
+    Named(_, inner) -> names_refined(c, inner)
+    Field(_, inner) -> names_refined(c, inner)
+    Tuple(items) -> any_names_refined(c, items)
+    Sequence(items) -> any_names_refined(c, items)
+    Cons(head, tail) -> names_refined(c, head) || names_refined(c, tail)
+    _ -> false
+
+private any_names_refined(c: *Checker, items: Buf[&Pattern]) -> bool
+    for p in items
+        if names_refined(c, p) then return true
+    false
+
+private any_refines(c: *Checker, name: string) -> bool
+    for v in variants_named(c, name)
+        if refines_type(c.data[v.data], v.index) then return true
+    false
 
 /** The method a guard calls on the source of generator `g`, once the source is admitted for every
  * role the comprehension gives it: `withFilter` on an `Iterable`, which takes them all, and `filter`
@@ -38582,6 +38719,7 @@ private exits_lambda(e: &Expr) -> bool = e.kind match
     Destructure(_, _, value, _) -> exits_lambda(value)
     // A local `lazy val`'s initializer is a lambda's body.
     LazyBinding(_, _, _) -> false
+    GuardHeld(_) -> false
     Assign(target, _, value, _, _) -> exits_lambda(target) || exits_lambda(value)
     MultiAssign(targets, _, value, _) -> any_exits_lambda(targets) || exits_lambda(value)
     SymbolAssign(target, _, value, _) -> exits_lambda(target) || exits_lambda(value)
@@ -41798,11 +41936,7 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
         val pattern = check_pattern(c, arm.pattern, s.ty, "")
         c.pattern_row = outer_row
         if c.reported_count > reported then pattern_errors = true
-        var guard: Option[&TExpr] = None
-        if arm.guard is Some(g)
-            val t = check_expr(c, g, Some(Bool))
-            expect_bool(c, t)
-            guard = Some(t)
+        val guard = check_guard(c, arm.guard)
         // A deferred arm keeps the names its pattern and guard bind, to be in scope again when it
         // is checked; an arm whose pattern refines is checked in its turn.
         val literal_arm = deferring && !holds_equalities_from(c, mark) && open_collection(c, arm.body, false)
@@ -42274,6 +42408,22 @@ private condition_parts(c: *Checker, e: &Expr) -> Condition
             expect_bool(c, x.expr)
             return Condition(TExpr(e.span, if *x.expr.ty is Nothing then Nothing else Bool, Not(x.expr)), x.no, x.yes)
     Condition(check_expr(c, e, Some(Bool)), buf(), buf())
+
+// Checks the guard of an arm or of a clause's body, and brings into scope what its `is` tests bound
+// for holding: what the guard stands before runs only where it held. The names obey a condition's
+// rules, so one may shadow a name the arm's own pattern binds, as a branch of an `if` written in the
+// arm would.
+private check_guard(c: *Checker, guard: Option[&Expr]) -> Option[&TExpr]
+    val g = guard?
+    if g.kind is GuardHeld(name)
+        for held in c.body.held_guards
+            if held.name == name
+                for x in held.names do c.body.visible.push(x)
+        return None
+    val tested = check_condition(c, g)
+    expect_bool(c, tested.expr)
+    for x in tested.yes do c.body.visible.push(x)
+    Some(tested.expr)
 
 private joined(a: Buf[usize], b: Buf[usize]) -> Buf[usize]
     var all: Buf[usize] = buf()

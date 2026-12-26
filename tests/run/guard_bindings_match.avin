@@ -1,0 +1,135 @@
+// expect: exit 0
+// The names an `is` test in an arm's guard binds are in scope in the arm's body, which runs only
+// where the guard held: in a `match`, a `match` function, a partial function, an actor's `receive`
+// and a machine's states. Every allocation collects (the test runner sets AVIN_GC_STRESS), so a list
+// or a string held only by such a name must be found by the collector.
+import avin.actors.{ActorRef, spawn}
+import avin.threads.Channel
+
+data Node
+  Text(s: string)
+  Pair(left: Node, right: Node)
+  Blank
+
+counted(s: string) -> Option[int] = if s == "" then None else Some(s.charCount)
+
+halved(n: int) -> Option[int] = if n rem 2 == 0 then Some(n / 2) else None
+
+letters(s: string) -> Option[List[string]] =
+  if s == "" then None else Some((for c in s.chars yield s"<$c>").toList)
+
+size(n: Node) -> int = n match
+  Text(s) if counted(s) is Some(x) -> x
+  _ -> 0
+
+// Two names, the second test reading the first's; a guard that binds and then fails leaves the value
+// to the next arm, whose own guard binds a name of the same spelling.
+both(n: Node) -> string = n match
+  Pair(Text(a), Text(b)) if counted(a) is Some(x) and counted(b) is Some(y) and x < y -> s"$x < $y"
+  Pair(Text(a), _) if counted(a) is Some(x) -> s"left $x"
+  Pair(_, Text(b)) if counted(b) is Some(x) -> s"right $x"
+  Pair(_, _) -> "neither"
+  _ -> "no pair"
+
+// `not (e is not P)` holds where `P` matched, and `or` of two negated tests fails where both did.
+doubled(o: Option[int]) -> int = o match
+  Some(n) if not (halved(n) is not Some(h)) -> h
+  _ -> -1
+
+negatedOr(o: Option[int]) -> int = o match
+  Some(n) if not (halved(n) is not Some(h) or halved(h) is not Some(q)) -> h * 100 + q
+  _ -> -1
+
+// A guard's name may shadow the arm's own, a parameter and a local, as a branch's may.
+shadowing(x: Option[int]) -> int
+  val y = 1000
+  x match
+    Some(x) if halved(x) is Some(x) and x > 1 -> x
+    Some(z) if halved(z) is Some(y) -> y + 100
+    Some(_) -> y
+    None -> 0
+
+// A value the collector must find: bound in a guard whose arm is taken, and in one whose arm is not.
+spelled(n: Node) -> string = n match
+  Text(s) if letters(s) is Some(cs) and cs.length > 3 -> cs.mkString("+")
+  Text(s) if letters(s) is Some(first :: rest) ->
+    val more = rest.map(r -> r + first)
+    s"$first then ${more.mkString(",")}"
+  _ -> "none"
+
+// A closure made in the body keeps what the guard bound.
+later(n: Node) -> () -> string = n match
+  Text(s) if letters(s) is Some(cs) -> () -> cs.reverse.mkString("")
+  _ -> () -> "nothing"
+
+// A pattern in a guard names the whole value, tests a type, and binds nothing.
+typed(v: Any) -> string = v match
+  s: string if counted(s) is o @ Some(n) -> s"$o $n"
+  o: Option[int] if o is Some(_) -> "some"
+  xs: Vector[Any] if xs(0) is n: int -> s"int ${n + 1}"
+  xs: Vector[Any] if xs(0) is t: string and t.charCount > 2 -> t
+  _ -> "other"
+
+// Arms whose value is a literal are checked after the others, with the guard's names in scope again.
+literals(n: Node) -> List[int] = n match
+  Text(s) if counted(s) is Some(x) and x > 5 -> List(x)
+  Text(s) if counted(s) is Some(x) -> [x, x]
+  Blank -> []
+  _ -> [0]
+
+// Arms of different kinds of block, and `return` out of one.
+early(n: Node) -> int
+  val found = n match
+    Text(s) if counted(s) is Some(x) ->
+      if x > 3 then return x * 10
+      x
+    _ -> 0
+  found + 1
+
+data Msg
+  Say(s: string)
+  Stop
+
+actor Counter(log: Channel[string]) receives Msg
+  receive
+    Say(s) if letters(s) is Some(cs) -> log.send(cs.mkString("|"))
+    Say(_) -> log.send("empty")
+    Stop -> self.stop()
+
+machine Steps receives int
+  state Idle
+    n if halved(n) is Some(h) -> Busy(h)
+    _ -> stay
+  state Busy(at: int)
+    n if halved(n) is Some(h) and h > at -> Busy(h)
+    _ -> Idle
+
+main()
+  println(size(Text("abc")), size(Text("")), size(Blank))
+  println(both(Pair(Text("a"), Text("bcd"))))
+  println(both(Pair(Text("abc"), Text("b"))))
+  println(both(Pair(Text(""), Text("b"))))
+  println(both(Pair(Text(""), Blank)), both(Blank))
+  println(doubled(Some(8)), doubled(Some(7)), doubled(None))
+  println(negatedOr(Some(8)), negatedOr(Some(6)), negatedOr(Some(5)))
+  println(shadowing(Some(8)), shadowing(Some(2)), shadowing(Some(3)), shadowing(None))
+  println(spelled(Text("word")), spelled(Text("abc")), spelled(Text("")))
+  println(later(Text("abc"))(), later(Blank)())
+  println(typed("four"), typed(Some(1)), typed([1]), typed(["abc"]), typed(["a"]))
+  println(literals(Text("abcdef")), literals(Text("ab")), literals(Blank), literals(Text("")))
+  println(early(Text("abcd")), early(Text("ab")), early(Blank))
+  val f: (Option[int]) -> int = match
+    Some(n) if halved(n) is Some(h) -> h
+    _ -> 0
+  println(f(Some(10)), f(Some(9)))
+  val pf: PartialFunction[int, string] = match n if halved(n) is Some(h) -> s"half $h"
+  println(pf.isDefinedAt(4), pf.isDefinedAt(5), pf.lift()(6), [1, 2, 3, 4].collect(pf))
+  val log = Channel[string](4)
+  val counter = spawn(Counter(log))
+  counter ! Say("hey")
+  counter ! Say("")
+  counter ! Stop
+  println(log.receive(), log.receive())
+  val m = Steps()
+  for n in [3, 4, 2, 4, 10] do m.send(n)
+  println(m.state)

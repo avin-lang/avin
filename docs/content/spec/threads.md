@@ -877,7 +877,9 @@ What a program can rely on:
   if waiting -> …`. Where the guard is `false` the arm is absent from this select: its channel or
   stream is not evaluated, its value is not evaluated or sent, nothing of it is watched, and it never
   runs, as if it were not written. A guard is evaluated before anything is received, so unlike a
-  match guard it cannot name what its arm's pattern binds. An absent `after` leaves a select that
+  match guard it cannot name what its arm's pattern binds. What the guard's own
+  [`is` tests](/spec/operators-and-control-flow/#is) bind is in scope in the arm's operation and body,
+  `c.receive() as Some(x) if current is Some(c) -> …`. An absent `after` leaves a select that
   waits until an arm runs.
   `else` takes no guard: what follows it is its body, so `else if c then a else b` is an `if`. A
   select whose every arm is guarded off, with no `after` or `else` left, traps when it is reached,

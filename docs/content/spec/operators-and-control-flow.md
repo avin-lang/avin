@@ -947,7 +947,8 @@ sits between the head and `=`, and several stack on indented `|` lines under one
 part of an expression, and there a `|` after a pattern already means another alternative
 (`1 | 2 ->`), so its guard takes the word.
 
-A guard (`n if n > 0 ->`) is evaluated at most once per arm. Literals, ranges, comparison patterns
+A guard (`n if n > 0 ->`) is evaluated at most once per arm, and what its [`is`](#is) tests bind is in
+scope in the arm's body. Literals, ranges, comparison patterns
 and `n + k` count toward exhaustiveness by the values they leave out, so arms that together reach
 every integer need no catch-all:
 
@@ -1299,13 +1300,34 @@ total(xs: List[int]) -> int
 - A condition binds its operands' names where it holds, for `and`, or where it fails, for `or`.
   Neither side of `a is P(v) or b is Q(v)` holds wherever the whole does, so the `then` branch sees
   no `v`.
+- A guard binds them in what it stands before, which runs only where the guard held: the body of an
+  arm of a `match`, of an actor's `receive` or of a machine's state; the body of a
+  [clause](/spec/declarations/#clauses), or the one body of its block that the guard selects; the
+  operation and the body of a [`select`](/spec/threads/#select)'s arm; and after a guard of a
+  [`for`](/spec/collections/#generators-guards-and-yield), its later guards, generators and value
+  definitions, its body and its yielded value.
 - After an `if` whose one branch never finishes (a `return`, `break`, `continue` or trap), the rest of
   the block sees the names bound for the other branch, as `w` and `h` above.
 
-Nowhere else: not in the other branch, not after an `if` both of whose branches finish, not in the
+```avin
+size(n: Node) -> int = n match
+  Text(s) if parsed(s) is Some(x) -> x
+  _ -> 0
+
+lookup(key: string) -> int
+lookup(key) | table.get(key) is Some(n) = n
+lookup(_) = 0
+
+val found = for w in words if table.get(w) is Some(n) yield (w, n)
+```
+
+Nowhere else: not in the other branch, not in a later arm or clause, not after an `if` both of whose branches finish, not in the
 test of `do … while`, and not after an `is` used as a value (`val big = o is Some(n) and n > 100`).
 Using a name outside its scope is an error that says so. A condition binds a name once; its names
-may shadow the enclosing block's, as an arm's may, except those the block keeps after an `if`.
+may shadow the enclosing block's, as an arm's may, except those the block keeps after an `if`. A
+guard's may shadow those its own arm's or clause's patterns bind, and those of a `for`'s generator,
+from the test on: in `Some(x) if half(x) is Some(x) -> x` the guard reads the arm's `x`, and the body
+the guard's.
 
 ## return and end markers
 

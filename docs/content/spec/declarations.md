@@ -401,6 +401,8 @@ A clause may be guarded:
 - `f(patterns)` followed by an indented block of `| condition = body` lines tries each guard in
   order; `| _ = body` always holds and ends the block.
 - When the patterns match but every guard fails, the next clause is tried.
+- What a guard's [`is` tests](/spec/operators-and-control-flow/#is) bind is in scope in the body that
+  guard selects: `f(s) | parsed(s) is Some(n) = n`.
 - A `match` arm writes its guard `if` instead, since a `|` after a pattern there is another
   alternative; [the `match` section](/spec/operators-and-control-flow/#match) says why the two differ.
 - A `|` that starts a line continues the expression above it, so a second guard written on its own
