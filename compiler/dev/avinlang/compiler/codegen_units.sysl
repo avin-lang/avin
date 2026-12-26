@@ -5,7 +5,7 @@ import sysl.container.{Map, map}
 import sysl.env.get
 import sysl.fs.{entries, make_dir_all, metadata, pending_name, publish_file, remove_file, set_modified, write_text}
 import sysl.cpu_count
-import sysl.process.{Child, capture, start}
+import sysl.process.capture
 import sysl.slices.sort_by
 import sysl.text.from_utf8_unchecked
 import sysl.time.now
@@ -598,11 +598,13 @@ struct Compiled
     objects: Buf[string]
     compiled: int
 
-/** Compiles each of `parts` into an object at `optimization`, every clang at once, taking an object
- * whose text was compiled before for the machine `machine` from `cache` (none where `cache` is "").
- * An object is kept as `<machine>-<key>.o`, so two machines share a cache without sharing one. Every clang started is
- * waited for, and where one failed, the first such unit in order is reported with what it said. */
-compile_units(clang: string, parts: Buf[string], dir: string, optimization: string, cache: string, machine: string) -> Result[Compiled, string]
+/** Compiles each of `parts` into an object at `optimization`, at most `jobs` clangs at once and one per
+ * processor where `jobs` is 0 (`run_at_once`), taking an object whose text was compiled before for the
+ * machine `machine` from `cache` (none where `cache` is ""). An object is kept as
+ * `<machine>-<key>.o`, so two machines share a cache without sharing one. Where a unit fails, no
+ * other is started, those running are waited for, and the first that failed in order is reported with
+ * what clang said; each unit that compiled is kept, so the next build compiles only the rest. */
+compile_units(clang: string, parts: Buf[string], dir: string, optimization: string, cache: string, machine: string, jobs: int = 0) -> Result[Compiled, string]
     var version = ""
     if cache != ""
         capture(clang, ["--version"], timeout = 60000) match
@@ -612,9 +614,8 @@ compile_units(clang: string, parts: Buf[string], dir: string, optimization: stri
     val keep = version != ""
     var objects: Buf[string] = buf()
     var todo: Buf[usize] = buf()
-    var children: Buf[&Child] = buf()
     var targets: Buf[string] = buf()
-    var failure = ""
+    var commands: Buf[Buf[string]] = buf()
     for i in 0..<parts.len()
         val obj = if keep then cache + "/" + machine + "-" + content_key(UnitFormat + "\n" + Version + "\n" + version + "\n" + machine + "\n" + optimization + "\n" + parts[i]) + ".o" else dir + s"/cgu$i.o"
         objects.push(obj)
@@ -622,23 +623,28 @@ compile_units(clang: string, parts: Buf[string], dir: string, optimization: stri
         val ll = dir + s"/cgu$i.ll"
         write_text(ll, parts[i]).map_err(e -> s"$ll: ${e.to_string()}")?
         val target = if keep then pending_name(obj) else obj
-        start(clang, [optimization, "-c", "-x", "ir", "-Wno-override-module", ll, "-o", target], stderr = true, timeout = 600000) match
-            Ok(child) ->
-                todo.push(i)
-                targets.push(target)
-                children.push(child)
-            Err(e) ->
-                failure = missing_tool(clang, e.to_string())
-                break
-    for j in 0..<children.len()
-        val ran = children[j].wait()
-        if failure != "" then continue
-        ran match
-            Ok(r) -> if !r.status.ok() then failure = s"clang failed on codegen unit ${todo[j]}: " + r.status.to_string() + "\n" + r.err.unwrap_or("") + r.text
-            Err(e) -> failure = missing_tool(clang, e.to_string())
-    if keep
-        for j in 0..<todo.len()
-            if failure == "" then _ = publish_file(targets[j], objects[todo[j]]) else _ = remove_file(targets[j])
+        var args: Buf[string] = buf()
+        for a in [optimization, "-c", "-x", "ir", "-Wno-override-module", ll, "-o", target]
+            args.push(a)
+        todo.push(i)
+        targets.push(target)
+        commands.push(args)
+    val said = run_at_once(clang, commands, if jobs > 0 then jobs else int(cpu_count()), true)
+    var failure = ""
+    for j in 0..<todo.len()
+        val wrong = said[j] match
+            Some(Ok(r)) -> if r.status.ok() then "" else s"clang failed on codegen unit ${todo[j]}: " + r.status.to_string() + "\n" + r.err.unwrap_or("") + r.text
+            Some(Err(e)) -> missing_tool(clang, e.to_string())
+            None -> continue
+        if wrong != ""
+            if failure == "" then failure = wrong
+            _ = remove_file(targets[j])
+        elif keep
+            publish_file(targets[j], objects[todo[j]]) match
+                Ok(_) -> ()
+                Err(e) ->
+                    if failure == "" then failure = s"${objects[todo[j]]}: ${e.to_string()}"
+                    _ = remove_file(targets[j])
     if failure != "" then return Err(failure)
     if keep && todo.len() > 0 then trim_unit_cache(cache, objects)
     Ok(Compiled(objects, int(todo.len())))

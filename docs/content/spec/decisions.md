@@ -21274,9 +21274,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     ALTERNATIVE: writing the type argument at each such call.
   - **Function types vary by literal types**, a `() -> "a"` being a `() -> string`, with no conversion.
     ALTERNATIVE: as for a ranged type, whose functions vary by it nowhere; a lambda around each.
-  - **Inside another type a literal type over `string` stands for its root and for a wider set, not for a
-    union with a class nor for `Any`**, as a predicate type over `string` does. ALTERNATIVE: seeing it so,
-    since both are laid out alike, for every type over `string` together.
+  - **Inside another type a literal type over `string` stands for its root, for a wider set, for a union
+    with a class and for `Any`**, as every predicate type over a reference does (branch
+    `narrow-variance`, below). ALTERNATIVE: the first two alone, the value rebuilt for the others.
   - **A value of the root never enters unproved**: it is an error, not a check at run time as for a
     ranged type. WHY: the point of the type is that a wrong value is found while compiling.
     ALTERNATIVE: the trap a ranged type has. `Method(s)` asks for it where it is wanted.
@@ -22612,6 +22612,33 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `x` is also a value in scope of the same type. It is silent where the name is read, `next() is x and
   x > 3`. WHY: the test decides nothing, and is mostly `==` meant. ALTERNATIVES: an error, which refuses
   a harmless program; a warning for every such test, which refuses a use that binds on purpose.
+
+- Proposed 2026-12-26 (branch `narrow-variance`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a predicate or literal type whose root is a reference varies as its root does.** A `List[Name]` over
+  `string` is a `List[Any]` and a `List[Name | Dog]`, a predicate type over a class is seen as the
+  class's parents, and functions and the program's own `+A` and `-A` types vary by it. WHY: it is a
+  subtype of its root, its values are the root's own objects, and an `Any` holds one without a box, so
+  the view changes nothing; it was refused as if it were a number. It replaces the literal types' rule
+  that one over `string` was rebuilt for a class or an `Any`. ALTERNATIVES: keeping the refusal, which
+  asks for a copy of the collection that changes no element.
+  - **One over a number, a `char`, a `bool` or an opaque type stays as it was**: seen as its bases, and
+    not as an `Any`, which holds it in a box. A `() -> Percent` is still no `() -> int`. ALTERNATIVE:
+    letting functions vary by every ranged type, whose layout allows it too.
+  - **Two such types with no base in common agree on what their roots agree on**: a predicate type over
+    `Dog` and a `Cat` on `Animal`. ALTERNATIVE: an error, with the type to be written.
+
+- Proposed 2026-12-26 (branch `clang-limits`): **no program that compiles, assembles or links for a build
+  has a time limit**, and no more clangs run at once than there are processors. A question a tool answers
+  at once (`--version`, `pkg-config`) keeps its minute, and git its ten. WHY: the limits were two to ten
+  minutes, and a large test program on a machine of few processors met one with every clang at work, which
+  lost the whole build; these programs read files, write one and wait for nothing, so they end by
+  themselves. ALTERNATIVES: a limit far above any real compile, named in its message, which still stops
+  healthy work on some machine and gains only that a clang gone wrong ends after hours; a limit on
+  processor time, which a machine under load does not run down, but which guesses all the same.
+
+- Proposed 2026-12-26 (branch `clang-limits`): **the units and C sources that compiled are kept when
+  another fails**, and none is started after a failure. WHY: the next build then compiles only what is
+  left. ALTERNATIVES: start the rest all the same, so more is kept, which delays the error.
 
 - Proposed 2026-12-26 (branch `guard-bindings`; [is](/spec/operators-and-control-flow/#is)): **what a
   guard's `is` tests bind for holding is in scope in what the guard stands before**: an arm's body

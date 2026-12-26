@@ -542,6 +542,13 @@ whose text it changed; a build that compiled a unit trims the directory to 1 GiB
 sparing whatever was used in the last hour. The test corpus, which builds each program once,
 keeps none.
 
+No more clangs run at once than there are processors (`clangs.sysl`), whatever number of units
+`AVIN_CODEGEN_UNITS` asks for, and the next starts as soon as any ends. When a unit fails, no other is
+started, those running are waited for, the first that failed in order is reported, and every unit that
+compiled is kept, so the next build compiles only the rest. The C sources of packages are compiled the
+same way. No program that compiles, assembles or links has a time limit: a slow machine takes as long as
+it needs, and Ctrl-C stops a build with its clangs.
+
 A Sysl diagnostic is placed by its line in the shim: the driver records the line of each binding's
 import and the lines of its function, and reports the message at the binding's name as `the Sysl
 binding \`name\` does not match \`module.name\`: …`. A mirror's import and its conversions are its
