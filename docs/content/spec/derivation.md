@@ -72,7 +72,18 @@ data FieldType(
     partNames: Option[Vector[string]] = None
 )
 
-data TypeNarrowing(base: FieldType, interval: Option[TypeInterval], hasPredicate: bool)
+data TypeNarrowing(
+    base: FieldType,
+    interval: Option[TypeInterval],
+    hasPredicate: bool,
+    literals: Vector[TypeLiteral] = []
+)
+
+data TypeLiteral
+  StringLiteral(value: string)
+  IntegerLiteral(value: long)
+  CharLiteral(value: char)
+  BoolLiteral(value: bool)
 
 data TypeInterval
   IntegerInterval(low: long, high: long)
@@ -85,6 +96,7 @@ impl FieldType
   isOption() -> bool // whether it is the core library's Option
   root() -> FieldType // the type at the end of the chain of bases, or itself
   interval() -> Option[TypeInterval] // what every value lies in: its own, or the nearest base's
+  literals() -> Vector[TypeLiteral] // every value of a type limited to listed ones, or empty
   hasPredicate() -> bool // whether it or a base has a `where`
   text() -> string // as source writes it: Map[string, Vector[int]]
   qualifiedText() -> string // each named type after its module: avin.Map[string, app.Item]
@@ -117,8 +129,9 @@ impl FieldShape // and the same on TypeShape and VariantShape
   - `parameter` is set where the type is one of its own type's parameters, `A` in `data Box[A](value:
     A)`: a shape is one for every instance of the type, so it names the parameter, not what an
     instance puts there. The walk below reaches the instance's type.
-  - `narrowing` says [what a ranged or predicate type admits](#what-a-ranged-type-admits), wherever in
-    the field's type it stands: an `Option[Pages]`'s argument has it.
+  - `narrowing` says [what a ranged or predicate type admits](#what-a-ranged-type-admits), and [which
+    values a literal type has](#what-a-literal-type-admits), wherever in the field's type it stands: an
+    `Option[Pages]`'s argument has it.
 - **A shape is constant data.** The shapes of a type, its variants and its fields are module values
   private to the type's module, built only of literals, so the compiler makes them itself and writes
   them as read-only data: nothing runs before `main` to make them, and code reading a field of one
@@ -127,7 +140,7 @@ impl FieldShape // and the same on TypeShape and VariantShape
   every data type derives `Display` and `Debug` through the core library's templates unless it
   implements both itself, so every other data type has its shape.
 - The core library declares `TypeShape`, `VariantShape`, `FieldShape`, `FieldType`, `TypeNarrowing`,
-  `TypeInterval`, `typeOf`, `Annotation`, `Shaped`, and the visitor and builder traits below, in the prelude's module.
+  `TypeInterval`, `TypeLiteral`, `typeOf`, `Annotation`, `Shaped`, and the visitor and builder traits below, in the prelude's module.
 
 ## Derive templates
 
@@ -420,6 +433,54 @@ Some(Teen)
 - It is part of the description, so it costs what the description does: read-only data, and nothing runs to
   make it. `==`, `hash` and printing leave it out, since a type's name, module and arguments already say
   which type it is.
+
+### What a literal type admits
+
+A [literal type](/spec/unions/#literal-types) describes itself by its values, so a library can write
+them as a schema's enumeration, a form's choices or a column's check:
+
+```avin run
+type Method = "GET" | "POST"
+type Open = "auto" | int
+
+trait Choices
+  static choices() -> string
+
+derive Choices for T
+  static choices() -> string = T.shape.variants(0).fields.map(shown).mkString("\n")
+
+shown(f: FieldShape) -> string
+  val values = f.fieldType.literals()
+  val said = if values.isEmpty then "any" else values.map(v -> v.text()).mkString(", ")
+  s"${f.name}: ${f.fieldType.root().text()}, $said"
+
+data Request(method: Method, version: 1 | 2, path: string) derives Choices
+
+main()
+  println(Request.choices())
+  println(typeOf[Option[Method]]().arguments(0).literals())
+  println(typeOf[Open]().literals())
+```
+
+```text output
+method: string, "GET", "POST"
+version: int, 1, 2
+path: string, any
+[StringLiteral(GET), StringLiteral(POST)]
+[]
+```
+
+- **Each is a `TypeLiteral`**, holding the value itself, to be compared and printed; `text()` writes it
+  as source does. An integer is held as a `long`, and `root()` says whether it is an `int`'s.
+- **They stand in `narrowing.literals`**, whose `base` is the type the literals are of. A set of literals
+  is one type whatever order they are written in, so it has one description: its values, and its
+  `name`, are in the order the program first writes them.
+- **`literals()` is never a part of the answer.** It lists every value the type may have, or none. A
+  predicate type over a literal type has its base's, some of which its `where` may refuse, as
+  `hasPredicate()` says. A union of literals of several types, `"auto" | 0`, has them all, a member at a
+  time. A union with any other member, `"auto" | int`, has none, since a value may be neither; its
+  `arguments` describe each member, the literal one with its values.
+- `true | false` is `bool`, and lists nothing.
 
 ### Building a value
 
