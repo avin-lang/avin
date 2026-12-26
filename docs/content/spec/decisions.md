@@ -10979,7 +10979,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-19 (branch `target-keys`): **every cache entry names the
   machine it was built for, in its name and in its key**. A toolchain has a `target` (the compiler's
   own machine unless a build names another). Under `units/`, `shims/`, `cunit/` and `csources/` an
-  entry is `<target>-<key>`; the runtime archive is `libavinrt-<target>-<key>.a`, in the cache and
+  entry is `<target>-<key>`; the runtime archive is `libavinrt-<target>-<key>.a`, in the cache (where
+  branch `runtime-archive-key` puts the key of the tools that built it after that one) and
   shipped as `share/avin/lib/<target>/libavinrt-<target>-<key>.a`; a program's directory under
   `build/` is `<name>-<target>-<key>`, which holds its executables and its instance cache; the key
   hashed into each entry also holds the target, and an executable's record does too. Without a cache
