@@ -31,6 +31,9 @@ import sysl.buf.{Buf, buf}
 // a transition runs the `leave` of the state left and the `enter` of the state entered. The first
 // state's `enter` runs as the last statement of the body, so a restart, which makes the state object
 // again, starts in the first state and runs its `enter` again.
+//
+// Its `invariant` clauses are the class's, checked at the end of its constructor and, in the handler,
+// after each call of `actor$receive` (`mark_invariants`).
 
 /** The declarations an actor is read into, and what the checker needs to report on it. */
 struct ActorDeclarations
@@ -81,13 +84,14 @@ parse_actor(p: *Parser, start: Span, annotations: Buf[Annotation]) -> ActorDecla
     var receive_at: Option[Span] = None
     var stopping: Option[&Expr] = None
     var states: Buf[StateBlock] = buf()
+    var invariants: Buf[ContractClause] = buf()
     if p.accept_kind(Indent)
         loop
             if p.toks.at_end() || p.accept_kind(Dedent) then break
             if p.accept_kind(Newline) then continue
             val before = p.toks.position
             val reported = p.report.len()
-            if invariant_ahead(p, 0) then refuse_invariant(p)
+            if invariant_ahead(p, 0) then invariants.push(parse_contract_clause(p, false))
             elif state_member(p, name, &states) then ()
             elif p.at("receive") && next_is(p, Indent)
                 val at = p.toks.here()
@@ -129,7 +133,7 @@ parse_actor(p: *Parser, start: Span, annotations: Buf[Annotation]) -> ActorDecla
         state_data = Some(st.data)
         state_sites = st.sites
         with_states = Some(ActorStates(states, st.ty))
-    val decl = actor_class(span, name_span, name, type_params, params, message, members, arms, receive_at, stopping, with_states)
+    val decl = actor_class(span, name_span, name, type_params, params, message, members, arms, receive_at, stopping, with_states, invariants)
     val function = behaviour_function(annotations, span, name_span, name, type_params, params, message)
     ActorDeclarations(decl, function, site, state_data, state_sites)
 
@@ -170,7 +174,7 @@ private actors_type(message: &TypeExpr, name: string) -> &TypeExpr
     args.push(message)
     actor_type(message.span, core_path("actors." + name), args)
 
-private actor_class(span: Span, name_span: Span, name: string, type_params: Buf[TypeParam], params: Buf[ClassParam], message: &TypeExpr, written: Buf[ClassMember], arms: Buf[Arm], receive_at: Option[Span], stopping: Option[&Expr], states: Option[ActorStates]) -> &ClassDecl
+private actor_class(span: Span, name_span: Span, name: string, type_params: Buf[TypeParam], params: Buf[ClassParam], message: &TypeExpr, written: Buf[ClassMember], arms: Buf[Arm], receive_at: Option[Span], stopping: Option[&Expr], states: Option[ActorStates], invariants: Buf[ContractClause]) -> &ClassDecl
     val at = name_span
     var fields: Buf[ClassParam] = buf()
     fields.push(ClassParam(Param(at, Pattern(at, Name(ActorSelf)), actors_type(message, "ActorRef"), None, false, false, buf(), false), false, false))
@@ -220,7 +224,7 @@ private actor_class(span: Span, name_span: Span, name: string, type_params: Buf[
     context_types.push(message)
     var parents: Buf[&Expr] = buf()
     parents.push(Expr(at, Call(Expr(at, TypeApply(actor_name(at, core_path("actors.ActorContext")), context_types)), context_args)))
-    ClassDecl(buf(), span, name_span, actor_class_name(name), "", at, type_params, fields, parents, buf(), members, false, false)
+    ClassDecl(buf(), span, name_span, actor_class_name(name), "", at, type_params, fields, parents, buf(), members, false, false, invariants)
 
 // `Counter(params) -> Behaviour[M]`, making the behaviour whose start makes the state and gives back
 // the handler:

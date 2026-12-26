@@ -1,0 +1,61 @@
+// expect: exit 0
+// Actors whose invariants hold: the clauses are asked once it has started and once after each message,
+// and at no other time, whatever the arm calls.
+import avin.actors.{ActorRef, Stop, spawn}
+import avin.threads.Atomic
+import avin.time
+
+data Msg
+  Add(n: int)
+  Many(n: int)
+  Get(replyTo: ActorRef[string])
+
+actor Counter(asked: Atomic[int], start: int = 0) receives Msg
+  private var count = start
+  val log = Buffer[int]()
+  invariant noted()
+  invariant count >= 0
+  invariant log.length <= 100, "a long log"
+  add(5)
+
+  receive
+    Add(n) -> add(n)
+    Many(n) ->
+      count = -1000
+      for i in 1..n do add(i)
+      (1..n).foreach(i -> add(i))
+      count += 1000
+    Get(r) -> r.tell(s"$count $log")
+
+  add(n: int)
+    count += n
+    log.append(n)
+
+  // Asked with each check, so it counts them.
+  noted() -> bool = asked.add(1) > 0
+
+// Many actors on many threads, each checked for itself.
+actor Worker(id: int) receives int
+  var sum = 0
+  invariant sum mod 2 == 0
+
+  receive
+    n ->
+      sum += 1
+      sum += n * 2 + 1
+      if n == 99 then stop()
+
+main()
+  val asked = Atomic[int](0)
+  val a = spawn(Counter(asked))
+  println(a.ask(r -> Get(r), timeout = time.minutes(1)).await())
+  a.tell(Add(2))
+  a.tell(Many(3))
+  println(a.ask(r -> Get(r), timeout = time.minutes(1)).await())
+  a.tell(Add(1))
+  println(a.ask(r -> Get(r), timeout = time.minutes(1)).await())
+  println(asked.load() >= 6)
+  val workers = (1..50).map(i -> spawn(Worker(i), onFailure = Stop)).toVector
+  for n in 0..99
+    for w in workers do w.tell(n)
+  println(workers.map(w -> w.ended().await().toString).toSet)

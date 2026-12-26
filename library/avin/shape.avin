@@ -81,19 +81,123 @@ data FieldShape(
 // module: `tuple` with its items, `function` with its parameters and then its result, `union` with its
 // members. A type alias is seen through. `parameter` is set where the field's type is one of its own
 // type's parameters, `A` in `data Box[A](value: A)`: the shape is one for every instance of the type,
-// so it names the parameter, not what an instance puts there.
+// so it names the parameter, not what an instance puts there. `partNames` has a name for each item of a
+// tuple whose parts have names, and is `None` for every other type.
 //
 // `Shaped`'s `typeOf` answers a type instance as a `FieldType` too, with every argument the instance's
-// own, so `parameter` is set nowhere in it. Two describe the same type exactly when they are equal by
-// `==`, and equal ones hash alike, so a `FieldType` is a key of a set or a map of types met.
-data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], parameter: bool)
+// own, so `parameter` is set nowhere in it, and with no names of tuples' parts, which an instance is
+// compiled without. Two describe the same type exactly when they are equal by `==`, and equal ones hash
+// alike, so a `FieldType` is a key of a set or a map of types met. The names of a tuple's parts take no
+// part in either: a field's `(name: string, age: int)` is `==` to what `typeOf` answers for the tuple.
+data FieldType(
+    // The type's name, or its form's: `int`, `Map`, `tuple`.
+    name: string,
+    // The module declaring the type, empty for a built-in type and for a form.
+    moduleName: string,
+    // The type arguments, or a form's parts, in order.
+    arguments: Vector[FieldType],
+    // Whether the type is a parameter of the type declaring the field.
+    parameter: bool,
+    // What a ranged, predicate or literal type narrows and to what, `None` for every other type.
+    narrowing: Option[TypeNarrowing] = None,
+    // The names of a tuple's parts, one for each argument, and `None` for a tuple without names, for
+    // every other type, and in what `typeOf` answers.
+    partNames: Option[Vector[string]] = None,
+)
+
+// What a ranged or predicate type narrows and to what, as its own declaration says: `type Teen =
+// Percent within 13..19` has the base `Percent`, the interval `13..19` and no predicate. A literal type
+// narrows the type of its values to them: `"GET" | "POST"` has the base `string` and two literals. What
+// the base asks besides is in the base's own description, `base.narrowing`; `FieldType`'s `root`,
+// `interval`, `literals` and `hasPredicate` read the whole chain.
+data TypeNarrowing(
+    // The type narrowed: the one written after `=`, or the type of a literal type's values.
+    base: FieldType,
+    // The interval after `within`, or `None` where the declaration has none.
+    interval: Option[TypeInterval],
+    // Whether the declaration has a `where`. Its rule is code, which only a value can be asked by.
+    hasPredicate: bool,
+    // The values of a literal type, in the order the program first writes them, and none for a ranged or
+    // predicate type.
+    literals: Vector[TypeLiteral] = [],
+)
+
+// The interval a ranged type admits, its ends the exact values of the number type or `char` at its
+// root. Both ends are always there, since a range is written with both. An integer or `char` interval
+// written `lo..<hi` is described by the last value it admits, `0..<8` as 0 to 7, so one interval has
+// one description however it is written.
+data TypeInterval
+  // The integers from `low` to `high`, both admitted, for a root of any integer type.
+  IntegerInterval(low: long, high: long)
+  // The reals from `low` to `high`, `high` itself left out where `highExcluded` is set.
+  RealInterval(low: real, high: real, highExcluded: bool)
+  // The characters from `low` to `high`, both admitted.
+  CharInterval(low: char, high: char)
+
+// One value of a literal type, held as a value of the type it is a literal of, an `int` as the equal
+// `long`.
+data TypeLiteral
+  // A string.
+  StringLiteral(value: string)
+  // An `int` or a `long`, which the root of the type it belongs to tells apart.
+  IntegerLiteral(value: long)
+  // A character.
+  CharLiteral(value: char)
+  // `true` or `false`.
+  BoolLiteral(value: bool)
+
+impl TypeLiteral
+  // The value as source writes it: `"GET"`, `-1`, `'a'`, `true`.
+  text() -> string = self match
+    StringLiteral(value) -> debug(value)
+    IntegerLiteral(value) -> s"$value"
+    CharLiteral(value) -> debug(value)
+    BoolLiteral(value) -> s"$value"
+
+impl TypeInterval
+  // The interval as source writes it: `1..5000`, `-0.5..<0.5`, `'a'..'z'`.
+  text() -> string = self match
+    IntegerInterval(low, high) -> s"$low..$high"
+    RealInterval(low, high, excluded) -> if excluded then s"$low..<$high" else s"$low..$high"
+    CharInterval(low, high) -> s"${debug(low)}..${debug(high)}"
 
 impl FieldType
   // Whether the type is the core library's `Option`.
   isOption() -> bool = name == "Option" and moduleName == "avin"
 
+  // The type at the end of the chain of bases of a ranged or predicate type, whose operations its
+  // values have: `int` for `type Teen = Percent within 13..19` over `type Percent = int within 0..100`.
+  // Any other type is its own root.
+  root() -> FieldType = narrowing match
+    Some(n) -> n.base.root()
+    None -> self
+
+  // The interval every value of the type lies in: a ranged type's own, or else the nearest one down its
+  // chain of bases, which lies inside every further one. `None` where there is none.
+  interval() -> Option[TypeInterval] = narrowing match
+    Some(n) -> if n.interval.isDefined then n.interval else n.base.interval()
+    None -> None
+
+  // Every value the type may have, where it is limited to listed ones: those of a literal type, `GET` and
+  // `POST` for `"GET" | "POST"`, in the order the program first writes them; those of the literal type a
+  // predicate type narrows, whose `where` may refuse some; and for a union of literal types of several
+  // roots, `"auto" | 0`, those of each member in turn. Empty for every other type: a union with any other
+  // member, `"auto" | int`, has more values than its literals, which its `arguments` still describe.
+  literals() -> Vector[TypeLiteral] = narrowing match
+    Some(n) -> if n.literals.nonEmpty then n.literals else n.base.literals()
+    None ->
+      if not isUnion then return []
+      val each = arguments.map(a -> a.literals())
+      if each.exists(xs -> xs.isEmpty) then [] else each.flatMap(xs -> xs)
+
+  // Whether a value of the type has met a `where`, the type's own or one down its chain of bases, so
+  // that being in `interval` is not all it takes.
+  hasPredicate() -> bool = narrowing match
+    Some(n) -> n.hasPredicate or n.base.hasPredicate()
+    None -> false
+
   // The type as source writes it: `Map[string, Vector[int]]`, `(int, string)`, `(int) -> bool`,
-  // `int | string`.
+  // `(name: string, age: int)`, `int | string`.
   text() -> string = spelled(false)
 
   // The type with each named type after its module: `app.Box[int]`, `avin.Option[app.Item]`,
@@ -102,9 +206,21 @@ impl FieldType
   // two instances of one generic type, do not share.
   qualifiedText() -> string = spelled(true)
 
+  private isUnion -> bool = name == "union" and moduleName == ""
+
+  // Whether the members of this union are those of the union `other`, none of which is in it twice.
+  private sameMembers(other: FieldType) -> bool =
+    arguments.length == other.arguments.length
+      and arguments.forall(a -> other.arguments.exists(b -> a == b))
+
   private spelled(qualify: bool) -> string
-    if moduleName == "" and name == "tuple" then return "(" + listed(arguments, ", ", qualify) + ")"
-    if moduleName == "" and name == "union" then return listed(arguments, " | ", qualify)
+    if moduleName == "" and name == "tuple"
+      val items = arguments.map(a -> a.spelled(qualify))
+      val parts = partNames match
+        Some(names) -> names.zip(items).map((n, t) -> s"$n: $t")
+        None -> items
+      return "(" + parts.mkString(", ") + ")"
+    if isUnion then return listed(arguments, " | ", qualify)
     if moduleName == "" and name == "function"
       val last = arguments.length - 1
       return "("
@@ -114,12 +230,60 @@ impl FieldType
     val named = if qualify and moduleName != "" then moduleName + "." + name else name
     if arguments.length == 0 then named else named + "[" + listed(arguments, ", ", qualify) + "]"
 
+// A type's name, module and arguments say which type it is, and so what it narrows: comparing, hashing
+// and showing a description leave `narrowing` out, so one written by hand equals the compiler's, and a
+// program that never reads a type's limits carries no code for them. They leave `partNames` out the
+// same way: a tuple is one type whatever its parts are called, and an instance is compiled without
+// the names, so a description having them equals the one `typeOf` answers. `text` writes them. A union is
+// one type whatever order its members are written in, so its members are compared and hashed as a set.
+impl Eq for FieldType
+  // Whether both describe the same type.
+  equals(other: FieldType) -> bool =
+    name == other.name
+      and moduleName == other.moduleName
+      and parameter == other.parameter
+      and (arguments == other.arguments or isUnion and sameMembers(other))
+
+impl Hash for FieldType
+  // The hash of the type's name, module and arguments.
+  hash -> long
+    val parts =
+      if isUnion then arguments.foldLeft(long(0), (sum, a) -> sum +% a.hash) else arguments.hash
+    ((name.hash *% 31 +% moduleName.hash) *% 31 +% parts) *% 31 +% parameter.hash
+
+impl Display for FieldType
+  // Writes the type's name, module, arguments and whether it is a parameter: `FieldType(int, , [], false)`.
+  display(out: Writer, spec: FormatSpec) =
+    out.writeField(s"FieldType($name, $moduleName, $arguments, $parameter)", spec)
+
+impl Debug for FieldType
+  // Writes the same with its strings quoted: `FieldType("int", "", [], false)`.
+  debug(out: Writer, spec: FormatSpec) =
+    out.writeField(
+      s"FieldType(${debug(name)}, ${debug(moduleName)}, ${debug(arguments)}, $parameter)",
+      spec,
+    )
+
 private listed(items: Vector[FieldType], separator: string, qualify: bool) -> string =
   items.map(a -> a.spelled(qualify)).mkString(separator)
 
-// The type `A` of the instance being compiled as a `FieldType`: what a template's `T.typeOf()` calls.
+// The type `A` as data, whatever type it is: `typeOf[Vector[int]]()`. In generic code `A` is the type
+// of the instance the code is compiled for, a ranged or predicate type as itself, so a library reads
+// there what a type it is given admits. It is made at compile time, so it costs a read.
+//
+// ```
+// type Percent = int within 0..100
+//
+// limits[A]() -> string = typeOf[A]().interval() match
+//   Some(i) -> i.text()
+//   None -> "any"
+//
+// main()
+//   println(limits[Percent]())   // prints 0..100
+//   println(limits[string]())   // prints any
+// ```
 @intrinsic("type_of")
-private typeOfType[A]() -> FieldType
+typeOf[A]() -> FieldType
 
 impl TypeShape
   // The first annotation of type `A` written on the type, or `None` where there is none.

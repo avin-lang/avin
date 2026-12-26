@@ -50,8 +50,9 @@ error: the Sysl binding `upper` does not match `sysl.text.to_upper`: 's' of 'sys
    declaration**, so a wrong binding or a Sysl signature change fails the build with a Sysl
    diagnostic that the Avin compiler maps back to the binding. Avin never guesses a mangled name or a
    Sysl memory layout.
-4. The shim library is cached by a hash of its source, the Sysl version and the
-   [Sysl packages](#sysl-packages) it depends on, and rebuilt only when one of them changes. It is built together with the runtime, so the program holds one copy of Sysl's
+4. The shim library is cached by a hash of its source, the Sysl version, the size and date of the
+   `sysl` command's file, and the [Sysl packages](#sysl-packages) it depends on, and rebuilt only when
+   one of them changes. It is built together with the runtime, so the program holds one copy of Sysl's
    library, and what Sysl and Avin each write to standard output stays in order.
 
 The Avin compiler does not need Sysl's compiler as a library. It needs only the `sysl` command at
@@ -785,7 +786,9 @@ parseBigInt(s: string) -> Option[BigInt]
   of a binding or of another handle's method. A trait is always held by a counted reference, and its
   parameter shares the handle's; any other type is passed as the Sysl parameter takes it — by value,
   a copy; as a pointer to the handle's own value; or, at a `&T`, as the handle's own counted
-  reference, so what the Sysl function sets through it the handle reads. A
+  reference, so what the Sysl function sets through it the handle reads. The same holds where the
+  parameter's type names a type parameter of a generic Sysl function, as the `Signal[T]` of
+  `put_in[T](s: &Signal[T], v: T)` does: Sysl infers `T` from the handle. A
   [mirror's field](#mirrors) that is a handle is passed the same way, and so is each element of a
   [collection of handles](#collections-of-handles) that is a parameter.
 - **An `Option` of a handle that is a parameter goes into Sysl as an `Option`**: `None` is Sysl's

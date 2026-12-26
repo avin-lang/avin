@@ -41,7 +41,7 @@ enum CompletionSite
     TypeSite
     /** An import: modules and their public declarations. */
     ImportSite
-    /** A part of a variant's pattern: the fields it may name. */
+    /** A part of a variant's pattern or a tuple's: the fields or parts it may name. */
     FieldPatternSite
 
 /** One thing the checker found could be written at the stand-in. `group` orders them: 0 the locals
@@ -59,6 +59,8 @@ struct Candidate
     global: Option[usize]
     /** A built-in type, which has no declaration. */
     builtin: bool
+    /** A trait's method offered after the trait's name, whose call takes the value first. */
+    of_trait: bool = false
 
 /** What the checker recorded at the stand-in: the last time it met it, since a body may be checked
  * more than once. */
@@ -151,6 +153,15 @@ completing_type(c: *Checker, unit: usize, path: string) -> bool
     type_candidates(c, unit)
     true
 
+/** Whether the name written in `super[…]` is the stand-in; if so, the superclass and the traits it may
+ * name are recorded. */
+completing_super(c: *Checker, path: string) -> bool
+    if !is_marker(path, marker_of(c)) then return false
+    begin_site(c, TypeSite)
+    for k in super_choices(c)
+        add_candidate(c, Candidate(c.classes[k].name, 1, ClassTarget(k), Some((c.classes[k].unit, c.classes[k].decl.span.start)), false, None, false))
+    true
+
 /** Where one of the patterns `args` written for variant `v`, whose fields are of the types `fields`, is
  * the stand-in, or names it as its field: records the fields still to be named there, those neither
  * named by another of the patterns nor taken by one before it that goes by position. */
@@ -178,6 +189,42 @@ completing_field_pattern(c: *Checker, v: VariantRef, args: Buf[&Pattern], fields
             add_candidate(c, Candidate(names[j], 1, ValueTarget("val ", names[j], ty, FieldRole), Some((d.unit, declared[j].span.start)), false, None, false))
         return
 
+/** Where the pattern `p`, matching a value of type `ty`, a tuple whose parts have names, is or holds the
+ * stand-in where a part may be named, as in `(age = a, <stand-in>)`: records the parts it does not
+ * name yet. */
+completing_part_pattern(c: *Checker, p: &Pattern, ty: &Type)
+    val marker = marker_of(c)
+    if marker == "" then return
+    val names = part_names(ty) match
+        Some(names) -> names
+        None -> return
+    var written: Buf[&Pattern] = buf()
+    p.kind match
+        Tuple(items) -> written = items
+        // `(<stand-in>)`, which is read as the pattern in the parentheses.
+        Name(n) -> if n == marker && p.span.len() > marker.bytes.len then written.push(p)
+        _ -> return
+    var here = false
+    var by_position = false
+    for a in written
+        a.kind match
+            Name(n) -> if n == marker then here = true else by_position = true
+            Field(n, _) -> if n == marker then here = true
+            _ -> by_position = true
+    // A pattern whose other parts go by position names none.
+    if !here || by_position then return
+    begin_site(c, FieldPatternSite)
+    val types = tuple_parts(ty).unwrap_or(buf())
+    for i in 0..<names.len()
+        var taken = false
+        for a in written
+            if a.kind is Field(n, _)
+                if n == names[i] then taken = true
+        if !taken then add_candidate(c, part_candidate(names[i], zonk(c, types[i]), 1))
+
+// The part `name` of a tuple, of type `ty`.
+private part_candidate(name: string, ty: &Type, group: usize) -> Candidate = Candidate(name, group, ValueTarget("", name, ty, FieldRole), None, false, None, false)
+
 /** The types a bare type name written in `unit` may name, nearest first. */
 type_candidates(c: *Checker, unit: usize)
     for name in ["int", "long", "bool", "string", "char", "real", "byte", "unit", "Any", "i8", "i16", "i32", "i64"]
@@ -189,7 +236,7 @@ type_candidates(c: *Checker, unit: usize)
     val scope = c.files[unit]
     declaration_candidates(c, scope.module_name, false, 2, true)
     for (binding, key) in scope.imports
-        if c.types.get(key) is Some(_) || c.class_types.get(key) is Some(_) || c.alias_names.get(key) is Some(_) then imported_candidate(c, binding, key, 3)
+        if exported_type(c, key) then imported_candidate(c, binding, key, 3, true)
     for (binding, module_path) in scope.modules
         add_candidate(c, Candidate(binding, 3, ModuleTarget(module_path), None, false, None, false))
     declaration_candidates(c, CoreModule, true, 4, true)
@@ -252,16 +299,48 @@ completing_scope(c: *Checker)
     val scope = c.files[unit]
     declaration_candidates(c, scope.module_name, false, 2, false)
     for (binding, key) in scope.imports
-        imported_candidate(c, binding, key, 3)
+        imported_candidate(c, binding, key, 3, false)
     for (binding, module_path) in scope.modules
         add_candidate(c, Candidate(binding, 3, ModuleTarget(module_path), None, false, None, false))
     declaration_candidates(c, CoreModule, true, 4, false)
 
+/** Whether `e` is the stand-in alone, expected as a literal type or a union with one among its
+ * members. */
+completes_literals(c: *Checker, e: &Expr, want: &Type) -> bool
+    val marker = marker_of(c)
+    if marker == "" then return false
+    val name = e.kind match
+        Name(n) -> n
+        _ -> return false
+    if name != marker then return false
+    for m in members_of(zonk(c, want))
+        if literal_values(c, zonk(c, m)) is Some(_) then return true
+    false
+
+/** The values of `want`, where it is a literal type or a union with one among its members, as they are
+ * written: what a value expected as that type may be, besides a name in scope. */
+completing_literals(c: *Checker, want: &Type)
+    for m in members_of(zonk(c, want))
+        val t = zonk(c, m)
+        for key in literal_values(c, t).unwrap_or(buf())
+            val written = spell_literal(narrow_root(c, t), key)
+            add_candidate(c, Candidate(written, 0, ValueTarget("", written, t, LocalRole), None, false, None, false))
+
 // `target.<stand-in>`: a module's declarations, a type's static members, or a value's members.
-private completing_member(c: *Checker, target: &Expr)
+private completing_member(c: *Checker, written: &Expr)
     begin_site(c, MemberSite)
+    val target = type_target(c, written)
     val marker = marker_of(c)
     val unit = unit_of(c)
+    // After `super`, the methods it calls: those of the superclass and the traits that have a body.
+    val word = target.kind match
+        TypeApply(inner, _) -> inner
+        _ -> target
+    if word.kind is Name("super")
+        for method in member_names(c)
+            for m in super_methods(c, target, method)
+                function_candidate(c, m, 1)
+        return
     var name = ""
     target.kind match
         Name(n) -> name = n
@@ -274,6 +353,7 @@ private completing_member(c: *Checker, target: &Expr)
                 if c.files[unit].modules.get(name) is Some(module_path)
                     declaration_candidates(c, module_path, true, 1, false)
                     return
+            trait_candidates(c, target, name)
             if global_named(c, name) is None
                 if static_receiver(c, target, marker) is Some(t)
                     member_candidates(c, t, 1, false)
@@ -286,6 +366,19 @@ private completing_member(c: *Checker, target: &Expr)
                 if c.class_types.get(key) is Some(k)
                     if !c.classes[k].decl.object then member_candidates(c, own_class_type(c.classes[k], k), 1, false)
     member_candidates(c, check_expr(c, target, None).ty, 1, true)
+
+// The methods `Trait.method(x)` calls, where `target` names a trait: those of values that it declares
+// or has from the traits it requires, private ones in its module only.
+private trait_candidates(c: *Checker, target: &Expr, name: string)
+    val k = c.class_types.get(resolve_name(c, unit_of(c), name)) match
+        Some(k) -> k
+        None -> return
+    if !is_trait(c, k) then return
+    for member in member_names(c)
+        if trait_meant(c, target, member) is None then continue
+        for m in visible_methods(c, methods_through(c, k, member))
+            val s = c.symbols[m]
+            add_candidate(c, Candidate(member, 1, FunctionTarget(m), Some((s.unit, s.decl.span.start)), false, None, false, true))
 
 // Whether a name is one a program writes, not one the compiler made: no name a program writes holds
 // a `$` or a space, as the hidden members of a machine and an actor and the class holding an actor's
@@ -325,6 +418,10 @@ private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool
                 for b in bounds_of(c, ty)
                     if *b is Class(k, _, _)
                         if !is_trait(c, k) then class_field_candidates(c, k, group)
+            Labeled(names, tuple) ->
+                val types = tuple_parts(tuple).unwrap_or(buf())
+                for i in 0..<names.len()
+                    add_candidate(c, part_candidate(names[i], types[i], group))
             _ -> ()
     var taken: Buf[usize] = buf()
     for name in member_names(c)
@@ -337,6 +434,7 @@ private member_candidates_at(c: *Checker, t: &Type, group: usize, instance: bool
                 // `Result[_, E].`: the static members of the constructor traits it implements.
                 Constructor(_, _) -> constructor_static_members(c, ty, name)
                 _ -> visible_methods(c, receiver_methods(c, ty, name))
+            ms = own_statics_first(c, ty, ms)
         for m in ms
             if c.symbols[m].static_member == instance then continue
             // A method added to some other instance of a type built from parameters is not this one's.
@@ -453,13 +551,13 @@ declaration_candidates(c: *Checker, module_name: string, public: bool, group: us
     for k in 0..<c.classes.len()
         val cls = c.classes[k]
         if cls.module_name != module_name || cls.decl.object || !plain_name(cls.name) then continue
-        if public && !exported(c, qualified(module_name, cls.name)) then continue
+        if public && !exported_type(c, qualified(module_name, cls.name)) then continue
         type_names.put(cls.name, true)
         add_candidate(c, Candidate(cls.name, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
     for id in 0..<c.data.len()
         val d = c.data[id]
         if d.module_name != module_name || !plain_name(d.name) then continue
-        if public && !exported(c, qualified(module_name, d.name)) then continue
+        if public && !exported_type(c, qualified(module_name, d.name)) then continue
         type_names.put(d.name, true)
         add_candidate(c, Candidate(d.name, group, DataTarget(id), Some((d.unit, d.decl.span.start)), false, None, false))
         if types then continue
@@ -470,26 +568,26 @@ declaration_candidates(c: *Checker, module_name: string, public: bool, group: us
     for id in 0..<c.aliases.len()
         val a = c.aliases[id]
         if a.module_name != module_name || !plain_name(a.decl.name) then continue
-        if public && !exported(c, qualified(module_name, a.decl.name)) then continue
+        if public && !exported_type(c, qualified(module_name, a.decl.name)) then continue
         add_candidate(c, Candidate(a.decl.name, group, AliasTarget(id), Some((a.unit, a.decl.span.start)), false, None, false))
     // What the module exports is its own, under the name it exports it by.
     for (exported_as, target) in c.exports
         if module_name == "" || !exported_as.starts_with(module_name + ".") then continue
         val binding = exported_as[module_name.bytes.len + 1..]
         if binding.contains(".") || !plain_name(binding) then continue
-        if types && c.types.get(target) is None && c.class_types.get(target) is None && c.alias_names.get(target) is None then continue
-        imported_candidate(c, binding, target, group)
+        if types && !exported_type(c, target) then continue
+        imported_candidate(c, binding, target, group, types)
     if types then return
     for k in 0..<c.classes.len()
         val cls = c.classes[k]
         if cls.module_name != module_name || !cls.decl.object || !plain_name(cls.name) then continue
         if type_names.get(cls.name) is Some(_) then continue
-        if public && !exported(c, qualified(module_name, cls.name)) then continue
+        if public && !exported_type(c, qualified(module_name, cls.name)) then continue
         add_candidate(c, Candidate(cls.name, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
     for g in 0..<c.globals.len()
         val v = c.globals[g]
         if v.module_name != module_name || v.object is Some(_) || !plain_name(v.name) then continue
-        if public && !exported(c, qualified(module_name, v.name)) then continue
+        if public && !exported_value(c, qualified(module_name, v.name)) then continue
         val keyword = if v.lazy then "lazy val " elif v.mutable then "var " else "val "
         add_candidate(c, Candidate(v.name, group, ValueTarget(keyword, v.name, ErrorType, GlobalRole), Some((v.unit, v.span.start)), false, Some(g), false))
     for id in 0..<c.symbols.len()
@@ -504,23 +602,31 @@ declaration_candidates(c: *Checker, module_name: string, public: bool, group: us
         if !contains_symbol(ids, id) then continue
         add_candidate(c, Candidate(s.decl.name, group, FunctionTarget(id), Some((s.unit, s.decl.span.start)), false, None, false))
 
-// A declaration a file imports under `binding`, by its qualified name.
-private imported_candidate(c: *Checker, binding: string, key: string, group: usize)
-    if c.types.get(key) is Some(id)
-        val d = c.data[id]
-        return add_candidate(c, Candidate(binding, group, DataTarget(id), Some((d.unit, d.decl.span.start)), false, None, false))
-    if c.class_types.get(key) is Some(k)
-        val cls = c.classes[k]
-        return add_candidate(c, Candidate(binding, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
-    if c.alias_names.get(key) is Some(id)
-        val a = c.aliases[id]
-        return add_candidate(c, Candidate(binding, group, AliasTarget(id), Some((a.unit, a.decl.span.start)), false, None, false))
-    if c.variants.get(key) is Some(_)
-        // A name several types share is offered once for each, its detail naming the type.
-        for v in variants_at(c, key)
-            val d = c.data[v.data]
-            add_candidate(c, Candidate(binding, group, VariantTarget(v.data, v.index), Some((d.unit, d.decl.variants[v.index].span.start)), false, None, false))
-        return
+// What a file imports under `binding`, by its qualified name: each public declaration of the name, only
+// the type where `types`.
+private imported_candidate(c: *Checker, binding: string, key: string, group: usize, types: bool)
+    val named_type = exported_type(c, key)
+    if named_type
+        if c.types.get(key) is Some(id)
+            val d = c.data[id]
+            add_candidate(c, Candidate(binding, group, DataTarget(id), Some((d.unit, d.decl.span.start)), false, None, false))
+        elif c.class_types.get(key) is Some(k)
+            val cls = c.classes[k]
+            add_candidate(c, Candidate(binding, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
+        elif c.alias_names.get(key) is Some(id)
+            val a = c.aliases[id]
+            add_candidate(c, Candidate(binding, group, AliasTarget(id), Some((a.unit, a.decl.span.start)), false, None, false))
+    if types then return
+    // A variant name several types share is offered once for each, its detail naming the type; one of a
+    // type of its own name is what the type's name makes, so the type stands for it.
+    val own = if named_type then c.types.get(key) else None
+    var variants = false
+    for v in variants_at(c, key)
+        if !exported_variant(c, v) || own == Some(v.data) then continue
+        val d = c.data[v.data]
+        add_candidate(c, Candidate(binding, group, VariantTarget(v.data, v.index), Some((d.unit, d.decl.variants[v.index].span.start)), false, None, false))
+        variants = true
+    if named_type || variants then return
     if c.global_names.get(key) is Some(g)
         val v = c.globals[g]
         return add_candidate(c, Candidate(binding, group, ValueTarget(if v.mutable then "var " else "val ", binding, ErrorType, GlobalRole), Some((v.unit, v.span.start)), false, Some(g), false))
@@ -565,7 +671,11 @@ finish_completion(c: *Checker) -> Completions
         val doc = cand.home match
             Some((unit, starts)) -> doc_before(c.units[unit].src.bytes, starts)
             None -> ""
-        items.push(Completion(cand.label, kind, cand.property, cand.builtin, detail, doc, cand.group, call_params(c, target)))
+        var params: Buf[string] = buf()
+        if cand.of_trait then params.push("x")
+        for p in call_params(c, target)
+            params.push(p)
+        items.push(Completion(cand.label, kind, cand.property, cand.builtin, detail, doc, cand.group, params))
     Completions(ix.probe.site, items)
 
 // The parameters a call of a function writes, past a method's receiver and leaving out those with a

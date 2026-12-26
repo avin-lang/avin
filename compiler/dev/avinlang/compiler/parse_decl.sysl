@@ -648,6 +648,9 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         return inner.kind match
             Function(params, result, _) -> TypeExpr(start.to(inner.span), Function(params, result, true))
             InvalidType -> inner
+            Generic(_, _) ->
+                p.report.add(error(start.to(inner.span), generic_not_sendable()))
+                TypeExpr(inner.span, InvalidType)
             _ ->
                 p.report.add(error(start.to(inner.span), "only a function type can be `@sendable`, as in `@sendable (int) -> int`; a value of any other type is sendable by its structure"))
                 inner
@@ -657,6 +660,8 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         // parameter after it: `(Row, using Tx, Log) -> unit`.
         var contextual = false
         var section: Option[Span] = None
+        var trailing: Option[Span] = None
+        var labels: Buf[Option[PartLabel]] = buf()
         if !p.at(")")
             loop
                 // `using -> T` is read as the section too, for the checker to say it is not by-name.
@@ -664,11 +669,20 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
                     section = Some(p.toks.here())
                     p.toks.advance()
                     contextual = true
+                labels.push(type_label(p))
                 val by_name = p.accept("->")
                 params.push(FunctionTypeParam(parse_type(p), by_name, contextual))
-                if !p.accept(",") || p.at(")") then break
+                val comma = p.toks.here()
+                if !p.accept(",") then break
+                if p.at(")")
+                    trailing = Some(comma)
+                    break
         p.expect(")")
         if p.accept("->")
+            for label in labels
+                if label is Some(l)
+                    p.report.add(error(l.at, s"a function type's parameters have no names, so write the types alone: leave `${l.name}:` out"))
+                    break
             val result = parse_type(p)
             return TypeExpr(start.to(result.span), Function(params, result, false))
         if section is Some(at) then p.report.add(error(at, "`using` begins the contextual section of a function type, as in `(using Tx) -> R`; a tuple type has none"))
@@ -676,15 +690,68 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
         for param in params
             if param.by_name then p.report.add(error(param.ty.span, "only a function type's parameter may be by-name"))
             items.push(param.ty)
-        if items.len() == 1 then return type_tail(p, start, items[0])
+        if items.len() == 1
+            if trailing is Some(comma) then lone_part(p, comma)
+            lone_label(p, labels)
+            return type_tail(p, start, items[0])
         saw_tuple(p, items.len())
-        return type_tail(p, start, TypeExpr(start.to(p.ended()), Tuple(items)))
+        return type_tail(p, start, tuple_type(p, start.to(p.ended()), labels, items))
+    // `[` and a name, or a variance mark to refuse, begins a generic function type; `[]T` is a vector.
+    if p.at("[") && p.ahead(1) != "]" && (p.toks.peek_at(1) match
+        Some(t) -> t.value == Word || p.ahead(1) == "+" || p.ahead(1) == "-"
+        None -> false) then return generic_type(p, start)
+    if literal_type(p) is Some(t) then return type_tail(p, start, t)
     if !p.at("[") && !p.at_kind(Word)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
         p.toks.advance()
         return TypeExpr(start, InvalidType)
     type_tail(p, start, if p.at("[") then slice_type(p, start) else named_type(p, start))
 end parse_type_operand
+
+private generic_not_sendable() -> string = "a generic function type cannot be `@sendable`: what each copy of its value calls is not known where the value is sent"
+
+/** `[T: Ord] -> (T, T) -> T`, the type of a generic function value: type parameters, `->` and a function
+ * type with its parameters in parentheses. */
+private generic_type(p: *Parser, start: Span) -> &TypeExpr
+    val type_params = parse_type_params(p)
+    refuse_variance(p, type_params, "a generic function type")
+    if !p.accept("->")
+        val at = p.toks.here()
+        p.report.add(expected(at, "`->` and a function type after its type parameters, as in `[T] -> (T) -> T`", found_at(p.src, at)))
+        return TypeExpr(start.to(p.ended()), InvalidType)
+    val parenthesized = p.at("(")
+    val function = parse_type(p)
+    val span = start.to(function.span)
+    function.kind match
+        InvalidType -> TypeExpr(span, InvalidType)
+        Function(_, _, sendable) ->
+            if sendable then p.report.add(error(function.span, generic_not_sendable()))
+            elif !parenthesized then p.report.add(error(function.span, "a generic function type's parameters are written in parentheses, as in `[T] -> (T) -> T`"))
+            else return TypeExpr(span, Generic(type_params, function))
+            TypeExpr(span, InvalidType)
+        _ ->
+            p.report.add(error(function.span, "a function type follows a generic function type's type parameters, as in `[T] -> (T) -> T`"))
+            TypeExpr(span, InvalidType)
+
+// The name before a type in parentheses, `name:`, read with its colon.
+private type_label(p: *Parser) -> Option[PartLabel]
+    val label = label_ahead(p, ":")
+    if label is Some(_)
+        p.toks.advance()
+        p.toks.advance()
+    label
+
+// Reports the name of the only type in parentheses, which are then no tuple's.
+private lone_label(p: *Parser, labels: Buf[Option[PartLabel]])
+    if labels.len() == 1
+        if labels[0] is Some(l) then p.report.add(error(l.at, s"a tuple has two parts or more, so `${l.name}` names no part: write the type alone"))
+
+// The type of a tuple written over `span`, its parts named where `labels` names them.
+private tuple_type(p: *Parser, span: Span, labels: Buf[Option[PartLabel]], items: Buf[&TypeExpr]) -> &TypeExpr
+    val tuple = TypeExpr(span, Tuple(items))
+    part_labels(p, labels, span) match
+        Some(names) -> TypeExpr(span, Labeled(names, tuple))
+        None -> tuple
 
 // What may follow a type's first operand: more members of a union, `A | B`, which binds more
 // tightly than `->`, and then `->` and a result, making a function taking the type so far.
@@ -702,6 +769,29 @@ private type_tail(p: *Parser, start: Span, head: &TypeExpr) -> &TypeExpr
     params.push(FunctionTypeParam(t, false, false))
     val result = parse_type(p)
     TypeExpr(start.to(result.span), Function(params, result, false))
+
+// A literal written where a type is, the type whose one value it is: a string without interpolation,
+// an integer with its sign, a `char`, `true` or `false`. `None`, with nothing taken, where none is
+// ahead. A real number is refused, since equal reals need not be one value.
+private literal_type(p: *Parser) -> Option[&TypeExpr]
+    val token = p.toks.peek()?
+    val text = p.spelling(token)
+    if token.value == Word && (text == "true" || text == "false")
+        p.toks.advance()
+        return Some(TypeExpr(token.span, LiteralType(Expr(token.span, BoolLit(text == "true")))))
+    if token.value == Interpolated || token.value == RealNumber
+        val why = if token.value == Interpolated then "a literal type's string has no interpolation: write the text itself, as in `\"GET\"`"
+        else "a `real` literal is no type; a literal type is a string, an integer, a `char` or a `bool`"
+        p.report.add(error(token.span, why))
+        p.toks.advance()
+        return Some(TypeExpr(token.span, InvalidType))
+    val signed = p.at("-")
+    if !signed && !(token.value == Number || token.value == Quoted || token.value == CharQuoted) then return None
+    if signed
+        val after = p.toks.position + 1
+        if after >= p.toks.items.len() || p.toks.items[after].value != Number then return None
+    val value = expression(p, 70)
+    Some(TypeExpr(value.span, LiteralType(value)))
 
 // Whether the `|` ahead begins a clause's guard rather than a union's next member: a name followed by
 // an operator no type is followed by, as in `-> int | n > 0 = n`.
@@ -746,18 +836,29 @@ private parse_pattern_type(p: *Parser) -> &TypeExpr
     val start = p.toks.here()
     if p.at("[") then return slice_type(p, start)
     if !p.accept("(")
+        if literal_type(p) is Some(t) then return t
         if p.at_kind(Word) then return named_type(p, start)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
         return TypeExpr(start, InvalidType)
     var items: Buf[&TypeExpr] = buf()
+    var trailing: Option[Span] = None
+    var labels: Buf[Option[PartLabel]] = buf()
     if !p.at(")")
         loop
+            labels.push(type_label(p))
             items.push(parse_type(p))
-            if !p.accept(",") || p.at(")") then break
+            val comma = p.toks.here()
+            if !p.accept(",") then break
+            if p.at(")")
+                trailing = Some(comma)
+                break
     p.expect(")")
-    if items.len() == 1 then return items[0]
+    if items.len() == 1
+        if trailing is Some(comma) then lone_part(p, comma)
+        lone_label(p, labels)
+        return items[0]
     saw_tuple(p, items.len())
-    TypeExpr(start.to(p.ended()), Tuple(items))
+    tuple_type(p, start.to(p.ended()), labels, items)
 
 parse_pattern(p: *Parser) -> &Pattern = pattern_of(p, true)
 
@@ -1011,12 +1112,33 @@ private parse_pattern_atom(p: *Parser) -> &Pattern
     if p.accept("(")
         if p.accept(")") then return Pattern(start.to(p.ended()), Literal(Expr(start.to(p.ended()), UnitLit)))
         var items: Buf[&Pattern] = buf()
+        var trailing: Option[Span] = None
+        var named = 0usize
+        var typing = 0usize
         loop
-            items.push(parse_pattern(p))
-            if !p.accept(",") || p.at(")") then break
+            if label_ahead(p, "=") is Some(_)
+                items.push(parse_field_pattern(p))
+                named += 1
+            else
+                val item = parse_pattern(p)
+                // The stand-in for a name still being typed may become a part's.
+                if item.kind is Name(n)
+                    if n == CompletionMarker then typing += 1
+                items.push(item)
+            val comma = p.toks.here()
+            if !p.accept(",") then break
+            if p.at(")")
+                trailing = Some(comma)
+                break
         p.expect(")")
+        // `(age = a)` names one part of a tuple and leaves the others out.
+        if named > 0
+            if named + typing < items.len() then p.report.add(error(start.to(p.ended()), "a tuple's patterns all name their parts or none does: name the others too, or leave them out"))
+            return Pattern(start.to(p.ended()), Tuple(items))
         // A pattern in parentheses is that pattern, written from one parenthesis to the other.
-        if items.len() == 1 then return Pattern(start.to(p.ended()), items[0].kind)
+        if items.len() == 1
+            if trailing is Some(comma) then lone_part(p, comma)
+            return Pattern(start.to(p.ended()), items[0].kind)
         saw_tuple(p, items.len())
         return Pattern(start.to(p.ended()), Tuple(items))
     if p.accept("[")
@@ -1182,9 +1304,17 @@ parse_params(p: *Parser, function: bool) -> Buf[Param]
     params
 
 // `[T, U: Ord & Hash]`, on a type `[+T, -U]`, and on a function `[W >: T]` or `[W >: T: Display]`
-parse_type_params(p: *Parser) -> Buf[TypeParam]
+parse_type_params(p: *Parser) -> Buf[TypeParam] = if p.accept("[") then type_param_list(p) else buf()
+
+/** Refuses a variance mark on the type parameters of `what`, a function value: a parameter of a function
+ * is chosen by each call, so no two types differ in it. */
+refuse_variance(p: *Parser, params: Buf[TypeParam], what: string)
+    for tp in params
+        if !(tp.variance is Invariant) then p.report.add(error(tp.span, s"variance is written on the parameters of a data type, a class or a trait, not of $what"))
+
+/** Type parameters whose `[` has been consumed, and the `]` after them. */
+type_param_list(p: *Parser) -> Buf[TypeParam]
     var params: Buf[TypeParam] = buf()
-    if !p.accept("[") then return params
     if p.at("]") then p.report.add(error(p.toks.here(), "expected at least one type parameter"))
     else
         loop

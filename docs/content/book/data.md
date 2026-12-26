@@ -53,6 +53,38 @@ Player(Ada, Point(5, 0), 10)
 `at.x` reaches a field inside a field. `start` is just as it was: nothing that holds it can see it
 change, which is what makes immutable values safe to share.
 
+## A record without a declaration
+
+Some values travel together only from a function to its caller, or from one line to the next. A
+**named tuple** groups them with no `data` declaration: `(low: int, high: int)` is the type, and
+`(low = 1, high = 3)` makes a value.
+
+```avin run
+extent(xs: Vector[int]) -> (low: int, high: int) = (low = xs.min, high = xs.max)
+
+main()
+  val e = extent([3, 1, 2])
+  println(e.high - e.low)
+  val low, high = e
+  println(s"from $low to $high")
+  println(e with {high = 9})
+  val rows = [(name = "Ada", age = 36), (name = "Bob", age = 17)]
+  println(rows.filter(r -> r.age > 18).map(r -> r.name))
+```
+
+```text output
+2
+from 1 to 3
+(1, 9)
+[Ada]
+```
+
+The parts are read by name, taken apart in order, and copied with `with`, as a data value's fields
+are. The names are for the compiler, which refuses a `(high: int, low: int)` where a
+`(low: int, high: int)` is wanted; a printed value shows its parts alone. Declare a `data` type once
+the values deserve a name of their own, or methods. The
+[named tuples](/spec/types/#named-tuples) section of the specification has every rule.
+
 ## One type, several shapes
 
 A data type can have several **variants**, each with its own fields. A shape is a circle or a

@@ -260,6 +260,21 @@ saveAll(db: Db, rows: Vector[Row])
   at each call of `f`, not where `f` is made. The value's contextual parameters are then held to the
   expected ones as any parameters are, and their defaults are not used: a call of the value has no
   defaults to fall back on.
+- **Overloads that take blocks** are chosen by what the block's body needs of its section, by its
+  result, and by the types a lambda writes: beside `pick(body: (using A) -> int)` and
+  `pick(body: (using B) -> int)`, a block that calls a function `using x: B` reaches the second, and so
+  does `(using x: B) -> x.n`. An overload that takes an argument as it is written is chosen before one
+  that would make it a block's body: with `value(n: int)` and `value(body: (using A) -> int)`,
+  `value(3)` and `value(3 + 4)` call the first, and `value(a())`, where `a` needs an `A` no given is
+  for, the second. A lambda's `using` reaches the overload whose parameter is contextual,
+  and a parameter written without it one whose parameter is positional. A block each overload takes
+  alike makes the call ambiguous.
+- **A value of the type is not thrown away.** `rule` written for `rule()` in a block makes nothing run,
+  and so does a call that answers a block where a block of no value is expected
+  (`server(host, presets())`), so a contextual function value dropped where
+  [a `Result` may not be](/spec/errors/#a-result-is-not-dropped) is an error, where any other function
+  [is warned of](/spec/errors/#a-function-thrown-away-is-warned-of). `_ = rule` drops one on purpose, and
+  `defer rule` is warned of.
 - **Modes are part of the type.** `(using Tx) -> R` and `(Tx) -> R` are different types, as `(-> T)`
   and `(T)` are: a value of one is never one of the other, so a function taking a `Tx` by position
   is passed where a contextual one is expected as a lambda, `using tx -> f(tx)`. A contextual
@@ -332,6 +347,8 @@ Each error is at the place a reader would change, and says what to write:
   `(using Tx) -> int`: write it after `using`, as in `using tx ->`, or leave it out, and the body finds
   the `Tx` as a given". A placeholder's `_` has no name to write there, so it is told "name it after
   `using`, as in `using tx ->`".
+- *a block thrown away*: "a `(using Page) -> unit` is discarded here, and never runs; call it with
+  `()`, or write `_ = …` to drop it on purpose".
 - *`using` at a declared function*: "`using` before an argument passes the contextual parameters of a
   function value; `insert` passes each of its `using` section by name: `tx = …`".
 

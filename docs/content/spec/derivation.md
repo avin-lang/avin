@@ -63,10 +63,41 @@ data FieldShape(
     fieldType: FieldType
 )
 
-data FieldType(name: string, moduleName: string, arguments: Vector[FieldType], parameter: bool)
+data FieldType(
+    name: string,
+    moduleName: string,
+    arguments: Vector[FieldType],
+    parameter: bool,
+    narrowing: Option[TypeNarrowing] = None,
+    partNames: Option[Vector[string]] = None
+)
+
+data TypeNarrowing(
+    base: FieldType,
+    interval: Option[TypeInterval],
+    hasPredicate: bool,
+    literals: Vector[TypeLiteral] = []
+)
+
+data TypeLiteral
+  StringLiteral(value: string)
+  IntegerLiteral(value: long)
+  CharLiteral(value: char)
+  BoolLiteral(value: bool)
+
+data TypeInterval
+  IntegerInterval(low: long, high: long)
+  RealInterval(low: real, high: real, highExcluded: bool)
+  CharInterval(low: char, high: char)
+
+typeOf[A]() -> FieldType // any type, in generic code the instance's
 
 impl FieldType
   isOption() -> bool // whether it is the core library's Option
+  root() -> FieldType // the type at the end of the chain of bases, or itself
+  interval() -> Option[TypeInterval] // what every value lies in: its own, or the nearest base's
+  literals() -> Vector[TypeLiteral] // every value of a type limited to listed ones, or empty
+  hasPredicate() -> bool // whether it or a base has a `where`
   text() -> string // as source writes it: Map[string, Vector[int]]
   qualifiedText() -> string // each named type after its module: avin.Map[string, app.Item]
 
@@ -90,10 +121,17 @@ impl FieldShape // and the same on TypeShape and VariantShape
     `avin`.
   - A type with no name is named for its form, in lower case, with the empty module: `tuple` with
     its items, `function` with its parameters and then its result, `union` with its members.
+  - `partNames` has the names of the parts of a [named tuple](/spec/types/#named-tuples), one for each
+    item, and is `None` for every other type. `text()` writes them, `(name: string, age: int)`.
+    `==`, `hash` and printing leave them out: a tuple is one type whatever its parts are called, so a
+    field's `(name: string, age: int)` is `==` to what `typeOf` answers for the tuple, which has no names.
   - A type alias is seen through; an opaque type is itself.
   - `parameter` is set where the type is one of its own type's parameters, `A` in `data Box[A](value:
     A)`: a shape is one for every instance of the type, so it names the parameter, not what an
     instance puts there. The walk below reaches the instance's type.
+  - `narrowing` says [what a ranged or predicate type admits](#what-a-ranged-type-admits), and [which
+    values a literal type has](#what-a-literal-type-admits), wherever in the field's type it stands: an
+    `Option[Pages]`'s argument has it.
 - **A shape is constant data.** The shapes of a type, its variants and its fields are module values
   private to the type's module, built only of literals, so the compiler makes them itself and writes
   them as read-only data: nothing runs before `main` to make them, and code reading a field of one
@@ -101,8 +139,8 @@ impl FieldShape // and the same on TypeShape and VariantShape
   has them where it derives a trait through a template or carries annotations, and no other does;
   every data type derives `Display` and `Debug` through the core library's templates unless it
   implements both itself, so every other data type has its shape.
-- The core library declares `TypeShape`, `VariantShape`, `FieldShape`, `Annotation`, `Shaped`, and
-  the visitor and builder traits below, in the prelude's module.
+- The core library declares `TypeShape`, `VariantShape`, `FieldShape`, `FieldType`, `TypeNarrowing`,
+  `TypeInterval`, `TypeLiteral`, `typeOf`, `Annotation`, `Shaped`, and the visitor and builder traits below, in the prelude's module.
 
 ## Derive templates
 
@@ -196,6 +234,47 @@ trait ShapePairVisitor
   // and field[F: Bound](f: FieldShape, a: F, b: F) -> Self
 ```
 
+A hook that passes a field's declared type on lets a codec see what a value does not keep, such as
+the names of a [named tuple](/spec/types/#named-tuples). The impl for tuples writes an object where
+the type it is given has names, and an array otherwise:
+
+```avin run
+trait Encode
+  encode(t: FieldType) -> string
+
+impl Encode for int
+  encode(t: FieldType) -> string = s"$self"
+
+impl[A: Encode, B: Encode] Encode for (A, B)
+  encode(t: FieldType) -> string =
+    val parts = [self.0.encode(t.arguments(0)), self.1.encode(t.arguments(1))]
+    t.partNames match
+      Some(names) -> names.zip(parts).map((n, p) -> s"\"$n\":$p").mkString("{", ",", "}")
+      None -> parts.mkString("[", ",", "]")
+
+data Fields(out: Vector[string])
+
+impl ShapeVisitor for Fields
+  variant(v: VariantShape) -> Fields = self
+
+impl Fields
+  field[F: Encode](f: FieldShape, value: F) -> Fields =
+    Fields(out :+ s"\"${f.name}\":${value.encode(f.fieldType)}")
+
+derive Encode for T
+  encode(t: FieldType) -> string = T.walk(self, Fields([])).out.mkString("{", ",", "}")
+
+data Box(size: (width: int, height: int), at: (int, int)) derives Encode
+
+data Shelf(box: Box) derives Encode
+
+main() = println(Shelf(Box((3, 4), (0, 9))).encode(FieldType("", "", [], false)))
+```
+
+```text output
+{"box":{"size":{"width":3,"height":4},"at":[0,9]}}
+```
+
 ### Describing a type
 
 `T.walkShape(v)` walks the type with no value in hand: for every variant, in declaration order, it
@@ -265,7 +344,8 @@ Box[string].id().text()            // Box[string]
 Box[int].id() == Box[string].id()  // false
 ```
 
-- **Every argument is resolved**: `parameter` is set nowhere in it. A type argument of any form is
+- **Every argument is resolved**: `parameter` is set nowhere in it, and `partNames` is `None`, since an
+  instance is compiled without the names of tuples' parts. A type argument of any form is
   described as a field's declared type is, a tuple, a function type and a union by their forms, an
   alias seen through; a union is the same whatever order its members are written in.
 - **It is the instance's identity.** Two descriptions are `==` exactly where they describe one
@@ -275,6 +355,132 @@ Box[int].id() == Box[string].id()  // false
 - **It costs a read.** The description is made at compile time for each instance, as read-only
   data, and equal descriptions are one object; nothing runs to make it. A template keeping
   something per instance in a `static lazy val` keeps one for each instance, as above.
+
+Any other code asks the same of a type with the core library's function `typeOf[A]()`, which describes
+the type written, or in generic code the type `A` is in the instance compiled:
+
+```avin run
+describe[A](value: A) -> string = typeOf[A]().text()
+
+main()
+  println(describe([1, 2]))
+  println(describe(Some("a")))
+  println(typeOf[Map[string, int]]().arguments.length)
+```
+
+```text output
+Vector[int]
+Option[string]
+2
+```
+
+It is the type the program was compiled with, not a test of the value: at an `Any` it is `Any`.
+
+### What a ranged type admits
+
+A [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types) describes itself by what its
+declaration narrows, in `narrowing`: its `base`, the `interval` after `within` if there is one, and
+whether there is a `where`. So a library that writes a schema, a form or a database column reads the
+limits a program has already declared:
+
+```avin run
+type Percent = int within 0..100
+type Teen = Percent within 13..19
+type Even = Teen where self rem 2 == 0
+
+trait Limits
+  static limits() -> string
+
+derive Limits for T
+  static limits() -> string = T.shape.variants(0).fields.map(shown).mkString(", ")
+
+shown(f: FieldShape) -> string
+  val range = f.fieldType.interval() match
+    Some(IntegerInterval(low, high)) -> s"from $low to $high"
+    Some(i) -> i.text()
+    None -> "any"
+  s"${f.name}: ${f.fieldType.root().text()}, $range"
+
+data Form(score: Percent, age: Teen, seats: Even, count: int) derives Limits
+
+main()
+  println(Form.limits())
+  println(typeOf[Even]().hasPredicate())
+  println(typeOf[Even]().narrowing.map(n -> n.base.text()))
+```
+
+```text output
+score: int, from 0 to 100, age: int, from 13 to 19, seats: int, from 13 to 19, count: int, any
+true
+Some(Teen)
+```
+
+- **`narrowing` is the declaration's own.** `Teen`'s has the base `Percent` and the interval 13 to 19;
+  `Even`'s has the base `Teen`, no interval, and a predicate. `Percent`'s limits are found in `Teen`'s
+  `base`, so following `base` reaches the root.
+- **`interval()` is the interval a value lies in**: the type's own, or the nearest one down its bases,
+  which is the narrowest since each lies inside the next. `hasPredicate()` says whether any `where` on the
+  way must hold too, and `root()` names the type whose operations and encoding the values have.
+- **The ends are exact values** of the number type or `char` the interval orders: a `long` for every
+  integer type, a `real`, a `char`. Both are always there, `long.MaxValue` where the declaration says so. An
+  interval of integers or characters written `lo..<hi` is given by the last value it admits, `0..<8` as 0
+  to 7; only a `real` one keeps `highExcluded`, as no `real` is the last below another worth naming.
+- **Of a predicate it says only that there is one.** The rule is code, asked of a value with
+  `T.contains` or `T.admit`.
+- A distinct type narrows nothing, and is the root of a range over it. An [opaque
+  type](/spec/declarations/#opaque-types)'s `within` and `where` belong to its module, as its
+  representation does, and its description says nothing of them.
+- It is part of the description, so it costs what the description does: read-only data, and nothing runs to
+  make it. `==`, `hash` and printing leave it out, since a type's name, module and arguments already say
+  which type it is.
+
+### What a literal type admits
+
+A [literal type](/spec/unions/#literal-types) describes itself by its values, so a library can write
+them as a schema's enumeration, a form's choices or a column's check:
+
+```avin run
+type Method = "GET" | "POST"
+type Open = "auto" | int
+
+trait Choices
+  static choices() -> string
+
+derive Choices for T
+  static choices() -> string = T.shape.variants(0).fields.map(shown).mkString("\n")
+
+shown(f: FieldShape) -> string
+  val values = f.fieldType.literals()
+  val said = if values.isEmpty then "any" else values.map(v -> v.text()).mkString(", ")
+  s"${f.name}: ${f.fieldType.root().text()}, $said"
+
+data Request(method: Method, version: 1 | 2, path: string) derives Choices
+
+main()
+  println(Request.choices())
+  println(typeOf[Option[Method]]().arguments(0).literals())
+  println(typeOf[Open]().literals())
+```
+
+```text output
+method: string, "GET", "POST"
+version: int, 1, 2
+path: string, any
+[StringLiteral(GET), StringLiteral(POST)]
+[]
+```
+
+- **Each is a `TypeLiteral`**, holding the value itself, to be compared and printed; `text()` writes it
+  as source does. An integer is held as a `long`, and `root()` says whether it is an `int`'s.
+- **They stand in `narrowing.literals`**, whose `base` is the type the literals are of. A set of literals
+  is one type whatever order they are written in, so it has one description: its values, and its
+  `name`, are in the order the program first writes them.
+- **`literals()` is never a part of the answer.** It lists every value the type may have, or none. A
+  predicate type over a literal type has its base's, some of which its `where` may refuse, as
+  `hasPredicate()` says. A union of literals of several types, `"auto" | 0`, has them all, a member at a
+  time. A union with any other member, `"auto" | int`, has none, since a value may be neither; its
+  `arguments` describe each member, the literal one with its values.
+- `true | false` is `bool`, and lists nothing.
 
 ### Building a value
 
@@ -770,7 +976,7 @@ reported as any such pair is.
 - **No code is generated from a library's text.** A template is ordinary Avin, checked once; the
   compiler writes only the walk and the build, whose shape it already knows.
 - **No reading of types at run time.** A shape is constant data about one type; nothing looks a type
-  up by name or enumerates the program's types. A `FieldType` names a field's type and leads to no
+  up by name or enumerates the program's types. A `FieldType` describes a type and leads to no
   shape: a nested type is described through the walk, at its own type.
 - **No compile-time evaluation of library code.** A template cannot reject a misuse of its
   annotations while compiling, such as `@JsonOmit` on a field with no default; that failure shows

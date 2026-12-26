@@ -227,7 +227,9 @@ closes across the `exec`, as across a [command's](#commands) start. Its children
 `PATH`. `exec(program, args)` gives the new program this program's environment;
 `exec(program, args, environment)` gives it exactly `environment`, nothing inherited, and looks for
 a bare name on the `PATH` that holds, or the system's default search path where it holds none.
-`process.environment().updated("NAME", "value")` adds to this program's own.
+`process.environment().updated("NAME", "value")` adds to this program's own. A program's name, an
+argument, or a variable's name or value holding a zero byte is an `Err`, by the rule
+[commands](#commands) have.
 
 **`waitPid` and `tryWaitPid` wait for a child no `Child` holds**: one [detached](#commands), or one
 an earlier image of the process started before it became this program. They answer the
@@ -307,6 +309,14 @@ Environment changes apply in the order called; on a pipeline or a sequence the c
 
 **`a | b` is a pipeline**: `a`'s standard output is `b`'s standard input, the two running at once,
 and its status is `b`'s.
+
+**A zero byte is refused** ([proposed](/spec/decisions/#proposed)). A program reads the texts it is
+given only up to a zero byte, so a command whose program name, argument, directory, redirection's
+file, or variable's name or value holds one is not run: `run`, `output`, `lines` and `start` answer
+an `Err`, no part of a pipeline or a sequence starts and no file is opened. The message says which
+text it is and where the byte is, and shows nothing of the text, which may be a secret:
+`cannot run git: argument 2 holds a zero byte at byte 5`. A text given with `withInput` is read
+whole, and may hold any byte.
 
 **A setting on a command made of parts is every part's** ([proposed](/spec/decisions/#proposed)):
 a part runs in the command's directory and with its variables unless it sets its own, a time limit
@@ -1367,6 +1377,8 @@ with any iterator.
 ## `avin.fs`
 
 Files and directories. A file is read or written whole, in one call.
+A path holding a zero byte names no file: an operation on one is an `Err`, and `exists` and the
+questions like it answer `false`.
 
 ```avin
 import avin.fs
@@ -2118,8 +2130,9 @@ println(s"took ${time.monotonic() - start}")
 
 ## `avin.math`
 
-The elementary functions on `real`, and the constants `Pi` and `E`. They are functions
-of the module rather than methods, called through it or imported by name:
+The elementary functions on `real`, and the constants `Pi` and `E`. They are functions of the
+module, called through it or imported by name; [many are methods of a `real`](#the-methods-of-a-real)
+too:
 
 ```avin
 import avin.math
@@ -2160,15 +2173,39 @@ NaN, a pole gives the infinity its limit approaches, and the infinities go where
 (`sqrt` of positive infinity is positive infinity, `exp` of negative infinity is `0.0`). The limits
 of `real` itself, its infinities and NaN, are on the type: `real.PositiveInfinity`, `real.NaN`.
 
+### The methods of a `real`
+
+These functions are methods of every `real` too, with the same results, and need no import: `x.abs`,
+`x.sqrt`, `x.exp`, `x.expm1`, `x.log`, `x.log1p`, `x.sin`, `x.cos`, `x.tan`, `x.atan`, `y.atan2(x)`,
+`x.sinh`, `x.cosh`, `x.tanh`, `x.hypot(y)`, `x.pow(y)`, `x.copySign(s)` and `x.signBit`. The others,
+`floor`, `round` and `log10` among them, are functions alone.
+
+```avin run
+main()
+  println((-1.5).abs) // 1.5
+  println(3.0.hypot(4.0)) // 5
+  println([1.0, 4.0, 9.0].map(_.sqrt)) // [1, 2, 3]
+```
+
+```text output
+1.5
+5
+[1, 2, 3]
+```
+
+They are the type's own, so they are [found before](/spec/declarations/#which-method-a-call-finds) a
+method of the same name and parameter types that a trait gives `real`, and an
+[extension](/spec/declarations/#extensions) cannot declare one again.
+
 ### `Float`
 
-`Float` is the trait of the binary floating-point numbers, so code generic over one reaches the
-functions above as methods: `x.sqrt`, `y.atan2(x)`, `x.hypot(y)`, `x.pow(y)`, `exp`, `expm1`, `log`,
-`log1p`, `sin`, `cos`, `tan`, `atan`, `sinh`, `cosh`, `tanh`, `abs`, `copySign(s)` and `signBit`,
-beside `real`'s own `isNaN`, `isInfinite` and `isFinite`. It builds its constants with
+`Float` is the trait of the binary floating-point numbers, so code generic over one reaches
+[a `real`'s methods](#the-methods-of-a-real) on it, `isNaN`, `isInfinite` and `isFinite` among them.
+It builds its constants with
 `T.fromReal(x)`, `T.pi()`, `T.infinity()` and `T.nan()`, and it is a `Numeric` and a `Field`, so
 `T.zero`, `T.one`, the operators, `/` and `reciprocal` come with it. Each method is the function of the same name, with the same special
-values. `real` implements it, and once `avin.math` is imported its methods are a `real`'s: `2.0.sqrt`.
+values. `real` implements it with its own methods; the trait's static members are a `real`'s,
+`real.pi()`, where `avin.math` is imported.
 [`Complex`](/spec/types/#complex) bounds its elementary functions by it, and
 [`Quaternion`](/spec/types/#quaternion) its elementary functions and rotations.
 
@@ -5232,7 +5269,8 @@ number for a rarer verdict; `refusal()` answers it as an `Option[TlsRefusal]`, `
 error, and the `message` of the error and of the refusal names it ("the certificate is for another
 host", "the certificate has expired", "the certificate is not yet valid", "the certificate is not
 trusted", "the certificate was refused (code N)"); `Handshake(text)`, the two ends did not agree,
-as with a peer that does not speak TLS or ends the connection in the handshake; and
+as with a peer that does not speak TLS or ends the connection in the handshake, or the host's name
+holds a zero byte, which a certificate is never checked for; and
 `Credentials(text)`, a certificate or key given to this end cannot be used. `message` says it in
 words. Each `TlsStream`, `TlsClient`, `TlsServer`, `ReloadableTlsServer` and `ChoosingTlsServer` is sendable, a stream belonging to one thread
 at a time as a `TcpStream` does.
@@ -7166,7 +7204,8 @@ there), `wal` (`true`: a database that is written is put in write-ahead logging,
 the writer do not wait for one another), `busyTimeout` (5 seconds: how long a statement waits for a
 lock another connection holds before failing with `Busy`), `foreignKeys` (`true`: the schema's
 foreign keys are enforced), `statementCacheSize` (64) and `uri` (`false`: read the path as a `file:`
-URI with its parameters). A negative cache size or busy timeout is a `Misuse`. `close()` closes the
+URI with its parameters). A path holding a zero byte, a negative cache size and a negative busy
+timeout are each a `Misuse`. `close()` closes the
 connection; closing again does nothing, and any other use after it that answers a `Result` is a
 `Misuse`. `changes`, `totalChanges` and `lastInsertRowid` answer plain numbers, so on a closed
 connection each traps.

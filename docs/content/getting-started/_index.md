@@ -45,7 +45,7 @@ A missing tool is reported by name, with what installs it.
 
 Working on the compiler, the library or the runtime needs:
 
-- Sysl 0.21.0, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
+- Sysl 0.23.3 or later, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
   the repository: the repository is cloned into a directory named for its organization
   (`avin-lang/avin`), beside a `sysl-lang` directory holding `sysl-lang/parsing`
 - clang on `PATH`
@@ -393,6 +393,18 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
+A trap in an actor's code can come after its input has ended, when nothing is running any more, or
+only when a later input runs the earlier ones again. The next run in which it happens reports it,
+before what the newest input shows, and no run after that does. A trap in an earlier input that stops
+the program, such as one in a thread, refuses the newest input, so it is reported for each input it
+refuses, followed by a line saying so. `:reset` clears the session of what traps.
+
+```text
+avin: trap in Counter#1: division by zero
+  at an earlier input
+res3: int = 2
+```
+
 The compiler's warnings about an input are written as `avin check` writes them, before what the input
 shows, or beside its errors where it has some too:
 
@@ -516,9 +528,8 @@ inside, and a line that cannot be made to fit, a long name or string, is left as
 written one item per line, its opening bracket ending a line and its closing one starting one,
 stays that way though it would fit, and a list written on one line that fits stays on it. A parameter
 list with comments above its parameters or after them is written one parameter per line, laid out as it
-would be without them. A comma
-after the last item is left out where the closing bracket follows it on the same line, except in a
-tuple of one item, `(x,)`, which the comma makes.
+would be without them, and so is a tuple whose parts have names. A comma after the last item is left
+out where the closing bracket follows it on the same line.
 
 The width is the package's to choose, in its `avin.hocon`, and `--width` chooses it for one run:
 

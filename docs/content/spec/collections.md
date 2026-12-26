@@ -1740,6 +1740,28 @@ for x in xs, y = f(x) if p(y) yield h(y)
 xs.map(x -> (x, f(x))).withFilter(pair -> p(pair.1)).map(pair -> h(pair.1))
 ```
 
+A guard may bind names with [`is`](/spec/operators-and-control-flow/#is), and everything after it sees
+them: the later guards, definitions and generators, and the yielded value. The answer of a filter's
+function is only a `bool`, so from the first such guard on, the rest of the generator's clauses are
+one function of the element, nested as a loop's are, and the source's `flatMap` keeps what that
+function makes. The guard is tested once for each element, the kind of the result is the one the
+comprehension has without it, and what follows it runs for one element before the next is tested:
+
+```avin
+for w in words if table.get(w) is Some(n), k = n + 1 if k > 3 yield w * k
+words.flatMap(w ->
+  if table.get(w) is Some(n)
+    val k = n + 1
+    if k > 3 then Some(w * k) else None
+  else None)
+```
+
+Where another generator follows, the function gives its elements, or none where a guard failed. A
+source that is neither an `Iterable` nor an `Option` has no empty value to answer with, so three
+calls take the place of `flatMap`: `map` tests the guards and holds what is left to do in an option,
+`filter` keeps the elements whose guards held, and `map`, or `flatMap` where a generator follows,
+does the rest.
+
 A definition binds in its generator's scope, as a `val` does in a block: it may not bind a name the
 generator or an earlier definition after it binds, though a later generator may bind any name again.
 A comprehension starts with a generator.

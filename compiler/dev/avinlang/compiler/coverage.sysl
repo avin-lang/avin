@@ -31,6 +31,8 @@ struct CoverageNarrowing
     bounded: bool
     low: string
     high: string
+    /** The values of a literal type, as `literal_key` writes them; none for any other type. */
+    literals: Buf[string]
 
 /** Whether the clauses of a function cover every combination of arguments of the parameter
  * types; a clause counts when one of its bodies has no guard. */
@@ -69,7 +71,7 @@ clause_arms(clauses: Buf[TClause]) -> Buf[TArm]
 
 /** Whether coverage splits a value of type `t` into cases it can name: the variants of a data type,
  * the members of a union, `true` and `false`. */
-names_cases(t: &Type, data: CoverageTypes) -> bool = !(*t is Tuple(_)) && cases_of(t, buf(), data).len() > 0
+names_cases(t: &Type, data: CoverageTypes) -> bool = !is_tuple(t) && cases_of(t, buf(), data).len() > 0
 
 /** Whether the unguarded arms of a match on a value of type `ty` cover every value. */
 match_covers(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> bool
@@ -91,6 +93,13 @@ private enum Case
     VariantCase(index: usize, fields: Buf[&Type], binds: Buf[Equality])
     /** A member of a union: a union is covered when each of its members is. */
     MemberCase(member: &Type)
+    /** A value of a literal type over `string`: such a type is covered when each of its values is. */
+    TextCase(text: string)
+
+/** The values of the literal type `t`, or none where it is no literal type. */
+private literals_of(t: &Type, data: CoverageTypes) -> Buf[string] = *t match
+    Opaque(id, _, _, _) -> if id < data.narrowings.len() then data.narrowings[id].literals else buf()
+    _ -> buf()
 
 // The cases of a column of type `t`, the other columns being `rest`. A data type with refined
 // variants has only the variants possible at its instance: those whose result's equalities with it
@@ -99,9 +108,18 @@ private enum Case
 // where it may leave other variants impossible: the equalities of a row travel along it.
 private cases_of(t: &Type, rest: Buf[&Type], data: CoverageTypes) -> Buf[Case]
     var out: Buf[Case] = buf()
+    // A literal type over `string` or `bool` has a case for each of its values; one over an ordered
+    // type is covered by its values as a ranged type is (`domain_of`).
+    val literals = literals_of(t, data)
+    if literals.len() > 0
+        val root = unnarrowed(t, data)
+        for v in literals
+            if *root is Str then out.push(TextCase(v))
+            elif *root is Bool then out.push(BoolCase(v == "true"))
+        return out
     // A predicate type adds nothing to coverage: its cases are its base's.
     if narrowed_base(t, data) is Some(base) then return cases_of(base, rest, data)
-    *t match
+    *plain(t) match
         Union(members) ->
             for m in members
                 out.push(MemberCase(m))
@@ -184,8 +202,8 @@ private unify(s: *Unifying, a: &Type, b: &Type)
         bind_case(s, y, x)
         return
     if opaque_part(x) || opaque_part(y) then return
-    *x match
-        Tuple(xs) -> *y match
+    *plain(x) match
+        Tuple(xs) -> *plain(y) match
             Tuple(ys) -> unify_all(s, xs, ys)
             _ -> s.contradiction = true
         Function(xs, r, m) -> *y match
@@ -232,6 +250,7 @@ private fresh_after(types: Buf[&Type]) -> usize
 
 private coverage_types_in(t: &Type) -> usize = *t match
     TypeVar(o, _, _) -> if is_coverage_owner(o) then o - coverage_owner(0) + 1 else 0
+    Labeled(_, tuple) -> coverage_types_in(tuple)
     Tuple(items) -> fresh_after(items)
     Function(params, result, _) ->
         val n = fresh_after(params)
@@ -283,6 +302,11 @@ private matches_case(p: &TPattern, case: Case) -> bool = case match
         PVariant(i, _, _) -> i == index
         _ -> false
     MemberCase(member) -> member_part(p, member) is Some(_)
+    TextCase(text) -> p.kind match
+        PLiteral(constant) -> constant.kind match
+            StrConst(s) -> s == text
+            _ -> false
+        _ -> false
 
 // The part of a pattern on a union that applies to `member`.
 private member_part(p: &TPattern, member: &Type) -> Option[&TPattern] = p.kind match
@@ -307,6 +331,7 @@ private specialize(row: Row, case: Case) -> Row
                 for t in fields
                     items.push(TPattern(Span(0, 0), t, PWildcard))
         BoolCase(_) -> ()
+        TextCase(_) -> ()
     for i in 1..<row.items.len()
         items.push(row.items[i])
     Row(items)
@@ -328,6 +353,15 @@ private domain_of(t: &Type, data: CoverageTypes) -> Buf[Interval]
         Opaque(id, _, _, repr) ->
             if id >= data.narrowings.len() || !data.narrowings[id].narrows then return out
             val n = data.narrowings[id]
+            if n.literals.len() > 0
+                val root = unnarrowed(t, data)
+                if !(*root is Int(_) || *root is Char) then return out
+                for v in n.literals
+                    var at = out.len()
+                    while at > 0 && compare_signed(v, out[at - 1].low) < 0
+                        at -= 1
+                    out.insert(at, Interval(v, v))
+                return out
             val whole = domain_of(repr, data)
             if !n.bounded then return whole
             if whole.len() == 0 then out.push(Interval(n.low, n.high))
@@ -421,6 +455,24 @@ private printable_in(low: string, high: string) -> string
     if compare_signed(low, "126") <= 0 && compare_signed("32", high) <= 0
         return if compare_signed(low, "32") < 0 then "32" else low
     low
+
+/** A literal type's value `key`, as `literal_key` writes it, over `root`, spelled as the program writes
+ * it. */
+spell_literal(root: &Type, key: string) -> string = if *root is Str then show_expr(Expr(Span(0, 0), StringLit(key))) else spell_value(root, key)
+
+/** The literal type over `root` of the values `keys`, spelled as the program writes it. */
+literals_text(root: &Type, keys: Buf[string]) -> string
+    var text = ""
+    for key in keys
+        text = text + (if text == "" then "" else " | ") + spell_literal(root, key)
+    text
+
+/** The variant of the core library's `TypeLiteral` that holds a value of a literal type over `root`. */
+literal_variant(root: &Type) -> string = *root match
+    Str -> "StringLiteral"
+    Char -> "CharLiteral"
+    Bool -> "BoolLiteral"
+    _ -> "IntegerLiteral"
 
 // A value of an ordered scalar type written as a literal pattern.
 private spell_value(t: &Type, value: string) -> string
@@ -594,7 +646,7 @@ private witness(rows: Buf[Row], types: Buf[&Type], data: CoverageTypes, views: b
     if defaults.len() < rows.len()
         val domain = domain_of(types[0], data)
         if domain.len() > 0 then return witness_ordered(rows, domain, types[0], rest, data, views)
-        if compared_column(rows, views) then return witness_compared(rows, defaults, rest, data, views)
+        if literals_of(types[0], data).len() == 0 && compared_column(rows, views) then return witness_compared(rows, defaults, rest, data, views)
     val cases = cases_of(types[0], rest, data)
     if empty_column(types[0], cases, data) then return None
     if defaults.len() == rows.len() || cases.len() == 0 then return in_front("_", witness(defaults, rest, data, views))
@@ -825,6 +877,7 @@ private spell_case(t: &Type, case: Case, parts: Buf[string], data: CoverageTypes
         inner = inner + parts[i]
     val head = case match
         BoolCase(value) -> if value then "true" else "false"
+        TextCase(text) -> spell_literal(Str, text)
         // A member none of whose values is matched is named by a type pattern.
         MemberCase(member) -> if parts[0] == "_" then s"_: ${spell_member(member)}" else parts[0]
         VariantCase(index, _, _) -> *t match
@@ -866,7 +919,7 @@ missing_cases(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> Buf[MissingCas
     rows = expand_heads(rows)
     guarded = expand_heads(guarded)
     val cases = cases_of(ty, buf(), data)
-    if cases.len() == 0 || *ty is Tuple(_)
+    if cases.len() == 0 || is_tuple(ty)
         missing_case(arms, ty, data, true) match
             Some(case) -> out.push(MissingCase(case, guarded.len() > 0))
             None ->
@@ -894,7 +947,7 @@ missing_cases(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> Buf[MissingCas
  * without cases, a tuple, or a match with sequence patterns, whose gap `missing_case` names. */
 missing_variants(arms: Buf[TArm], ty: &Type, data: CoverageTypes) -> Buf[string]
     var out: Buf[string] = buf()
-    if *ty is Tuple(_) then return out
+    if is_tuple(ty) then return out
     var rows: Buf[Row] = buf()
     for arm in arms
         if arm.guard is Some(_) then continue
@@ -1106,6 +1159,7 @@ private case_fields(case: Case) -> Buf[&Type]
                 columns.push(t)
         MemberCase(member) -> columns.push(member)
         BoolCase(_) -> ()
+        TextCase(_) -> ()
     columns
 
 // An ordered column: the values `q` matches are cut, with every row's, into pieces each row matches

@@ -256,6 +256,52 @@ words_copies_cached()
     assert(!holds(fresh, "<program>.main"))
     assert_eq(third.llvm, clean(changed))
 
+// A function answering with a tuple whose parts have names, and a caller in another module reading one.
+private const NamedExtra: string = "module extra\n\nhelper(n: int) -> int = n + 100\n\nspan(n: int) -> (low: int, high: int) = (n, n + 1)\n"
+
+private const NamedMain: string = "import extra.{helper, span}\n\nmain()\n    println(span(3).low)\n    println(helper(1))\n"
+
+@test("the names of a tuple's parts exchanged in one module lower the function of another that reads one by its name, and a name changed that none reads lowers no caller")
+named_parts_cached()
+    val dir = make_temp_dir("avin-ic").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, NamedMain, Geo, NamedExtra)
+    val first = cached(files, dir + "/cache")
+    assert_eq(first.llvm, clean(files))
+    val other = program_of(dir, NamedMain, Geo, edited(NamedExtra, "high: int", "top: int"))
+    val second = cached(other, dir + "/cache")
+    assert(!holds(lowered_of(second).fresh, "<program>.main"))
+    assert_eq(second.llvm, clean(other))
+    val exchanged = program_of(dir, NamedMain, Geo, edited(NamedExtra, "low: int, high: int", "high: int, low: int"))
+    val third = cached(exchanged, dir + "/cache")
+    val fresh = lowered_of(third).fresh
+    assert(holds(fresh, "<program>.main"))
+    assert(!holds(fresh, "extra.helper"))
+    assert_eq(third.llvm, clean(exchanged))
+
+// A generic function type's shape has the names of its tuples' parts, and a part here has a literal type.
+private const NamedShapeExtra: string = "module extra\n\ntype Kind = \"a\" | \"b\"\n\ntype Tagged = [T] -> (T) -> (item: T, kind: Kind)\n\nhelper(n: int) -> int = n + 100\n\ntagged(k: Kind) -> Tagged = [T] -> (x: T) -> (x, k)\n"
+
+private const NamedShapeMain: string = "import extra.{helper, tagged, Tagged}\n\nboth(f: Tagged) -> string = f(\"x\").item + f(1).kind\n\nmain()\n    println(both(tagged(\"b\")))\n    println(both([T] -> (x: T) -> (item = x, kind = \"a\")))\n    println(helper(1))\n"
+
+@test("a part's name in a generic function type, its place or its literal type's set edited gives a clean build's text")
+named_parts_in_shapes_cached()
+    val dir = make_temp_dir("avin-ic").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, NamedShapeMain, Geo, NamedShapeExtra)
+    assert_eq(cached(files, dir + "/cache").llvm, clean(files))
+    val warm = cached(files, dir + "/cache")
+    assert_eq(warm.llvm, clean(files))
+    assert(holds(lowered_of(warm).reused, "extra.helper"))
+    val renamed = "[T] -> (T) -> (value: T, kind: Kind)"
+    val edits = [
+        (edited(edited(NamedShapeMain, ".item", ".value"), "item =", "value ="), edited(NamedShapeExtra, "[T] -> (T) -> (item: T, kind: Kind)", renamed)),
+        (NamedShapeMain, edited(NamedShapeExtra, "\"a\" | \"b\"", "\"a\" | \"b\" | \"c\"")),
+        (NamedShapeMain, edited(NamedShapeExtra, "(x, k)", "(kind = k, item = x) match\n    (kind = j, item = i) -> (i, j)"))]
+    for (main, extra) in edits
+        val changed = program_of(dir, main, Geo, extra)
+        assert_eq(cached(changed, dir + "/cache").llvm, clean(changed))
+
 @test("a lambda's body edited lowers the lambda and none of the other modules' functions")
 lambda_body_edit()
     val fresh = edit_lowers(edited(Main, "val add = (x: int) -> x + k", "val add = (x: int) -> x * k"), Geo, Extra)
@@ -1108,6 +1154,55 @@ reused_generic_slots_in_the_other_order()
     val after = Count + "\n" + Show + "\nmain()\n    println(count([\"2\"]))\n    println(show([[\"x\", \"y\"]]))\n"
     rebuild_prints(before, PlainGeo, PlainExtra, after, PlainGeo, PlainExtra, "<program>.count", "2\n[<x>|<y>]\n")
 
+// Code holding a ranged type's description holds its interval, which no other text of the type shows: an
+// edit of the interval alone, or of the predicate being there, lowers that code again.
+
+/** A module whose ranged type is declared as `declared`, with a data type of a field of it. */
+private ranged_geo(declared: string) -> string = "module geo\n\ntype Percent = " + declared + "\n\ntype Few = int within 1..3\n\ndata Score(points: Percent, few: Few)\n\ntrait Fields\n    static fields() -> Vector[FieldType]\n\nderive Fields for T\n    static fields() -> Vector[FieldType] = T.shape.variants(0).fields.map(f -> f.fieldType)\n\ndata Kept(points: Percent) derives Fields\n"
+
+private const RangedMain: string = "import geo.{Percent, Few, Kept}\n\nlimits[A]() -> string\n    val t = typeOf[A]()\n    t.interval().map(i -> i.text()).getOrElse(\"any\") + (if t.hasPredicate() then \" and a rule\" else \"\")\n\nmain()\n    println(limits[Percent]())\n    println(limits[Few]())\n    println(typeOf[Vector[Percent]]().arguments(0).interval())\n    println(Kept.fields() == [typeOf[Percent]()])\n"
+
+private ranged_edit_prints(before: string, after: string, want: string) =
+    rebuild_prints(RangedMain, ranged_geo(before), PlainExtra, RangedMain, ranged_geo(after), PlainExtra, "", want)
+
+@test("a ranged type's interval edited is what a description says after a warm build")
+description_after_interval_edit() =
+    ranged_edit_prints("int within 0..100", "int within 0..50", "0..50\n1..3\nSome(IntegerInterval(0, 50))\ntrue\n")
+
+@test("a `real` interval that comes to leave its high end out says so after a warm build")
+description_after_exclusion_edit() =
+    ranged_edit_prints("real within 0.0..1.0", "real within 0.0..<1.0", "0..<1\n1..3\nSome(RealInterval(0, 1, true))\ntrue\n")
+
+@test("a predicate added to a ranged type is in its description after a warm build")
+description_after_predicate_edit() =
+    ranged_edit_prints("int within 0..100", "int within 0..100 where self != 7", "0..100 and a rule\n1..3\nSome(IntegerInterval(0, 100))\ntrue\n")
+
+@test("a literal type's values reordered, or changed, are what a description says after a warm build")
+description_after_literal_edit()
+    val main = "import geo.{Method, Kept}\n\nlisted[A]() -> string = typeOf[A]().literals().map(v -> v.text()).mkString(\" \")\n\nmain()\n    println(listed[Method]())\n    println(Kept.fields()(0).literals().map(v -> v.text()).mkString(\" \"))\n"
+    val geo = "module geo\n\ntype Method = \"GET\" | \"PUT\"\n\ntrait Fields\n    static fields() -> Vector[FieldType]\n\nderive Fields for T\n    static fields() -> Vector[FieldType] = T.shape.variants(0).fields.map(f -> f.fieldType)\n\ndata Kept(method: Method) derives Fields\n"
+    for after in ["\"PUT\" | \"GET\"", "\"GET\" | \"POST\"", "\"GET\" | \"PUT\" | \"HEAD\""]
+        val told = after.replace_all(" | ", " ")
+        rebuild_prints(main, geo, PlainExtra, main, edited(geo, "\"GET\" | \"PUT\"", after), PlainExtra, "", s"$told\n$told\n")
+
+@test("a base's interval edited is in the description of the type over it after a warm build")
+description_after_base_edit()
+    val main = "import geo.Teen\n\nmain()\n    println(typeOf[Teen]().narrowing.map(n -> n.base.interval()))\n"
+    val geo = "module geo\n\ntype Percent = int within 0..100\n\ntype Teen = Percent within 13..19\n"
+    rebuild_prints(main, geo, PlainExtra, main, edited(geo, "0..100", "0..99"), PlainExtra, "", "Some(Some(IntegerInterval(0, 99)))\n")
+
+@test("a ranged type's edited interval lowers the code compiled for the type and none of another ranged type's own functions")
+interval_edit_lowers_its_readers()
+    val dir = make_temp_dir("avin-ic-range").unwrap()
+    defer _ = remove_dir_all(dir)
+    _ = cached(program_of(dir, RangedMain, ranged_geo("int within 0..100"), PlainExtra), dir + "/cache")
+    val second = cached(program_of(dir, RangedMain, ranged_geo("int within 0..99"), PlainExtra), dir + "/cache")
+    val lowered = lowered_of(second)
+    assert(holds(lowered.fresh, "geo.Percent.is"))
+    assert(holds(lowered.fresh, "<program>.limits[opaque geo.Percent[]].lambda#1"))
+    assert(holds(lowered.reused, "geo.Few.is"))
+    assert(holds(lowered.reused, "geo.Few.entry"))
+
 // A value built of constants inside a function is made at compile time, and a reused function's
 // code names each such object by its name. An object holding a real used to be named by its place
 // among every such object the build had made so far, so a build that made another one first gave a
@@ -1678,3 +1773,31 @@ hidden_pack_removed_with_test_file()
     val again = avin_in(bin, dir, "", ["test", prog])
     assert_eq(again.status, 0, again.text)
     assert(again.text.contains("2 passed, 0 failed"), again.text)
+
+// Generic function values: one made in another module, one that captures, one given by a function's
+// name, and one in a generic function, each called at types its maker does not know.
+private const GenericMain: string = "import extra.{helper, tagged, Same}\n\nsame[T](x: T) -> T = x\n\nboth(f: Same) -> (int, string) = (f(1), f(\"a\"))\n\nmain()\n    var calls = 0\n    val counting: Same = [T] -> (x: T) ->\n        calls += 1\n        x\n    println(both(counting))\n    println(calls)\n    println(both(same))\n    println(tagged(2.5)(helper(1)))\n    println(tagged(\"s\")('c'))\n"
+
+private const GenericExtra: string = "module extra\n\ntype Same = [T] -> (T) -> T\n\nhelper(n: int) -> int = n + 100\n\ntagged[B](b: B) -> [T] -> (T) -> (T, B) = [T] -> (x: T) -> (x, b)\n"
+
+@test("generic function values are read back from the cache with a clean build's text, and an edit to one's body, or one more written before it, gives a clean build's text")
+generic_values_cached()
+    val dir = make_temp_dir("avin-ic").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, GenericMain, Geo, GenericExtra)
+    val first = cached(files, dir + "/cache")
+    assert_eq(first.llvm, clean(files))
+    val second = cached(files, dir + "/cache")
+    assert_eq(second.llvm, clean(files))
+    assert(lowered_of(second).reused.len() > 0)
+    val edits = [
+        edited(GenericMain, "calls += 1", "calls += 2"),
+        edited(GenericMain, "    println(calls)\n", "    println(both([T] -> (x: T) -> x))\n"),
+        edited(GenericMain, "    var calls = 0\n", "    println(both([T] -> (x: T) -> x))\n    var calls = 0\n"),
+        edited(GenericMain, "f(\"a\")", "f(\"b\" + \"c\")"),
+        edited(GenericMain, "('c')", "(true)")]
+    for main in edits
+        val changed = program_of(dir, main, Geo, GenericExtra)
+        assert_eq(cached(changed, dir + "/cache").llvm, clean(changed))
+    val moved = program_of(dir, GenericMain, Geo, edited(GenericExtra, "(x, b)", "(x, helper(1) match\n    _ -> b)"))
+    assert_eq(cached(moved, dir + "/cache").llvm, clean(moved))

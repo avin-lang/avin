@@ -1,0 +1,202 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, set_permissions, write_text}
+import sysl.text.parse_int
+
+// How a build runs several clangs: how many at once, what is kept where one fails, and what is said.
+
+// A clang that compiles nothing, in `dir`. A unit's text is `unit <n> <how>`, and compiling it writes
+// `object <n>`. `<how>` is `ok`, or `after<k>`, which goes on once unit `<k>` has ended and been
+// waited for, or `fail`, or `failafter<k>`, or `gone`, which takes the clang itself away. Once
+// `<dir>/mended` exists every unit is `ok`. Each run adds its unit to `<dir>/ran`, and how many were
+// running with it to `<dir>/counts`.
+private stand_in(dir: string) -> string
+    val clang = dir + "/clang"
+    make_dir_all(dir + "/live").unwrap()
+    val text = "#!/bin/sh\nD='" + dir + "'\n" +
+        "if [ \"$1\" = --version ]; then echo 'stand-in 1'; exit 0; fi\n" +
+        "read word n how < \"$6\"\n" +
+        "echo $$ > \"$D/live/$n\"\n" +
+        "echo $$ > \"$D/pid-$n.new\"; mv \"$D/pid-$n.new\" \"$D/pid-$n\"\n" +
+        "echo $(ls \"$D/live\" | wc -l) >> \"$D/counts\"\n" +
+        "echo $n >> \"$D/ran\"\n" +
+        "if [ -f \"$D/mended\" ]; then how=ok; fi\n" +
+        "case $how in\n" +
+        "  *after*)\n" +
+        "    other=\"$D/pid-${how##*after}\"\n" +
+        "    tries=0\n" +
+        "    while [ ! -f \"$other\" ] || kill -0 $(cat \"$other\" < /dev/null) 2> /dev/null; do\n" +
+        "      tries=$((tries + 1))\n" +
+        "      if [ $tries -gt 1500 ]; then rm \"$D/live/$n\"; echo \"unit $n waited in vain\" >&2; exit 3; fi\n" +
+        "      sleep 0.02\n" +
+        "    done ;;\n" +
+        "  gone) mv \"$0\" \"$0.away\" ;;\n" +
+        "  ok) sleep 0.05 ;;\n" +
+        "esac\n" +
+        "echo \"object $n\" > \"$8\"\n" +
+        "rm \"$D/live/$n\"\n" +
+        "case $how in fail*) echo \"unit $n is wrong\" >&2; exit 1 ;; esac\n"
+    write_text(clang, text).unwrap()
+    set_permissions(clang, 493u32).unwrap()
+    clang
+
+private units_of(hows: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for i in 0..<hows.len
+        out.push(s"unit $i ${hows[i]}\n")
+    out
+
+private lines_of(file: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for line in read_text(file).unwrap_or("").split("\n")
+        if line != "" then out.push(line)
+    out
+
+// How many of `lines` are `line`.
+private times(lines: Buf[string], line: string) -> int
+    var n = 0
+    for l in lines
+        if l == line then n += 1
+    n
+
+// Checks that `cache` holds `count` whole objects and nothing else, and that no clang is running.
+private settled(dir: string, cache: string, count: usize)
+    val kept = entries(cache).unwrap()
+    assert_eq(kept.len(), count)
+    for name in kept
+        assert(name.ends_with(".o"), name)
+        assert(!is_pending_name(name), name)
+    assert_eq(entries(dir + "/live").unwrap().len(), 0)
+
+@test("with more units than processors, no more clangs run at once than there are processors, and the objects are in the units' order")
+units_run_no_more_than_jobs_at_once()
+    for jobs in [1, 2, 3]
+        val dir = make_temp_dir("avin-clangs").unwrap()
+        defer _ = remove_dir_all(dir)
+        val clang = stand_in(dir)
+        val units = units_of(["ok", "ok", "ok", "ok", "ok", "ok", "ok"])
+        val made = compile_units(clang, units, dir, "-O0", dir + "/units", "machine", jobs = jobs).unwrap()
+        assert_eq(made.compiled, 7)
+        for i in 0..<7usize
+            assert_eq(read_text(made.objects[i]).unwrap(), s"object $i\n")
+        val counts = lines_of(dir + "/counts")
+        assert_eq(counts.len(), 7)
+        for c in counts
+            assert(parse_int(c.trim()).unwrap() <= jobs, c)
+        settled(dir, dir + "/units", 7)
+
+@test("the next clang starts when any ends, not only the first started")
+next_unit_starts_when_any_ends()
+    val dir = make_temp_dir("avin-clangs").unwrap()
+    defer _ = remove_dir_all(dir)
+    // The first goes on only once the fourth has ended and been waited for, which is before the last can
+    // start, so the others go through the other place.
+    val made = compile_units(stand_in(dir), units_of(["after3", "ok", "ok", "ok", "ok"]), dir, "-O0", dir + "/units", "machine", jobs = 2).unwrap()
+    assert_eq(made.compiled, 5)
+    settled(dir, dir + "/units", 5)
+
+@test("where units fail the first in order is reported, none is started after, those running are waited for, and what compiled is kept for the next build")
+failed_unit_keeps_the_others()
+    val dir = make_temp_dir("avin-clangs").unwrap()
+    defer _ = remove_dir_all(dir)
+    val clang = stand_in(dir)
+    val cache = dir + "/units"
+    // Unit 2 fails first, with units 0 and 1 running: 1 fails after it, and 0 compiles.
+    val units = units_of(["after2", "failafter2", "fail", "ok", "ok", "ok"])
+    val said = compile_units(clang, units, dir, "-O0", cache, "machine", jobs = 3) match
+        Ok(_) -> "compiled"
+        Err(message) -> message
+    assert(said.starts_with("clang failed on codegen unit 1: "), said)
+    assert(said.contains("unit 1 is wrong"), said)
+    assert(!said.contains("unit 2"), said)
+    assert_eq(lines_of(dir + "/ran").len(), 3)
+    settled(dir, cache, 1)
+    // The same build again, the fault gone: the unit that compiled is not compiled again.
+    write_text(dir + "/mended", "").unwrap()
+    val made = compile_units(clang, units, dir, "-O0", cache, "machine", jobs = 3).unwrap()
+    assert_eq(made.compiled, 5)
+    val ran = lines_of(dir + "/ran")
+    assert_eq(ran.len(), 8)
+    assert_eq(times(ran, "0"), 1)
+    assert_eq(times(ran, "1"), 2)
+    for i in 0..<6usize
+        assert_eq(read_text(made.objects[i]).unwrap(), s"object $i\n")
+    settled(dir, cache, 6)
+
+@test("one failed unit of many, room for all: every other is kept, and only it is compiled again")
+only_the_failed_unit_again()
+    val dir = make_temp_dir("avin-clangs").unwrap()
+    defer _ = remove_dir_all(dir)
+    val clang = stand_in(dir)
+    val units = units_of(["fail", "ok", "ok", "ok"])
+    assert(compile_units(clang, units, dir, "-O0", dir + "/units", "machine", jobs = 4).is_err())
+    settled(dir, dir + "/units", 3)
+    write_text(dir + "/mended", "").unwrap()
+    assert_eq(compile_units(clang, units, dir, "-O0", dir + "/units", "machine", jobs = 4).unwrap().compiled, 1)
+    settled(dir, dir + "/units", 4)
+
+@test("a clang that cannot be started is reported, and the units compiled before it are kept")
+clang_gone_between_units()
+    val dir = make_temp_dir("avin-clangs").unwrap()
+    defer _ = remove_dir_all(dir)
+    val said = compile_units(stand_in(dir), units_of(["gone", "ok", "ok"]), dir, "-O0", dir + "/units", "machine", jobs = 1) match
+        Ok(_) -> "compiled"
+        Err(message) -> message
+    assert(said.starts_with("cannot run `" + dir + "/clang`"), said)
+    assert_eq(lines_of(dir + "/ran").len(), 1)
+    settled(dir, dir + "/units", 1)
+
+@test("a unit whose text cannot be written is reported with no clang started")
+unit_text_not_written()
+    val dir = make_temp_dir("avin-clangs").unwrap()
+    defer _ = remove_dir_all(dir)
+    val clang = stand_in(dir)
+    // The second unit's file is a directory.
+    make_dir_all(dir + "/cgu1.ll").unwrap()
+    val said = compile_units(clang, units_of(["ok", "ok"]), dir, "-O0", dir + "/units", "machine") match
+        Ok(_) -> "compiled"
+        Err(message) -> message
+    assert(said.starts_with(dir + "/cgu1.ll: "), said)
+    assert(!exists(dir + "/ran"))
+    settled(dir, dir + "/units", 0)
+
+// `sh -c` with each of `scripts`.
+private shells(scripts: []const string) -> Buf[Buf[string]]
+    var out: Buf[Buf[string]] = buf()
+    for s in scripts
+        var args: Buf[string] = buf()
+        args.push("-c")
+        args.push(s)
+        out.push(args)
+    out
+
+@test("run_at_once answers in order, goes on past a failure unless told to stop, and takes no commands and no places")
+run_at_once_answers_in_order()
+    val scripts = ["echo a", "echo b >&2; exit 4", "echo c", "echo d"]
+    for jobs in [0, 1, 2, 4, 9]
+        val all = run_at_once("/bin/sh", shells(scripts), jobs, false)
+        assert_eq(all.len(), 4)
+        assert_eq(all[0].unwrap().unwrap().text, "a\n")
+        assert(!all[1].unwrap().unwrap().status.ok())
+        assert_eq(all[1].unwrap().unwrap().err.unwrap(), "b\n")
+        assert_eq(all[2].unwrap().unwrap().text, "c\n")
+        assert_eq(all[3].unwrap().unwrap().text, "d\n")
+    val stopped = run_at_once("/bin/sh", shells(scripts), 1, true)
+    assert(stopped[1].is_some())
+    assert(stopped[2].is_none())
+    assert(stopped[3].is_none())
+    assert_eq(run_at_once("/bin/sh", shells([]), 2, true).len(), 0)
+
+@test("run_at_once hears every end of many short programs")
+run_at_once_hears_every_end()
+    var commands: Buf[Buf[string]] = buf()
+    for i in 0..<120
+        var args: Buf[string] = buf()
+        args.push("-c")
+        args.push(s"echo $i")
+        commands.push(args)
+    val said = run_at_once("/bin/sh", commands, 5, true)
+    for i in 0..<120usize
+        assert_eq(said[i].unwrap().unwrap().text, s"$i\n")
