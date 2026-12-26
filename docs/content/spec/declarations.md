@@ -2344,7 +2344,9 @@ main() = println(s"${circleArea(Circle(2))}")
   alone: a declaration of the file's module or another import under the same name is an error at the
   import, and a local, parameter or member of the enclosing class named like the module hides it.
   Importing `a.b` makes only `a.b` reachable, not its submodules; each module named in code is
-  imported.
+  imported. That holds for a type as for a value, wherever a type or a pattern stands: with only
+  `import a.b.Point`, or with `a.b` imported as `c`, neither `b.Point` nor `a.b.Point` is a name of
+  the file, and a file of `a.b` itself writes `Point`. The error says which import or name to write.
 - **`self` in an import's braces is the module itself**: `import a.b.{self, X}` binds the module as
   `b` and its `X`, as `import a.b` and `import a.b.{X}` do together, and `import a.b.{self as c, X}`
   binds the module as `c`. It stands anywhere in the list, and every rule of the two imports holds.

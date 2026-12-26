@@ -1406,10 +1406,12 @@ exported_value(c: *Checker, key: string) -> bool = c.global_names.get(key) match
 /** Whether variant `v` may be seen from another module: its type may. */
 exported_variant(c: *Checker, v: VariantRef) -> bool = exported_type(c, qualified(c.data[v.data].module_name, c.data[v.data].name))
 
-/** The qualified name a bare `name` denotes in a unit: its own module's declaration of that name,
- * else the one the file imports under it, else the core library's public one. The nearer hides the
- * farther whatever kind each is, so a module's function hides a core library type of its name. When
- * none exists, the module's own, which no table holds, so the use is reported as unknown. */
+/** The qualified name a `name` denotes in a unit. A bare one is its own module's declaration of that
+ * name, else the one the file imports under it, else the core library's public one. The nearer hides
+ * the farther whatever kind each is, so a module's function hides a core library type of its name.
+ * When none exists, the module's own, which no table holds, so the use is reported as unknown. A
+ * dotted one is reached through a module the file imports whole or is a machine's `Door.State`;
+ * otherwise it is "", which nothing has, even where a declaration's qualified name is spelled so. */
 resolve_name(c: *Checker, unit: usize, name: string) -> string
     if name.starts_with(CorePrefix) then return qualified(CoreModule, name[CorePrefix.bytes.len..])
     val scope = c.files[unit]
@@ -1420,21 +1422,20 @@ resolve_name(c: *Checker, unit: usize, name: string) -> string
     if dot is Some(k)
         if scope.modules.get(name[0..<k]) is Some(module_path)
             val key = exported_path(c, module_path, name[k + 1..])
-            if declared(c, key) && exported(c, key) then return key
-            return name
+            if declared(c, key) && exported(c, key) && (!name[k + 1..].contains(".") || is_member(c, key)) then return key
+            return ""
         // `Door.State`, the state type of a machine: declared in the file's own module, or in the
-        // module the file imports or exports `Door` from. Any other dotted name is a whole qualified
-        // name.
-        if name[k + 1..].contains(".") then return name
+        // module the file imports or exports `Door` from.
+        if name[k + 1..].contains(".") then return ""
         val own_member = qualified(scope.module_name, name)
-        if declared(c, own_member) then return own_member
+        if is_member(c, own_member) then return own_member
         if c.exports.get(qualified(scope.module_name, name[0..<k])) is Some(owner)
             val member = owner + name[k..]
-            if declared(c, member) && exported(c, member) then return member
+            if is_member(c, member) && exported(c, member) then return member
         if scope.imports.get(name[0..<k]) is Some(owner)
             val member = owner + name[k..]
-            if declared(c, member) && exported(c, member) then return member
-        return name
+            if is_member(c, member) && exported(c, member) then return member
+        return ""
     val own = qualified(scope.module_name, name)
     if declared(c, own) then return own
     // A name the module exports is one of its own, seen by each of its files.
@@ -1445,6 +1446,15 @@ resolve_name(c: *Checker, unit: usize, name: string) -> string
     val core = qualified(CoreModule, name)
     if declared(c, core) && exported(c, core) then return core
     own
+
+/** Whether `key` is what a declaration of a dotted name declares, a machine's state type `Door.State`
+ * or a value or a function made for it, rather than the `State` of a module whose path ends in
+ * `Door`. */
+private is_member(c: *Checker, key: string) -> bool
+    if c.types.get(key) is Some(id) then return c.data[id].name.contains(".")
+    if c.global_names.get(key) is Some(g) then return c.globals[g].name.contains(".")
+    if c.scope.get(key) is Some(ids) then return ids.len() > 0 && c.symbols[ids[0]].name.contains(".")
+    false
 
 /** The qualified name the name of a type, `name`, denotes in a unit, as `resolve_name` finds it, or "",
  * which nothing has, where the type is private to another module: the name may reach a public
@@ -1535,6 +1545,12 @@ failed_use(c: *Checker, unit: usize, name: string) -> bool
     if c.files[unit].failed.get(first) is None then return false
     count_reported(c)
     true
+
+/** Whether an error says why `name`, written at the start of `at` and found nowhere, names nothing: the
+ * failed import's that was to bring it in, or the one reported here for a name written through a
+ * module the file does not import. */
+name_unreached(c: *Checker, unit: usize, at: Span, name: string) -> bool =
+    failed_use(c, unit, name) || unimported_path(c, unit, at, name)
 
 /** Whether `name`, a value or a function the code being checked uses and nothing declares, is a failed
  * import's, or may be a member the enclosing class inherits from a parent whose import failed. */
@@ -3193,7 +3209,7 @@ private resolve_impl(c: *Checker, unit: usize, module_name: string, written_decl
         return invalid
     else
         if hidden_type(c, target_unit, path) is Some(p) then c.note(unit, d.target.span, hidden_message(p))
-        elif !failed_use(c, unit, path) then c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
+        elif !name_unreached(c, unit, d.target.span, path) then c.note_with(unit, d.target.span, s"unknown type `$path`", type_name_note(c, unit, path))
         return invalid
     // The arguments written on the type are the impl's parameters, in order.
     var in_order = written.len() == d.type_params.len()
@@ -5269,7 +5285,7 @@ private declare_fields(c: *Checker, unit: usize)
                     if c.class_types.get(resolve_name(c, unit, n)) is Some(_) then is_class = true
                 if !is_class
                     val named = parent_name(parent).unwrap_or("this")
-                    if !failed_use(c, unit, named) then c.note(unit, parent.span, s"`$named` is not a trait")
+                    if !name_unreached(c, unit, parent.span, named) then c.note(unit, parent.span, s"`$named` is not a trait")
                 elif declares_trait then c.note(unit, parent.span, "a trait may require only traits, not a class")
                 else c.note(unit, parent.span, "the superclass comes first after `:`, before the traits")
         if c.reported_count > sound then c.refused_parents.put(id.to_string(), true)
@@ -5393,7 +5409,7 @@ private superclass_of(c: *Checker, unit: usize, id: usize, parent: &Expr) -> Opt
             if c.types.get(key) is Some(_) || builtin_type(name) is Some(_)
                 c.note(unit, named.span, s"`$name` is not a class, so it cannot be extended")
             elif c.alias_names.get(key) is Some(a) then c.note(unit, named.span, s"`$name` is a type alias, for ${alias_shown(c, a)}; a class names its superclass and its traits themselves")
-            elif !failed_use(c, unit, name) then c.note(unit, named.span, s"`$name` is neither a class nor a trait")
+            elif !name_unreached(c, unit, named.span, name) then c.note(unit, named.span, s"`$name` is neither a class nor a trait")
             return None
     val s = c.classes[sid]
     if !is_open(c, sid)
@@ -7212,11 +7228,11 @@ private unseen_modules(c: *Checker, homes: Buf[string]) -> string
 private import_to_write(c: *Checker, home: string) -> string
     val refused = import_refused(c, home) match
         Some(why) -> why
-        None -> return s"`${whole_import(c, home)}`"
+        None -> return s"`${whole_import(c, unit_of(c), home)}`"
     for (alias, target) in c.exports
         val through = module_of_key(alias)
-        if module_of_key(target) == home && through != "" && import_refused(c, through) is None then return s"`${whole_import(c, through)}`"
-    s"`${whole_import(c, home)}`; $refused"
+        if module_of_key(target) == home && through != "" && import_refused(c, through) is None then return s"`${whole_import(c, unit_of(c), through)}`"
+    s"`${whole_import(c, unit_of(c), home)}`; $refused"
 
 /** Why the file being checked may not import module `home`, where its package's features or manifest
  * do not allow it. */
@@ -7225,24 +7241,36 @@ private import_refused(c: *Checker, home: string) -> Option[string]
         if fence.prefix == home || (!fence.exact && home.starts_with(fence.prefix + ".")) then return Some(fence.message)
     None
 
-/** An import of the whole of module `home` that the file being checked can hold: under the module's
- * last name, or that name with a number where the file has it already. */
-private whole_import(c: *Checker, home: string) -> string
-    val scope = c.files[unit_of(c)]
+/** An import of the whole of module `home` that the file `unit` can hold: under the module's last name,
+ * or that name with a number where the file has it already. */
+private whole_import(c: *Checker, unit: usize, home: string) -> string
+    val last = last_name(home)
+    val binding = free_binding(c, unit, home)
+    val renamed = if binding == last then "" else s" as $binding"
+    // A path that is a declaration too means the declaration, so the module is named by `self`.
+    if last != home && declared(c, home) then s"import $home.{self$renamed}" else s"import $home$renamed"
+
+/** The name `whole_import` binds module `home` to in the file `unit`. */
+private free_binding(c: *Checker, unit: usize, home: string) -> string
+    val scope = c.files[unit]
     val last = last_name(home)
     var binding = last
     var n = 2
     while declared(c, qualified(scope.module_name, binding)) || c.exports.get(qualified(scope.module_name, binding)) is Some(_) || scope.imports.get(binding) is Some(_) || scope.modules.get(binding) is Some(_) || scope.failed.get(binding) is Some(_)
         binding = s"$last$n"
         n += 1
-    val renamed = if binding == last then "" else s" as $binding"
-    // A path that is a declaration too means the declaration, so the module is named by `self`.
-    if last != home && declared(c, home) then s"import $home.{self$renamed}" else s"import $home$renamed"
+    binding
 
 private one_name(name: string) -> Buf[string]
     var out: Buf[string] = buf()
     out.push(name)
     out
+
+/** The first name of a dotted path. */
+private first_name(dotted: string) -> string
+    for k in 0..<dotted.bytes.len
+        if dotted.bytes[k] == u8('.') then return dotted[0..<k]
+    dotted
 
 /** The last name of a dotted path. */
 private last_name(dotted: string) -> string
@@ -20047,7 +20075,7 @@ resolve_type(c: *Checker, unit: usize, t: &TypeExpr) -> &Type = t.kind match
                 if path == "Nothing" && args.len() == 0 then return Nothing
                 c.variants.get(key) match
                     Some(_) -> c.note(unit, t.span, s"`$path` is a variant of ${variant_owners(c, key)}, not a type")
-                    None -> if !failed_use(c, unit, path) then c.note_with(unit, t.span, unknown_type_message(c, unit, path), type_name_note(c, unit, path))
+                    None -> if !name_unreached(c, unit, t.span, path) then c.note_with(unit, t.span, unknown_type_message(c, unit, path), type_name_note(c, unit, path))
                 ErrorType
     Tuple(items) ->
         var types: Buf[&Type] = buf()
@@ -21838,6 +21866,11 @@ private module_use(c: *Checker, e: &Expr) -> Option[&Expr]
             if c.files[unit].modules.get(m) is Some(module_path)
                 val key = through_exports(c, qualified(module_path, name))
                 if !declared(c, key)
+                    // A module beneath the one imported, which importing that does not reach.
+                    val beneath = qualified(module_path, name)
+                    if module_known(c, unit, beneath)
+                        c.note(unit, e.span, unimported_message(c, unit, beneath, ""))
+                        return Some(Expr(e.span, Invalid))
                     c.note_with(unit, e.span, s"module `$module_path` declares no `$name`", import_name_note(c, module_path, name))
                     return Some(Expr(e.span, Invalid))
                 if !exported(c, key)
@@ -21871,27 +21904,59 @@ private unimported_module(c: *Checker, e: &Expr, target: &Expr, name: string) ->
             break
     if !names_nothing(c, first) then return false
     val whole = qualified(path, name)
-    val itself = module_known(c, whole)
-    if !itself && !module_known(c, path) then return false
+    val itself = module_known(c, unit_of(c), whole)
+    if !itself && !module_known(c, unit_of(c), path) then return false
     val module_path = if itself then whole else path
     // The core library's own names need no import, so `avin.x` is told of as any unknown name is.
     if module_path == CoreModule then return false
-    var binding = module_path
-    for k in 0..<module_path.bytes.len
-        if module_path.bytes[k] == u8('.') then binding = module_path[k + 1..]
-    var imported = false
-    for (b, m) in c.files[unit_of(c)].modules
-        if m == module_path
-            binding = b
-            imported = true
-    val use = if itself then s"`$binding.name`, for a declaration `name` of it" else s"`$binding.$name`"
-    val how = if imported then s"which this file imports as `$binding`: write $use" else s"which a path does not reach without an import: write `import $module_path`, then $use"
-    c.note(unit_of(c), if itself then e.span else target.span, s"`$module_path` is a module, $how")
+    c.note(unit_of(c), if itself then e.span else target.span, unimported_message(c, unit_of(c), module_path, if itself then "" else name))
     true
 
+/** Reports `written`, a dotted name of a type, a variant or an extractor written at the start of `at`,
+ * where it goes through a module by a path the file imports no name for, as `unimported_module` does
+ * for an expression. After a module the file imports whole, only one beneath that is meant, which the
+ * import does not reach. False, with nothing reported, where no module of the program or the library
+ * has the path. */
+private unimported_path(c: *Checker, unit: usize, at: Span, written: string) -> bool
+    if !written.contains(".") || written.starts_with(CorePrefix) then return false
+    val first = first_name(written)
+    val whole = c.files[unit].modules.get(first)
+    val path = whole.unwrap_or(first) + written[first.bytes.len..]
+    // Of two modules the path goes through, `a` and `a.b`, the longer is meant, unless what is written
+    // after it is no declaration of it and what is written after the shorter is one of that.
+    var known = ""
+    var found = false
+    for k in 0..<path.bytes.len + 1
+        if k < path.bytes.len && path.bytes[k] != u8('.') then continue
+        val prefix = path[0..<k]
+        if whole is Some(m) && k <= m.bytes.len then continue
+        if !module_known(c, unit, prefix) then continue
+        val has = k < path.bytes.len && declared(c, exported_path(c, prefix, first_name(path[k + 1..])))
+        if has || !found then known = prefix
+        if has then found = true
+    if known == "" || known == CoreModule then return false
+    val itself = known == path
+    c.note(unit, if itself then at else Span(at.start, at.start + known.bytes.len + written.bytes.len - path.bytes.len), unimported_message(c, unit, known, if itself then "" else path[known.bytes.len + 1..]))
+    true
+
+/** What is said of a use of `name` of module `module_path`, or of the module itself where `name` is
+ * "", written by the module's whole path in a file that has no such name for it. */
+private unimported_message(c: *Checker, unit: usize, module_path: string, name: string) -> string
+    if module_path == c.files[unit].module_name
+        val own = if name == "" then "" else s": write `$name`"
+        return s"`$module_path` is the module this file is in, whose declarations are written by their names alone$own"
+    var binding = ""
+    for (b, m) in c.files[unit].modules
+        if m == module_path then binding = b
+    val imported = binding != ""
+    if !imported then binding = free_binding(c, unit, module_path)
+    val use = if name == "" then s"`$binding.name`, for a declaration `name` of it" else s"`$binding.$name`"
+    val how = if imported then s"which this file imports as `$binding`: write $use" else s"which a path does not reach without an import: write `${whole_import(c, unit, module_path)}`, then $use"
+    s"`$module_path` is a module, $how"
+
 // Whether the program or the standard library has a module `path`, imported by some file or not.
-private module_known(c: *Checker, path: string) -> bool =
-    module_exists(c, path) || contains_name(c.units[unit_of(c)].file.library_modules, path)
+private module_known(c: *Checker, unit: usize, path: string) -> bool =
+    module_exists(c, path) || contains_name(c.units[unit].file.library_modules, path)
 
 local_function(c: *Checker, name: string) -> Option[usize]
     var i = c.body.functions.len()
@@ -36294,7 +36359,7 @@ private super_choice(c: *Checker, p: SuperParents, types: Buf[&TypeExpr], at: Sp
     val named = c.class_types.get(resolve_name(c, unit, path))
     val found = named.unwrap_or(0)
     if named is None || p.base != Some(found) && !super_conforms(c, p, found)
-        if named is None && failed_use(c, unit, path) || failed_super(c) then return None
+        if named is None && name_unreached(c, unit, t.span, path) || failed_super(c) then return None
         if p.base is None && p.traits.len() == 0 then c.note(unit, at, no_super(c))
         else c.note(unit, t.span, s"`$path` is not the superclass or a trait of `${super_owner(c)}`")
         return None
@@ -42584,7 +42649,7 @@ private type_name_pattern(c: *Checker, p: &Pattern) -> Option[&Pattern]
             // A name spelled as a type or a variant is, or one under a module, was to be the failed
             // import's and binds nothing.
             if !is_capitalized(name) && !name.contains(".") then return None
-            return if failed_use(c, unit_of(c), name) then Some(Pattern(p.span, InvalidPattern)) else None
+            return if name_unreached(c, unit_of(c), p.span, name) then Some(Pattern(p.span, InvalidPattern)) else None
     if params > 0
         var written = name + "[int"
         for i in 1..<params do written = written + ", int"
@@ -43774,7 +43839,7 @@ private extractor_pattern(c: *Checker, p: &Pattern, path: string, args: Buf[&Pat
             elif hidden_value(c, unit, path) is Some(p) then c.note(unit, at, hidden_message(p))
             else alias_not_value(c, unit, path) match
                 Some(message) -> c.note(unit, at, message)
-                None -> if !failed_use(c, unit, path) then c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
+                None -> if !name_unreached(c, unit, at, path) then c.note_with(unit, at, s"`$path` is not a variant or an extractor", pattern_name_note(c, path))
             return failed_extractor(c, p, args, no_bind)
     val instances = extractor_instances(c, t)
     if instances.len() == 0
