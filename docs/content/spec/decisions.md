@@ -65,13 +65,15 @@ a decision changes, this page and the chapter change together.
 - An abstract method is a method without a body, allowed only in an `abstract` class; an abstract
   class cannot be instantiated, and every concrete subclass implements each abstract method.
 - A call through a receiver whose static type is an `open` or `abstract` class reaches the override
-  of the object's class; a call through a final class's type, and `super.m()`, are direct.
+  of the object's class; a call through a final class's type, and `super.m()`, are direct. `super`
+  names a trait's default as well as a superclass's method (settled by the user 2026-12-25, below).
 - `if` and `match` branches yielding different classes join to their nearest common superclass;
   where they have none, to the expected type when both conform to it, such as a trait.
 - A class implementing a trait's method marks it `override`, whether the trait's method is abstract
   or has a default body, as an override of a superclass's method is marked. A trait's methods are
   public. A trait may override a default of a trait it requires, marked `override` and with a body;
-  in every type conforming to it, its body replaces the default. Redeclaring a required trait's
+  in every type conforming to it, its body replaces the default, of each required trait that has the
+  method. Redeclaring a required trait's
   method without `override` is an error.
 - A class conforms to a trait once: two different type argument lists for one trait, reached by any
   paths, are an error. A trait's own default bodies count as inherited implementations, so a
@@ -20663,7 +20665,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
   a field at another instance** says what the field needs, why (the type the enclosing variant has
   where it stands), and the type argument that differs by its parameter's name; **an arm binding a
-  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance.
+  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance (now an
+  error of its own at the name, branch `unknown-pattern-names`).
   WHY: the tour book's proofread met each message stating no rule. ALTERNATIVES: none weighed beyond
   the wording.
 - Proposed (branch `diag-0082b`): **`===` and `!==` are refused on any type implementing `Numeric`**
@@ -22403,6 +22406,63 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2026-12-25 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
   description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
   them, since the declaration is public in the module's page.
+- Settled by the user 2026-12-25 (branch `trait-super`;
+  [calling what an override replaces](/spec/declarations/#calling-what-an-override-replaces)): **where
+  a type inherits several implementations of a method, plain `super.m()` is an error that names them,
+  and the program chooses one by name.** The order of the traits never decides. WHY: the `:` list says
+  what a type conforms to, so reordering it must not change what a program does, and what
+  `super.m()` calls can be read from the declarations. Allowing more later breaks no program;
+  changing a silent choice would.
+- Settled by the user 2026-12-25 (branch `trait-super`): **`super` inside a trait calls the default it
+  overrides, of the trait it requires.** It is fixed by the declaration and never depends on the
+  class that conforms. WHY: as for the last.
+- Proposed (branch `trait-super`): **the choice is written `super[Base].m()`**, `Base` the superclass
+  or a trait the type conforms to, bare or through its module and without type arguments. WHY:
+  brackets after a name hold a type everywhere in Avin, and `super` is no value and takes no type
+  arguments, so nothing else could be meant; a method's own type arguments stay after its name,
+  `super[Source].map[int](f)`. ALTERNATIVES: `Base.super.m()`, which reads as a member of `Base`;
+  `super(Base).m()`, which reads as a call; `Base.m(self)`, which is how a static member is called
+  and would look like a virtual call; taking the type arguments too, `super[Source[int]]`, which say
+  nothing, since a type conforms to a trait once.
+- Proposed (branch `trait-super`): **`super` reaches a trait's default wherever a method can take its
+  place**: in a class, an object, a trait, and an impl for a class, a `data` type, some instances of
+  one, or a built-in type; and in any method of the type, as `super` on a superclass is. An impl
+  that adds methods to another module's type or to a trait has none, nor has one of a trait for a
+  trait type, whose objects need not conform to the trait the default is written for.
+  ALTERNATIVES: only in a method marked `override`, which an impl's are not; only the method of the
+  same name, which a class's `super` never was held to.
+- Proposed (branch `trait-super`): **`super[Base].m()` reaches only what the type inherits.** Where a
+  trait or the superclass overrides `Base`'s `m`, naming `Base` is an error that says whose stands.
+  WHY: a parent that replaces a default has a reason to, as a superclass's superclass cannot be
+  reached past it. ALTERNATIVE: calling any trait's default by name, overridden or not.
+- Proposed (branch `merge-super`): **plain `super.m()` means the method written there would take the
+  place of, by the rules of branch `impl-visibility`.** In an impl of `Tell` that is `Tell`'s `m` or
+  that of a trait it requires, and never one that an impl of an apart trait gives; in a class's own body,
+  the superclass's and the defaults of the header's traits. Where those have no `m`, it is the one the
+  type has from a trait whose impl the file sees, and several are an error naming them. WHY: impls of two
+  modules that do not know of each other never clash, so neither may make the other's `super`
+  ambiguous. ALTERNATIVES: every default the type inherits, so that an `impl` in one module breaks the
+  `super` of another; only the impl's own trait's, so that a method no trait of its own declares could
+  be reached by naming the trait alone; choosing by which trait the file can name, as a call does, which
+  would decide in silence what the rule above has the program say.
+- Proposed (branch `merge-super`): **`super[B].m()` in an impl of a trait apart from `B` calls `B`'s
+  default**, where the type conforms to `B` in any way and no trait overrides the default, though the
+  type's own impl of `B` may replace it; where the superclass has its `B` by an impl, it is what that
+  impl gives. WHY: `super[B]` says whose, `super` may be called in any method of the type, and `B.m(x)`
+  already calls the type's own `m` of `B`, so both can be written. ALTERNATIVES: an error, since the
+  impl replaces nothing of `B`'s; `B`'s method as the type has it, which is `B.m(x)`, and would make
+  `super[B].m()` in the impl of `B` call itself.
+- Proposed (branch `merge-super`): **an impl for one instance of a type owes the methods of the traits
+  its trait requires, as an impl for the whole type does.** `impl Plus for Cell[int]`, with `Plus`
+  requiring `Base`, gives `Cell[int]` the defaults of `Base`, or an override of one that any trait of
+  the instance has, and is refused where no impl gives a method `Base` leaves abstract. Naming the
+  trait whose method is overridden, `Base.m(x)`, calls the override, on a built-in type and an instance
+  as on any other. WHY: such an impl was accepted with nothing in the places of `Base`'s methods, and a
+  call through `Base` crashed. ALTERNATIVE: requiring an impl of `Base` to be written beside it, which
+  an impl for the whole type does not need.
+- Proposed (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
+  it lacks. ALTERNATIVE: `super.zero` in an impl's static member calling the trait's static default,
+  which can be added without breaking a program.
 
 ## Open
 
@@ -22465,3 +22525,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   one inside a function or a block of the input is. WHY: the value has been shown, and a later input
   may read it. ALTERNATIVES: exempt only the unnamed `resN`, which warns of a `val` before its reader
   can be typed.
+
+- Proposed 2026-12-25 (branch `unknown-pattern-names`; [Names that
+  bind](/spec/operators-and-control-flow/#names-that-bind)): **a bare name in a pattern that starts with
+  a capital and names no variant or type in scope is an error**, whole or nested, wherever a pattern
+  stands. The message gives the variant of the matched value's type by its type and by its import, or a
+  note the import of a class the value may be, or the near spelling. A name written with what it binds
+  (`Whole @ p`, `N: T`) and a declaration's name (`val X`, `for X in xs`, the lambda `X -> …`) stay as
+  they are. WHY: a forgotten import made `mode is ParagraphMode` true of every value, with nothing
+  said. ALTERNATIVES: a warning, which leaves a program known to be wrong running; reporting only the
+  last arm and `is`, the places the unreachable-arm error does not see, which makes the meaning of a
+  name depend on its place.
+
+- Proposed 2026-12-25 (branch `unknown-pattern-names`): **a capital name in a pattern that is a value or
+  a function in scope is the same error**, `n is Limit` with `val Limit = 3`, and the message says to
+  compare with `==`. WHY: a pattern has never tested for a constant by name, so it bound a new name and
+  matched everything, the same fault. ALTERNATIVES: leave it binding, silently; let a constant's name
+  test for its value, a feature of its own.
+
+- Proposed 2026-12-25 (branch `unknown-pattern-names`): **`e is x` where nothing reads `x`, and `e is _`,
+  are warned of as always true** (`is not`, always false), and the warning says to write `e == x` where
+  `x` is also a value in scope of the same type. It is silent where the name is read, `next() is x and
+  x > 3`. WHY: the test decides nothing, and is mostly `==` meant. ALTERNATIVES: an error, which refuses
+  a harmless program; a warning for every such test, which refuses a use that binds on purpose.
