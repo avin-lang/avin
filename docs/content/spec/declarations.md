@@ -1651,7 +1651,9 @@ main()
   conform: beside `impl Show for Box[int]` alone, a `Box[string]` is no `Show`. Several may stand
   side by side, `impl Show for Box[int]` and `impl Show for Box[string]`, as long as no instance
   matches two: an impl for `Box[int]` beside `impl[T] Show for Box[T]` is an error, and beside
-  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`.
+  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`. Such an impl gives those
+  instances the traits its trait requires too: their methods come from it, from another impl that holds
+  of the instance, or from their defaults, and one left without a body is an error.
   [Generics](/spec/generics/#bounds) has the whole rule, and the traits it leaves out.
   An impl of a [constructor trait](/spec/generics/#implementing-a-constructor-trait) names them too,
   and gives the trait the ones it leaves open (`impl[T, E] Monad[T] for Result[T, E]`), or leaves

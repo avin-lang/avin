@@ -22338,6 +22338,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   already calls the type's own `m` of `B`, so both can be written. ALTERNATIVES: an error, since the
   impl replaces nothing of `B`'s; `B`'s method as the type has it, which is `B.m(x)`, and would make
   `super[B].m()` in the impl of `B` call itself.
+- Proposed (branch `merge-super`): **an impl for one instance of a type owes the methods of the traits
+  its trait requires, as an impl for the whole type does.** `impl Plus for Cell[int]`, with `Plus`
+  requiring `Base`, gives `Cell[int]` the defaults of `Base`, or an override of one that any trait of
+  the instance has, and is refused where no impl gives a method `Base` leaves abstract. Naming the
+  trait whose method is overridden, `Base.m(x)`, calls the override, on a built-in type and an instance
+  as on any other. WHY: such an impl was accepted with nothing in the places of `Base`'s methods, and a
+  call through `Base` crashed. ALTERNATIVE: requiring an impl of `Base` to be written beside it, which
+  an impl for the whole type does not need.
 - Proposed (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
   it lacks. ALTERNATIVE: `super.zero` in an impl's static member calling the trait's static default,
   which can be added without breaking a program.
