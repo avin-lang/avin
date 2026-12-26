@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.cpu_count
 import sysl.fs.{entries, exists, is_dir, make_dir_all, metadata, pending_name, publish_file, read_bytes, read_text, remove_file, write_text}
-import sysl.process.{Child, Output, capture, start}
+import sysl.process.capture
 import sysl.slices.sort
 import sysl.text.{from_utf8_unchecked, str_builder}
 
@@ -147,7 +147,7 @@ private record_of(tc: Toolchain, file: string) -> string = tc.entry_in(c_source_
 /** The objects of the C sources of `libraries`, each compiled once into the toolchain's cache, or
  * taken from it where nothing it is compiled from has changed; the clangs run at once, one per
  * processor at most. A source clang refuses is an error naming it, its library and package, with
- * what clang said. */
+ * what clang said, the first in order where there are several; those that compiled are kept. */
 ensure_c_sources(tc: Toolchain, libraries: Buf[CLibrary]) -> Result[CSources, string] = ensure_c_sources_with(tc, libraries, int(cpu_count()))
 
 /** `ensure_c_sources` with at most `jobs` clangs at once. */
@@ -186,15 +186,22 @@ ensure_c_sources_with(tc: Toolchain, libraries: Buf[CLibrary], jobs: int) -> Res
     var scan_commands: Buf[Buf[string]] = buf()
     for i in scans
         scan_commands.push(clang_args(items[i], "-M", items[i].depfile))
-    val scanned = run_clangs(tc.clang, scan_commands, jobs)?
+    // One that cannot be scanned stops nothing: compiling it says why.
+    val scanned = run_at_once(tc.clang, scan_commands, jobs, false)
+    var failure = ""
     for j in 0..<scans.len()
         val i = scans[j]
         val depfile = items[i].depfile
         items[i].headers = buf()
-        if scanned[j].status.ok()
-            items[i].headers = headers_of(read_text(depfile).unwrap_or(""), items[i].file)
-            write_record(items[i].record, items[i].headers)
+        scanned[j] match
+            Some(Ok(r)) ->
+                if r.status.ok()
+                    items[i].headers = headers_of(read_text(depfile).unwrap_or(""), items[i].file)
+                    write_record(items[i].record, items[i].headers)
+            Some(Err(e)) -> if failure == "" then failure = "avin: " + missing_tool(tc.clang, e.to_string()) + "\n"
+            None -> ()
         _ = remove_file(depfile)
+    if failure != "" then return Err(failure)
     for i in 0..<items.len()
         items[i].object = object_of(tc, cache, items[i], libraries[items[i].library])
     // Each object once: found in the cache, it is touched, so a sweep sees it in use; otherwise the
@@ -215,16 +222,23 @@ ensure_c_sources_with(tc: Toolchain, libraries: Buf[CLibrary], jobs: int) -> Res
         args.push("-MT")
         args.push("object")
         compile_commands.push(args)
-    val compiled = run_clangs(tc.clang, compile_commands, jobs)?
-    var failure = ""
+    // Where one fails, those that compiled are kept, so the next build compiles only the rest.
+    val compiled = run_at_once(tc.clang, compile_commands, jobs, true)
     for j in 0..<compiling.len()
         val i = compiling[j]
         val pending = items[i].pending
         val depfile = items[i].depfile
-        if failure != "" || !compiled[j].status.ok()
-            if failure == ""
-                val library = libraries[items[i].library]
-                failure = s"error: the source `${items[i].written}` of the C library `${library.label}` of package `${library.package}` does not compile:\n" + compiled[j].err.unwrap_or("") + compiled[j].text
+        val wrong = compiled[j] match
+            Some(Ok(r)) ->
+                if r.status.ok()
+                    ""
+                else
+                    val library = libraries[items[i].library]
+                    s"error: the source `${items[i].written}` of the C library `${library.label}` of package `${library.package}` does not compile:\n" + r.err.unwrap_or("") + r.text
+            Some(Err(e)) -> "avin: " + missing_tool(tc.clang, e.to_string()) + "\n"
+            None -> continue
+        if wrong != ""
+            if failure == "" then failure = wrong
             _ = remove_file(pending)
             _ = remove_file(depfile)
             continue
@@ -234,7 +248,11 @@ ensure_c_sources_with(tc: Toolchain, libraries: Buf[CLibrary], jobs: int) -> Res
         _ = remove_file(depfile)
         write_record(items[i].record, items[i].headers)
         items[i].object = object_of(tc, cache, items[i], libraries[items[i].library])
-        publish_file(pending, items[i].object).map_err(e -> s"avin: ${items[i].object}: ${e.to_string()}\n")?
+        publish_file(pending, items[i].object) match
+            Ok(_) -> ()
+            Err(e) ->
+                if failure == "" then failure = s"avin: ${items[i].object}: ${e.to_string()}\n"
+                _ = remove_file(pending)
         for k in 0..<items.len()
             if items[k].object == old then items[k].object = items[i].object
     if failure != "" then return Err(failure)
@@ -339,29 +357,3 @@ headers_of(depfile: string, file: string) -> Buf[string]
             if o == w then seen = true
         if !seen then out.push(w)
     out
-
-// Runs clang with each of `commands`, at most `jobs` at once, and answers what each said, in order.
-// A clang that cannot be started is the error.
-private run_clangs(clang: string, commands: Buf[Buf[string]], jobs: int) -> Result[Buf[Output], string]
-    var out: Buf[Output] = buf()
-    val at_once = if jobs < 1 then 1usize else usize(jobs)
-    var from = 0usize
-    while from < commands.len()
-        val to = if from + at_once < commands.len() then from + at_once else commands.len()
-        var children: Buf[&Child] = buf()
-        var failure = ""
-        for k in from..<to
-            start(clang, commands[k].view(), stderr = true, timeout = 600000) match
-                Ok(child) -> children.push(child)
-                Err(e) ->
-                    failure = "avin: " + missing_tool(clang, e.to_string()) + "\n"
-                    break
-        for j in 0..<children.len()
-            val ran = children[j].wait()
-            if failure != "" then continue
-            ran match
-                Ok(r) -> out.push(r)
-                Err(e) -> failure = "avin: " + missing_tool(clang, e.to_string()) + "\n"
-        if failure != "" then return Err(failure)
-        from = to
-    Ok(out)

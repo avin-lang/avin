@@ -557,6 +557,14 @@ not narrowed by the function's preconditions.
   laid out as `int`s, and a `Vector[Percent]` is a `Vector[int]` where `Vector`'s parameter is
   covariant. Adding an `int` to a `Buffer[Percent]` checks it, as passing it to any `Percent`
   parameter does.
+- **One whose root is a reference varies as its root does**: `Any`, a string, a tuple, a function, a
+  data type, a class or a trait. With `type Name = string where self.nonEmpty`, a `List[Name]`
+  is a `List[Any]` and a `List[Name | Dog]`, a `() -> Name` a `() -> string`, and a `(string) -> int` a
+  `(Name) -> int`; with a `Good` over the class `Dog`, a `List[Good]` is a `List[Animal]`. The values
+  are the root's own, so nothing is converted, and a match on one tests what it would on the root's.
+  Nothing wider is seen as the narrower type: a value given to a `(Name) -> int` is checked, whatever
+  function it is. One over a number, a `char`, a `bool` or an [opaque
+  type](/spec/declarations/#opaque-types) is no `Any` inside another type, as its root is none.
 - A generic function is compiled for each instance, so at `T` = `Percent` a value its arithmetic
   gives back as a `T` enters `Percent` and is checked.
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
