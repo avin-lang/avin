@@ -977,8 +977,9 @@ val f = () -> c.head
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
-  one name. `super.head` reads the superclass's implementation of one, where `super.describe` names
-  no function value of a method with a parameter list.
+  one name. `super.head` reads the superclass's or the trait's
+  [implementation](#calling-what-an-override-replaces) of one, where `super.describe` names no
+  function value of a method with a parameter list.
 
 #### Functions with no parameter list
 
@@ -1078,11 +1079,74 @@ class Square(label: string, side: int): Rect(label, side, side)
   not abstract implements every abstract method it inherits. An abstract class cannot be
   instantiated, but its constructor runs as part of each subclass's.
 - **A call reaches the override of the object's own class**, whatever the receiver's static type,
-  when that type is an `open` or `abstract` class. `super.name(args)` calls the superclass's
-  implementation directly; it cannot name an abstract method.
+  when that type is an `open` or `abstract` class. `super.name(args)` calls the implementation an
+  override [replaces](#calling-what-an-override-replaces) directly.
 - **A subclass instance conforms to its superclasses.** It passes wherever a superclass is expected,
   and the branches of an `if` or `match` that yield different subclasses join to their nearest
   common superclass. `===` compares an instance of a class with one of its sub- or superclasses.
+
+#### Calling what an override replaces
+
+```avin run
+trait Mode
+  name -> string
+  finish(count: int) -> string = s"$name finished after $count"
+
+trait Timed
+  finish(count: int) -> string = s"${count * 2} seconds"
+
+class FormulaMode: Mode
+  override name -> string = "formula"
+  override finish(count: int) -> string = super.finish(count) + ", and closed"
+
+class TimedMode: Mode, Timed
+  override name -> string = "timed"
+  override finish(count: int) -> string =
+    super[Mode].finish(count) + " in " + super[Timed].finish(count)
+
+main()
+  println(FormulaMode().finish(3))
+  println(TimedMode().finish(3))
+```
+
+```text output
+formula finished after 3, and closed
+timed finished after 3 in 6 seconds
+```
+
+- **`super.name(args)` calls the implementation the type would have without one of its own**: the
+  superclass's, which may be a default the superclass inherits, or the default body of a
+  [trait](#trait). A method declared without a parameter list is read as `super.name`. Any method of
+  the type may call it, an override or not, as may a lambda or a local function in one.
+- **The call is direct**: it runs that implementation whatever the object's class overrides. The
+  calls the implementation itself makes on `self` reach the object's own overrides, as always. It
+  takes the method's defaults, named and repeated arguments, contextual parameters and type arguments
+  as any call does, and checks the implementation's own [contract](/spec/contracts/#inheritance).
+- **Where the type inherits several implementations, `super.name` is an error naming them**, and
+  `super[Base].name(args)` calls the one of the superclass or trait `Base`, whichever that is. The
+  order they are written in after `:` decides nothing. `Base` is written as a type is, bare or
+  through its module, `super[shapes.Base]`, without type arguments, which the declaration gives. It
+  is the superclass or a trait the type conforms to; one that has the method from a trait it
+  requires may be named for it. Overloads inherited from several places are chosen among by the
+  arguments, and only a clash of one parameter list needs a name.
+- **What another parent overrides is not inherited, so `super` does not reach it.** Where
+  `trait Framed: Shape` overrides `Shape`'s `describe`, a class conforming to `Framed` has `Framed`'s,
+  and `super[Shape].describe()` in it is an error saying so.
+- **In a trait, `super` calls the default its override replaces**, of a trait it requires. Which one
+  is fixed by the trait's declaration, and is the same in every type conforming to the trait.
+- **In an impl's method, `super` calls the default the method takes the place of**: `toString` in an
+  `impl Display for Price` may be `"<" + super.toString + ">"`. This holds of an impl for a class, a
+  `data` type and a built-in type, at some type arguments or all. The default is that of the impl's
+  own trait, or of one it requires: another trait's method of the name is
+  [another method](#which-method-a-call-finds), which `super` does not mean, and which
+  `super[Tell].describe()` calls by its trait's name. In a class's own body, `super` means the
+  traits of the class's header and its superclass's in the same way. Where those have no method of the
+  name, `super` finds the one the type has from a trait whose impl the file sees; several are an error
+  naming them. An impl that adds methods to another module's type or to a trait replaces nothing, and
+  one of a trait for a [trait type](#impl) writes every method itself, so `super` is an error in both.
+- `super` cannot name an abstract method, a private method the code may not see, or a trait's `val`,
+  and is no value of its own. A [static member](#static-members) has no `self`, so it has
+  no `super` either, and neither has an actor or a machine, which names no parents.
 
 ### Exporting members
 
@@ -1178,7 +1242,8 @@ as a bound.
   and its calls on `Self` values go through their method tables.
 
 When a class inherits two implementations of one member, from its superclass or from traits, it must
-override that member. There is no trait linearization.
+override that member. There is no trait linearization: the override calls the one it wants by name,
+[`super[Named].label()`](#calling-what-an-override-replaces).
 
 ```avin
 trait Named
@@ -1208,14 +1273,18 @@ val n: Named = t
   whether the trait's method is abstract or has a default body, and takes its parameter types and
   its result or a type conforming to it. A method the class inherits from its superclass implements
   a trait's method of the same name without being repeated.
-- A trait's default body is inherited like a superclass's method. A class that is not abstract
+- A trait's default body is inherited like a superclass's method, and an override of it calls it with
+  [`super`](#calling-what-an-override-replaces). A class that is not abstract
   implements every abstract method of its traits; an abstract class may leave them to a subclass.
 - A trait's body declares methods and fields, all public, and no statements: it has no constructor.
   A trait cannot be instantiated.
 - **A trait may override a method of a trait it requires**, marked `override` and with a body:
-  `trait Square: Shape` with `override describe() -> string = …`. In every class and data type
-  conforming to the trait, its body replaces the required trait's default, or gives an abstract
-  method one, so a call through either trait's type reaches it. Like a class's override, it takes
+  `trait Square: Shape` with `override describe() -> string = …`. In every type conforming to the
+  trait, a built-in type included, its body replaces the required trait's default, or gives an
+  abstract method one, so a call through either trait's type reaches it. Where several required
+  traits have the method, the one override replaces it in each, and is checked against each: a type
+  conforming to `trait Merged: Loud, Polite` with `override hello() -> string = …` has that `hello`
+  alone, and `super[Loud].hello()` in it names one of the defaults. Like a class's override, it takes
   the defaults of the method it overrides. Declaring a required trait's method
   again without `override` is an error. Two traits overriding one default differently are two
   implementations, which a class conforming to both overrides.
@@ -1582,7 +1651,9 @@ main()
   conform: beside `impl Show for Box[int]` alone, a `Box[string]` is no `Show`. Several may stand
   side by side, `impl Show for Box[int]` and `impl Show for Box[string]`, as long as no instance
   matches two: an impl for `Box[int]` beside `impl[T] Show for Box[T]` is an error, and beside
-  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`.
+  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`. Such an impl gives those
+  instances the traits its trait requires too: their methods come from it, from another impl that holds
+  of the instance, or from their defaults, and one left without a body is an error.
   [Generics](/spec/generics/#bounds) has the whole rule, and the traits it leaves out.
   An impl of a [constructor trait](/spec/generics/#implementing-a-constructor-trait) names them too,
   and gives the trait the ones it leaves open (`impl[T, E] Monad[T] for Result[T, E]`), or leaves
@@ -2780,9 +2851,10 @@ passed by name, a method value), and it traps at that read rather than read what
 
   Up to and including the initializer of its last field, a body uses `self` only to read a field
   already set and to assign a field. Calling a method is an error however it is spelled — a bare
-  name, `self.describe()`, `super.describe()` — and so are passing, storing or returning `self` and
-  making a lambda, a by-name argument or a local function that uses a field or `self`, or a method
-  value of `self` (`describe` named without a call), since each can read a field before it is set.
+  name, `self.describe()`, `super.describe()`, a trait's default included — and so are passing,
+  storing or returning `self` and making a lambda, a by-name argument or a local function that uses
+  a field or `self`, or a method value of `self` (`describe` named without a call), since each can
+  read a field before it is set.
   An object's body follows the same rule.
 
   *Why it is sound:* the body is straight-line code that sets the fields in the order written, so
