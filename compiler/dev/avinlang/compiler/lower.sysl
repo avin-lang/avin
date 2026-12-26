@@ -2047,10 +2047,11 @@ private constant_vector(l: *Lowering, e: &TExpr, elements: Buf[&TExpr]) -> Optio
 // read-only data, the `type_of` intrinsic's value: a named type by its name and the module declaring
 // it, a built-in one with the empty module, and a tuple, a function type or a union named for its
 // form with its parts as arguments, as the checker writes a field's declared type (`field_type_code`).
-// A ranged or predicate type says what it narrows (`narrowing_description`).
+// A literal type is named by its values, in one order wherever it is written. A ranged, predicate or
+// literal type says what it narrows (`narrowing_description`).
 // The type's parameters are substituted first, so `parameter` is set nowhere an instance is complete.
 // Equal types are one object, since a constant is named by its content. `None` where a type has more
-// than 1056 arguments, more than `shared_vector` lays out.
+// than 1056 arguments or literals, more than `shared_vector` lays out.
 private type_description(l: *Lowering, t: &Type) -> Option[Operand]
     var name = type_name(t)
     var home = ""
@@ -2076,8 +2077,9 @@ private type_description(l: *Lowering, t: &Type) -> Option[Operand]
             name = if l.program.classes[k].shape_parts is Some(_) then "generic function" else l.program.classes[k].name
             home = l.program.classes[k].module_name
             parts = xs
-        Opaque(a, n, xs, _) ->
-            name = n
+        Opaque(a, n, xs, repr) ->
+            val literals = l.program.literals[a].0
+            name = if literals.len() > 0 then literals_text(repr, literals) else n
             val q = l.program.opaques[a]
             home = q.last_index_of(".") match
                 Some(dot) -> q.slice(0, dot)
@@ -2109,8 +2111,8 @@ private type_description(l: *Lowering, t: &Type) -> Option[Operand]
     Some(shared_variant(l, shape, values))
 
 /** The `Option[TypeNarrowing]` of the `FieldType` describing `t`, as `narrowing_code` writes it in a
- * field's shape: a ranged or predicate type's base, its own interval and whether it has a predicate,
- * and `None` for any other type. */
+ * field's shape: a ranged, predicate or literal type's base, its own interval, whether it has a
+ * predicate and its values, and `None` for any other type. */
 private narrowing_description(l: *Lowering, t: &Type) -> Option[Operand]
     val narrowing_type: &Type = Data(core_data(l, "TypeNarrowing")?, "TypeNarrowing", buf())
     val (id, base) = *t match
@@ -2127,7 +2129,30 @@ private narrowing_description(l: *Lowering, t: &Type) -> Option[Operand]
     values.push(type_description(l, base)?)
     values.push(shared_option(l, interval_type, interval)?)
     values.push(ConstBool(rule.predicated))
+    val literal_type: &Type = Data(core_data(l, "TypeLiteral")?, "TypeLiteral", buf())
+    var literals: Buf[Operand] = buf()
+    for key in l.program.literals[id].0
+        literals.push(literal_description(l, literal_type, base, key)?)
+    values.push(shared_vector(l, literal_type, literals)?)
     shared_option(l, narrowing_type, Some(shared_variant(l, layout(l, narrowing_type).variants[0], values)))
+
+/** The value `key` of a literal type over `root` as a `TypeLiteral`, an integer as a `long`. */
+private literal_description(l: *Lowering, literal_type: &Type, root: &Type, key: string) -> Option[Operand]
+    var values: Buf[Operand] = buf()
+    values.push(*root match
+        Str -> string_constant(l, key)
+        Bool -> ConstBool(key == "true")
+        Char -> ConstInt(32, decimal_i64(key)?)
+        _ -> const_int(64, key))
+    core_variant(l, literal_type, literal_variant(root), values)
+
+/** The value of the variant `name` of `t`, a core library data type with no parameters, that has the
+ * fields `values`, as `shared_variant` makes it. */
+private core_variant(l: *Lowering, t: &Type, name: string, values: Buf[Operand]) -> Option[Operand]
+    val variants = l.program.data[core_data(l, type_name(t))?].variants
+    for i in 0..<variants.len()
+        if variants[i].name == name then return Some(shared_variant(l, layout(l, t).variants[i], values))
+    None
 
 /** Interval `v` of the ranged type `t` as a `TypeInterval`. */
 private interval_description(l: *Lowering, interval_type: &Type, t: &Type, v: Interval) -> Option[Operand]
@@ -2142,10 +2167,7 @@ private interval_description(l: *Lowering, interval_type: &Type, t: &Type, v: In
         values.push(ConstInt(bits, v.low))
         values.push(ConstInt(bits, v.high))
     val wanted = if v.real_root then "RealInterval" elif character then "CharInterval" else "IntegerInterval"
-    val variants = l.program.data[core_data(l, "TypeInterval")?].variants
-    for i in 0..<variants.len()
-        if variants[i].name == wanted then return Some(shared_variant(l, layout(l, interval_type).variants[i], values))
-    None
+    core_variant(l, interval_type, wanted, values)
 
 /** A data value of the variant laid out as `shape`, of the constants `values`, as an object named by
  * its content and shared with every equal one. */
@@ -4410,7 +4432,7 @@ private call_resolved(l: *Lowering, e: &TExpr, function: usize, callee: Function
             type_description(l, written_concrete(l, type_args[0])) match
                 Some(described) -> return Some(described)
                 None ->
-                    leave(l, trap_at(l, "a type with more than 1056 arguments has no description", e.span))
+                    leave(l, trap_at(l, "a type with more than 1056 arguments or literals has no description", e.span))
                     return None
         // A field's initializer is the only place `field_unset` means anything (the checker leaves
         // the field unstored); anywhere else there is no value to give.
@@ -8222,7 +8244,7 @@ private intrinsic_body(l: *Lowering, symbol: FunctionSymbol)
     if name == "type_of"
         type_description(l, written_concrete(l, TypeVar(symbol.type_owner, 0, ""))) match
             Some(described) -> finish(l, Return(Some(described)))
-            None -> finish(l, trap_at(l, "a type with more than 1056 arguments has no description", symbol.decl.name_span))
+            None -> finish(l, trap_at(l, "a type with more than 1056 arguments or literals has no description", symbol.decl.name_span))
         return
     // An operation of a view or a block calls the runtime's entry point of its name with its receiver
     // and arguments, the descriptor of an array or block it makes, and a site for its traps, which

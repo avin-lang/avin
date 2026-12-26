@@ -21244,12 +21244,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     ALTERNATIVE: refusing the call, though one function taking the type accepts the literal.
   - **An editor offers the literals where one is expected**, `"GET"` and `"POST"` among the names in
     scope. Inside a string being typed nothing is offered, as before.
-  - **A derive template cannot yet list a field's values.** Its field hook takes `F` at the type's
-    root, and `f.fieldType.name` is their spelling, `"GET" | "POST"`, as text alone. PROPOSED, not
-    built: `FieldType.literals`, a `Vector[string | long | char | bool]` of the values in order, empty
-    for any other type, so a schema can write them as an enumeration. The decoders need nothing of
-    it: the reason `build` hands them names the values. ALTERNATIVE: a hook of its own, `literal[F]`,
-    which every visitor written so far would lack.
+  - **A derive template lists a field's values with `f.fieldType.literals()`**, as the entry on
+    `TypeLiteral` below says. The decoders need nothing of it: the reason `build` hands them names the
+    values. ALTERNATIVE: a hook of its own, `literal[F]`, which every visitor written so far would lack.
   Review with the user: the rule that a `string` is refused rather than checked as it enters.
 - Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
   a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
@@ -22384,6 +22381,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   than templates needed. WHY: a decoder's `A` may be a ranged type with no derived impl of its own, so no
   `T.typeOf()` reaches it. ALTERNATIVES: a function answering only the interval (a second description of a
   type beside `FieldType`); keeping it to templates.
+
+- Proposed 2026-12-25 (branch `literal-descriptions`; [what a literal type admits](/spec/derivation/#what-a-literal-type-admits)):
+  **a literal type's description has its values, in a last member of `TypeNarrowing`, `literals:
+  Vector[TypeLiteral] = []`, each a `StringLiteral`, `IntegerLiteral` (a `long`), `CharLiteral` or
+  `BoolLiteral`; `FieldType.literals()` answers every value a type may have, or none.** WHY: a schema
+  needs them for its enumeration, and had only the type's name to parse. They stand where the interval
+  of a ranged type does, so inside an `Option` or a `Map` too. A union that mixes literals with another
+  type answers none, since a reader taking `"auto"` for all of `"auto" | int` would refuse every number.
+  ALTERNATIVES: a `Vector[string | long | char | bool]`, which needs no new type, but whose cells the
+  compiler does not lay out as read-only data; a member of `FieldType`, which every description would
+  carry; the literals of a mixed union with a flag beside them, which a reader can forget to read.
+
+- Proposed 2026-12-25 (branch `literal-descriptions`): **a type written in two orders has one
+  description: a literal type's name and values are in the order the program first writes them, and
+  unions are compared and hashed as sets of members.** WHY: `"GET" | "POST"` and `"POST" | "GET"` are one
+  type, as `int | string` and `string | int` are, but their descriptions were not `==`, so a type could
+  be entered twice in a set of types met. ALTERNATIVES: the values sorted, which loses the order a reader
+  of a form expects; each place's own order, which code compiled once for the type cannot have.
 
 - Proposed 2026-12-25 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
   description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
