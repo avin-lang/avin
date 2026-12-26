@@ -3,7 +3,7 @@ module dev.avinlang.compiler
 
 import sh.sysl.parsing.source_of
 import sysl.buf.{Buf, buf}
-import sysl.fs.{current_dir, entries, exists, is_dir, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, set_modified, symlink, write_text}
+import sysl.fs.{canonicalize, current_dir, entries, exists, is_dir, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, set_modified, set_permissions, symlink, write_text}
 import sysl.process.{Exited, Stdio, Var, capture, spawn}
 import sysl.time.{Instant, micros, millis, now, sleep}
 
@@ -281,10 +281,32 @@ runtime_archive_is_touched()
     val real = repository_toolchain()
     val tc = Toolchain(real.root, dir + "/cache", real.clang, real.sysl, real.pkg_config, dir + "/cache/build", real.target)
     if exists(tc.prebuilt_runtime(runtime_key(tc))) then return
-    val archive = tc.runtime_archive(runtime_key(tc))
+    val archive = tc.runtime_archive(runtime_key(tc), tools_key(tc))
     file_at(archive, 10, 5)
     assert_eq(ensure_runtime(tc).unwrap(), archive)
     assert(used_of(archive) > now().us - Hour)
+
+@test("an executable in the cache is built again once another Sysl or another clang comes first, with the same version, and found again by the same ones")
+executables_by_tools()
+    val dir = canonicalize(make_temp_dir("avin-cache-tools").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    val real = repository_toolchain()
+    val tc = Toolchain(real.root, dir + "/cache", real.clang, real.sysl, real.pkg_config, dir + "/cache/build", real.target)
+    // Commands of their own that run the real ones.
+    for tool in ["sysl", "clang"]
+        write_text(dir + "/" + tool, "#!/bin/sh\nexec " + tool + " \"$@\"\n").unwrap()
+        set_permissions(dir + "/" + tool, 493u32).unwrap()
+    val other_sysl = Toolchain(tc.root, tc.cache, tc.clang, dir + "/sysl", tc.pkg_config, tc.builds, tc.target)
+    val other_clang = Toolchain(tc.root, tc.cache, dir + "/clang", dir + "/sysl", tc.pkg_config, tc.builds, tc.target)
+    val source = dir + "/t.avin"
+    val text = "main() -> int = 0\n"
+    write_text(source, text).unwrap()
+    for level in ["-O0", "-O2"]
+        for tools in [tc, other_sysl, other_clang]
+            assert(cached_build(tools, source, single_file(source_of(source, text)), false, level, buf(), buf()).unwrap().built)
+            assert(!cached_build(tools, source, single_file(source_of(source, text)), false, level, buf(), buf()).unwrap().built)
+    // Each pair of tools has a runtime archive of its own, unless one is shipped.
+    if !exists(tc.prebuilt_runtime(runtime_key(tc))) then assert_eq(entries(tc.runtime_cache()).unwrap().len(), 3)
 
 // --- debris, other versions, packages, temporary directories -----------------------------------------
 
@@ -486,6 +508,8 @@ entry_targets()
     assert_eq(item_target(CacheItem("cunit", "/c/cunit/x86_64-linux-0123.o", 1, 1)), "x86_64-linux")
     assert_eq(item_target(CacheItem("shims", "/c/shims/aarch64-linux-0123.a", 1, 1)), "aarch64-linux")
     assert_eq(item_target(CacheItem("csources", "/c/csources/aarch64-macos-0123.headers", 1, 1)), "aarch64-macos")
+    assert_eq(item_target(CacheItem("runtime", "/c/runtime/libavinrt-x86_64-linux-0123-4567.a", 1, 1)), "x86_64-linux")
+    // As a compiler that named no Sysl in it wrote it.
     assert_eq(item_target(CacheItem("runtime", "/c/runtime/libavinrt-x86_64-linux-0123.a", 1, 1)), "x86_64-linux")
     assert_eq(item_target(CacheItem("build", "/c/build/prog-aarch64-macos-0123456789ab", 1, 1)), "aarch64-macos")
     assert_eq(item_target(CacheItem("build", "/c/build/my-x86_64-linux-app-x86_64-linux-0123456789ab", 1, 1)), "x86_64-linux")
@@ -540,13 +564,19 @@ old_runtime_archive_unread()
     val real = repository_toolchain()
     val tc = Toolchain(real.root, dir + "/cache", real.clang, real.sysl, real.pkg_config, dir + "/cache/build", "aarch64-macos")
     val key = runtime_key(tc)
-    // The old name: no target in it.
-    val old = tc.runtime_cache() + "/libavinrt-" + key + ".a"
-    file_at(old, 10, 1)
-    assert(old != tc.runtime_archive(key))
-    assert(!touch_entry(tc.runtime_archive(key)))
+    val own = tc.runtime_archive(key, tools_key(tc))
+    // The old names: no target in one, and nothing of the Sysl that built it in either.
+    for old in [tc.runtime_cache() + "/libavinrt-" + key + ".a", tc.runtime_cache() + "/" + runtime_archive_name(tc.target, key)]
+        file_at(old, 10, 1)
+        assert(old != own)
+    assert(!touch_entry(own))
     // The same key for another target names another archive.
-    assert(tc.for_target("x86_64-linux").runtime_archive(key) != tc.runtime_archive(key))
+    assert(tc.for_target("x86_64-linux").runtime_archive(key, tools_key(tc)) != own)
+    // A sweep takes the old names and the new alike once nothing has used them.
+    file_at(own, 10, 1)
+    val layout = CacheLayout(tc.cache, "", Version, "", "")
+    assert_eq(sweep_cache(layout, Some(0), now().us).evicted, 3)
+    assert_eq(entries(tc.runtime_cache()).unwrap().len(), 0)
 
 @test("avin cache clean removes everything, --older-than what has not been used for that long, --packages the packages")
 cache_clean()

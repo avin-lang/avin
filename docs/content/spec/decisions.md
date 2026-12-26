@@ -971,8 +971,8 @@ Settled by the user on 2026-11-04:
   or a literal's items two columns in and a parameter list's four, a comma after the last item, the
   closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
-  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's value with no list to break is broken before its loosest operators
-  as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
+  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's or an assignment's value, a body and an expression are broken before their loosest operators
+  as continuation lines before anything inside an operand is (settled 2026-12-26, branch `fmt-layout-0087`), though only after the last `then`, `elif` or `else` of a one-line `if`
   (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A one-line
   `if`, `while` or `for` statement too wide for its line goes in block form first, a definition's,
   binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
@@ -2917,7 +2917,7 @@ their words are reserved.
 - Settled on the user's delegation 2026-11-05 (built on branch `unicode-identifiers`): **Names in any script** (branch `unicode-identifiers`, 2026-11-05; [names](/spec/declarations/#names)).
   A name starts with a character of Unicode's `XID_Start` or `_` and continues with `XID_Continue`
   (UAX #31, the Unicode identifier rule), at the Unicode version the compiler's tables were cut
-  from (17.0.0). Why: domain vocabulary is written in the programmer's own language, and the XID
+  from (18.0.0). Why: domain vocabulary is written in the programmer's own language, and the XID
   properties are the ones designed to be stable under normalization and across Unicode versions.
   Alternatives weighed: ASCII only (what the lexer had; refuses `größe` for no reason a reader
   could guess); any non-ASCII character that is not a space (admits emoji, arrows and operators
@@ -10979,7 +10979,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-19 (branch `target-keys`): **every cache entry names the
   machine it was built for, in its name and in its key**. A toolchain has a `target` (the compiler's
   own machine unless a build names another). Under `units/`, `shims/`, `cunit/` and `csources/` an
-  entry is `<target>-<key>`; the runtime archive is `libavinrt-<target>-<key>.a`, in the cache and
+  entry is `<target>-<key>`; the runtime archive is `libavinrt-<target>-<key>.a`, in the cache (where
+  branch `runtime-archive-key` puts the key of the tools that built it after that one) and
   shipped as `share/avin/lib/<target>/libavinrt-<target>-<key>.a`; a program's directory under
   `build/` is `<name>-<target>-<key>`, which holds its executables and its instance cache; the key
   hashed into each entry also holds the target, and an executable's record does too. Without a cache
@@ -11305,7 +11306,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   first character, each character after it adding its own width, except that a variation selector 16
   after an emoji, or a skin tone, makes it 2, two regional indicators are one flag of 2, and a
   pictograph a zero-width joiner joins adds nothing. The table is generated from
-  the Unicode Character Database 17.0.0 (the version `sysl.unicode` answers with) by
+  the Unicode Character Database 18.0.0 (the version `sysl.unicode` answers with) by
   `scripts/display_width_table.avin` into `library/avin/display_width_table.avin`, about 3 KB of
   base-32 runs decoded on the first character beyond ASCII; ASCII is answered without it. Choices,
   each with its rationale and the alternatives weighed:
@@ -12730,9 +12731,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   collection literal against every candidate first (a literal that fits as it stands would then
   choose differently than it did).
 - Settled on the user's delegation 2026-11-24 (branch `idna`): **Internationalized domain names are
-  `avin.net.idna`, in Avin, from tables of Unicode 17.0.0, and a `Url` holds a host beyond ASCII in
+  `avin.net.idna`, in Avin, from tables of Unicode 18.0.0, and a `Url` holds a host beyond ASCII in
   its ASCII form** ([system library](/spec/system-library/#internationalized-domain-names)).
-  - **Unicode 17.0.0**, the version `string.normalize` answers from (its utf8proc), so a name is
+  - **Unicode 18.0.0**, the version `string.normalize` answers from (its utf8proc), so a name is
     mapped by the same database it is normalized by. Alternatives: the latest IDNA table with an
     older normalizer (a mapped character could then come out of NFC unnormalized), or binding a C
     library (macOS ships none for UTS #46; libidn2 is IDNA2008 without UTS #46's mapping by
@@ -15298,14 +15299,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-15 (branch `real-bits-normalize`): **Unicode
   normalization is `string.normalize(form: NormalizationForm)` and `isNormalized(form)`, the forms
   `Nfc`, `Nfd`, `Nfkc`, `Nfkd`** ([types](/spec/types/#normalization)). `NormalizationForm` mirrors
-  `sysl.unicode.Form`, so the data is utf8proc's Unicode 17.0.0, the database `char`'s methods and
+  `sysl.unicode.Form`, so the data is utf8proc's Unicode 18.0.0, the database `char`'s methods and
   `avin.regex` already answer from, and no table is generated or carried for it; a mirror's
   variants must have the Sysl names, and `Nfc` is also how Avin spells an acronym in a name
-  (`Utf8Error`, `TlsStream`), so the brief's `NFC` became `Nfc`. A code point unassigned in 17.0.0
+  (`Utf8Error`, `TlsStream`), so the brief's `NFC` became `Nfc`. A code point unassigned in 18.0.0
   is left alone (utf8proc's `STABLE`). A string of ASCII characters only is answered without
   crossing into Sysl, since it is in every form; `isNormalized` normalizes and compares rather than
   using the quick-check property, which utf8proc does not expose. Tested against every line of
-  `NormalizationTest.txt` 17.0.0 (committed as `tests/fixtures/unicode/NormalizationTest.txt`,
+  `NormalizationTest.txt` 18.0.0 (committed as `tests/fixtures/unicode/NormalizationTest.txt`,
   1 MB with the character-name comments removed; the original's SHA-256 is in the test) and every
   code point its part 1 does not list. Alternatives weighed: variants `NFC` … (refused by the
   mirror, and against the naming rule); four methods `toNfc` … (four names for one operation with
@@ -20219,7 +20220,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the general mismatch.
 - Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
   extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
-  They segment by the rules and Unicode 17.0.0 table a regular expression's `\X` and `\b{g}` use
+  They segment by the rules and Unicode 18.0.0 table a regular expression's `\X` and `\b{g}` use
   (`graphemeEnd` of `avin.unicode`, which module `avin` and `avin.regex` both import). WHY: a string
   had no way to give the one character a reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES:
   segment by `displayWidth`'s former clusters (wrong for CRLF, Hangul jamo after a non-jamo, Indic
@@ -21607,6 +21608,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   laid out for itself, so a lambda's body goes under its `->` in one link whatever the others hold.
   WHY: a second run reads these lines one by one. ALTERNATIVES: one choice for the whole statement
   (the second run then changed what the first wrote).
+- Settled on the user's delegation 2026-12-26 (branch `fmt-layout-0087`; Review with the user: a chain as the sole argument of a call inside a call; from reports of programs it laid out badly): **`avin fmt` breaks a line too
+  wide at its outermost, loosest place first, and what stands inside brackets only where its own line is
+  still too wide**:
+  - an assignment (`a = …`, `a += …`, `xs(i) = …`), an expression, and a definition's or an arm's body
+    break before their loosest operators as a `val`'s value does, never inside `(f(x) << 16)` first. A
+    body goes under its `=` or `->` for it. Each operand is then whole where it fits its line, a list
+    the source broke in it joined, and one still too wide breaks at its chain's dots or before its own
+    operators a step deeper. A tighter operator that starts no line under an `and`, an `or` or a comparison
+    is left on its line;
+  - a chain opens its last call's arguments only where that call is too wide for a line of its own:
+    `.flag("all", short = 'a')` stands whole under the calls before it. One call with links after it,
+    `orders.filter(…).length`, breaks at its dots too where the call then fits its line;
+  - a chain that is a call's sole argument starts beside the call, `assert(client`, its calls two
+    columns in and the closing bracket after the last. It has lines of its own between the brackets
+    only where a chain follows the call;
+  - an annotation's arguments stand two columns in, named ones (`timeout: 120`) too: they are a call's,
+    not parameters.
+
+  This changes three entries above: where a chain opens its last call, that a chain as a sole argument
+  starts on its own line, and that `Weighted(xs.….map(…).toVector)` has the whole chain on one line
+  between the brackets. WHY: the reader sees a line's parts at one depth each, and no bracket stands on
+  a line for one argument. ALTERNATIVES: keep a chain that fits a line whole between the call's brackets
+  (shorter by a line or more, but the argument stands alone); open a last lambda beside the calls before
+  it (`xs.filter(p).map(x ->`, two steps on one line and the third below).
 - Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
   the `=`, whole where it fits a line there and in block form where not**, as a definition's body
   does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
@@ -22572,6 +22597,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   a build of every test from the second filter on, which costs a large package minutes; module-level
   values left out where no selected test reads them, which changes what a test sees when a value's
   initializer has an effect.
+
+- **Proposed** (branch `unicode-18`): **Unicode 18.0.0**. Avin's tables are those of 18.0.0,
+  `Script` gains `Jurchen`, `ProtoCuneiform` and `Seal`, and grapheme clusters follow the rule of
+  UAX #29 for 18.0.0 that joins a consonant to a conjunct linker before it, whether or not a
+  consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
+  of one version. ALTERNATIVES: staying at 17.0.0.
+
+- **Settled on the user's delegation 2026-12-26** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
+  and the same clang would build it, and which they are is read from their files, not asked.** A tool
+  is told by the path of its file, through links, its size and the time it was written, with the
+  library `SYSL_LIB` names for Sysl; `/usr/bin/clang` on macOS, which stands in for the clang of the
+  developer directory chosen, by the clangs of the directories it chooses from. The runtime's archive
+  in the cache is `libavinrt-<target>-<key>-<tools>.a`, and one a release ships keeps
+  `libavinrt-<target>-<key>.a` and is taken whatever Sysl there is, and where there is none. The
+  executables of `avin run` and `avin test` are keyed by the same two tools, and the objects clang makes
+  (`units/`, `cunit/`, `csources/`, `resources/`) and the shims by them beside the version the tool
+  says, which those builds asked already. WHY: a release candidate and the release say one version and
+  build different archives, and an executable holds the archive it was linked with; a few files'
+  attributes cost a warm run nothing, where a process does. ALTERNATIVES: the version alone, which
+  misses a candidate and starts a process for every build; a hash of the tool, which reads tens of
+  megabytes; the size and time without the path, by which two installations with libraries of their own
+  could pass for one. A Sysl reached through a script that is not itself changed, or whose library is
+  edited in place, is not told apart; `avin cache clean` is for that. An executable whose program
+  reaches no binding is linked again after a change of Sysl though a shipped runtime needs none, once.
 
 ## Open
 

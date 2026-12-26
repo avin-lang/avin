@@ -134,7 +134,7 @@ much the next sweep takes. `avin cache trim` sweeps now; `avin cache clean`
 removes all of it that is not in use, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
 `--packages` the fetched packages too, and `--target <target>` only the entries built for that
 machine. **Every entry is named by the machine it was built for**: `<target>-<key>` under `units/`,
-`shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>.a` under `runtime/`, and
+`shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>-<tools>.a` under `runtime/`, and
 `<name>-<target>-<key>` for a program's directory under `build/` (whose instance cache and
 executables are inside it); the key carries the target too, so builds for two machines in one cache
 never find each other's entries. A machine with no cache directory keeps the compiler's own
@@ -560,7 +560,7 @@ own lines, reported at its declaration as `the Sysl mirror \`Name\` does not mat
 The archive is cached under `shims/` in the user's cache for this compiler version
 (`~/Library/Caches/avin/<version>` on macOS, `AVIN_CACHE` when it is set), never in the toolchain's
 root, which an installed compiler only reads. It is named by a SHA-256 of the manifest, which names each Sysl package
-at its release or commit, the shim source, the `sysl --version` output, the runtime's source files,
+at its release or commit, the shim source, the `sysl --version` output, the files of the `sysl` and the `clang` that build it, the runtime's source files,
 each named by its path in the runtime, and the source files of each Sysl package named by directory;
 a package's source files are its Sysl, manifest, sum and C files, outside its `.sysl` working
 directory. The executables `avin run` and `avin test` cache are keyed by the same Sysl packages. A build with
@@ -593,7 +593,7 @@ binding is **not** a shim: it is a direct call from the program's own code.
   by value (taking and answering it through pointers, so clang does the platform's aggregate
   classification). A clang diagnostic is placed back at the binding by the line the driver recorded
   for it. The object is cached under `cunit/` in the user's cache by a SHA-256 of the C source, the
-  `pkg-config --cflags` and `--libs` answers and `clang --version`. The C files a library's
+  `pkg-config --cflags` and `--libs` answers, `clang --version` and the clang's file. The C files a library's
   `sources` name are compiled beside it (`c_sources.sysl`), each clang at once, into objects under
   `csources/` keyed by the file's text, its flags, the target, the compiler and every header clang
   lists for it (a record beside the objects keeps that list; a file with none is scanned with
@@ -681,7 +681,11 @@ per program, and linked into every executable. The archive is named by the targe
 version, the target and the runtime's sources: a release ships it prebuilt as
 `share/avin/lib/<target>/libavinrt-<target>-<key>.a`,
 and otherwise it is built into `runtime/` in the user's cache, so a program that reaches no Sysl
-binding is built without Sysl. It contains:
+binding is built without Sysl. One built there is `libavinrt-<target>-<key>-<tools>.a`, whose second
+key is of the Sysl and the clang that built it, so it is linked only while the same ones would build
+it. Each is told by its file (its path through links, its size and the time it was written), so a
+build whose archive is there starts nothing to ask; the executables `avin run` and `avin test` cache are
+keyed by the two as well. It contains:
 
 - program entry, arguments and exit status;
 - the collector interface over `sh.sysl.gc` — heap setup and growth, collect-on-pressure, a

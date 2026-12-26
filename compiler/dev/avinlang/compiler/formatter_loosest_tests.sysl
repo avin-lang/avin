@@ -1,0 +1,88 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// A line too wide is broken at its outermost, loosest place first.
+
+// `given` laid out at `width` without falling back to the source's breaks, the same when laid out again.
+private loosened(width: usize, given: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", given), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_reflowed_at(source_of("probe.avin", once), width).unwrap(), once)
+    once
+
+// The statement `line` in a function's body is laid out as `wanted`.
+private broken_as(width: usize, line: string, wanted: string)
+    assert_eq(loosened(width, s"f()\n  $line\n"), s"f()\n$wanted\n")
+
+@test("fmt: an assignment, plain, compound, to an element or a field, breaks before its loosest operator, not inside a small group")
+fmt_loosest_assignment()
+    for start in ["a = ", "a += ", "out(i) = ", "self.a = ", "return ", "val a = "]
+        broken_as(60, s"$start(f(x) << 16) | (someOtherFunction(y) << 8) | theLastOneOfAll(z)", s"  $start(f(x) << 16)\n    | (someOtherFunction(y) << 8)\n    | theLastOneOfAll(z)")
+    // On one line at exactly the width.
+    broken_as(33, "a = (f(x) << 16) | (g(y) << 8) | z", "  a = (f(x) << 16)\n    | (g(y) << 8)\n    | z")
+    broken_as(36, "a = (f(x) << 16) | (g(y) << 8) | z", "  a = (f(x) << 16) | (g(y) << 8) | z")
+    // Several places take several values, which no line break may part.
+    broken_as(40, "a, b = (f(x) << 16) | (other(y) << 8), last(z)", "  a, b = (f(x) << 16) | (other(y) << 8), last(z)")
+
+@test("fmt: a definition's and an arm's body go under their `=` or `->` to break before their loosest operator, one that begins with a group too")
+fmt_loosest_body()
+    assert_eq(loosened(40, "g(x: int, y: int) -> int = (f(x) << 16) | (someOther(y) << 8) | last(x)\n"), "g(x: int, y: int) -> int =\n  (f(x) << 16)\n    | (someOther(y) << 8)\n    | last(x)\n")
+    assert_eq(loosened(38, "g(x: int) -> bool = first(x, y) and secondOfThem(x, y, z)\n"), "g(x: int) -> bool =\n  first(x, y)\n    and secondOfThem(x, y, z)\n")
+    assert_eq(loosened(50, "h(o: Option[int]) = o match\n  Some(n) -> (f(n) << 16) | (someOther(n) << 8) | theLastOne(n)\n  None -> 0\n"), "h(o: Option[int]) = o match\n  Some(n) ->\n    (f(n) << 16)\n      | (someOther(n) << 8)\n      | theLastOne(n)\n  None -> 0\n")
+    // A literal alone still opens beside the `=`.
+    assert_eq(loosened(40, "g(x: int) -> Vector[int] = [f(x), secondOfThem(x), third(x)]\n"), "g(x: int) -> Vector[int] = [\n  f(x),\n  secondOfThem(x),\n  third(x),\n]\n")
+
+@test("fmt: the `|`s of a pattern after `is` start no line outside brackets")
+fmt_loosest_pattern()
+    val whole = "small(e: Expr) -> bool = e is IntLit(0) | BoolLit(false) | If(_, IntLit(9), _)\n"
+    assert_eq(loosened(40, whole), whole)
+    assert_eq(loosened(40, "small(e: Expr) -> bool = other(e) and e is IntLit(0) | BoolLit(false) and more(e)\n"), "small(e: Expr) -> bool =\n  other(e)\n    and e is IntLit(0) | BoolLit(false)\n    and more(e)\n")
+    broken_as(40, "check(e is IntLit(0) | BoolLit(false) | Other(n))", "  check(e is IntLit(0)\n    | BoolLit(false)\n    | Other(n))")
+
+@test("fmt: a type's alternatives are no assignment's value and stay on their line")
+fmt_loosest_type()
+    for line in ["type Kind = \"a long literal\" | \"another of them\" | \"a third\"\n", "opaque type Shade = \"a long literal\" | \"another of them\"\n"]
+        assert_eq(loosened(40, line), line)
+
+@test("fmt: an operand still too wide breaks at its chain's dots or before its own operators a step deeper, but where the next line could not follow")
+fmt_loosest_operand()
+    broken_as(50, "a = first + rows.map(r -> r.width).filter(w -> w > limit).sum + last", "  a = first\n    + rows\n      .map(r -> r.width)\n      .filter(w -> w > limit)\n      .sum\n    + last")
+    broken_as(40, "a = first + second(x) * thirdOfThem(y) * fourth(z) + last", "  a = first\n    + second(x)\n      * thirdOfThem(y)\n      * fourth(z)\n    + last")
+    broken_as(40, "a = first or second(x, y) == thirdOfThemAll(y, z) or last", "  a = first\n    or second(x, y)\n      == thirdOfThemAll(y, z)\n    or last")
+    // A line that starts with `+` under one that starts with `or` would end the statement's lines.
+    broken_as(40, "a = first or secondOfThemAll + thirdOfThemAll > 1 or last", "  a = first\n    or secondOfThemAll + thirdOfThemAll\n      > 1\n    or last")
+    broken_as(30, "a = first or secondOfThemAll + thirdOfThemAll or last", "  a = first\n    or secondOfThemAll + thirdOfThemAll\n    or last")
+
+@test("fmt: an operand on a line of its own is whole where it fits, a list the source broke in it joined")
+fmt_loosest_joins()
+    broken_as(50, "val all = withoutHeader(headers, name) :+ (\n    \"Connection\",\n    options.mkString(sep),\n  )", "  val all = withoutHeader(headers, name)\n    :+ (\"Connection\", options.mkString(sep))")
+    broken_as(50, "ok = written(\n    stream,\n    response,\n  ) and stream.flush(timeout).isOk", "  ok = written(stream, response)\n    and stream.flush(timeout).isOk")
+    // A list kept on a line that fits stays as the source wrote it.
+    broken_as(50, "ok = written(\n    stream,\n    response,\n  )", "  ok = written(\n    stream,\n    response,\n  )")
+
+@test("fmt: a clause's condition breaks before its operators, not inside a call's arguments, its message after the last")
+fmt_loosest_clause()
+    assert_eq(loosened(60, "f(a: int, b: int) -> int\n  require a > 0 and b > 0 and someFunction(a, b), \"both are above zero\"\n  ensure isInside(result, someFunction(a, b)) and result < limit(a)\n  a\n"),
+        "f(a: int, b: int) -> int\n  require a > 0\n    and b > 0\n    and someFunction(a, b), \"both are above zero\"\n  ensure isInside(result, someFunction(a, b))\n    and result < limit(a)\n  a\n")
+
+@test("fmt: a chain that is a sole argument starts beside its call, each call two columns in and the brackets closed after the last")
+fmt_loosest_sole_chain()
+    broken_as(60, "println(orders.filter(o -> o.isOpen).map(o -> o.total * o.quantity).sum.show())", "  println(orders\n    .filter(o -> o.isOpen)\n    .map(o -> o.total * o.quantity)\n    .sum\n    .show())")
+    broken_as(60, "print(text(orders.filter(o -> o.isOpen).map(o -> o.total * o.quantity).sum))", "  print(text(orders\n    .filter(o -> o.isOpen)\n    .map(o -> o.total * o.quantity)\n    .sum))")
+    // In a header the calls stand clear of the block.
+    assert_eq(loosened(60, "f()\n  if seen(orders.filter(o -> o.isOpen).map(o -> o.total * o.quantity))\n    go()\n"), "f()\n  if seen(orders\n      .filter(o -> o.isOpen)\n      .map(o -> o.total * o.quantity))\n    go()\n")
+    // With a chain after the call, the argument has its own lines, and no link's argument is opened first.
+    broken_as(60, "Text.of(orders.filter(o -> o.isOpen).map(o -> o.total * o.quantity).sum).show()", "  Text.of(\n    orders\n      .filter(o -> o.isOpen)\n      .map(o -> o.total * o.quantity)\n      .sum\n  ).show()")
+
+@test("fmt: a split annotation's arguments stand two columns in, named ones and those with a comment too")
+fmt_annotation_arguments()
+    assert_eq(loosened(60, "@test(\"a name of a test that is long\", timeout: 120, should_trap: \"no\")\na()\n  1\n"), "@test(\n  \"a name of a test that is long\",\n  timeout: 120,\n  should_trap: \"no\",\n)\na()\n  1\n")
+    assert_eq(loosened(60, "@test(\n    \"a name\", // why\n    timeout: 120,\n)\nb()\n  1\n"), "@test(\n  \"a name\", // why\n  timeout: 120,\n)\nb()\n  1\n")
+    assert_eq(loosened(60, "@test(\n    \"a\" // why\n    , timeout: 120)\nb()\n  1\n").contains("\n    "), false)
+    assert_eq(loosened(58, "@note(because: \"a reason that is too long for the line\", x)\nc(\n  a: int, // one\n)\n  1\n"), "@note(\n  because: \"a reason that is too long for the line\",\n  x,\n)\nc(\n    a: int, // one\n)\n  1\n")
+    // One named argument is a sole argument as any other.
+    assert_eq(loosened(50, "@note(because: \"a reason too long for the line\")\nc(x: int) -> int = x\n"), "@note(because: \"a reason too long for the line\")\nc(x: int) -> int = x\n")
+    assert_eq(loosened(46, "@note(because: \"a reason too long for the line\")\nc(x: int) -> int = x\n"), "@note(\n  because: \"a reason too long for the line\"\n)\nc(x: int) -> int = x\n")

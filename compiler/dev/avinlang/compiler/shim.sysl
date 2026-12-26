@@ -1,6 +1,7 @@
 module dev.avinlang.compiler
 
 import sh.sysl.parsing.{Span, error, report}
+import sysl.{MacOS, os}
 import sysl.buf.{Buf, buf}
 import sysl.crypto.sha256
 import sysl.env.get
@@ -70,7 +71,7 @@ struct MirrorLines
  * the Sysl packages `sysl` the program's manifests name. */
 shim_manifest(runtime_dir: string, sysl: Buf[SyslPackage]) -> string
     var out = str_builder()
-    out.push("package { name = \"avin-shims\", version = \"0.1.0\", sysl = \"0.23.3\" }\n")
+    out.push("package { name = \"avin-shims\", version = \"0.1.0\", sysl = \"0.24.1\" }\n")
     out.push("dependencies {\n  avin-runtime { path = " + hocon_text(runtime_dir) + " }\n")
     for p in sysl
         val entry = p.origin match
@@ -2028,7 +2029,7 @@ ensure_shims(tc: Toolchain, bindings: Buf[MirBinding], handles: Buf[MirHandle], 
     val shim = shim_source(bindings, handles)
     val manifest = shim_manifest(tc.runtime_dir(), sysl)
     val version = capture(tc.sysl, ["--version"], timeout = 60000) match
-        Ok(r) -> r.text + build_stamp(tc.sysl, get("PATH").unwrap_or(""))
+        Ok(r) -> r.text + tools_stamp(tc)
         Err(e) -> return Err("avin: " + missing_tool(tc.sysl, e.to_string()))
     val archive = tc.entry_in(tc.shim_cache(), shim_key(manifest, shim.text, version, tc.target + "\n" + runtime_fingerprint(tc), sysl), ".a")
     // An archive is whole with the libraries it needs beside it; one without them was cached before
@@ -2664,15 +2665,15 @@ private owner_of(shim: ShimSource, line: usize) -> Option[usize]
     None
 
 /** The name a shim archive is cached under: a key over the shim package's manifest, which names each
- * Sysl package at its version, the shim source, the Sysl version and build, the runtime's sources, and
- * the sources of each Sysl package in a directory. */
+ * Sysl package at its version, the shim source, the Sysl version and the build of it and of the clang
+ * it runs (`tools_stamp`), the runtime's sources, and the sources of each Sysl package in a directory. */
 shim_key(manifest: string, shim: string, sysl_version: string, runtime: string, sysl: Buf[SyslPackage]) -> string =
     content_key(manifest + shim + sysl_version + runtime + sysl_fingerprint(sysl))
 
-/** What tells one build of the command `tool` from another that says the same version: the size of
- * its file and when it was written, of the file a symbolic link leads to. A name without a `/` is
- * looked for in the directories of `search`, as the system looks for a command in `PATH`; "" where
- * there is no such file. */
+/** What tells one build of the command `tool` from another that says the same version, with nothing
+ * run: the path of its file, its size and when it was written, of the file a symbolic link leads to.
+ * A name without a `/` is looked for in the directories of `search`, as the system looks for a command
+ * in `PATH`; "" where there is no such file. */
 build_stamp(tool: string, search: string) -> string
     if tool.contains("/") then return stamp_at(tool).unwrap_or("")
     for dir in search.split(":")
@@ -2681,8 +2682,44 @@ build_stamp(tool: string, search: string) -> string
     ""
 
 private stamp_at(file: string) -> Option[string] = metadata(file) match
-    Ok(m) -> if m.is_file() then Some(s"\n${m.size} ${m.modified.us}\n") else None
+    Ok(m) -> if m.is_file() then Some(s"\n${canonicalize(file).unwrap_or(file)} ${m.size} ${m.modified.us}\n") else None
     Err(_) -> None
+
+/** What tells the Sysl `sysl`, a command looked for in `search`, from any other: its build
+ * (`build_stamp`), and `library`, the library `SYSL_LIB` has it compile against in place of its own,
+ * "" for none. */
+sysl_stamp(sysl: string, search: string, library: string) -> string = build_stamp(sysl, search) + "library " + library + "\n"
+
+/** What tells the tools of `tc` that build the archives and objects a program links from any others,
+ * with nothing run: its Sysl (`sysl_stamp`) and its clang (`clang_stamp`), which compiles for Sysl
+ * too. */
+tools_stamp(tc: Toolchain) -> string = sysl_stamp(tc.sysl, get("PATH").unwrap_or(""), get("SYSL_LIB").unwrap_or("")) + clang_stamp(tc.clang)
+
+/** `tools_stamp` as a cache key, for the name of a runtime archive those tools build. */
+tools_key(tc: Toolchain) -> string = content_key(tools_stamp(tc))
+
+/** What tells the C compiler `clang` from any other: its command's build (`build_stamp`). The
+ * system's own `clang` on macOS is a stand-in that runs the one in the developer directory chosen, so
+ * it is told by the compilers in the directories it chooses from. */
+clang_stamp(clang: string) -> string
+    val found = build_stamp(clang, get("PATH").unwrap_or(""))
+    if os() == MacOS && found.starts_with("\n/usr/bin/") then found + developer_stamps(get("DEVELOPER_DIR").unwrap_or("")) else found
+
+/** The builds of the C compilers in the developer directories of macOS: `chosen`, the one
+ * `DEVELOPER_DIR` names ("" for none), the one `xcode-select` was told, and where each is installed. */
+developer_stamps(chosen: string) -> string
+    var out = str_builder()
+    out.push("developer " + chosen + "\n")
+    for dir in [chosen, chosen + "/Contents/Developer", "/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+        for tool in ["/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang", "/usr/bin/clang"]
+            if stamp_at(dir + tool) is Some(stamp) then out.push(stamp)
+    out.finish()
+
+/** What names the C compiler `clang` in the key of an object it makes: what it says its version is,
+ * which it is run to ask, and its build (`clang_stamp`). An error is why it cannot be run. */
+clang_identity(clang: string) -> Result[string, string] = capture(clang, ["--version"], timeout = 60000) match
+    Ok(r) -> Ok(r.text + clang_stamp(clang))
+    Err(e) -> Err(missing_tool(clang, e.to_string()))
 
 /** A cache key: the first half of a SHA-256 of everything a cached file is built from, in hex. */
 content_key(text: string) -> string
