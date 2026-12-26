@@ -735,6 +735,84 @@ shim_key_sysl_packages()
     write_text(dir + "/.sysl/build.sysl", "module scratch\n").unwrap()
     assert_eq(key(one("d", Local(dir))), changed)
 
+@test("the forms a binding's handles are given in are tried with the fewest copies first")
+handle_forms_order()
+    var tried = "r"
+    var at = "r"
+    while next_forms(at) is Some(next)
+        tried = tried + " " + next
+        at = next
+    assert_eq(tried, "r p v")
+    tried = "rr"
+    at = "rr"
+    while next_forms(at) is Some(next)
+        tried = tried + " " + next
+        at = next
+    assert_eq(tried, "rr rp pr pp rv vr pv vp vv")
+    // Three have 27 choices, each once, the values of all three last.
+    var n = 1
+    at = "rrr"
+    while next_forms(at) is Some(next)
+        n += 1
+        at = next
+    assert_eq(n, 27)
+    assert_eq(at, "vvv")
+    assert(next_forms("rrrr").is_none())
+    assert(next_forms("").is_none())
+
+@test("a handle whose Sysl parameter's type Sysl cannot infer is given as the shim says, each form in turn")
+unsaid_handles()
+    val program = lower_source(repository_toolchain(), source_of("/probe/bindings.avin", "@sysl(\"m.Box[int]\")\nclass Box\n  get() -> int\n\n@sysl(\"m.mix\")\nmix(n: int, a: Box, b: Box)\n\nmain()\n    val b: Option[Box] = None\n    b match\n        Some(x) -> mix(x.get(), x, x)\n        None -> ()\n")).unwrap()
+    val shim = shim_source(program.bindings, program.handles)
+    var i = 0usize
+    while program.bindings[i].target != "m.mix"
+        i += 1
+    val place = s"   --> /cache/build/x/avin/shims/shims.sysl:${shim.last[i]}:9\n"
+    val first = unsaid_answers(s"error: cannot infer the type argument 'P' of 'avin.shims.pass_${i}_1' here — annotate the expected type\n$place", shim, program.bindings)
+    // Only the handle is named: the integer beside it stays converted into the Sysl parameter's type.
+    assert_eq(first.len(), 1usize)
+    assert_eq(first[0], s"unsaid_${i}_1")
+    val one = shim_source_fixing(program.bindings, program.handles, first)
+    assert(one.text.contains(s"pass_${i}_1[&instance_0[int]](a1)"))
+    assert(one.text.contains(s"pass_${i}_2(a2)"))
+    // Both unsaid, in the order Sysl reported them.
+    var fixed: Buf[string] = buf()
+    fixed.push(s"unsaid_${i}_1")
+    fixed.push(s"unsaid_${i}_2")
+    fixed.push(s"forms_${i}_pv")
+    val two = shim_source_fixing(program.bindings, program.handles, fixed)
+    assert(two.text.contains(s"pass_${i}_1[*instance_0[int]](a1)"))
+    assert(two.text.contains(s"pass_${i}_2[instance_0[int]](a2)"))
+    // Sysl's refusal of a form, in whatever words, is answered by the next; what a part of the shim
+    // is refused for, and a shared reference where Sysl takes an ordinary one, are not.
+    val refused = unsaid_answers(s"error: cannot infer the type argument 'T' of 'm.mix' here — annotate the expected type\n$place", one, program.bindings)
+    assert_eq(refused.len(), 1usize)
+    assert_eq(refused[0], s"forms_${i}_p")
+    assert_eq(unsaid_answers(s"error: 'a' of 'm.mix' is *Box[T], but &Box[i32] was given\n$place", one, program.bindings)[0], s"forms_${i}_p")
+    assert_eq(unsaid_answers(s"error: 'avin.shims.param_${i}_0' needs 'T' to implement 'Integer', but string does not\n$place", one, program.bindings).len(), 0usize)
+    assert_eq(unsaid_answers(s"error: 'a' of 'm.mix' is &Box[T], but &sync Box[i32] was given: '&' and '&sync' are distinct types\n$place", one, program.bindings).len(), 0usize)
+    // After the last form nothing more is tried.
+    fixed.push(s"forms_${i}_vv")
+    val last = shim_source_fixing(program.bindings, program.handles, fixed)
+    assert_eq(unsaid_answers(s"error: 'a' of 'm.mix' is Bag[T], but Box[i32] was given\n$place", last, program.bindings).len(), 0usize)
+
+@test("two builds of a command that say the same version have different stamps")
+build_stamps()
+    val dir = make_temp_dir("avin-build-stamp").unwrap()
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/empty/tool").unwrap()
+    make_dir_all(dir + "/one").unwrap()
+    write_text(dir + "/one/tool", "first").unwrap()
+    val first = build_stamp("tool", dir + "/one")
+    assert(first != "")
+    assert_eq(build_stamp(dir + "/one/tool", ""), first)
+    // The first file of the name is the command; a directory of the name is none.
+    assert_eq(build_stamp("tool", dir + "/absent:" + dir + "/empty:" + dir + "/one"), first)
+    assert_eq(build_stamp("tool", dir + "/empty"), "")
+    assert_eq(build_stamp(dir + "/absent/tool", dir + "/one"), "")
+    write_text(dir + "/one/tool", "another").unwrap()
+    assert(build_stamp("tool", dir + "/one") != first)
+
 @test("a program without bindings links the runtime's own archive")
 no_shims()
     val c = compiled("main() = 0\n")
