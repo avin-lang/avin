@@ -2,7 +2,8 @@ module dev.avinlang.compiler
 @tests
 
 import sysl.buf.buf
-import sysl.fs.{canonicalize, current_dir, exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, symlink, write_text}
+import sysl.fs.{canonicalize, current_dir, exists, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, set_modified, set_permissions, symlink, write_text}
+import sysl.time.micros
 
 // A directory holding the library's prelude and the runtime's package, which is what makes a
 // toolchain's root.
@@ -112,6 +113,107 @@ runtime_key_by_content()
     val two = toolchain_in(dir + "/two", dir + "/cache").unwrap()
     assert_eq(runtime_key(one), runtime_key(two))
 
+// A Sysl in `dir` that says the version every other one made here says, and builds an archive holding
+// `<archive>`. Each run adds what it was asked to `<dir>/asked`.
+private stand_in_sysl(dir: string, archive: string) -> string
+    make_dir_all(dir).unwrap()
+    val sysl = dir + "/sysl"
+    write_text(sysl, "#!/bin/sh\necho \"$1\" >> '" + dir + "/asked'\nif [ \"$1\" = --version ]; then echo 'sysl 1'; exit 0; fi\necho '" + archive + "' > \"$4\"\n").unwrap()
+    set_permissions(sysl, 493u32).unwrap()
+    sysl
+
+private with_tools(tc: Toolchain, clang: string, sysl: string) -> Toolchain = Toolchain(tc.root, tc.cache, clang, sysl, tc.pkg_config, tc.builds, tc.target)
+
+@test("a cached runtime archive is reused while the Sysl that built it would build it, asking that Sysl nothing, and by no other Sysl")
+runtime_archive_by_sysl()
+    val dir = canonicalize(make_temp_dir("avin-prefix").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    fake_toolchain(dir + "/share/avin")
+    val base = toolchain_in(dir + "/share/avin", dir + "/cache").unwrap()
+    val one = with_tools(base, "clang", stand_in_sysl(dir + "/one", "ab"))
+    // Another of the same size that says the same version.
+    val two = with_tools(base, "clang", stand_in_sysl(dir + "/two", "cd"))
+    val first = ensure_runtime(one).unwrap()
+    assert_eq(read_text(first).unwrap(), "ab\n")
+    assert_eq(ensure_runtime(one).unwrap(), first)
+    assert_eq(read_text(dir + "/one/asked").unwrap(), "build-c\n")
+    val second = ensure_runtime(two).unwrap()
+    assert(second != first)
+    assert_eq(read_text(second).unwrap(), "cd\n")
+    // Each is still there for the Sysl that built it.
+    assert_eq(ensure_runtime(one).unwrap(), first)
+    assert_eq(read_text(dir + "/one/asked").unwrap(), "build-c\n")
+    // The same Sysl reached through a link is the same one.
+    symlink(one.sysl, dir + "/linked-sysl").unwrap()
+    assert_eq(ensure_runtime(with_tools(base, "clang", dir + "/linked-sysl")).unwrap(), first)
+    // Another put in its place, of the same size, is not, and one written then is a third.
+    val written = metadata(one.sysl).unwrap().modified
+    set_modified(one.sysl, written + micros(1000000)).unwrap()
+    assert(ensure_runtime(one).unwrap() != first)
+    assert_eq(read_text(dir + "/one/asked").unwrap(), "build-c\nbuild-c\n")
+    // One that is gone is reported as it always was, whatever archives there are.
+    _ = remove_file(one.sysl)
+    val refused = ensure_runtime(one)
+    assert(refused is Err(_))
+    if refused is Err(message)
+        assert(message.starts_with("cannot run `" + one.sysl + "` ("), message)
+        assert(message.contains("brew install sysl-lang/tap/sysl"), message)
+
+@test("a cached runtime archive is built again for another clang, which compiles it for Sysl")
+runtime_archive_by_clang()
+    val dir = canonicalize(make_temp_dir("avin-prefix").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    fake_toolchain(dir + "/share/avin")
+    val base = toolchain_in(dir + "/share/avin", dir + "/cache").unwrap()
+    val sysl = stand_in_sysl(dir + "/one", "ab")
+    write_text(dir + "/clang-a", "a").unwrap()
+    write_text(dir + "/clang-b", "b").unwrap()
+    val first = ensure_runtime(with_tools(base, dir + "/clang-a", sysl)).unwrap()
+    assert(ensure_runtime(with_tools(base, dir + "/clang-b", sysl)).unwrap() != first)
+    assert_eq(ensure_runtime(with_tools(base, dir + "/clang-a", sysl)).unwrap(), first)
+    assert_eq(read_text(dir + "/one/asked").unwrap(), "build-c\nbuild-c\n")
+
+@test("a shipped runtime archive is taken whichever Sysl there is, and its name says nothing of one")
+shipped_runtime_by_no_sysl()
+    val dir = canonicalize(make_temp_dir("avin-prefix").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    fake_toolchain(dir + "/share/avin")
+    val base = toolchain_in(dir + "/share/avin", dir + "/cache").unwrap()
+    val shipped = base.prebuilt_runtime(runtime_key(base))
+    make_dir_all(dir + "/share/avin/lib/" + base.target).unwrap()
+    write_text(shipped, "!<arch>\n").unwrap()
+    for sysl in [stand_in_sysl(dir + "/one", "ab"), stand_in_sysl(dir + "/two", "cd"), dir + "/no-such-sysl"]
+        assert_eq(ensure_runtime(with_tools(base, "clang", sysl)).unwrap(), shipped)
+    assert(!exists(dir + "/one/asked"))
+    assert(!exists(dir + "/cache"))
+
+@test("a Sysl given another library to compile against is another Sysl")
+sysl_stamp_by_library()
+    val dir = canonicalize(make_temp_dir("avin-prefix").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    val sysl = stand_in_sysl(dir + "/one", "ab")
+    assert_eq(sysl_stamp(sysl, "", ""), sysl_stamp("sysl", dir + "/one", ""))
+    assert(sysl_stamp(sysl, "", "/lib") != sysl_stamp(sysl, "", ""))
+    assert(sysl_stamp(sysl, "", "/lib") != sysl_stamp(sysl, "", "/other"))
+    assert(sysl_stamp(sysl, "", "") != sysl_stamp(dir + "/none", "", ""))
+
+@test("the clang of the developer directory chosen tells macOS's own clang apart")
+developer_clang()
+    val dir = canonicalize(make_temp_dir("avin-developer").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    val none = developer_stamps(dir)
+    // The command-line tools' layout, Xcode's developer directory's and Xcode's own.
+    for place in ["/usr/bin", "/Toolchains/XcodeDefault.xctoolchain/usr/bin", "/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"]
+        make_dir_all(dir + place).unwrap()
+        write_text(dir + place + "/clang", "first").unwrap()
+        val first = developer_stamps(dir)
+        assert(first != none, place)
+        assert_eq(developer_stamps(dir), first)
+        write_text(dir + place + "/clang", "another").unwrap()
+        assert(developer_stamps(dir) != first, place)
+        _ = remove_file(dir + place + "/clang")
+        assert_eq(developer_stamps(dir), none)
+
 @test("a toolchain's runtime key and archive names carry its target, and two targets share nothing")
 runtime_names_by_target()
     val dir = canonicalize(make_temp_dir("avin-prefix").unwrap()).unwrap()
@@ -122,8 +224,8 @@ runtime_names_by_target()
     assert(runtime_key(mac) != runtime_key(linux))
     assert_eq(runtime_key(mac), runtime_key(mac.for_target("aarch64-macos")))
     assert_eq(runtime_archive_name("x86_64-linux", "abc"), "libavinrt-x86_64-linux-abc.a")
-    assert_eq(mac.runtime_archive("k"), dir + "/cache/runtime/libavinrt-aarch64-macos-k.a")
-    assert_eq(linux.runtime_archive("k"), dir + "/cache/runtime/libavinrt-x86_64-linux-k.a")
+    assert_eq(mac.runtime_archive("k", "t"), dir + "/cache/runtime/libavinrt-aarch64-macos-k-t.a")
+    assert_eq(linux.runtime_archive("k", "t"), dir + "/cache/runtime/libavinrt-x86_64-linux-k-t.a")
     assert_eq(mac.prebuilt_runtime("k"), dir + "/share/avin/lib/aarch64-macos/libavinrt-aarch64-macos-k.a")
     assert_eq(linux.prebuilt_runtime("k"), dir + "/share/avin/lib/x86_64-linux/libavinrt-x86_64-linux-k.a")
     assert(mac.prebuilt_runtime(runtime_key(mac)) != linux.prebuilt_runtime(runtime_key(linux)))

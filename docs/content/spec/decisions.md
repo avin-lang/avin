@@ -22566,6 +22566,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
   of one version. ALTERNATIVES: staying at 17.0.0.
 
+- **Proposed** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
+  and the same clang would build it, and which they are is read from their files, not asked.** A tool
+  is told by the path of its file, through links, its size and the time it was written, with the
+  library `SYSL_LIB` names for Sysl; `/usr/bin/clang` on macOS, which stands in for the clang of the
+  developer directory chosen, by the clangs of the directories it chooses from. The runtime's archive
+  in the cache is `libavinrt-<target>-<key>-<tools>.a`, and one a release ships keeps
+  `libavinrt-<target>-<key>.a` and is taken whatever Sysl there is, and where there is none. The
+  executables of `avin run` and `avin test` are keyed by the same two tools, and the objects clang makes
+  (`units/`, `cunit/`, `csources/`, `resources/`) and the shims by them beside the version the tool
+  says, which those builds asked already. WHY: a release candidate and the release say one version and
+  build different archives, and an executable holds the archive it was linked with; a few files'
+  attributes cost a warm run nothing, where a process does. ALTERNATIVES: the version alone, which
+  misses a candidate and starts a process for every build; a hash of the tool, which reads tens of
+  megabytes; the size and time without the path, by which two installations with libraries of their own
+  could pass for one. A Sysl reached through a script that is not itself changed, or whose library is
+  edited in place, is not told apart; `avin cache clean` is for that. An executable whose program
+  reaches no binding is linked again after a change of Sysl though a shipped runtime needs none, once.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

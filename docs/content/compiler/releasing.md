@@ -26,7 +26,8 @@ each step timed into `release-out/<version>/release.log` with its output beside 
    packaging fails the release; install it with
    `code --install-extension $(brew --prefix)/share/avin/editors/avin-<version>.vsix`); and
    `share/avin/lib/<target>/libavinrt-<target>-<key>.a`, the runtime's archive for the machine the
-   release is built on. The archive is built by the staged compiler from the staged runtime, so its
+   release is built on. The archive is built by the staged compiler from the staged runtime, and
+   shipped without the key of the Sysl and the clang that its name in the cache ends with, so its
    key, a hash of the compiler's version, the target and the runtime's sources, is the one an
    installed compiler computes, and an installed compiler links it without
    running Sysl.
