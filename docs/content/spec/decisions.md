@@ -20682,7 +20682,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
   a field at another instance** says what the field needs, why (the type the enclosing variant has
   where it stands), and the type argument that differs by its parameter's name; **an arm binding a
-  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance.
+  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance (now an
+  error of its own at the name, branch `unknown-pattern-names`).
   WHY: the tour book's proofread met each message stating no rule. ALTERNATIVES: none weighed beyond
   the wording.
 - Proposed (branch `diag-0082b`): **`===` and `!==` are refused on any type implementing `Numeric`**
@@ -22469,3 +22470,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   one inside a function or a block of the input is. WHY: the value has been shown, and a later input
   may read it. ALTERNATIVES: exempt only the unnamed `resN`, which warns of a `val` before its reader
   can be typed.
+
+- Proposed 2026-12-25 (branch `unknown-pattern-names`; [Names that
+  bind](/spec/operators-and-control-flow/#names-that-bind)): **a bare name in a pattern that starts with
+  a capital and names no variant or type in scope is an error**, whole or nested, wherever a pattern
+  stands. The message gives the variant of the matched value's type by its type and by its import, or a
+  note the import of a class the value may be, or the near spelling. A name written with what it binds
+  (`Whole @ p`, `N: T`) and a declaration's name (`val X`, `for X in xs`, the lambda `X -> …`) stay as
+  they are. WHY: a forgotten import made `mode is ParagraphMode` true of every value, with nothing
+  said. ALTERNATIVES: a warning, which leaves a program known to be wrong running; reporting only the
+  last arm and `is`, the places the unreachable-arm error does not see, which makes the meaning of a
+  name depend on its place.
+
+- Proposed 2026-12-25 (branch `unknown-pattern-names`): **a capital name in a pattern that is a value or
+  a function in scope is the same error**, `n is Limit` with `val Limit = 3`, and the message says to
+  compare with `==`. WHY: a pattern has never tested for a constant by name, so it bound a new name and
+  matched everything, the same fault. ALTERNATIVES: leave it binding, silently; let a constant's name
+  test for its value, a feature of its own.
+
+- Proposed 2026-12-25 (branch `unknown-pattern-names`): **`e is x` where nothing reads `x`, and `e is _`,
+  are warned of as always true** (`is not`, always false), and the warning says to write `e == x` where
+  `x` is also a value in scope of the same type. It is silent where the name is read, `next() is x and
+  x > 3`. WHY: the test decides nothing, and is mostly `==` meant. ALTERNATIVES: an error, which refuses
+  a harmless program; a warning for every such test, which refuses a use that binds on purpose.

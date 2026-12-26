@@ -281,6 +281,13 @@ parameter or a function type, which yields the function; and a value that only h
 as an `Option`, a tuple or a union. A warning
 [never fails a build](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of).
 
+### A test every value passes is warned of
+
+`e is x`, whose pattern is a new name, is true of every value, and gets a warning where nothing reads
+`x`, as `e is _` does. A name spelled as a variant is, with a capital, and in no scope is an error
+instead: a variant whose import was forgotten never matches everything. [Names that
+bind](/spec/operators-and-control-flow/#names-that-bind) has both rules.
+
 ## The Error trait
 
 An error meant for a person to read is an `Error`, a core trait in the prelude:

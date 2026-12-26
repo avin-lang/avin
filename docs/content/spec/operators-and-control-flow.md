@@ -1091,16 +1091,50 @@ data Phase
 
 code(p: Phase) -> int = p match
   Open -> 1
-  Live -> 2 // binds a new name, matching every Phase
-  Closing -> 3 // error: this arm is never reached: the arm `Live` on line 7 already matches
-  // every value it would; `Live` binds a new name there, since no variant
-  // `Live` is in scope
+  other -> 2 // binds a new name, matching every Phase
+  Closing -> 3 // error: this arm is never reached: the arm `other` on line 7 already
+  // matches every value it would
 ```
 
-A bare name that is neither a variant nor a [type](#type-names-in-patterns) in scope binds, so a
-variant's name misspelled or not imported matches everything; the message says so when the covering
-arm's name starts with a capital letter, and offers a variant in scope spelled nearly the same
-(`Glod` there gives "did you mean `Gold`?").
+### Names that bind
+
+**A bare name in a pattern binds when it starts with a small letter.** One that starts with a capital
+names a variant or a [type](#type-names-in-patterns), and is an error where none of that name is in
+scope, so a variant's name misspelled or not imported never matches everything. It is an error
+wherever a pattern stands, whole or inside another: an arm, a clause, `is`, a binding that takes a
+value apart, a `for`, a lambda's parameters.
+
+```avin
+data Metal
+  Gold
+  Silver
+
+isGold(m: Metal) -> bool = m is Glod
+  // error: no variant or type `Glod` is in scope for this pattern to test for;
+  // a name a pattern binds starts with a small letter
+  // note: did you mean `Gold`?
+```
+
+Where the matched value's own type has a variant of that name, the message gives the two ways to reach
+it: `` `Round` is not in scope here, but `Shape` has a variant of that name: write `Shape.Round`, or
+import the variant, `import shapes.Round` ``. For a class the value may be, the note gives its import.
+A constant is not tested for by its name either, and the message says to compare with it: `n is Limit`
+is written `n == Limit`, and as an arm `x if x == Limit`.
+
+The rule is for a name that is a pattern by itself. A declaration's name is no pattern, so
+`val PageSize = 10`, `for X in xs` and the lambda `X -> X + 1` stand, and so does a name written with
+what it binds, `Whole @ Some(_)` or `N: int`.
+
+A test whose whole pattern is a name, `e is x`, is always true, and `e is not x` always false. That is
+useful where the name is read, as in `next() is x and x > 3`; where nothing reads it, the test gets a
+warning, as `e is _` does. If the name is also that of a value in scope, the warning says to compare
+with `==`:
+
+```avin
+same(a: int, b: int) -> bool = a is b
+  // warning: this test is always true: `b` is a new name, which matches every value,
+  // and nothing reads it; to compare with the value `b` in scope, write `a == b`
+```
 
 ### Fields named in a pattern
 
