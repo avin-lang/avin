@@ -16729,6 +16729,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed (branch `command-zero-byte`; [commands](/spec/system-library/#commands)): **a text holding
+  a zero byte is refused where it would be handed to the system or to a C library, which reads it
+  only up to that byte.** A `Command` and `process.exec` answer an `IoError` of kind `Other`,
+  `TlsStream` a `Handshake` error for a host's name, and `sqlite.open` a `Misuse` for a path. A
+  path given to `avin.fs`, a socket's path, a host to resolve and a time zone's name are refused
+  too, each with its function's own error.
+  - **The whole command is looked through before any of it starts**, so a later part's text refuses
+    the command though that part might not have been reached. A variable a later edit sets again or
+    drops is not looked at. WHY: the text is wrong whatever the parts before it do, and a pipeline
+    half started, or a file emptied for a command that never ran, is harder to put right.
+    ALTERNATIVES: refusing each part as its turn comes, as a program that is not there is.
+  - **The message names the text and the byte's place, and shows none of it.** WHY: an argument or a
+    variable's value may be a secret. ALTERNATIVES: showing the text up to the byte, or escaped.
+  - **It is an `Err`, not a trap.** WHY: the text is often data the program was given, and the
+    function already answers a `Result`. ALTERNATIVES: a trap, as at a
+    [C binding's](/spec/c-bindings/) `string` parameter, whose function may have no `Result` to
+    answer with; a kind of its own in `ErrorKind`, which every `match` on kinds would meet.
+
 - Proposed (branch `named-tuples`; [tuples](/spec/types/#tuples)): **a tuple has two parts or more,
   and a comma after the only part in parentheses is refused**, in a value, a type and a pattern.
   `(3,)` made a tuple whose type could not be written (`(int,)` read as `int`), which had no

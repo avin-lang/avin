@@ -227,7 +227,9 @@ closes across the `exec`, as across a [command's](#commands) start. Its children
 `PATH`. `exec(program, args)` gives the new program this program's environment;
 `exec(program, args, environment)` gives it exactly `environment`, nothing inherited, and looks for
 a bare name on the `PATH` that holds, or the system's default search path where it holds none.
-`process.environment().updated("NAME", "value")` adds to this program's own.
+`process.environment().updated("NAME", "value")` adds to this program's own. A program's name, an
+argument, or a variable's name or value holding a zero byte is an `Err`, by the rule
+[commands](#commands) have.
 
 **`waitPid` and `tryWaitPid` wait for a child no `Child` holds**: one [detached](#commands), or one
 an earlier image of the process started before it became this program. They answer the
@@ -307,6 +309,14 @@ Environment changes apply in the order called; on a pipeline or a sequence the c
 
 **`a | b` is a pipeline**: `a`'s standard output is `b`'s standard input, the two running at once,
 and its status is `b`'s.
+
+**A zero byte is refused** ([proposed](/spec/decisions/#proposed)). A program reads the texts it is
+given only up to a zero byte, so a command whose program name, argument, directory, redirection's
+file, or variable's name or value holds one is not run: `run`, `output`, `lines` and `start` answer
+an `Err`, no part of a pipeline or a sequence starts and no file is opened. The message says which
+text it is and where the byte is, and shows nothing of the text, which may be a secret:
+`cannot run git: argument 2 holds a zero byte at byte 5`. A text given with `withInput` is read
+whole, and may hold any byte.
 
 **A setting on a command made of parts is every part's** ([proposed](/spec/decisions/#proposed)):
 a part runs in the command's directory and with its variables unless it sets its own, a time limit
@@ -1367,6 +1377,8 @@ with any iterator.
 ## `avin.fs`
 
 Files and directories. A file is read or written whole, in one call.
+A path holding a zero byte names no file: an operation on one is an `Err`, and `exists` and the
+questions like it answer `false`.
 
 ```avin
 import avin.fs
@@ -5257,7 +5269,8 @@ number for a rarer verdict; `refusal()` answers it as an `Option[TlsRefusal]`, `
 error, and the `message` of the error and of the refusal names it ("the certificate is for another
 host", "the certificate has expired", "the certificate is not yet valid", "the certificate is not
 trusted", "the certificate was refused (code N)"); `Handshake(text)`, the two ends did not agree,
-as with a peer that does not speak TLS or ends the connection in the handshake; and
+as with a peer that does not speak TLS or ends the connection in the handshake, or the host's name
+holds a zero byte, which a certificate is never checked for; and
 `Credentials(text)`, a certificate or key given to this end cannot be used. `message` says it in
 words. Each `TlsStream`, `TlsClient`, `TlsServer`, `ReloadableTlsServer` and `ChoosingTlsServer` is sendable, a stream belonging to one thread
 at a time as a `TcpStream` does.
@@ -7191,7 +7204,8 @@ there), `wal` (`true`: a database that is written is put in write-ahead logging,
 the writer do not wait for one another), `busyTimeout` (5 seconds: how long a statement waits for a
 lock another connection holds before failing with `Busy`), `foreignKeys` (`true`: the schema's
 foreign keys are enforced), `statementCacheSize` (64) and `uri` (`false`: read the path as a `file:`
-URI with its parameters). A negative cache size or busy timeout is a `Misuse`. `close()` closes the
+URI with its parameters). A path holding a zero byte, a negative cache size and a negative busy
+timeout are each a `Misuse`. `close()` closes the
 connection; closing again does nothing, and any other use after it that answers a `Result` is a
 `Misuse`. `changes`, `totalChanges` and `lastInsertRowid` answer plain numbers, so on a closed
 connection each traps.
