@@ -159,10 +159,11 @@ None
   literal type that holds its values. It is laid out as its root, so a union of string literals costs
   what a string does, a `Vector[Method]` is a `Vector[string]` with no conversion, and `"GET" | string`
   is `string`, an error naming the type to write. A function varies by it too: a `() -> Method` is a
-  `() -> string`, and a `(string) -> int` a `(Method) -> int`. Inside another type it is rebuilt to
-  stand beside a class or as an `Any`: a `Vector[Method]` is no `Vector[Method | Dog]`. It has its root's members, traits and operators, and
-  an operation yields the root, as on a [ranged or predicate
-  type](/spec/contracts/#ranged-and-predicate-types).
+  `() -> string`, and a `(string) -> int` a `(Method) -> int`. Inside another type one over
+  `string` stands beside a class and as an `Any` as a string does: a `Vector[Method]` is a
+  `Vector[Method | Dog]` and a `Vector[Any]`. One over a number, a `char` or a `bool` is rebuilt for
+  that, as its root is. It has its root's members, traits and operators, and an operation yields the
+  root, as on a [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types).
 - **A literal has a literal type only where one is expected.** `val m = "GET"` is a `string`, and so is
   the element type of `["GET", "POST"]`; `val m: Method = "GET"` and `val ms: Vector[Method] = ["GET"]`
   are checked against the set. So is a call: with `o: Option[Method]`, `val m: Method =
