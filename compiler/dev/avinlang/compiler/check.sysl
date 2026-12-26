@@ -22298,8 +22298,12 @@ private check_value(c: *Checker, e: &Expr, wanted: Option[&Type], used: bool) ->
     if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, to_plain(c, check_form(c, e, expected, used), want), want), want), want), zonk(c, want))
     to_any(c, check_form(c, e, if yields_a_part(e) then expected else None, used))
 
-/** Whether `e` is a call. */
-private calls(e: &Expr) -> bool = e.kind is Call(_, _) || e.kind is InfixCall(_, _, _, _)
+/** Whether `e` is a call, or a `?` on one. */
+private calls(e: &Expr) -> bool = e.kind match
+    Call(_, _) -> true
+    InfixCall(_, _, _, _) -> true
+    Propagate(value) -> calls(value)
+    _ -> false
 
 // Whether `e`, expected as `want`, is the body of a lambda made at that type: `want` is a function type
 // whose parameters are all contextual, and `e` is neither a lambda nor a function value already. A
@@ -22415,7 +22419,7 @@ private to_any(c: *Checker, given: &TExpr) -> &TExpr
 // literal, a lambda, `None`, a variant's constructor and a collection literal are checked as the one
 // member they can be, which decides their types; anything else is checked on its own.
 private union_value(c: *Checker, e: &Expr, want: &Type, used: bool) -> &TExpr
-    val passes = e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _)
+    val passes = e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _) || e.kind is Propagate(_)
     if passes then return inject(c, check_form(c, e, Some(want), used), want)
     // A name that is no value is in error, which names the variant a member of the union has.
     if names_no_value(c, e) then return check_form(c, e, Some(want), used)
@@ -23342,7 +23346,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         c.note(unit_of(c), e.span, "a `defer` is a statement of a block, run when that block is left; it is written on a line of its own in an indented body of a function, a lambda, a branch or a loop")
         check_ignored(c, body)
         TExpr(e.span, ErrorType, UnitConst)
-    Propagate(value) -> propagate_expr(c, e, value)
+    Propagate(value) -> propagate_expr(c, e, value, expected)
     Splice(value) ->
         c.note(unit_of(c), e.span, "`*` after an argument passes a sequence as a repeated parameter's arguments; it is written only as the last argument of a call to a function with one")
         check_ignored(c, value)
@@ -32756,9 +32760,9 @@ private variant_index(c: *Checker, d: usize, name: string) -> usize
 // or an `Err` returns from the enclosing function, which must yield an `Option` or a `Result` with an
 // error type the failure's conforms to. It checks as the `match` it means, whose failure arm makes a
 // fresh `None` or an `Err` of the function's own result type, so the error is passed on unchanged.
-private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
+private propagate_expr(c: *Checker, e: &Expr, value: &Expr, expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
-    val s = check_expr(c, value, None)
+    val s = propagated_operand(c, value, expected)
     val ty = zonk(c, s.ty)
     if *ty is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
     val option = core_data(c, "Option")
@@ -32837,6 +32841,156 @@ private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
     arms.push(TArm(TPattern(e.span, ty, PVariant(variant_index(c, d, "Ok"), success, None)), None, TExpr(e.span, args[0], Local(held))))
     arms.push(TArm(TPattern(e.span, ty, PVariant(variant_index(c, d, "Err"), failed, None)), None, TExpr(e.span, Nothing, Return(Some(err)))))
     TExpr(e.span, args[0], Match(s, arms))
+
+/** Where the checker stood before an expression was checked: how many of the marks a check leaves, for
+ * the end of its scope to judge, there were. */
+struct CheckMark
+    unknowns: usize
+    sendables: usize
+    holes: usize
+    threaded: usize
+
+private check_mark(c: *Checker) -> CheckMark = CheckMark(c.unknowns.len(), c.late_sendables.len(), c.pending_holes.len(), c.body.threaded.len())
+
+/** Drops what was left to be judged between `from` and `to` by a check another took the place of. The
+ * inference variables it made stay, so none made later takes the number of one it named. */
+private drop_check(c: *Checker, from: CheckMark, to: CheckMark)
+    var unknowns: Buf[Unknown] = buf()
+    for i in 0..<c.unknowns.len()
+        if i < from.unknowns || i >= to.unknowns || c.unknowns[i].kept then unknowns.push(c.unknowns[i])
+    c.unknowns = unknowns
+    c.late_sendables = without_between(c.late_sendables, from.sendables, to.sendables)
+    c.pending_holes = without_between(c.pending_holes, from.holes, to.holes)
+    c.body.threaded = without_between(c.body.threaded, from.threaded, to.threaded)
+
+private without_between[T](items: Buf[T], from: usize, to: usize) -> Buf[T]
+    var out: Buf[T] = buf()
+    for i in 0..<items.len()
+        if i < from || i >= to then out.push(items[i])
+    out
+
+/** The inference variables of `saved` as they were, with every one made since kept. */
+private reset_vars(c: *Checker, saved: Buf[Option[&Type]])
+    for i in 0..<saved.len()
+        c.vars[i] = saved[i]
+    for (v, t) in c.kept_bindings
+        if v < saved.len() then c.vars[v] = Some(t)
+
+/** Whether a value of type `got` may be used where `want` is expected, converted as `check_value`
+ * converts one. Nothing it asks settles an unknown. */
+private suits(c: *Checker, got: &Type, want: &Type) -> bool
+    val g = zonk(c, got)
+    val w = zonk(c, want)
+    if *g is Nothing || *g is ErrorType || *w is ErrorType || *w is Var(_) || *w is AnyType || *w is Unit then return true
+    if *w is Union(members)
+        for m in members
+            if suits(c, g, m) then return true
+    val saved: Buf[Option[&Type]] = if has_unknowns(g) || has_unknowns(w) then save_vars(c) else buf()
+    val plain_wanted = !is_sendable_function(w)
+    val ok = fits(c, if plain_wanted then strict(g) else g, w) || boxes_to(c, g, w) || converts_none(c, g, w) || widens_results(c, g, w)
+    if saved.len() > 0 then reset_vars(c, saved)
+    ok
+
+/** The operand of a `?` whose success value is expected to be an `expected`.
+ *
+ * It is checked by itself first, and stays as that finds it wherever its success value is of use as an
+ * `expected`, so an expectation changes nothing of an operand that needs none. Where it does not check
+ * so, or its success value is of another type, it is checked as the `Option` or the `Result` of an
+ * `expected` that the enclosing function yields: a literal, a lambda or a type argument inside it then
+ * takes its type from there, as it does where the operand is written with its type and no `?`. The
+ * error type is left open in that, since `?` may convert an error on its way out; only an operand
+ * whose error would have no way out is checked against the error type of the enclosing function. */
+private propagated_operand(c: *Checker, value: &Expr, expected: Option[&Type]) -> &TExpr
+    val declared = c.symbols[c.current].result match
+        Some(r) -> zonk(c, r)
+        None -> return check_expr(c, value, None)
+    val (d, name, exits) = *declared match
+        Data(id, name, xs) if core_data(c, "Option") == Some(id) || core_data(c, "Result") == Some(id) -> (id, name, xs)
+        _ -> return check_expr(c, value, None)
+    val wanted = expected match
+        Some(w) -> zonk(c, w)
+        None -> Unit
+    // Nothing is known of the success value, or whatever it is serves.
+    if *wanted is Unit || *wanted is Var(_) || *wanted is AnyType || *wanted is ErrorType
+        val start = check_mark(c)
+        return with_way_out(c, value, check_expr(c, value, None), d, name, exits, None, start)
+    val start = check_mark(c)
+    val before = save_vars(c)
+    val alone = muted_check(c, value, None)
+    if alone is Some(t)
+        val success = data_arguments(c, t.ty, d) match
+            Some(xs) -> xs[0]
+            None -> return t
+        if suits(c, success, wanted) then return with_way_out(c, value, t, d, name, exits, Some(wanted), start)
+    val middle = check_mark(c)
+    val after = save_vars(c)
+    if alone is Some(_) then reset_vars(c, before)
+    var hinted: Buf[&Type] = buf()
+    hinted.push(wanted)
+    if exits.len() > 1 then hinted.push(fresh_var(c))
+    val hint: &Type = Data(d, name, hinted)
+    if muted_check(c, value, Some(hint)) is Some(t)
+        val serves = data_arguments(c, t.ty, d) match
+            Some(xs) -> alone is None || suits(c, xs[0], wanted)
+            None -> alone is None
+        if serves
+            drop_check(c, start, middle)
+            return with_way_out(c, value, t, d, name, exits, Some(wanted), start)
+    drop_check(c, middle, check_mark(c))
+    alone match
+        // A value no literal type takes is said to be so where it is written.
+        Some(t) if literal_values(c, wanted) is None || c.muted > 0 ->
+            reset_vars(c, after)
+            t
+        _ ->
+            drop_check(c, start, middle)
+            check_expr(c, value, Some(hint))
+
+/** The operand `typed` of a `?`, checked since `start`, or, where its errors do not convert to those of
+ * the enclosing function, whose result type is the type `name`, `d`, of `exits`, the operand checked as
+ * one with that function's errors, if it is one: `ensure(n > 0, "low")?` where the errors are the
+ * literal type `"low" | "high"`. */
+private with_way_out(c: *Checker, value: &Expr, typed: &TExpr, d: usize, name: string, exits: Buf[&Type], wanted: Option[&Type], start: CheckMark) -> &TExpr
+    if exits.len() < 2 then return typed
+    val passed = zonk(c, exits[1])
+    if has_unknowns(passed) || holds_error(passed) then return typed
+    val found = data_arguments(c, typed.ty, d) match
+        Some(xs) -> xs
+        None -> return typed
+    val error = zonk(c, found[1])
+    if has_unknowns(error) || holds_error(error) || leaves_as(c, error, passed) then return typed
+    val success = wanted match
+        Some(w) -> w
+        None -> if has_unknowns(zonk(c, found[0])) then fresh_var(c) else zonk(c, found[0])
+    val middle = check_mark(c)
+    val before = save_vars(c)
+    var hinted: Buf[&Type] = buf()
+    hinted.push(success)
+    hinted.push(passed)
+    if muted_check(c, value, Some(Data(d, name, hinted))) is Some(t)
+        if data_arguments(c, t.ty, d) is Some(xs)
+            if suits(c, xs[0], success) && leaves_as(c, zonk(c, xs[1]), passed)
+                drop_check(c, start, middle)
+                return t
+    reset_vars(c, before)
+    drop_check(c, middle, check_mark(c))
+    typed
+
+/** Whether `?` passes an error of `error` on, or could but for a choice it reports, from a function
+ * whose errors are `passed`. */
+private leaves_as(c: *Checker, error: &Type, passed: &Type) -> bool
+    if error_converts(c, error, passed) then return true
+    *error match
+        Union(kinds) ->
+            for k in kinds
+                if !error_converts(c, k, passed) then return false
+            true
+        _ -> false
+
+/** The type arguments of `t`, where it is the data type `d`. */
+private data_arguments(c: *Checker, t: &Type, d: usize) -> Option[Buf[&Type]] = *zonk(c, t) match
+    Data(id, _, xs) if id == d -> Some(xs)
+    _ -> None
 
 /** Whether the code being checked is what a REPL's reader typed at the prompt, outside every function:
  * it is written into the session's `main`, which the reader never sees. */
@@ -38572,6 +38726,7 @@ private asks_other_collection(c: *Checker, e: &Expr, t: &Type, inside: bool) -> 
         // where `t` names another collection anywhere inside it: the call's own parameters carry
         // what is expected of it on to the literal.
         Call(_, _) -> holds_collection_literal(e) && names_other_collection(c, now) && open_collection(c, e, inside)
+        Propagate(_) -> holds_collection_literal(e) && names_other_collection(c, now) && open_collection(c, e, inside)
         // A block yields its last value, and a nested `if` or `match` any of its branches.
         Block(items, _) -> items.len() > 0 && asks_other_collection(c, items[items.len() - 1], now, true)
         If(_, yes, no) -> no match
@@ -38591,6 +38746,7 @@ private holds_collection_literal(e: &Expr) -> bool = e.kind match
     MapLit(_, _) -> true
     Tuple(items) -> any_holds_collection_literal(items)
     Labeled(_, tuple) -> holds_collection_literal(tuple)
+    Propagate(value) -> holds_collection_literal(value)
     Call(_, args) ->
         for a in args
             if holds_collection_literal(a.value) then return true
@@ -38652,6 +38808,7 @@ private holds_literal(e: &Expr) -> bool
     e.kind match
         Tuple(items) -> any_holds_literal(items)
         Labeled(_, tuple) -> holds_literal(tuple)
+        Propagate(value) -> holds_literal(value)
         ListLit(items) -> any_holds_literal(items)
         SetLit(items) -> any_holds_literal(items)
         MapLit(keys, values) -> any_holds_literal(keys) || any_holds_literal(values)
@@ -38682,6 +38839,7 @@ private open_literal(c: *Checker, e: &Expr, inside: bool) -> bool
         SetLit(items) -> any_open_literal(c, items, inside)
         MapLit(keys, values) -> any_open_literal(c, keys, inside) || any_open_literal(c, values, inside)
         Call(callee, args) -> any_open_literal(c, open_values(c, e, callee, args, inside), inside)
+        Propagate(value) -> open_literal(c, value, inside)
         _ -> true
 
 private any_open_literal(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
@@ -38698,6 +38856,7 @@ private open_decimal(c: *Checker, e: &Expr, inside: bool) -> bool
         SetLit(items) -> any_open_decimal(c, items, inside)
         MapLit(keys, values) -> any_open_decimal(c, keys, inside) || any_open_decimal(c, values, inside)
         Call(callee, args) -> any_open_decimal(c, open_values(c, e, callee, args, inside), inside)
+        Propagate(value) -> open_decimal(c, value, inside)
         _ -> true
 
 private any_open_decimal(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
@@ -38711,6 +38870,7 @@ private open_collection(c: *Checker, e: &Expr, inside: bool) -> bool
     e.kind match
         Tuple(items) -> any_open_collection(c, items, inside)
         Call(callee, args) -> any_open_collection(c, open_values(c, e, callee, args, inside), inside)
+        Propagate(value) -> open_collection(c, value, inside)
         Block(items, _) -> open_collection(c, items[items.len() - 1], true)
         If(_, yes, no) -> no match
             Some(n) -> open_collection(c, yes, inside) || open_collection(c, n, inside)
@@ -38831,6 +38991,7 @@ private holds_decimal(e: &Expr) -> bool
     e.kind match
         Tuple(items) -> any_holds_decimal(items)
         Labeled(_, tuple) -> holds_decimal(tuple)
+        Propagate(value) -> holds_decimal(value)
         ListLit(items) -> any_holds_decimal(items)
         SetLit(items) -> any_holds_decimal(items)
         MapLit(keys, values) -> any_holds_decimal(keys) || any_holds_decimal(values)

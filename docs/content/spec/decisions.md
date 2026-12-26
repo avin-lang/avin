@@ -22566,6 +22566,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
   of one version. ALTERNATIVES: staying at 17.0.0.
 
+- Proposed 2026-12-26 (branch `try-expected-type`; [the `?` operator](/spec/errors/#the--operator)):
+  **`?` expects of its operand's success value what is expected of it, after the operand has been
+  checked by itself.** The operand is checked against the expected type only where it does not check
+  alone, or its value is of no use as the type expected; the error type is left open, and the
+  enclosing function's is tried only where the operand's error has no way out. WHY: `val m: Method =
+  keep("GET")?` was refused where the same call without `?` was accepted, and checking the operand
+  alone first leaves every program accepted before as it was, down to the type arguments its calls
+  are made at. ALTERNATIVES: checking against the expected type first, as a call without `?` does,
+  which is one rule fewer and makes `keep(Dog())?` where an `Animal` is expected a call at `Animal`,
+  so a program's meaning could change; expecting the function's error type as well, which refuses
+  operands whose error `?` converts.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
