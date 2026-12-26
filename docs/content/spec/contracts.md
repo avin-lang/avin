@@ -560,7 +560,9 @@ not narrowed by the function's preconditions.
 - A generic function is compiled for each instance, so at `T` = `Percent` a value its arithmetic
   gives back as a `T` enters `Percent` and is checked.
 - **It conforms to every trait its base conforms to, through the base's impls**, and takes no trait
-  impl of its own, since a value tested as its base must behave as its base. A trait member that
+  impl of its own, since a value tested as its base must behave as its base. That holds of a base of
+  any kind, a data type or a class as well as a number: where `Point` derives `Ord`, a `Vector` of
+  `type Diagonal = Point where self.x == self.y` has `sorted`. A trait member that
   answers `Self` answers the base's value, which is checked against the narrower type on the way out:
   `Month.zero` with `type Month = int within 1..12` traps, since `int`'s zero is `0`. A trait that
   writes `Self` inside another type, as `static fromText(s: string) -> Option[Self]` does, would hand

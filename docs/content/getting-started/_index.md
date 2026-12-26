@@ -393,6 +393,18 @@ afresh (a random number, the time) may differ from the one shown when it was ent
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
 
+A trap in an actor's code can come after its input has ended, when nothing is running any more, or
+only when a later input runs the earlier ones again. The next run in which it happens reports it,
+before what the newest input shows, and no run after that does. A trap in an earlier input that stops
+the program, such as one in a thread, refuses the newest input, so it is reported for each input it
+refuses, followed by a line saying so. `:reset` clears the session of what traps.
+
+```text
+avin: trap in Counter#1: division by zero
+  at an earlier input
+res3: int = 2
+```
+
 The compiler's warnings about an input are written as `avin check` writes them, before what the input
 shows, or beside its errors where it has some too:
 

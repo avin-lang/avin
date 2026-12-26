@@ -20501,6 +20501,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
+- Proposed (branch `narrow-over-data`; [contracts](/spec/contracts/#generics-collections-and-unions)): **a
+  predicate type over a data type or a class meets a bound its root meets, by looking at the root when
+  the bound is asked, and generic code at it runs the root's own code on the value.** `Diagonal`, a
+  `Point` with `Ord`, is an `Ord`; a predicate over a `Box[int]` has what a conditional impl gives a
+  `Box[int]`; one over a class is that class, and one over a trait is that trait, as a bound too. A
+  trait that writes `Self` inside another type stays out, and a `Self` answered is checked, as for a
+  root of any other kind. WHY: the chapter gives a narrowed type every trait of its root, and only
+  roots whose traits come from impls for built-in types, tuples and opaque types had them.
+  ALTERNATIVES: a conformance and a method table of its own for each such type and trait, as those
+  roots have (a predicate over a `Vector` would then be a second implementer of `Iterable`, which turns
+  off the direct calls of loops over every collection, and a conditional impl's bounds would have to
+  be weighed before all conformances are known).
+- Proposed (branch `narrow-over-data`; [contracts](/spec/contracts/#type-attributes)): **a member of the
+  root named as a discrete type's attribute, `name` or `ordinal` of a data type, a class or a tuple, a
+  static `first` or `valueOf` from a trait of the program's, is read through a predicate type over it**;
+  an enumeration's own `first`, `last`, `values` and `valueOf` stay refused on one. WHY: `p.name` of a
+  `type Paying = Tenant where …` was refused as an attribute `Paying` lacks, though `Tenant` has the
+  field; the enumeration's attributes would answer values the predicate does not admit. ALTERNATIVES:
+  reserving the names (a common field name lost to every narrowed type).
 - Settled on the user's delegation 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
   is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic
@@ -22402,6 +22421,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type, as `int | string` and `string | int` are, but their descriptions were not `==`, so a type could
   be entered twice in a set of types met. ALTERNATIVES: the values sorted, which loses the order a reader
   of a form expects; each place's own order, which code compiled once for the type cannot have.
+
+- Proposed 2026-12-25 (branch `prompt-actor-trap`; [the interactive
+  session](/getting-started/#the-interactive-session)): **a trap an actor's failure contains is
+  reported at the prompt once, by the first run it happens in, whichever input that run is for**;
+  nothing else an earlier input writes is shown again. Two reports are of one trap where they name the
+  same actor, number included, and the same places, counted in the inputs as typed; the reason is no
+  part of it, since it may show a value that changes from run to run. What one run writes more often
+  than any before it is new. A trap that stops the program refuses the newest input, and is reported
+  for every input it refuses, with the line `an earlier input failed when the session ran again, so
+  the input is not kept`; what the earlier inputs printed, which that line used to bring with it, is
+  not. An input that is not kept leaves no memory of its reports: entered again, it shows them again.
+  WHY: such a report was passed over with the output of the replay, and then lost for good. LIMITS: the
+  session finds a report by its form in what the program writes, so an earlier input that prints, itself,
+  a text of that exact form for the first time in a later run has it shown; an actor whose number
+  depends on which of two threads starts one first may be reported once under each; and a trap of an
+  earlier actor that first comes while an input that is then refused is running is reported once more.
+  ALTERNATIVES: the runtime marking its reports, or writing them to a descriptor of their own, which is
+  exact but is code every program carries; showing a stopping trap for the first refused input only,
+  which leaves the next refusal unexplained.
 
 - Proposed 2026-12-25 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
   description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
