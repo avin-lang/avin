@@ -20499,6 +20499,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
+- Proposed (branch `narrow-over-data`; [contracts](/spec/contracts/#generics-collections-and-unions)): **a
+  predicate type over a data type or a class meets a bound its root meets, by looking at the root when
+  the bound is asked, and generic code at it runs the root's own code on the value.** `Diagonal`, a
+  `Point` with `Ord`, is an `Ord`; a predicate over a `Box[int]` has what a conditional impl gives a
+  `Box[int]`; one over a class is that class, and one over a trait is that trait, as a bound too. A
+  trait that writes `Self` inside another type stays out, and a `Self` answered is checked, as for a
+  root of any other kind. WHY: the chapter gives a narrowed type every trait of its root, and only
+  roots whose traits come from impls for built-in types, tuples and opaque types had them.
+  ALTERNATIVES: a conformance and a method table of its own for each such type and trait, as those
+  roots have (a predicate over a `Vector` would then be a second implementer of `Iterable`, which turns
+  off the direct calls of loops over every collection, and a conditional impl's bounds would have to
+  be weighed before all conformances are known).
 - Settled on the user's delegation 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
   is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic

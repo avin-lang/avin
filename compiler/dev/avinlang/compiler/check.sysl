@@ -1042,6 +1042,8 @@ struct Checker
     in_pattern: bool = false
     /** Each literal type's place among the aliases, by its root and its values in order. */
     literal_types: Map[string, usize] = map()
+    /** Whether each alias, by its index, is a ranged or predicate type. */
+    narrowing: Buf[bool] = buf()
     /** Whether the ranged and predicate types' conformances are declared, and whether the method
      * tables are built: a literal type written later is given its own then. */
     narrow_declared: bool = false
@@ -2050,7 +2052,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for s in c.sites
         sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
     forget_part_names(&c)
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, literals, c.laid)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, literals, c.laid, c.narrowing)), references, overrides, completions)
 
 /** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
  * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
@@ -2872,6 +2874,7 @@ private declare_aliases(c: *Checker, unit: usize)
             if file.private_items[i] then c.private_names.put(key, true)
             c.alias_names.put(key, c.aliases.len())
             c.aliases.push(AliasSymbol(unit, file.module_name, d, ErrorType, 0, None, None, None, None))
+            c.narrowing.push(narrows(d))
 
 // Every alias's expansion, resolved once every alias is named, so one alias may name another
 // declared after it; naming itself, directly or through others, is reported where it does.
@@ -6862,6 +6865,7 @@ private trait_view(c: *Checker, t: &Type, k: usize) -> Option[&Type]
         for b in bounds_of(c, known)
             if bound_ancestor(f, b, k) is Some(up) then return Some(up)
         return None
+    if object_root(c.narrowing, known) is Some(root) then return if hands_on_self(c.classes, k, 0) then None else holding_ancestor(f, root, k)
     if is_builtin_or_opaque(known) || is_tuple(known)
         // Every integer is a member of `Integer`, and of what it requires.
         if *known is Int(_)
@@ -8729,7 +8733,25 @@ private declare_narrow_conformance(c: *Checker, id: usize, given: usize)
  * of the narrower type with no check; `Self` written whole is checked on the way out. */
 private self_inside(c: *Checker, k: usize, depth: usize) -> bool
     if depth > c.classes.len() then return false
-    for m in c.classes[k].decl.members
+    if members_hand_on_self(c.classes[k].decl) then return true
+    for parent in c.classes[k].decl.parents
+        if parent_trait(c, c.classes[k].unit, parent) is Some(t)
+            if self_inside(c, t, depth + 1) then return true
+    false
+
+/** `self_inside` of trait `k` once the traits each trait requires are linked. */
+hands_on_self(classes: Buf[ClassSymbol], k: usize, depth: usize) -> bool
+    if depth > classes.len() then return false
+    if members_hand_on_self(classes[k].decl) then return true
+    for t in classes[k].traits
+        if *t is Class(required, _, _)
+            if classes[required].decl.modifier == "trait" && hands_on_self(classes, required, depth + 1) then return true
+    false
+
+// Whether a member the trait `d` declares itself writes `Self` inside another type.
+private members_hand_on_self(d: &ClassDecl) -> bool
+    if d.modifier != "trait" then return false
+    for m in d.members
         m match
             MethodMember(f, _, _, _) ->
                 for p in f.params
@@ -8738,9 +8760,6 @@ private self_inside(c: *Checker, k: usize, depth: usize) -> bool
                     if !is_whole_self(r) && names_self(r) then return true
             AbstractFieldMember(f) -> if !is_whole_self(f.declared) && names_self(f.declared) then return true
             _ -> ()
-    for parent in c.classes[k].decl.parents
-        if parent_trait(c, c.classes[k].unit, parent) is Some(t)
-            if self_inside(c, t, depth + 1) then return true
     false
 
 /** Whether `t` is `Self` itself, with no type arguments. */
@@ -9110,7 +9129,7 @@ private declared_site(c: *Checker, owner: usize, index: usize) -> string
     ""
 
 /** The conformances as a meeting asks of them: of types alone, with no generic scope. */
-private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, conformance_answers())
+private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, c.narrowing, conformance_answers())
 
 /** Whether a value of type `x` is one of type `to` with no conversion: the same type, or a reference
  * seen as a supertype of it, as a covariant part is. */
@@ -11757,12 +11776,14 @@ struct Conformances
     gained: Buf[GainedBound]
     /** The unions each class and data type is laid out by, which an instance seen as another keeps. */
     laid: UnionLayouts
+    /** Whether each alias, by the index an `Opaque` type names, is a ranged or predicate type. */
+    narrowing: Buf[bool]
     /** The answers already worked out from these facts. They hold for these facts alone, so a
      * `Conformances` with any fact changed starts fresh ones (`without_instances`). */
     answers: ConformanceAnswers
 
     /** These conformances without the instance impls, which answer from scratch. */
-    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, conformance_answers())
+    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, conformance_answers())
 
 /** What `holding_ancestors` answered of a closed type and a target, by `answer_key`, worked out from
  * one `Conformances`'s facts. Whether a type meets an impl's bounds asks the same of each of its type
@@ -11884,7 +11905,7 @@ private rebuilt(t: &Type, parts: Buf[&Type]) -> &Type = *t match
     _ -> t
 
 /** The conformances as the code being checked sees them. */
-private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, conformance_answers())
+private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, c.narrowing, conformance_answers())
 
 // In an arm of a refined variant, a type parameter of the enclosing code that an equality in scope
 // equates with a bounded parameter of the variant has that parameter's bounds there: the value was
@@ -11940,6 +11961,9 @@ private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
     // Whether a type crosses to Sysl as one Sysl type is decided from its structure too.
     if names_core_trait(f.core, k, "Boundary") then return on_boundary(f, x, k)
     if rendered_at_run_time(f.classes, x) && names_rendering_trait(f.core, k) then return true
+    // A ranged or predicate type over a data type or a class has its root's conformances, less those
+    // to a trait that would hand out the root's values unchecked.
+    if object_root(f.narrowing, x) is Some(root) then return !hands_on_self(f.classes, k, 0) && bound_met(f, root, bound, k)
     // A union conforms to a trait every member conforms to whose methods take `Self` only as their
     // receiver: a call through it runs the member's own method. It is shown as its member is, so it
     // has `Display` and `Debug` where every member does.
@@ -11982,6 +12006,22 @@ private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
             for up in holding_ancestors(f, x, k)
                 if conforms(up, bound) then return true
             false
+
+/** The root of `t` where it is a ranged or predicate type, by `narrowing`, over a data type or a class,
+ * whose conformances its declaration and the impls for it state; `None` for any other type. One over a
+ * built-in type, a tuple or an opaque type has conformances declared for it of its own
+ * (`declare_narrow_conformances`). */
+object_root(narrowing: Buf[bool], t: &Type) -> Option[&Type] = *t match
+    Opaque(id, _, _, repr) ->
+        if id >= narrowing.len() || !narrowing[id] then return None
+        *repr match
+            Data(_, _, _) -> Some(repr)
+            Class(_, _, _) -> Some(repr)
+            _ -> object_root(narrowing, repr)
+    _ -> None
+
+/** `object_root` of `t`, or `t` itself where it has none. */
+private rooted(c: *Checker, t: &Type) -> &Type = object_root(c.narrowing, t).unwrap_or(t)
 
 private names_core_trait(core: CoreTraits, k: usize, name: string) -> bool = core.trait_named(name) match
     Some(t) -> t == k
@@ -19282,6 +19322,7 @@ private literal_type_of(c: *Checker, unit: usize, at: Span, root: &Type, keys: B
     c.literal_types.put(key, id)
     val decl = AliasDecl(at, at, name, buf(), TypeExpr(at, InvalidType), true, false, true, None, None)
     c.aliases.push(AliasSymbol(unit, CoreModule, decl, root, 2, None, None, None, None, keys))
+    c.narrowing.push(narrows(decl))
     c.alias_names.put(qualified(CoreModule, name), id)
     if c.narrow_declared
         val first = c.builtins.len()
@@ -31853,7 +31894,9 @@ private iterable_source(c: *Checker, t: &Type) -> bool
         None -> return false
     iterable_at(conformances(c), t, k)
 
-private iterable_at(f: Conformances, x: &Type, k: usize) -> bool = *x match
+private iterable_at(f: Conformances, given: &Type, k: usize) -> bool = iterable_root_at(f, object_root(f.narrowing, given).unwrap_or(given), k)
+
+private iterable_root_at(f: Conformances, x: &Type, k: usize) -> bool = *x match
     ErrorType -> false
     Nothing -> false
     Var(_) -> false
@@ -32469,7 +32512,8 @@ private conformance_arg(t: &Type) -> &Type = *t match
 
 /** The instances of trait `k` type `t` implements: a type parameter's through its bounds, a built-in
  * type's through its impls, and any other's through the conformances holding at its arguments. */
-private from_sources(c: *Checker, t: &Type, k: usize) -> Buf[&Type]
+private from_sources(c: *Checker, given: &Type, k: usize) -> Buf[&Type]
+    val t = rooted(c, given)
     val f = conformances(c)
     var out: Buf[&Type] = buf()
     if *t is TypeVar(_, _, _)
