@@ -3,7 +3,8 @@ module dev.avinlang.compiler
 import sh.sysl.parsing.{Span, error, report}
 import sysl.buf.{Buf, buf}
 import sysl.crypto.sha256
-import sysl.fs.{canonicalize, make_dir_all, make_temp_dir, pending_name, publish_file, read_text, remove_dir_all, remove_file, walk, write_text}
+import sysl.env.get
+import sysl.fs.{canonicalize, make_dir_all, make_temp_dir, metadata, pending_name, publish_file, read_text, remove_dir_all, remove_file, walk, write_text}
 import sysl.process.capture
 import sysl.slices.sort
 import sysl.text.{StrBuilder, str_builder}
@@ -41,6 +42,8 @@ struct ShimSource
      * pointer object, by the binding's position: where Sysl refuses that object, as it does one of a
      * trait with a `&self` member, the member is called on the pointer itself. */
     lent_trait_calls: Buf[MirrorLines]
+    /** What `shim_source_fixing` wrote out for Sysl, by its names. */
+    fixed: Buf[string]
 
 /** A data type's `@sysl` mirror of the Sysl enum or struct `target`, declared at `span`; or, where
  * `finalizer` names the shim's finalizer for it, a class's `@sysl` handle on the Sysl type
@@ -111,7 +114,9 @@ private struct ShimWriter
     // since Sysl does not let the closure keep it; a method binding `unlent_<i>` cannot be called on a
     // value lent by a pointer, and a member of a `@sysl` trait `unlent_trait_<i>` cannot be called on
     // such a value made the trait's pointer object. A collection of mirrors `referenced_<i>_<k>` goes
-    // in as counted references to copies of its elements, which the Sysl parameter takes.
+    // in as counted references to copies of its elements, which the Sysl parameter takes. A handle
+    // `unsaid_<i>_<k>` is given to a parameter whose type holds a type parameter of a generic Sysl
+    // function, so the shim says what it gives: `forms_<i>_<letters>` (`handed_type`).
     fixed: Buf[string]
     // The handles a callback may be lent, by their position.
     lendable: Buf[bool]
@@ -531,7 +536,7 @@ shim_source_fixing(bindings: Buf[MirBinding], handles: Buf[MirHandle], fixed: Bu
             spelled.push(sysl_type(&w, a))
         if spelled.len() == 0 then continue
         text = replace_word(text, s"mirror_$m", s"instance_$m[${comma_list(spelled)}]")
-    ShimSource(text, imports, first, last, w.mirrors, w.mirror_lines, unconverted, w.passing, w.lent_calls, w.lent_trait_calls)
+    ShimSource(text, imports, first, last, w.mirrors, w.mirror_lines, unconverted, w.passing, w.lent_calls, w.lent_trait_calls, fixed)
 
 // `text` with each `word` that is a whole word, not the start of a longer one, replaced by `by`.
 private replace_word(text: string, word: string, by: string) -> string
@@ -751,6 +756,78 @@ private site_helpers(w: *ShimWriter, h: &PassedHandle)
     put(w, s"\nprivate give_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    elif const P::Kind == Kind.Pointer\n        &*r\n    else\n        *r\n")
     if h.taken then put(w, s"\nprivate share_${h.site}[P](r: $r) -> P\n    if const P::Kind == Kind.Ref\n        r\n    else\n        *r\n")
 
+// What the helper `pass_` or `give_` that gives the handle `h` to Sysl says it gives, `[&mirror_0]`,
+// where the Sysl parameter's own type does not say, as one that holds a type parameter of a generic
+// Sysl function does not; "" where it does.
+private handed_type(w: *ShimWriter, h: &PassedHandle) -> string
+    val name = s"unsaid_${h.site}"
+    if !is_fixed(w, name) then return ""
+    val binding = h.site.split("_")[0]
+    var at = 0usize
+    for f in w.fixed
+        if f == name then break
+        if f.starts_with(s"unsaid_${binding}_") then at += 1
+    val given = forms_of(w.fixed, binding).bytes[at]
+    if given == u8('p') then s"[*mirror_${h.mirror}]"
+    elif given == u8('v') then s"[mirror_${h.mirror}]"
+    else s"[${reference_type(w, h.mirror)}]"
+
+// How the binding at position `binding` gives Sysl each handle whose parameter's type Sysl could not
+// infer, in the order `fixed` names them: `r`, the counted reference, `p`, a pointer to the value, or
+// `v`, the value. The last choice made for them all, and otherwise each by its reference.
+private forms_of(fixed: Buf[string], binding: string) -> string
+    var letters = ""
+    var chosen = ""
+    for f in fixed
+        if f.starts_with(s"unsaid_${binding}_") then letters = letters + "r"
+        elif f.starts_with(s"forms_${binding}_") then chosen = f[s"forms_${binding}_".bytes.len..]
+    if chosen.bytes.len == letters.bytes.len then chosen else letters
+
+/** The choice to try after `forms`, or `None` after the last. Sysl makes a counted reference of a
+ * copy where it is given a value and takes a reference, which would part the handle from its value
+ * and say nothing, so a value is tried only where no choice with fewer of them builds; and a
+ * reference, which keeps the value alive, is tried before a pointer. More than three handles are only
+ * tried as references, since each choice is a build. */
+next_forms(forms: string) -> Option[string]
+    val n = forms.bytes.len
+    if n == 0 || n > 3 then return None
+    var choices = 1usize
+    for _ in 0..<n
+        choices *= 3
+    var best: Option[usize] = None
+    val current = forms_rank(forms)
+    for c in 0..<choices
+        val rank = forms_rank(forms_at(c, n))
+        if rank > current && rank < best.unwrap_or(usize::Max) then best = Some(rank)
+    best match
+        Some(rank) -> Some(forms_at(rank % 27, n))
+        None -> None
+
+// The `c`th choice of `n` letters.
+private forms_at(c: usize, n: usize) -> string
+    var out = ""
+    var left = c
+    for _ in 0..<n
+        out = "rpv"[left % 3..<left % 3 + 1] + out
+        left /= 3
+    out
+
+// Where the choice `forms` comes in the order they are tried: by its values, then its pointers, then
+// its place among all choices, which is less than 27.
+private forms_rank(forms: string) -> usize
+    var values = 0usize
+    var pointers = 0usize
+    var place = 0usize
+    for b in forms.bytes
+        place *= 3
+        if b == u8('p')
+            pointers += 1
+            place += 1
+        elif b == u8('v')
+            values += 1
+            place += 2
+    (values * 4 + pointers) * 27 + place
+
 // Sysl's words for a handle a place in Sysl does not take, `function 'avin.shims.pass_3_1' should
 // return &A, but its body yields &B`, said of the handle; and for a mirror's vector field the Sysl
 // field does not take, `function 'avin.shims.field_3_0_places' should return Buf[A], but its body
@@ -795,25 +872,26 @@ private call_arms(w: *ShimWriter, b: &MirBinding, callee: string, args: Buf[stri
             var wrapper = lists[k]
             for h in handles
                 if h.arg != k then continue
+                val as_type = handed_type(w, h)
                 // A call that waits takes the handle's reference before it, into a local whose type
                 // is known, and the value the parameter asks for is made from that local at the call.
                 // A shared handle's share, taken already, is given from its local.
                 if h.taken
                     arg = h.name
-                    if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}"
+                    if !has_mirror(traits, h.mirror) then wrapper = s"give_${h.site}$as_type"
                 // A trait goes in by its counted reference, a conforming handle's made the trait
                 // object, and so does any handle to a call that waits, taken before the call; a handle
                 // lent a pointer has no counted reference, and stops the program there.
                 elif has_mirror(traits, h.mirror) then arg = reference_of(w, h.mirror, h.name)
                 elif b.blocking
                     arg = reference_of(w, h.mirror, h.name)
-                    wrapper = s"give_${h.site}"
+                    wrapper = s"give_${h.site}$as_type"
                 // A handle a callback may be lent otherwise goes in as its loan allows.
-                elif w.lendable[h.mirror] then arg = s"pass_${h.site}(ctx, ${h.name})"
-                else arg = s"pass_${h.site}(${h.name})"
+                elif w.lendable[h.mirror] then arg = s"pass_${h.site}$as_type(ctx, ${h.name})"
+                else arg = s"pass_${h.site}$as_type(${h.name})"
                 // Where the call is lent bytes, the reference it may be handed goes in the same way.
                 if h.reference != "" && !h.taken
-                    val given_as = if has_mirror(traits, h.mirror) || b.blocking then "z" else s"give_${h.site}(z)"
+                    val given_as = if has_mirror(traits, h.mirror) || b.blocking then "z" else s"give_${h.site}$as_type(z)"
                     arg = s"if ${h.reference} is Some(z) then $given_as else $arg"
             // A callback answering a handle on a trait answers its counted reference.
             for m in traits
@@ -1950,7 +2028,7 @@ ensure_shims(tc: Toolchain, bindings: Buf[MirBinding], handles: Buf[MirHandle], 
     val shim = shim_source(bindings, handles)
     val manifest = shim_manifest(tc.runtime_dir(), sysl)
     val version = capture(tc.sysl, ["--version"], timeout = 60000) match
-        Ok(r) -> r.text
+        Ok(r) -> r.text + build_stamp(tc.sysl, get("PATH").unwrap_or(""))
         Err(e) -> return Err("avin: " + missing_tool(tc.sysl, e.to_string()))
     val archive = tc.entry_in(tc.shim_cache(), shim_key(manifest, shim.text, version, tc.target + "\n" + runtime_fingerprint(tc), sysl), ".a")
     // An archive is whole with the libraries it needs beside it; one without them was cached before
@@ -2009,7 +2087,8 @@ ensure_shims(tc: Toolchain, bindings: Buf[MirBinding], handles: Buf[MirHandle], 
  * it unsaid, as the arguments of a generic Sysl function that infers a type parameter from them do:
  * every integer parameter of that binding is passed as the Avin type itself. A binding whose call
  * Sysl says can reach `sysl.fiber.switch` holding a count is `waits_<i>`, and an array of bytes it says
- * the call keeps is `copied_<i>_<k>`. */
+ * the call keeps is `copied_<i>_<k>`. A handle given to a parameter whose type Sysl could not infer is
+ * `unsaid_<i>_<k>`, and `forms_<i>_<letters>` how its binding is to give them next. */
 unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> Buf[string]
     var out: Buf[string] = buf()
     val marker = "cannot infer the type argument '"
@@ -2018,6 +2097,7 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
     var unrounded = false
     var parks = false
     var referenced = false
+    var handed = false
     for text in output.split("\n")
         // A handle's method Sysl refuses to call on a pointer is called on a lent one by no pointer.
         if text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
@@ -2035,6 +2115,19 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
         kept_parameter(text) match
             Some((i, k)) -> if i < bindings.len() && k < bindings[i].params.len() && bindings[i].params[k].form is Bytes then out = add_name(out, s"copied_${i}_$k")
             None -> ()
+        // A binding whose handles are given as the shim says is tried with the next choice where Sysl
+        // refuses this one, before anything else of that binding is changed.
+        if handed && text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
+            handed = false
+            val again = owner_of(shim, line_of(text.trim()["--> ".bytes.len..])) match
+                Some(i) -> next_forms(forms_of(shim.fixed, s"$i")) match
+                    Some(forms) -> Some(s"forms_${i}_$forms")
+                    None -> None
+                None -> None
+            if again is Some(name)
+                out = add_name(out, name)
+                stalled = false
+                continue
         // The place of an error that left another type argument unsaid names its binding.
         if stalled && text.trim().starts_with("--> ") && text.contains("/avin/shims/shims.sysl:")
             stalled = false
@@ -2083,6 +2176,7 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
             continue
         if text.starts_with("error: ")
             stalled = false
+            handed = false
             referenced = refuses_mirrors(text)
             if referenced then continue
             parks = text.contains("can reach 'sysl.fiber.switch'")
@@ -2091,10 +2185,20 @@ unsaid_answers(output: string, shim: ShimSource, bindings: Buf[MirBinding]) -> B
             if unrounded then continue
             untyped = text.contains("has no type here — nothing says what this closure takes")
             if untyped then continue
+            // An error that names a part of the shim is that part's own; and a shared handle's
+            // reference is of another type than an ordinary one, which no copy may stand for.
+            handed = !text.contains("'avin.shims.") && !text.contains("are distinct types")
         val parts = text.split(marker)
         if parts.len != 2 then continue
         val answer = parts[1].starts_with("R' of 'avin.shims.call_")
         val parameter = parts[1].starts_with("T' of 'avin.shims.param_")
+        // A handle given to a parameter whose type holds a type parameter of the Sysl function is
+        // given as the shim says: `unsaid_<i>_<k>`.
+        if parts[1].starts_with("P' of 'avin.shims.pass_") || parts[1].starts_with("P' of 'avin.shims.give_")
+            val site = leading(parts[1]["P' of 'avin.shims.pass_".bytes.len..], true)
+            if site != ""
+                out = add_name(out, s"unsaid_$site")
+                continue
         if !answer && !parameter
             stalled = true
             continue
@@ -2560,10 +2664,25 @@ private owner_of(shim: ShimSource, line: usize) -> Option[usize]
     None
 
 /** The name a shim archive is cached under: a key over the shim package's manifest, which names each
- * Sysl package at its version, the shim source, the Sysl version, the runtime's sources, and the
- * sources of each Sysl package in a directory. */
+ * Sysl package at its version, the shim source, the Sysl version and build, the runtime's sources, and
+ * the sources of each Sysl package in a directory. */
 shim_key(manifest: string, shim: string, sysl_version: string, runtime: string, sysl: Buf[SyslPackage]) -> string =
     content_key(manifest + shim + sysl_version + runtime + sysl_fingerprint(sysl))
+
+/** What tells one build of the command `tool` from another that says the same version: the size of
+ * its file and when it was written, of the file a symbolic link leads to. A name without a `/` is
+ * looked for in the directories of `search`, as the system looks for a command in `PATH`; "" where
+ * there is no such file. */
+build_stamp(tool: string, search: string) -> string
+    if tool.contains("/") then return stamp_at(tool).unwrap_or("")
+    for dir in search.split(":")
+        // An empty part of a `PATH` is the working directory.
+        if stamp_at((if dir == "" then "." else dir) + "/" + tool) is Some(stamp) then return stamp
+    ""
+
+private stamp_at(file: string) -> Option[string] = metadata(file) match
+    Ok(m) -> if m.is_file() then Some(s"\n${m.size} ${m.modified.us}\n") else None
+    Err(_) -> None
 
 /** A cache key: the first half of a SHA-256 of everything a cached file is built from, in hex. */
 content_key(text: string) -> string
