@@ -10,7 +10,7 @@ import avin.process.Command
 import avin.signal
 import avin.signal.Watch
 import avin.threads.{Atomic, Channel, Future, Selector, scope, sleep, spawn, spawnOnMain}
-import avin.time.{millis, seconds}
+import avin.time.{hours, millis, seconds}
 
 ok[T](r: Result[T, IoError]) -> T = r match
   Ok(v) -> v
@@ -21,8 +21,10 @@ raise(sig: int) = ok(process.signal(process.pid(), sig))
 @sysl("avin.rt.lightweight_parked")
 parked() -> long
 
+// Waits, running, until at least `n` threads are parked: a future's worker stays parked once its work
+// is done, so there may be more.
 untilParked(n: long)
-  while parked() != n do ()
+  while parked() < n do ()
 
 waiting(sig: int, background: bool) -> @sendable () -> string
   val w = ok(signal.watch(sig, background))
@@ -31,21 +33,29 @@ waiting(sig: int, background: bool) -> @sendable () -> string
     s"heard ${w.take()}"
 
 main()
+  // A wait for a signal in the background is left out of the deadlock check, so where only such a wait is
+  // left the program would be stopped with its signal still on the way. A sleeper keeps it going, and is
+  // the first of the threads counted below.
+  spawn(() -> sleep(hours(1)))
+
   // Several watches of one signal, each on a thread of its own, all woken by one arrival.
   val waits = for i in 0..<8 yield waiting(signal.User1, i rem 2 == 0)
   val all = for w in waits yield spawn(w)
-  untilParked(8)
+  untilParked(9)
   raise(signal.User1)
   println(all.map(t -> t.join()).toSet)
 
   // A future, and a thread pinned to the main thread, which hears it while the main thread waits.
-  val f = Future(waiting(signal.User2, false)())
-  untilParked(1)
+  // The watch is opened before the future starts: a thread may be parked for a moment before its body
+  // has opened one, and the signal would then end the program.
+  val hears = waiting(signal.User2, false)
+  val f = Future(hears())
+  untilParked(2)
   raise(signal.User2)
   println(f.await())
   val pinned = spawnOnMain(waiting(signal.User2, true))
   val sender = spawn(() ->
-    untilParked(1)
+    untilParked(2)
     raise(signal.User2))
   println(pinned.join())
   sender.join()
@@ -70,7 +80,7 @@ main()
     val t = s.spawn(() ->
       inner.wait()
       1)
-    untilParked(1)
+    untilParked(2)
     s.cancel()
     t.result()))
   raise(signal.User1)
