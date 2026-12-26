@@ -6998,8 +6998,13 @@ private refuse_unseen_conformance(c: *Checker, at: Span, t: &Type, name: string)
     for m in instance_defaults(c, x, name)
         if !contains_id(all, m) then all.push(m)
     if all.len() == 0 || seen_methods(c, x, all).len() > 0 then return false
+    report_unseen(c, at, x, name, all)
+
+/** Reports `name`, which a value of type `x` has only as `ms`, methods of conformances the file does not
+ * see, with the import that would show each; `false` where the file is not to know of any. */
+private report_unseen(c: *Checker, at: Span, x: &Type, name: string, ms: Buf[usize]) -> bool
     var homes: Buf[string] = buf()
-    for m in all
+    for m in ms
         if trait_behind(c, m) is Some(k)
             val home = c.classes[k].module_name
             // A private trait of another module is not there for the file to know of.
@@ -7926,17 +7931,30 @@ private trait_overridden(c: *Checker, m: usize) -> Option[usize]
             return required_matching(c, t, own_class_type(c.classes[t], t), m, 0)
     None
 
-/** Whether trait method `n` overrides `m`, directly or through the overrides between them. */
+/** Whether trait method `n` overrides `m`: `n` is an override in a trait that requires `m`'s, directly
+ * or not, and the two are one method there. An override replaces the method of every trait its own
+ * requires, not only of the one whose position it takes. */
 private replaces(c: *Checker, n: usize, m: usize) -> bool
-    var x = n
-    var steps = 0usize
-    while steps <= c.classes.len()
-        x = trait_overridden(c, x) match
-            Some(o) -> o
-            None -> return false
-        if x == m then return true
-        steps += 1
-    false
+    val t = c.symbols[n].owner_class match
+        Some(t) -> t
+        None -> return false
+    val k = c.symbols[m].owner_class match
+        Some(k) -> k
+        None -> return false
+    if !is_trait(c, t) || !is_trait(c, k) || !requires_trait(c, k, t, 0) then return false
+    if !is_trait_override(c, n) then return false
+    own_matching(c, k, own_class_type(c.classes[t], t), n) == Some(m)
+
+/** The methods override `m` of trait `id` replaces, each the nearest of the traits it requires: more
+ * than one where unrelated required traits each have the method. */
+private nearest_overridden(c: *Checker, id: usize, m: usize) -> Buf[usize]
+    val self_type = own_class_type(c.classes[id], id)
+    var found: Buf[usize] = buf()
+    for k in trait_ids(c, self_type)
+        if k == id then continue
+        if own_matching(c, k, self_type, m) is Some(o)
+            if !contains_id(found, o) then found.push(o)
+    unreplaced(c, found)
 
 /** The methods a type may inherit under one name, without those another of them overrides: a
  * trait's override replaces the method of the trait it requires, and one without a body makes the
@@ -8116,7 +8134,12 @@ private link_methods(c: *Checker, id: usize, linked: *Buf[bool])
             if k.overriding[i]
                 if target is Some(other)
                     if !override_static_matches(c, id, trait_type, m, other) then continue
-                    if overrides_matches(c, id, m, other) then inherit_defaults(c, m, other)
+                    if overrides_matches(c, id, m, other)
+                        inherit_defaults(c, m, other)
+                        // Another required trait's method of the same parameters is overridden too.
+                        for o in nearest_overridden(c, id, m)
+                            if o == other || !override_static_matches(c, id, trait_type, m, o) then continue
+                            if overrides_matches(c, id, m, o) then inherit_defaults(c, m, o)
                 elif trait_method(c, id, name) is Some(other)
                     overrides_matches(c, id, m, other)
                 elif !failed_parent(c, id) then c.note(unit, c.symbols[m].decl.name_span, s"`$name` overrides nothing; no trait `${k.name}` requires has a method `$name`")
@@ -8336,6 +8359,27 @@ private place_traits(c: *Checker)
     for n in 0..<c.instances.len()
         build_instance_table(c, n, instance_conformed[n])
 
+/** The overrides the traits of `conformed` declare of trait method `base`, without those another of
+ * them overrides: more than one with a body is a choice only the type can make, and one with none
+ * makes the method abstract. A trait apart from `base`'s overrides nothing of it. */
+private overrides_among(c: *Checker, base: usize, conformed: Buf[usize]) -> Buf[usize]
+    var found: Buf[usize] = buf()
+    for k in conformed
+        for x in c.classes[k].methods
+            if replaces(c, x, base) then found.push(x)
+    unreplaced(c, found)
+
+/** The conformance of built-in type `ty` to trait `t`: one stating `t`, or else one stating a trait
+ * that requires it. */
+private builtin_conformance_of(c: *Checker, ty: &Type, t: usize) -> Option[usize]
+    var requiring: Option[usize] = None
+    for e in 0..<c.builtins.len()
+        if !builtin_covers(c.builtins[e].ty, ty) then continue
+        if *c.builtins[e].trait_type is Class(k, _, _)
+            if k == t then return Some(e)
+            if requiring is None && requires_trait(c, t, k, 0) then requiring = Some(e)
+    requiring
+
 // A built-in type's method table, kept by the first of its conformances: at each position of a
 // trait it conforms to, the method of the type's impl that implements it, or the trait's default
 // body where the impl gives none: lowering compiles a copy of the default for the type, with `self`
@@ -8395,9 +8439,20 @@ private build_builtin_table(c: *Checker, b: usize, conformed: Buf[usize])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             if several && own is None then continue
+            // The body of a trait the type conforms to that overrides this method serves in its
+            // place, whether the method has a default of its own or is abstract.
+            val overrides = if own is None then overrides_among(c, methods[j], conformed) else buf()
+            val found = with_bodies(c, overrides)
+            if found.len() > 0
+                table[c.classes[t].base + j] = Some(found[0])
+                if found.len() > 1
+                    // Reported at the impl that brings the second.
+                    val e = builtin_conformance_of(c, ty, c.symbols[found[1]].owner_class.unwrap()).unwrap_or(b)
+                    c.note(c.builtins[e].unit, c.builtins[e].span, s"`$name_of` inherits two implementations of `$name`, `${c.symbols[found[0]].name}` and `${c.symbols[found[1]].name}`; implement it in an impl")
+                continue
             // An opaque type takes the trait's default bodies, which run on its value boxed; every other
             // built-in type takes them too, each compiled for the type with `self` the value.
-            if own is None && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
+            if own is None && overrides.len() == 0 && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
                 table[c.classes[t].base + j] = Some(methods[j])
                 continue
             own match
@@ -8699,7 +8754,8 @@ private instance_traits(c: *Checker, n: usize) -> Buf[usize]
 // An instance conformance's table: at each position of its trait, the impl's method implementing it
 // there, compared with the trait's as the instance sees both, or the trait's default body. A trait it
 // requires is the instance's through this impl too, so a method of one the impl implements is placed
-// as well; one it leaves is the type's own, where an impl of that trait for the type supplies it.
+// as well; one it leaves is what another impl for the type or for its instances declares, or else the
+// default body, the one of a trait overriding it where the values conform to such a trait.
 private build_instance_table(c: *Checker, n: usize, conformed: Buf[usize])
     val x = c.instances[n]
     val name_of = type_name(x.ty)
@@ -8716,6 +8772,7 @@ private build_instance_table(c: *Checker, n: usize, conformed: Buf[usize])
     val outer_seen = c.seen_instance
     var used: Buf[usize] = buf()
     var unmet: Buf[usize] = buf()
+    var beside: Option[Buf[usize]] = None
     for t in conformed
         val methods = c.classes[t].methods
         for j in 0..<methods.len()
@@ -8751,7 +8808,7 @@ private build_instance_table(c: *Checker, n: usize, conformed: Buf[usize])
                         c.seen_instance = outer_seen
                         used.push(m)
                         c.note(c.symbols[m].unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].name}` implements `${c.symbols[methods[j]].name}`, $text")
-                    elif t != k
+                    elif x.own && t != k
                         // A trait the impl's trait requires is the trait type's through this impl, or
                         // through what the trait type requires or states of its own.
                         // A static member's default belongs to no value, so it is the trait type's.
@@ -8765,14 +8822,74 @@ private build_instance_table(c: *Checker, n: usize, conformed: Buf[usize])
                     // the trait type's impl implements every method of a value.
                     elif x.own && !c.symbols[methods[j]].static_member && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j])
                         c.note(x.unit, x.span, s"`$name_of` does not implement ${c.classes[t].name}'s `$name`; a trait type takes no default bodies, so its impl implements every method of the trait")
-                    elif !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j]) then table[c.classes[t].base + j] = Some(methods[j])
                     else
-                        val what = if is_trait_field(c, methods[j]) then s"`val $name`" else s"`$name`"
-                        c.note(x.unit, x.span, s"`$name_of` does not implement ${c.classes[t].name}'s $what")
+                        if beside is None then beside = Some(instances_beside(c, n))
+                        val others = beside.unwrap()
+                        if t != k && supplied_beside(c, n, others, t, methods[j]) then continue
+                        val overrides = overrides_among(c, methods[j], instance_union(c, n, others))
+                        val found = with_bodies(c, overrides)
+                        // Impls of several traits requiring `t` each take its place in the table, and the
+                        // first reports what they all lack.
+                        var first = true
+                        if t != k
+                            for e in others
+                                if e < n && states_trait(c, Some(c.instances[e].trait_type), t) then first = false
+                        if found.len() > 0
+                            table[c.classes[t].base + j] = Some(found[0])
+                            if found.len() > 1 && first
+                                c.note(x.unit, x.span, s"`$name_of` inherits two implementations of `$name`, `${c.symbols[found[0]].name}` and `${c.symbols[found[1]].name}`; implement it in an impl")
+                        elif overrides.len() == 0 && !is_abstract_method(c.symbols[methods[j]]) && !is_trait_field(c, methods[j]) then table[c.classes[t].base + j] = Some(methods[j])
+                        elif first
+                            val what = if is_trait_field(c, methods[j]) then s"`val $name`" else s"`$name`"
+                            val through = if t == k then "" else s", which `${c.classes[k].name}` requires"
+                            c.note(x.unit, x.span, s"`$name_of` does not implement ${c.classes[t].name}'s $what$through")
     c.instances[n].table = table
     for entry in table
         if entry is Some(m)
             if trait_declares(c, m) then c.instance_default_names.put(c.symbols[m].decl.name, true)
+
+/** The other impls for instances of a type that hold of every value instance conformance `n` is for. */
+private instances_beside(c: *Checker, n: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    val f = conformances(c)
+    for e in 0..<c.instances.len()
+        if e == n || c.instances[e].own then continue
+        if instance_args(f, e, c.instances[n].ty) is Some(_) then out.push(e)
+    out
+
+/** The traits the values of instance conformance `n` conform to, through it, through `others`, the
+ * instance conformances beside it, and through what the type itself conforms to. */
+private instance_union(c: *Checker, n: usize, others: Buf[usize]) -> Buf[usize]
+    var out = instance_traits(c, n)
+    for e in others
+        for t in instance_traits(c, e)
+            if !contains_id(out, t) then out.push(t)
+    for t in trait_ids(c, c.instances[n].ty)
+        if !contains_id(out, t) then out.push(t)
+    out
+
+/** Whether something beside instance conformance `n` declares, for all its values, the method that
+ * implements `tm`, of trait `t`: an impl for the whole type, the class itself, or one of `others`. */
+private supplied_beside(c: *Checker, n: usize, others: Buf[usize], t: usize, tm: usize) -> bool
+    val ty = c.instances[n].ty
+    val table = *ty match
+        Class(k, _, _) -> c.classes[k].table
+        Data(d, _, _) -> c.data[d].table
+        _ -> buf()
+    val position = trait_slot(c, tm)
+    if position < table.len()
+        if table[position] is Some(m)
+            if !trait_declares(c, m) && unmet_conformance(c, ty, m) is None then return true
+    val outer_seen = c.seen_instance
+    var supplied = false
+    for e in others
+        if !states_trait(c, Some(c.instances[e].trait_type), t) then continue
+        for m in c.instances[e].methods
+            if c.symbols[m].decl.name != c.symbols[tm].decl.name || c.symbols[m].static_member != c.symbols[tm].static_member then continue
+            c.seen_instance = instance_trait_seen(c, e, m, t)
+            if param_mismatch(c, c.symbols[m].receiver.unwrap(), m, tm) is None then supplied = true
+            c.seen_instance = outer_seen
+    supplied
 
 /** Whether the trait type of own conformance `n` is a `t` without that conformance: through the
  * traits it requires, or through another impl for the trait type. */
@@ -10013,6 +10130,12 @@ private check_override_results(c: *Checker, id: usize)
             if trait_overridden(c, m) is Some(base)
                 if result_mismatch(c, own_class_type(k, id), m, base) is Some(text)
                     c.note(k.unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].decl.name}` overrides `${c.symbols[base].name}`, $text")
+                    continue
+                for o in nearest_overridden(c, id, m)
+                    if o == base then continue
+                    if result_mismatch(c, own_class_type(k, id), m, o) is Some(text)
+                        c.note(k.unit, c.symbols[m].decl.name_span, s"`${c.symbols[m].decl.name}` overrides `${c.symbols[o].name}`, $text")
+                        break
         return
     if k.superclass is Some(sup)
         if *sup is Class(sid, _, _)
@@ -10347,7 +10470,10 @@ private check_builtin_implementations(c: *Checker, b: usize)
             val base = methods[j]
             if m == base then continue
             // The trait is seen at the type arguments the type's impls give it: `Next[int]` for `int`.
-            val receiver = c.symbols[m].receiver.unwrap()
+            // Another trait's override of this method is checked against it where it is declared.
+            val receiver = c.symbols[m].receiver match
+                Some(r) -> r
+                None -> continue
             val outer_seen = c.seen_instance
             c.seen_instance = trait_view(c, receiver, t)
             val wrong = result_mismatch(c, receiver, m, base)
@@ -23076,8 +23202,8 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     // In a method an impl adds to an opaque type in its module, `repr` is `self.repr`.
     if own_repr(c, name) is Some(repr) then return TExpr(at, repr, Reveal(self_ref(c, at)))
     val symbol = c.symbols[c.current]
-    if name == "super" && enclosing_class(c) is Some(_)
-        c.note(symbol.unit, at, "`super` calls a superclass's method, as in `super.describe()`")
+    if name == "super"
+        c.note(symbol.unit, at, if has_super(c) then "`super` calls a superclass's or a trait's method, as in `super.describe()`" else "`super` calls the method an override replaces, and there is none here")
         return TExpr(at, ErrorType, UnitConst)
     class_member(c, name) match
         Some(FieldOf(i)) -> return field_read(c, at, at, self_ref(c, at), fields_class(c).unwrap(), i, true)
@@ -24065,6 +24191,11 @@ private evaluated(t: &TExpr) -> &TExpr = *t.ty match
 // variant with no fields, as in `None[int]`.
 private type_apply(c: *Checker, e: &Expr, target: &Expr, types: Buf[&TypeExpr], expected: Option[&Type]) -> &TExpr
     if module_use(c, target) is Some(q) then return type_apply(c, e, q, types, expected)
+    // `super[Base]` names whose method a call of one after it means, and is no value.
+    if target.kind is Name("super")
+        if has_super(c) && types.len() == 1
+            if types[0].kind is Named(written, _) && completing_super(c, written) then return TExpr(e.span, ErrorType, UnitConst)
+        return name_expr(c, target.span, "super", expected)
     if target.kind is Name(name)
         // A method of the enclosing class by bare name, bound to `self`, as in `convert[int]`.
         if lookup_local(c, name) is None && param_index(c, name) is None
@@ -24197,10 +24328,9 @@ private static_read(c: *Checker, e: &Expr, target: &Expr, name: string, expected
     read
 
 private member_expr(c: *Checker, e: &Expr, target: &Expr, name: string, expected: Option[&Type]) -> &TExpr
-    // `super.name` with no call reads a superclass's method declared without a parameter list.
-    if target.kind is Name("super")
-        if lookup_local(c, "super") is None && enclosing_class(c) is Some(_)
-            return super_call(c, e.span, e.span, target.span, name, buf(), None, expected, false)
+    // `super.name` with no call reads a superclass's or a trait's method declared without a parameter
+    // list.
+    if names_super(c, target) then return super_call(c, e.span, e.span, target, name, buf(), None, expected, false)
     // A mistake in reading a member is shown at the member's name, never across the receiver,
     // which in a chain can span many lines; the read itself, where its traps and code are placed,
     // is still the whole expression.
@@ -34141,6 +34271,7 @@ private implemented_through(c: *Checker, t: &Type, k: usize, name: string) -> Bu
                 var met = m
                 for g in given
                     if met == m && stated_for(c, g, owner) && same_params_seen(c, t, g, m) then met = g
+                if met == m then met = builtin_default(c, t, m)
                 if !contains_id(implemented, met) then implemented.push(met)
             return implemented
     var out: Buf[usize] = buf()
@@ -34152,10 +34283,43 @@ private implemented_through(c: *Checker, t: &Type, k: usize, name: string) -> Bu
             if c.classes[owner].methods[j] == m && position < table.len()
                 if table[position] is Some(own) then met = own
         // An impl for the instance the value is of is in no table of the type's.
+        if trait_declares(c, met) then met = instance_default(c, t, met)
         for g in instance_methods_named(c, t, name)
             if stated_for(c, g, owner) && c.symbols[g].static_member == c.symbols[m].static_member && same_params_seen(c, t, g, m) then met = g
         if !contains_id(out, met) then out.push(met)
     out
+
+/** The default body built-in type `t` has for trait method `m`, which no impl for it declares: `m`'s, or
+ * that of a trait overriding it that `t` conforms to. */
+private builtin_default(c: *Checker, t: &Type, m: usize) -> usize
+    var held: Option[usize] = None
+    for b in 0..<c.builtins.len()
+        if same_type(c.builtins[b].ty, t)
+            held = Some(b)
+            break
+        if held is None && builtin_covers(c.builtins[b].ty, t) then held = Some(b)
+    val b = held match
+        Some(b) -> b
+        None -> return m
+    val table = c.builtins[b].table
+    val position = trait_slot(c, m)
+    if position < table.len()
+        if table[position] is Some(x) && trait_declares(c, x) then return x
+    m
+
+/** The default body a value of type `t` has for trait method `m`: `m`'s, or one overriding it that an
+ * impl for instances of the type brings. */
+private instance_default(c: *Checker, t: &Type, m: usize) -> usize
+    if c.instances.len() == 0 then return m
+    val f = conformances(c)
+    val position = trait_slot(c, m)
+    var met = m
+    for e in 0..<c.instances.len()
+        val table = c.instances[e].table
+        if c.instances[e].own || position >= table.len() then continue
+        if table[position] is Some(x)
+            if x != met && trait_declares(c, x) && replaces(c, x, met) && instance_args(f, e, t) is Some(_) then met = x
+    met
 
 /** `Trait.name` with no call: a function taking the value first, `x -> Trait.name(x)`. Of several
  * overloads, the one taking the number of arguments the expected function type gives is meant. */
@@ -34830,9 +34994,7 @@ private has_static_member(c: *Checker, id: usize, name: string) -> bool
 private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, written: &Expr, name: string, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], infix: bool) -> &TExpr
     val unit = unit_of(c)
     val target = type_target(c, written)
-    if target.kind is Name("super")
-        if lookup_local(c, "super") is None && enclosing_class(c) is Some(_)
-            return super_call(c, at, name_span, target.span, name, args, explicit, expected, true)
+    if names_super(c, target) then return super_call(c, at, name_span, target, name, args, explicit, expected, true)
     // `i8.wrap(x)` converts an integer keeping the low bits, where `i8(x)` traps on a value that does
     // not fit; a value of the name hides the type.
     if name == "wrap" && explicit is None && target.kind is Name(type_name_written)
@@ -35411,44 +35573,431 @@ private infix_arity_error(c: *Checker, at: Span, name_span: Span, target: &Expr,
         check_ignored(c, a.value)
     TExpr(at, ErrorType, UnitConst)
 
-// `super.name(args)` calls the superclass's implementation of a method on `self`, directly, even where
-// the class overrides it.
-private super_call(c: *Checker, at: Span, name_span: Span, super_span: Span, name: string, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], called: bool) -> &TExpr
-    val unit = unit_of(c)
-    val k = enclosing_class(c).unwrap()
-    var ms: Buf[usize] = buf()
-    var sup: &Type = ErrorType
-    if c.classes[k].superclass is Some(t)
-        sup = t
+// What `super` names in the code being checked: the superclass, if any, and the traits conformed to
+// beside it.
+private struct SuperParents
+    /** `self`'s type, as the receiver of the method the code is in. */
+    self_type: &Type
+    superclass: Option[&Type]
+    /** The superclass's id, where there is one. */
+    base: Option[usize]
+    /** The traits whose defaults are inherited from the traits themselves: those a superclass conforms
+     * to are not here, since what it has of them is its own. */
+    traits: Buf[usize]
+    /** Of those, the ones the type's own declaration names, each with the name it writes. */
+    stated: Buf[(usize, string)]
+
+// The methods of one name and one list of parameter types `super` could mean.
+private struct SuperGroup
+    /** Those of the superclass and the traits, but for any that another of them overrides. */
+    kept: Buf[usize]
+    /** Those of `kept` with bodies: more than one is a choice only the program can make. */
+    bodies: Buf[usize]
+
+/** Whether `target` is `super`, or `super[Name]`, in a class's, a trait's or an impl's code. */
+private names_super(c: *Checker, target: &Expr) -> bool
+    val word = target.kind match
+        TypeApply(inner, _) -> inner
+        _ -> target
+    word.kind is Name("super") && has_super(c)
+
+/** Whether the code being checked is a class's, a trait's or an impl's, where `super` means something
+ * or is refused as `super`. */
+private has_super(c: *Checker) -> bool = enclosing_class(c) is Some(_) || c.symbols[c.body.root].receiver is Some(_)
+
+/** Whether `m` is a method of an impl of a trait for instances of a type. */
+private instance_method(c: *Checker, m: usize) -> bool
+    for x in c.instances
+        if contains_id(x.methods, m) then return true
+    false
+
+// The traits a method of an impl for `t`, a type whose methods no class holds, inherits defaults from:
+// the one the impl implements, which holds inside it, and each other that `t` conforms to here.
+private impl_super_traits(c: *Checker, t: &Type) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    if c.impl_trait.get(c.body.root) is Some(k)
+        out.push(k)
+        for up in conformed_traits(c, k)
+            if !contains_id(out, up) then out.push(up)
+    for k in trait_ids(c, t)
+        if !contains_id(out, k) && trait_view(c, t, k) is Some(_) then out.push(k)
+    // Those that impls for instances of the type give it.
+    val f = conformances(c)
+    for e in 0..<c.instances.len()
+        if c.instances[e].own || instance_args(f, e, t) is None then continue
+        for k in instance_traits(c, e)
+            if !contains_id(out, k) then out.push(k)
+    out
+
+private super_parents(c: *Checker) -> SuperParents
+    val root = c.symbols[c.body.root]
+    var traits: Buf[usize] = buf()
+    var stated: Buf[(usize, string)] = buf()
+    val k = root.owner_class match
+        Some(k) -> k
+        None ->
+            val t = root.receiver.unwrap()
+            // An impl that adds methods to a type, and one for a trait type, replaces nothing.
+            val adds = trait_method_of(c, c.body.root) is Some(_) && !instance_method(c, c.body.root)
+            if !adds && trait_receiver(c, t) is None then traits = impl_super_traits(c, t)
+            return SuperParents(t, None, None, traits, stated)
+    val cls = c.classes[k]
+    // An actor names no parents: the class its state is kept in has one, which is not the program's.
+    if in_actor(c) then return SuperParents(own_class_type(cls, k), None, None, traits, stated)
+    val self_type = if root.params.len() > 0 && !root.constructor then root.params[0] else own_class_type(cls, k)
+    var base: Option[usize] = None
+    var held: Buf[usize] = buf()
+    if cls.superclass is Some(t)
         if *t is Class(s, _, _)
-            ms = methods_named(c, s, name)
-            if ms.len() == 0 then c.note(unit, name_span, s"`${c.classes[s].name}` has no method `$name` for `super` to call")
-    elif !failed_parent(c, k) then c.note(unit, super_span, s"`${c.classes[k].name}` has no superclass for `super` to name")
-    if c.super_args
+            base = Some(s)
+            held = conformed_traits(c, s)
+    for t in conformed_traits(c, k)
+        if t != k && !contains_id(held, t) then traits.push(t)
+    for parent in cls.decl.parents
+        if parent_name(parent) is Some(n)
+            if c.class_types.get(resolve_name(c, cls.unit, n)) is Some(p)
+                if contains_id(traits, p) then stated.push((p, n))
+    SuperParents(self_type, cls.superclass, base, traits, stated)
+
+// The methods of `name` the superclass and the traits have, a group for each list of parameter types, as
+// `self` sees them: those `super[Base].name` chooses from, and `super.name` those of them that
+// `super_meant` keeps.
+private super_groups(c: *Checker, p: SuperParents, name: string) -> Buf[SuperGroup]
+    var all: Buf[usize] = buf()
+    if p.base is Some(s) then all = methods_named(c, s, name)
+    for t in p.traits
+        for m in c.classes[t].methods
+            if c.symbols[m].decl.name == name && !reads_field(c, m) && !contains_id(all, m) then all.push(m)
+    var apart: Buf[Buf[usize]] = buf()
+    // `super` works on `self`, so where traits give the type a method and a static member of one name,
+    // it means the method.
+    for m in of_values(c, all)
+        var placed = false
+        for i in 0..<apart.len()
+            if !placed && same_params_seen(c, p.self_type, apart[i][0], m)
+                var group = apart[i]
+                group.push(m)
+                apart[i] = group
+                placed = true
+        if !placed
+            var group: Buf[usize] = buf()
+            group.push(m)
+            apart.push(group)
+    var out: Buf[SuperGroup] = buf()
+    for group in apart
+        val kept = unreplaced(c, group)
+        out.push(SuperGroup(kept, with_bodies(c, kept)))
+    out
+
+/** Whether a method of `m`'s name and parameter types, declared where the code being checked is, takes
+ * the place of `m`: in an impl of a trait, what is that trait's; in a class's own body, what the
+ * superclass has and the defaults of the traits the header brings; in a trait, what the traits it
+ * requires have. A type's own method outside a class takes the place of no trait's. */
+private replaced_here(c: *Checker, m: usize) -> bool
+    if c.impl_trait.get(c.body.root) is Some(t) then return inherited_for_trait(c, m, t)
+    val k = c.symbols[c.body.root].owner_class match
+        Some(k) -> k
+        None -> return false
+    if is_trait(c, k) then return true
+    c.symbols[m].owner_class match
+        Some(o) -> !is_trait(c, o) || is_constructor_trait(c, o) || !only_by_impl(c, k, o)
+        None -> false
+
+/** Of `ms`, inherited methods of one name and parameter types, those `super` means where the program
+ * names no parent: those a method declared here takes the place of, or where there are none, those of
+ * the conformances the file sees, as a call on the value finds them. The superclass's own method hides
+ * one that an impl of a trait gives. */
+private super_meant(c: *Checker, p: SuperParents, ms: Buf[usize]) -> Buf[usize]
+    var found: Buf[usize] = buf()
+    for m in ms
+        if replaced_here(c, m) then found.push(m)
+    if found.len() == 0
+        for m in ms
+            trait_behind(c, m) match
+                Some(k) -> if conformance_seen(c, p.self_type, m, k) then found.push(m)
+                None -> found.push(m)
+    var out: Buf[usize] = buf()
+    for m in found
+        var hidden = false
+        if trait_behind(c, m) is Some(_)
+            for o in found
+                if trait_behind(c, o) is None && apart_on(c, p.self_type, o, m) then hidden = true
+        if !hidden then out.push(m)
+    out
+
+// The methods `super.name` could mean where the program names no parent.
+private meant_groups(c: *Checker, p: SuperParents, name: string) -> Buf[SuperGroup]
+    var out: Buf[SuperGroup] = buf()
+    for g in super_groups(c, p, name)
+        val kept = super_meant(c, p, g.kept)
+        if kept.len() > 0 then out.push(SuperGroup(kept, with_bodies(c, kept)))
+    out
+
+/** The implementations of group `g` that `super[Base]` could mean, `chosen` being `Base`: more than one
+ * only where `chosen` has the method from several traits and leaves them apart. */
+private chosen_bodies(c: *Checker, p: SuperParents, chosen: usize, g: SuperGroup) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for m in g.bodies
+        if parent_has(c, p, chosen, m) then out.push(m)
+    if out.len() < 2 then return out
+    val meant = super_meant(c, p, out)
+    if meant.len() > 0 then meant else out
+
+/** Whether method `m`, one of `super_groups`', is what `chosen`, the superclass or a trait, has. */
+private parent_has(c: *Checker, p: SuperParents, chosen: usize, m: usize) -> bool
+    if p.base == Some(chosen) then return contains_id(methods_named(c, chosen, c.symbols[m].decl.name), m)
+    // What an impl of the trait gives the superclass is the trait's method there.
+    if stated_for(c, m, chosen) then return true
+    val owner = c.symbols[m].owner_class match
+        Some(k) -> k
+        None -> return false
+    is_trait(c, owner) && (owner == chosen || requires_trait(c, owner, chosen, 0))
+
+/** Whether method `m` is the superclass's, one it inherits included. */
+private from_superclass(c: *Checker, p: SuperParents, m: usize) -> bool = p.base match
+    Some(s) -> parent_has(c, p, s, m)
+    None -> false
+
+/** What the program writes in `super[…]` for method `m`, one of `bodies`: the superclass that has it,
+ * or its trait, by the name the class's own declaration gives it, or the trait named there that has it
+ * from one it requires. */
+private parent_naming(c: *Checker, p: SuperParents, m: usize, bodies: Buf[usize]) -> string
+    if p.base is Some(s)
+        if parent_has(c, p, s, m)
+            val parents = c.classes[enclosing_class(c).unwrap()].decl.parents
+            return if parents.len() > 0 then parent_name(parents[0]).unwrap_or(c.classes[s].name) else c.classes[s].name
+    val owner = c.symbols[m].owner_class.unwrap()
+    for (t, written) in p.stated
+        if t == owner then return written
+    for (t, written) in p.stated
+        if !parent_has(c, p, t, m) then continue
+        var alone = true
+        for other in bodies
+            if other != m && parent_has(c, p, t, other) then alone = false
+        if alone then return written
+    c.classes[owner].name
+
+/** The type the code being checked belongs to, as a message about its `super` names it. */
+private super_owner(c: *Checker) -> string = enclosing_class(c) match
+    Some(k) -> c.classes[k].name
+    None -> type_name(c.symbols[c.body.root].receiver.unwrap())
+
+/** Whether the type `super` is written in conforms to trait `k`, itself or as its superclass does. */
+private super_conforms(c: *Checker, p: SuperParents, k: usize) -> bool
+    if contains_id(p.traits, k) then return true
+    p.base match
+        Some(s) -> contains_id(conformed_traits(c, s), k)
+        None -> false
+
+/** Why `super` names nothing here. */
+private no_super(c: *Checker) -> string
+    val root = c.symbols[c.body.root]
+    if enclosing_class(c) is Some(k)
+        if is_trait(c, k) then return s"`${c.classes[k].name}` requires no trait for `super` to name"
+        if in_actor(c) then return s"an actor has no superclass or trait, so there is nothing for `super` to name"
+        return s"`${c.classes[k].name}` has no superclass or trait for `super` to name"
+    val t = root.receiver.unwrap()
+    val instance = instance_method(c, c.body.root)
+    if instance && trait_receiver(c, t) is Some(_) then return s"an impl of a trait for the trait type ${type_name_quoted(t)} writes every method itself, so there is no default for `super` to name"
+    if !instance && trait_method_of(c, c.body.root) is Some(_) then return s"an impl that adds methods to ${type_name_quoted(t)} replaces none, so there is nothing for `super` to name"
+    s"${type_name_quoted(t)} has no trait for `super` to name"
+
+/** Whether a parent of the enclosing class was refused or its import failed, so that what `super`
+ * lacks may be that parent's. */
+private failed_super(c: *Checker) -> bool = enclosing_class(c) match
+    Some(k) -> failed_parent(c, k)
+    None -> false
+
+/** The superclass or trait `types` names in `super[…]`, reported where it is neither. */
+private super_choice(c: *Checker, p: SuperParents, types: Buf[&TypeExpr], at: Span) -> Option[usize]
+    val unit = unit_of(c)
+    val form = "`super[…]` names one superclass or trait, as in `super[Base].describe()`"
+    if types.len() != 1
+        c.note(unit, at, form)
+        return None
+    val t = types[0]
+    var path = ""
+    var given = 0usize
+    t.kind match
+        Named(written, args) ->
+            path = written
+            given = args.len()
+        InvalidType -> return None
+        _ ->
+            c.note(unit, t.span, form)
+            return None
+    if completing_super(c, path) then return None
+    val named = c.class_types.get(resolve_name(c, unit, path))
+    val found = named.unwrap_or(0)
+    if named is None || p.base != Some(found) && !super_conforms(c, p, found)
+        if named is None && failed_use(c, unit, path) || failed_super(c) then return None
+        if p.base is None && p.traits.len() == 0 then c.note(unit, at, no_super(c))
+        else c.note(unit, t.span, s"`$path` is not the superclass or a trait of `${super_owner(c)}`")
+        return None
+    if given > 0
+        c.note(unit, t.span, s"`super[…]` names a superclass or trait without its type arguments, which `${super_owner(c)}` gives where it is declared: write `super[$path]`")
+        return None
+    if c.index is Some(_) then index_class(c, unit, Span(t.span.start, t.span.start + path.bytes.len), found)
+    Some(found)
+
+/** Reports that nothing `super` reaches has a method `name`, or that what has it keeps it private. */
+private missing_super_method(c: *Checker, at: Span, p: SuperParents, chosen: Option[usize], name: string)
+    val unit = unit_of(c)
+    val from = if chosen is Some(_) then chosen else p.base
+    if from is Some(k)
+        if method_named(c, k, name) is Some(m)
+            if !method_visible(c, m)
+                c.note(unit, at, private_member_message(name, c.classes[c.symbols[m].owner_class.unwrap_or(k)].name, c.symbols[m].module_name))
+                return
+    var only = from
+    if chosen is None
+        if p.base is Some(_) && p.traits.len() > 0 then only = None
+        elif p.base is None && p.traits.len() == 1 then only = Some(p.traits[0])
+    if only is Some(k)
+        c.note(unit, at, s"`${c.classes[k].name}` has no method `$name` for `super` to call")
+        return
+    val what = if p.base is Some(_) then "superclass or trait" else "trait"
+    c.note(unit, at, s"no $what of `${super_owner(c)}` has a method `$name` for `super` to call")
+
+/** Keeps of `groups` what `chosen` has, and reports where that leaves nothing to call: `chosen` has no
+ * such method, leaves it abstract, or has one that another parent overrides. */
+private chosen_groups(c: *Checker, at: Span, p: SuperParents, chosen: usize, name: string, groups: Buf[SuperGroup]) -> Buf[SuperGroup]
+    val unit = unit_of(c)
+    var out: Buf[SuperGroup] = buf()
+    for g in groups
+        val bodies = chosen_bodies(c, p, chosen, g)
+        if bodies.len() > 0 then out.push(SuperGroup(g.kept, bodies))
+    if out.len() > 0 then return out
+    val declared = methods_named(c, chosen, name)
+    if declared.len() == 0
+        missing_super_method(c, at, p, Some(chosen), name)
+        return out
+    for m in declared
+        if is_abstract_method(c.symbols[m]) then continue
+        for g in groups
+            if !same_params_seen(c, p.self_type, g.kept[0], m) then continue
+            for x in g.kept
+                // A method of a trait apart from the one named overrides nothing of it.
+                if !replaces(c, x, m) && !from_superclass(c, p, x) then continue
+                val by = c.symbols[x].name
+                if is_abstract_method(c.symbols[x]) then c.note(unit, at, s"`$by` overrides `${c.symbols[m].name}` and is abstract, so `super` cannot call it")
+                else
+                    val form = if contains_id(super_meant(c, p, g.kept), x) then "super" else s"super[${c.classes[c.symbols[x].owner_class.unwrap()].name}]"
+                    c.note(unit, at, s"`$by` overrides `${c.symbols[m].name}`, so `${super_owner(c)}` does not inherit it, and `$form.$name` calls `$by`")
+                return out
+    c.note(unit, at, s"`${c.symbols[declared[0]].name}` is abstract, so `super` cannot call it")
+    out
+
+/** Reports `super.name` where it has several implementations, naming each and how to write it. */
+private ambiguous_super(c: *Checker, at: Span, p: SuperParents, name: string, bodies: Buf[usize])
+    val parens = if is_parameterless(c, bodies[0]) then "" elif c.symbols[bodies[0]].params.len() > 1 then "(…)" else "()"
+    var owners = ""
+    var forms = ""
+    for i in 0..<bodies.len()
+        val last = i + 1 == bodies.len()
+        if i > 0
+            owners = owners + (if last then " and " else ", ")
+            forms = forms + (if last then " or " else ", ")
+        owners = owners + s"`${c.symbols[bodies[i]].name}`"
+        forms = forms + s"`super[${parent_naming(c, p, bodies[i], bodies)}].$name$parens`"
+    c.note(unit_of(c), at, s"`super.$name` could be $owners; say which: $forms")
+
+// `super.name(args)` calls on `self`, directly, the implementation of a method that the type would have
+// without one of its own: the superclass's, or the default body of a trait. Where there are several,
+// `super[Base].name(args)` says whose. An impl's method reaches the defaults of the traits its type
+// conforms to, and a trait's method those of the traits it requires.
+private super_call(c: *Checker, at: Span, name_span: Span, target: &Expr, name: string, args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], called: bool) -> &TExpr
+    val unit = unit_of(c)
+    val super_span = target.span
+    var parents = SuperParents(ErrorType, None, None, buf(), buf())
+    var groups: Buf[SuperGroup] = buf()
+    // A static member belongs to no value, so it has no `self` for `super` to work on.
+    var sound = !refuse_static_self(c, super_span, " for `super` to work on")
+    if sound && c.super_args
         c.note(unit, super_span, "a superclass's arguments cannot call a method: they run before the object is initialized")
-        ms = buf()
-    if ms.len() == 0
+        sound = false
+    if sound
+        parents = super_parents(c)
+        if target.kind is TypeApply(word, types)
+            if super_choice(c, parents, types, word.span) is Some(k) then groups = chosen_groups(c, name_span, parents, k, name, super_groups(c, parents, name))
+        elif parents.base is None && parents.traits.len() == 0
+            if !failed_super(c) then c.note(unit, super_span, no_super(c))
+        else
+            groups = meant_groups(c, parents, name)
+            if groups.len() == 0 && !failed_super(c)
+                // What the file does not see is named with the import that would show it.
+                var unseen: Buf[usize] = buf()
+                for g in super_groups(c, parents, name)
+                    for m in g.kept
+                        unseen.push(m)
+                if !report_unseen(c, name_span, parents.self_type, name, unseen) then missing_super_method(c, name_span, parents, None, name)
+    if groups.len() == 0
         for a in args
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
+    var ms: Buf[usize] = buf()
+    var inherited = true
+    for g in groups
+        val m = if g.bodies.len() > 0 then g.bodies[0] else redeclared(c, g.kept).unwrap_or(g.kept[0])
+        ms.push(m)
+        if !from_superclass(c, parents, m) then inherited = false
     // `super.name` with no call reaches only a method declared without a parameter list.
     if !called && !(ms.len() == 1 && is_parameterless(c, ms[0]))
-        c.note(unit, super_span, s"`super` calls a superclass's method, as in `super.$name()`; for a function of the superclass's implementation, write a lambda that calls it")
+        c.note(unit, super_span, s"`super` calls a superclass's or a trait's method, as in `super.$name()`; for a function of that implementation, write a lambda that calls it")
         return TExpr(at, ErrorType, UnitConst)
     val self_value = self_ref(c, super_span)
-    val receiver = TExpr(super_span, sup, self_value.kind)
-    val choice = pick_method(c, at, name_span, receiver, name, ms, args, explicit)
+    val seen = if inherited then parents.superclass.unwrap_or(self_value.ty) else self_value.ty
+    val choice = pick_method(c, at, name_span, TExpr(super_span, seen, self_value.kind), name, ms, args, explicit)
     val m = choice.id match
         Some(m) -> m
         None -> return TExpr(at, ErrorType, UnitConst)
-    if is_abstract_method(c.symbols[m])
+    var refused = false
+    for g in groups
+        if !contains_id(g.bodies, m) || g.bodies.len() < 2 then continue
+        ambiguous_super(c, name_span, parents, name, g.bodies)
+        refused = true
+    if !refused && is_abstract_method(c.symbols[m])
         c.note(unit, name_span, s"`${c.symbols[m].name}` is abstract, so `super` cannot call it")
+        refused = true
+    if refused
         for i in 0..<args.len()
             if i >= choice.typed.len() || choice.typed[i] is None then check_ignored(c, args[i].value)
         return TExpr(at, ErrorType, UnitConst)
+    // A superclass's method is called on the object as the superclass; a trait's default, on the
+    // object as it is.
+    val receiver_type = if from_superclass(c, parents, m) then parents.superclass.unwrap_or(self_value.ty) else self_value.ty
+    val receiver = TExpr(super_span, receiver_type, self_value.kind)
     // The parentheses after a method declared without a parameter list call what it yields.
     if called && is_parameterless(c, m) then return parameterless_called(c, at, name_span, receiver, m, args, explicit, true)
     method_call(c, at, name_span, receiver, m, args, explicit, expected, true, choice.typed)
+
+/** The methods named `name` that `target`, `super` or `super[Name]`, calls in the code being checked:
+ * those with one implementation to call. */
+super_methods(c: *Checker, target: &Expr, name: string) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    if !has_super(c) || in_static(c) || c.super_args then return out
+    val p = super_parents(c)
+    var chosen: Option[usize] = None
+    if target.kind is TypeApply(_, types)
+        if types.len() != 1 then return out
+        if types[0].kind is Named(path, _) then chosen = c.class_types.get(resolve_name(c, unit_of(c), path))
+        if chosen is None then return out
+    for g in (if chosen is Some(_) then super_groups(c, p, name) else meant_groups(c, p, name))
+        val bodies = chosen match
+            Some(k) -> chosen_bodies(c, p, k, g)
+            None -> g.bodies
+        if bodies.len() == 1 then out.push(bodies[0])
+    out
+
+/** The superclass and the traits `super[…]` may name in the code being checked. */
+super_choices(c: *Checker) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    if !has_super(c) || in_static(c) then return out
+    val p = super_parents(c)
+    if p.base is Some(s) then out.push(s)
+    for t in p.traits
+        out.push(t)
+    out
 
 // The method of `ms`, the methods of `name` the receiver's type has, that a call chooses, and its
 // arguments as checked while choosing. One method is chosen without looking at the arguments.
