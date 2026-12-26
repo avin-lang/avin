@@ -236,7 +236,7 @@ type_candidates(c: *Checker, unit: usize)
     val scope = c.files[unit]
     declaration_candidates(c, scope.module_name, false, 2, true)
     for (binding, key) in scope.imports
-        if c.types.get(key) is Some(_) || c.class_types.get(key) is Some(_) || c.alias_names.get(key) is Some(_) then imported_candidate(c, binding, key, 3)
+        if exported_type(c, key) then imported_candidate(c, binding, key, 3, true)
     for (binding, module_path) in scope.modules
         add_candidate(c, Candidate(binding, 3, ModuleTarget(module_path), None, false, None, false))
     declaration_candidates(c, CoreModule, true, 4, true)
@@ -299,7 +299,7 @@ completing_scope(c: *Checker)
     val scope = c.files[unit]
     declaration_candidates(c, scope.module_name, false, 2, false)
     for (binding, key) in scope.imports
-        imported_candidate(c, binding, key, 3)
+        imported_candidate(c, binding, key, 3, false)
     for (binding, module_path) in scope.modules
         add_candidate(c, Candidate(binding, 3, ModuleTarget(module_path), None, false, None, false))
     declaration_candidates(c, CoreModule, true, 4, false)
@@ -551,13 +551,13 @@ declaration_candidates(c: *Checker, module_name: string, public: bool, group: us
     for k in 0..<c.classes.len()
         val cls = c.classes[k]
         if cls.module_name != module_name || cls.decl.object || !plain_name(cls.name) then continue
-        if public && !exported(c, qualified(module_name, cls.name)) then continue
+        if public && !exported_type(c, qualified(module_name, cls.name)) then continue
         type_names.put(cls.name, true)
         add_candidate(c, Candidate(cls.name, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
     for id in 0..<c.data.len()
         val d = c.data[id]
         if d.module_name != module_name || !plain_name(d.name) then continue
-        if public && !exported(c, qualified(module_name, d.name)) then continue
+        if public && !exported_type(c, qualified(module_name, d.name)) then continue
         type_names.put(d.name, true)
         add_candidate(c, Candidate(d.name, group, DataTarget(id), Some((d.unit, d.decl.span.start)), false, None, false))
         if types then continue
@@ -568,26 +568,26 @@ declaration_candidates(c: *Checker, module_name: string, public: bool, group: us
     for id in 0..<c.aliases.len()
         val a = c.aliases[id]
         if a.module_name != module_name || !plain_name(a.decl.name) then continue
-        if public && !exported(c, qualified(module_name, a.decl.name)) then continue
+        if public && !exported_type(c, qualified(module_name, a.decl.name)) then continue
         add_candidate(c, Candidate(a.decl.name, group, AliasTarget(id), Some((a.unit, a.decl.span.start)), false, None, false))
     // What the module exports is its own, under the name it exports it by.
     for (exported_as, target) in c.exports
         if module_name == "" || !exported_as.starts_with(module_name + ".") then continue
         val binding = exported_as[module_name.bytes.len + 1..]
         if binding.contains(".") || !plain_name(binding) then continue
-        if types && c.types.get(target) is None && c.class_types.get(target) is None && c.alias_names.get(target) is None then continue
-        imported_candidate(c, binding, target, group)
+        if types && !exported_type(c, target) then continue
+        imported_candidate(c, binding, target, group, types)
     if types then return
     for k in 0..<c.classes.len()
         val cls = c.classes[k]
         if cls.module_name != module_name || !cls.decl.object || !plain_name(cls.name) then continue
         if type_names.get(cls.name) is Some(_) then continue
-        if public && !exported(c, qualified(module_name, cls.name)) then continue
+        if public && !exported_type(c, qualified(module_name, cls.name)) then continue
         add_candidate(c, Candidate(cls.name, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
     for g in 0..<c.globals.len()
         val v = c.globals[g]
         if v.module_name != module_name || v.object is Some(_) || !plain_name(v.name) then continue
-        if public && !exported(c, qualified(module_name, v.name)) then continue
+        if public && !exported_value(c, qualified(module_name, v.name)) then continue
         val keyword = if v.lazy then "lazy val " elif v.mutable then "var " else "val "
         add_candidate(c, Candidate(v.name, group, ValueTarget(keyword, v.name, ErrorType, GlobalRole), Some((v.unit, v.span.start)), false, Some(g), false))
     for id in 0..<c.symbols.len()
@@ -602,23 +602,31 @@ declaration_candidates(c: *Checker, module_name: string, public: bool, group: us
         if !contains_symbol(ids, id) then continue
         add_candidate(c, Candidate(s.decl.name, group, FunctionTarget(id), Some((s.unit, s.decl.span.start)), false, None, false))
 
-// A declaration a file imports under `binding`, by its qualified name.
-private imported_candidate(c: *Checker, binding: string, key: string, group: usize)
-    if c.types.get(key) is Some(id)
-        val d = c.data[id]
-        return add_candidate(c, Candidate(binding, group, DataTarget(id), Some((d.unit, d.decl.span.start)), false, None, false))
-    if c.class_types.get(key) is Some(k)
-        val cls = c.classes[k]
-        return add_candidate(c, Candidate(binding, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
-    if c.alias_names.get(key) is Some(id)
-        val a = c.aliases[id]
-        return add_candidate(c, Candidate(binding, group, AliasTarget(id), Some((a.unit, a.decl.span.start)), false, None, false))
-    if c.variants.get(key) is Some(_)
-        // A name several types share is offered once for each, its detail naming the type.
-        for v in variants_at(c, key)
-            val d = c.data[v.data]
-            add_candidate(c, Candidate(binding, group, VariantTarget(v.data, v.index), Some((d.unit, d.decl.variants[v.index].span.start)), false, None, false))
-        return
+// What a file imports under `binding`, by its qualified name: each public declaration of the name, only
+// the type where `types`.
+private imported_candidate(c: *Checker, binding: string, key: string, group: usize, types: bool)
+    val named_type = exported_type(c, key)
+    if named_type
+        if c.types.get(key) is Some(id)
+            val d = c.data[id]
+            add_candidate(c, Candidate(binding, group, DataTarget(id), Some((d.unit, d.decl.span.start)), false, None, false))
+        elif c.class_types.get(key) is Some(k)
+            val cls = c.classes[k]
+            add_candidate(c, Candidate(binding, group, ClassTarget(k), Some((cls.unit, cls.decl.span.start)), false, None, false))
+        elif c.alias_names.get(key) is Some(id)
+            val a = c.aliases[id]
+            add_candidate(c, Candidate(binding, group, AliasTarget(id), Some((a.unit, a.decl.span.start)), false, None, false))
+    if types then return
+    // A variant name several types share is offered once for each, its detail naming the type; one of a
+    // type of its own name is what the type's name makes, so the type stands for it.
+    val own = if named_type then c.types.get(key) else None
+    var variants = false
+    for v in variants_at(c, key)
+        if !exported_variant(c, v) || own == Some(v.data) then continue
+        val d = c.data[v.data]
+        add_candidate(c, Candidate(binding, group, VariantTarget(v.data, v.index), Some((d.unit, d.decl.variants[v.index].span.start)), false, None, false))
+        variants = true
+    if named_type || variants then return
     if c.global_names.get(key) is Some(g)
         val v = c.globals[g]
         return add_candidate(c, Candidate(binding, group, ValueTarget(if v.mutable then "var " else "val ", binding, ErrorType, GlobalRole), Some((v.unit, v.span.start)), false, Some(g), false))

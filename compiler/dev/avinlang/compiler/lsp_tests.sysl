@@ -2292,6 +2292,51 @@ lsp_shared_variant_completion()
     assert(normals[0] == "Weight.Normal" || normals[1] == "Weight.Normal")
     remove_dir_all(dir).unwrap_or(())
 
+@test("lsp: an import of a name a type and another type's variant share means both, each use the one meant there, and completion offers what is public")
+lsp_type_and_variant_import()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    make_dir_all(dir + "/shapes").unwrap()
+    val shapes = "module shapes\n\ndata Stop(offset: int)\n\ndata Mark\n    Stop\n    Dot\n\nprivate data Go(n: int)\n\ndata Sign\n    Go\n    Wait\n"
+    write_text(dir + "/shapes/shapes.avin", shapes).unwrap()
+    val text = "import shapes.{Stop, Mark, Go}\n\nf(s: Stop) -> int = 1\n\nmain()\n    val m: Mark = Stop\n    println(m)\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val shapes_uri = lsp_file_uri(dir + "/shapes/shapes.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    val both = lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 0, 16)))
+    assert(both.contains(lsp_location_in(shapes_uri, 2, 5, 2, 9)), both)
+    assert(both.contains(lsp_location_in(shapes_uri, 5, 4, 5, 8)), both)
+    val hover = lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 0, 16)))
+    assert(hover.contains("data Stop"), hover)
+    assert(hover.contains("Mark.Stop"), hover)
+    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/definition", lsp_test_at(uri, 2, 6))),
+        lsp_location_of(4, shapes_uri, 2, 5, 2, 9))
+    assert_eq(lsp_one(&server, lsp_request(5, "textDocument/definition", lsp_test_at(uri, 5, 19))),
+        lsp_location_of(5, shapes_uri, 5, 4, 5, 8))
+    // The import of `Go` means the public variant alone, not the private type.
+    assert_eq(lsp_one(&server, lsp_request(6, "textDocument/definition", lsp_test_at(uri, 0, 28))),
+        lsp_location_of(6, shapes_uri, 11, 4, 11, 6))
+    // A type is offered where a type is written, the private one never; a value takes the variants too.
+    val typed = "import shapes.{Stop, Go}\n\nf(s: St) -> int = 1\n\nmain()\n    val m = St\n"
+    lsp_answer(&server, lsp_change(uri, typed))
+    val types = lsp_offered(lsp_one(&server, lsp_request(7, "textDocument/completion", lsp_test_at(uri, 2, 7))))
+    assert(lsp_offers(types, "Stop"))
+    assert(!lsp_offers(types, "Go"))
+    var stops = 0
+    for it in types
+        if it.label == "Stop" then stops += 1
+    assert_eq(stops, 1)
+    var details: Buf[string] = buf()
+    for it in lsp_offered(lsp_one(&server, lsp_request(8, "textDocument/completion", lsp_test_at(uri, 5, 14))))
+        if it.label == "Stop" || it.label == "Go" then details.push(it.detail)
+    assert_eq(details.len(), 3)
+    var marks = 0
+    for d in details
+        if d == "Mark.Stop" || d == "Sign.Go" then marks += 1
+    assert_eq(marks, 2)
+    remove_dir_all(dir).unwrap_or(())
+
 @test("lsp: completion in a module offers a shared variant name once for each type")
 lsp_shared_variant_completion_in_module()
     val text = "data Slant\n    Normal\n    Italic\ndata Weight\n    Bold\n    Normal\n\nmain()\n    val x = No\n"
