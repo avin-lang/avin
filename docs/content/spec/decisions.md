@@ -972,7 +972,7 @@ Settled by the user on 2026-11-04:
   closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
   as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's or an assignment's value, a body and an expression are broken before their loosest operators
-  as continuation lines before anything inside an operand is (Proposed, under [Proposed](#proposed)), though only after the last `then`, `elif` or `else` of a one-line `if`
+  as continuation lines before anything inside an operand is (settled 2026-12-26, branch `fmt-layout-0087`), though only after the last `then`, `elif` or `else` of a one-line `if`
   (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A one-line
   `if`, `while` or `for` statement too wide for its line goes in block form first, a definition's,
   binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
@@ -21608,7 +21608,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   laid out for itself, so a lambda's body goes under its `->` in one link whatever the others hold.
   WHY: a second run reads these lines one by one. ALTERNATIVES: one choice for the whole statement
   (the second run then changed what the first wrote).
-- Proposed 2026-12-26 (branch `fmt-layout-0087`; from reports of programs it laid out badly): **`avin fmt` breaks a line too
+- Settled on the user's delegation 2026-12-26 (branch `fmt-layout-0087`; Review with the user: a chain as the sole argument of a call inside a call; from reports of programs it laid out badly): **`avin fmt` breaks a line too
   wide at its outermost, loosest place first, and what stands inside brackets only where its own line is
   still too wide**:
   - an assignment (`a = …`, `a += …`, `xs(i) = …`), an expression, and a definition's or an arm's body
