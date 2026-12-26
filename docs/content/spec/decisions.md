@@ -22567,7 +22567,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
   of one version. ALTERNATIVES: staying at 17.0.0.
 
-- **Proposed** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
+- **Settled on the user's delegation 2026-12-26** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
   and the same clang would build it, and which they are is read from their files, not asked.** A tool
   is told by the path of its file, through links, its size and the time it was written, with the
   library `SYSL_LIB` names for Sysl; `/usr/bin/clang` on macOS, which stands in for the clang of the
