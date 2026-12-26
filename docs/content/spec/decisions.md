@@ -20511,6 +20511,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   roots have (a predicate over a `Vector` would then be a second implementer of `Iterable`, which turns
   off the direct calls of loops over every collection, and a conditional impl's bounds would have to
   be weighed before all conformances are known).
+- Proposed (branch `narrow-over-data`; [contracts](/spec/contracts/#type-attributes)): **a member of the
+  root named as a discrete type's attribute, `name` or `ordinal` of a data type, a class or a tuple, a
+  static `first` or `valueOf` from a trait of the program's, is read through a predicate type over it**;
+  an enumeration's own `first`, `last`, `values` and `valueOf` stay refused on one. WHY: `p.name` of a
+  `type Paying = Tenant where …` was refused as an attribute `Paying` lacks, though `Tenant` has the
+  field; the enumeration's attributes would answer values the predicate does not admit. ALTERNATIVES:
+  reserving the names (a common field name lost to every narrowed type).
 - Settled on the user's delegation 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
   is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic

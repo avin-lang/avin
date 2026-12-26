@@ -19594,6 +19594,28 @@ private is_discrete_attribute(name: string, static_member: bool) -> bool
     if static_member then return name == "first" || name == "last" || name == "values" || name == "valueOf"
     name == "ordinal" || name == "successor" || name == "predecessor" || name == "name"
 
+/** Whether `t` declares members or parts of its own that may be named as an attribute of a discrete type
+ * is: a data type, a class or a tuple. */
+private has_members(c: *Checker, t: &Type) -> bool = *t match
+    Data(_, _, _) -> true
+    Class(_, _, _) -> true
+    _ -> is_tuple(t)
+
+/** Whether the root of ranged or predicate type `t` has a static member `name` other than the attribute
+ * `Discrete` gives it, whose answer would be the root's and not the narrower type's. */
+private root_static(c: *Checker, t: &Type, name: string) -> bool
+    val root = narrow_root(c, t)
+    if !has_members(c, root) then return false
+    for m in members_of_type(c, root, name)
+        if !c.symbols[m].static_member then continue
+        val attribute = trait_behind(c, m) match
+            Some(k) -> c.class_types.get(qualified(CoreModule, "Discrete")) match
+                Some(discrete) -> k == discrete || requires_trait(c, discrete, k, 0)
+                None -> false
+            None -> false
+        if !attribute then return true
+    false
+
 /** Why ranged or predicate type `id` has no attribute `name`, which only a discrete type has. */
 private not_discrete(c: *Checker, id: usize, name: string) -> string
     val a = c.aliases[id]
@@ -19610,7 +19632,7 @@ private not_discrete(c: *Checker, id: usize, name: string) -> string
 // all from its `Discrete` impl, and a predicate type none.
 private narrow_static_attribute(c: *Checker, at: Span, id: usize, t: &Type, name: string) -> Option[&TExpr]
     if name == "values" && c.aliases[id].literals.len() > 0 then return Some(literal_type_values(c, at, t))
-    if !is_discrete_attribute(name, true) || is_discrete_range(c, id) then return None
+    if !is_discrete_attribute(name, true) || is_discrete_range(c, id) || root_static(c, t, name) then return None
     val a = c.aliases[id]
     if (name == "first" || name == "last") && a.interval is Some(v)
         val ordered = ordered_root(c, t)
@@ -35151,7 +35173,7 @@ private member_call(c: *Checker, at: Span, callee: &Expr, name_span: Span, writt
                 if narrow_id(c, zonk(c, ty)) is Some(id) then return narrow_query(c, at, id, name, args, expected)
             // `values` and `valueOf` of a ranged type that is not discrete name what it lacks.
             if (name == "values" || name == "valueOf") && narrow_id(c, zonk(c, ty)) is Some(id)
-                if !is_discrete_range(c, id)
+                if !is_discrete_range(c, id) && !root_static(c, zonk(c, ty), name)
                     c.note(unit_of(c), name_span, not_discrete(c, id, name))
                     for a in args
                         check_ignored(c, a.value)
@@ -42874,7 +42896,7 @@ private member_operand(c: *Checker, given: &TExpr, name: string) -> &TExpr
     var t = zonk(c, given.ty)
     // A value of a ranged or predicate type that is not discrete names the attribute it lacks.
     if narrow_id(c, t) is Some(id)
-        if is_discrete_attribute(name, false) && !discrete_down_chain(c, t) && visible_methods(c, receiver_methods(c, narrow_root(c, t), name)).len() == 0
+        if is_discrete_attribute(name, false) && !has_members(c, narrow_root(c, t)) && !discrete_down_chain(c, t) && visible_methods(c, receiver_methods(c, narrow_root(c, t), name)).len() == 0
             c.note(unit_of(c), given.span, not_discrete(c, id, name))
             return TExpr(given.span, ErrorType, UnitConst)
     while narrow_base(c, t) is Some(base)
