@@ -22519,6 +22519,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
   it lacks. ALTERNATIVE: `super.zero` in an impl's static member calling the trait's static default,
   which can be added without breaking a program.
+- Proposed (branch `sysl-0241`; [Sysl bindings](/spec/sysl-bindings/#handles)): **a handle goes
+  into a generic Sysl function whose parameter holds the function's own type parameter**, as a
+  `&Signal[T]`, `*Signal[T]` or `Signal[T]` does. Sysl's inference takes the type from the parameter,
+  which says none here, so the shims are built again with the form written out: the counted
+  reference, then a pointer, then a value, each until Sysl accepts one. WHY: Sysl's `UnixAddress` and
+  the functions that take it became generic, and any binding may meet the same. Sysl makes a
+  reference to a copy where it is given a value and takes a `&T`, so a choice with fewer values is
+  always tried first, and a `shared` handle where Sysl takes an ordinary reference is refused, never
+  copied. A binding with more than three such handles has them given as references only, since each
+  choice is a build. ALTERNATIVES: functions of the runtime's own that are not generic, which mend
+  only the library's bindings; the form written in the binding.
+- Proposed (branch `sysl-0241`): **a shim archive's key holds the size and date of the `sysl` command's
+  file** beside the version it says. WHY: two builds of one version made different shims and shared
+  their archives; reading a file's size and date costs one call to the system. ALTERNATIVES: the
+  version alone; a hash of the command's file, tens of megabytes at every build.
 
 ## Open
 
