@@ -10397,7 +10397,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the section as for a declared one; by-name and positional modes already work this way.
   Alternatives weighed: converting `(Tx) -> R` to `(using Tx) -> R` (a value would change mode by
   being passed).
-- Proposed (2026-12-22, branch `context-functions`): **a contextual function value thrown away is an
+- Settled on the user's delegation 2026-12-26 (branch `context-functions`): **a contextual function value thrown away is an
   error**, where a dropped `Result` is one, and `_ = e` drops it on purpose. Why: a call where a block
   is expected is the block's body, so `server(host, presets())` with a `presets` that answers a
   `(using Server) -> unit` compiled and configured nothing, and so did `rule` for `rule()` in a
@@ -10408,7 +10408,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   other function gets (one rule for all of them, but a builder would go on making a page with parts
   missing). It is judged where that warning is, each branch and arm by itself, and is the only message;
   a deferred one, where a `Result` may be dropped, gets the warning.
-- Proposed (2026-12-22, branch `context-functions`): **a block among overloads.** An overload that takes
+- Settled on the user's delegation 2026-12-26 (branch `context-functions`): **a block among overloads.** An overload that takes
   an argument as it is written is chosen before one that would make it a block's body, whatever the
   argument is: a number literal, `3 + 4`, `[1, 2]` where the value is a `Vector[long]`. It becomes a
   body only where no overload takes it as a value. Of several arguments, the overload making fewer of
@@ -16739,7 +16739,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
-- Proposed (branch `command-zero-byte`; [commands](/spec/system-library/#commands)): **a text holding
+- Settled on the user's delegation 2026-12-26 (branch `command-zero-byte`; [commands](/spec/system-library/#commands)): **a text holding
   a zero byte is refused where it would be handed to the system or to a C library, which reads it
   only up to that byte.** A `Command` and `process.exec` answer an `IoError` of kind `Other`,
   `TlsStream` a `Handshake` error for a host's name, and `sqlite.open` a `Misuse` for a path. A
@@ -16757,7 +16757,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     [C binding's](/spec/c-bindings/) `string` parameter, whose function may have no `Result` to
     answer with; a kind of its own in `ErrorKind`, which every `match` on kinds would meet.
 
-- Proposed (branch `named-tuples`; [tuples](/spec/types/#tuples)): **a tuple has two parts or more,
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [tuples](/spec/types/#tuples)): **a tuple has two parts or more,
   and a comma after the only part in parentheses is refused**, in a value, a type and a pattern.
   `(3,)` made a tuple whose type could not be written (`(int,)` read as `int`), which had no
   `Display` and which `(n,)` did not match. A function type of one parameter and a call still take
@@ -16765,7 +16765,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   changes a value's type is easy to miss. ALTERNATIVES: a one-part type written `(int,)`, with its
   own impls (a type for one spelling, and a comma left over from an edit changes a program's
   meaning); reading `(3,)` as `3` (hides a part left out).
-- Proposed (branch `named-tuples`; [named tuples](/spec/types/#named-tuples)): **a tuple's parts may
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [named tuples](/spec/types/#named-tuples)): **a tuple's parts may
   have names, `(name: string, age: int)`, which are part of its type and not of its value.**
   - **Names and order are in the type, and a named tuple is a subtype of the tuple without them.**
     WHY: names that did not count would let a `(first, last)` pass for a `(last, first)`, the
@@ -16813,7 +16813,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     another order would exchange the parts unseen; a result with names added is a subtype.
     ALTERNATIVE: parameters without names in the override, which would be sound (every override's
     parameter types are the overridden method's own, so this follows the rule there is).
-- Proposed (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
   `partNames: Option[Vector[string]] = None`, the names of a tuple's parts, its last member, which
   `text()` writes and which `==`, `hash` and printing leave out, as they do `narrowing`.** WHY: a codec
   writing a field's row as an object needs the names, and the default leaves every `FieldType(…)`
@@ -16824,7 +16824,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `text()` writes differently may be equal.
   ALTERNATIVES: the name kept in each argument (every type would have an empty one); names compared by
   `==` (a type met as a field's and as an instance's would be two keys of a map).
-- Proposed (branch `named-tuples`; [the editor service](/getting-started/editors/)): **for an editor,
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [the editor service](/getting-started/editors/)): **for an editor,
   a tuple's part is the same part in every tuple of the same names in the same order.**
   - Its definition is each type written with those names, or each value where no type is; its
     references are every place naming it; and a rename changes them all. WHY: the names are the type,
@@ -16838,13 +16838,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - A rename that would give a tuple the names another of the program has is refused, since the two
     would become one kind of record.
   - A field or part changed by `with { x = 1 }` is a use of it, as hover, references and rename see it.
-- Proposed (branch `named-tuples`; [narrower types](/spec/contracts/#ranged-and-predicate-types)): **a
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [narrower types](/spec/contracts/#ranged-and-predicate-types)): **a
   value of a predicate type is taken apart, and copied with `with`, as its root is**: by a tuple's or a
   variant's pattern, by a lambda of as many parameters, by `.0` and by a part's name. The copy is of
   the root, `(low: int, high: int)`, and not of the narrower type. WHY: its operations are its root's,
   whose results are the root's too, and a copy may break the rule. ALTERNATIVE: a copy of the narrower
   type, checked as it is made, which may trap where none is written.
-- Proposed (branch `named-tuples`; [formatting](/getting-started/)): **a named tuple's type is broken as
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [formatting](/getting-started/)): **a named tuple's type is broken as
   its values are, one part a line and two columns in**, where a parameter list has four; and comments
   between its parts keep their places in both. WHY: it is written where values are, inside other types
   and lists, with no body under it that the extra columns would tell it from. ALTERNATIVE: four columns,
@@ -20527,7 +20527,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
-- Proposed (branch `narrow-over-data`; [contracts](/spec/contracts/#generics-collections-and-unions)): **a
+- Settled on the user's delegation 2026-12-26 (branch `narrow-over-data`; [contracts](/spec/contracts/#generics-collections-and-unions)): **a
   predicate type over a data type or a class meets a bound its root meets, by looking at the root when
   the bound is asked, and generic code at it runs the root's own code on the value.** `Diagonal`, a
   `Point` with `Ord`, is an `Ord`; a predicate over a `Box[int]` has what a conditional impl gives a
@@ -20539,7 +20539,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   roots have (a predicate over a `Vector` would then be a second implementer of `Iterable`, which turns
   off the direct calls of loops over every collection, and a conditional impl's bounds would have to
   be weighed before all conformances are known).
-- Proposed (branch `narrow-over-data`; [contracts](/spec/contracts/#type-attributes)): **a member of the
+- Settled on the user's delegation 2026-12-26 (branch `narrow-over-data`; [contracts](/spec/contracts/#type-attributes)): **a member of the
   root named as a discrete type's attribute, `name` or `ordinal` of a data type, a class or a tuple, a
   static `first` or `valueOf` from a trait of the program's, is read through a predicate type over it**;
   an enumeration's own `first`, `last`, `values` and `valueOf` stay refused on one. WHY: `p.name` of a
@@ -21010,14 +21010,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
-- Proposed (branch `generic-lambdas`; [generics](/spec/generics/#generic-function-values)): **a
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`; [generics](/spec/generics/#generic-function-values)): **a
   generic function is a value**, written `[T] -> (x: T) -> x`, of type `[T] -> (T) -> T`. The feature
   was asked for by the user; this replaces the rule that a generic function is only declared. WHY this
   spelling: the list is the one a declaration has, and `[T] ->` cannot begin anything else where an
   expression or a type begins. ALTERNATIVES: `[T](x: T) -> x` (in a type, `[T](T) -> T` is one token
   from the vector type `[](T) -> T`, and a list literal followed by parentheses is a call of the
   list); a keyword (a word for something the punctuation already says).
-- Proposed (branch `generic-lambdas`): **a generic function type is a trait with one generic method,
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **a generic function type is a trait with one generic method,
   and a value of it an object of a class made for the function**. The compiler makes one trait for each
   shape: the type with its parameters numbered and each largest part that names none of them taken out
   as a parameter of the trait, covariant, contravariant or invariant as it stands in the type. So
@@ -21030,11 +21030,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   exist only while compiling, inlined where they are called (cannot be stored in a field or a list);
   copies found by following each value from where it is made to where it is called (fewer copies, but
   a value stored in a list is lost to it, so it is an optimization and never the rule).
-- Proposed (branch `generic-lambdas`): **parts of the type that name its own parameter are
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **parts of the type that name its own parameter are
   invariant**. ALTERNATIVE: `[T] -> (T) -> Vector[T]` seen as `[T] -> (T) -> Iterable[T]`, which
   needs a wrapping object at the conversion, a cost and a change of identity nothing on the page
   shows; the lambda that does it is short.
-- Proposed (branch `merge-named-tuples`; [subtyping](/spec/generics/#subtyping)): **the names of a tuple's
+- Settled on the user's delegation 2026-12-26 (branch `merge-named-tuples`; [subtyping](/spec/generics/#subtyping)): **the names of a tuple's
   parts are in a generic function type's part that names one of its own parameters, and are compared
   exactly there**: an `[T] -> (T) -> (item: T, n: int)` is a type of its own beside
   `[T] -> (T) -> (T, int)`, and neither is the other. WHY: a call gives the names to its result, as any
@@ -21042,22 +21042,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   is alike, and names that a value of such a type keeps when the program runs, where a tuple's are gone;
   a lambda makes either from the other. ALTERNATIVE: one trait for both with the names kept beside it in
   the type, which would let the named one pass for the plain one, at a second notion of a type's identity.
-- Proposed (branch `generic-lambdas`): **no generic function type is inferred**, not even for `x -> x`
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **no generic function type is inferred**, not even for `x -> x`
   where one is expected. WHY: what a lambda without a list means would depend on the expected type,
   and its errors would name type parameters nobody wrote. ALTERNATIVE: taking the list from the
   expected type, which can be added later and breaks nothing.
-- Proposed (branch `generic-lambdas`): **`@sendable` and `using` are refused in a generic function
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **`@sendable` and `using` are refused in a generic function
   type**. ALTERNATIVE: allowing them once a program needs them; neither changes what is accepted now.
-- Proposed (branch `generic-lambdas`, found while building it): **a function's name becomes a generic
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`, found while building it): **a function's name becomes a generic
   function value as the generic lambda calling it would**, so it is checked as a call at unknown types,
   a parameter with a default may be left out, an overload is chosen as a call chooses, and a variant or
   a class is given by its constructor's name. A static member of a type is refused by name, the lambda
   being as short. ALTERNATIVE: comparing signatures, a second set of rules that would part from a call's.
-- Proposed (branch `generic-lambdas`): **no class and no impl conforms to a generic function type**,
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **no class and no impl conforms to a generic function type**,
   though a class may be a subtype of a plain function type. WHY: the trait has no name to implement and
   its values stay what the page says they are. ALTERNATIVE: allowing `class C: [T] -> (T) -> T` with an
   `apply`, which can be added later and breaks nothing.
-- Proposed (branch `generic-lambdas`): **a generic function value may capture a value of a type hidden
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **a generic function value may capture a value of a type hidden
   by a variant, and its type may not name one**. WHY: the class made for the value conforms to its type
   everywhere, where the hidden type is unknown. ALTERNATIVE: refusing the capture too, which is sound
   already and needed by the arm that shows a hidden value.
@@ -21088,7 +21088,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   FromPairs` still holds only where `A` is a `FromPairs` too, as before. ALTERNATIVE: have a template
   state its hook's bound in its header, which would free such a parameter and is a syntax of its own.
   Review with the user.
-- Proposed (branch `impl-visibility`): **an impl of a trait never clashes with
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **an impl of a trait never clashes with
   another trait's, and a call sees the methods of the traits its file sees.** Two modules that do not
   know of each other can then always be in one program. The chapter's section is
   [which method a call finds](/spec/declarations/#which-method-a-call-finds), and the four entries
@@ -21157,7 +21157,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
     **Review with the user**: a call can need an import it did
     not need, and a type's new method takes over a call that found a trait's.
-- Proposed (branch `impl-visibility`): **what the language calls by itself names its core trait
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **what the language calls by itself names its core trait
   everywhere**: beside the holes, comparisons, operators and `for` of the entry above, a collection
   literal's and a repeated parameter's builder (`Buildable`, `Builder`), a number literal of a type of
   the program (`FromInteger`, `FromDecimal`), the conversion of an error by `?` (`From`), and the
@@ -21165,26 +21165,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   where the type has it, so another trait's method named `+` is then called by its trait's name alone.
   ALTERNATIVE: finding them by name as a program's call does (a second trait with a `next` or a `from`
   would stop a loop or a literal from compiling, or change what it does in silence).
-- Proposed (branch `impl-visibility`): **a static member and a method of one name may stand on a
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **a static member and a method of one name may stand on a
   built-in type when different traits give them, or a trait and the type**; what is written before the
   dot, a type or a value, tells them apart. The type's own two still clash. A call on a type,
   `Item.make(3)`, finds static members as a call on a value finds methods: the type's own, then those
   whose impls the file sees. ALTERNATIVES: refusing the pair on built-in types alone (two modules that
   do not know of each other could not be in one program); a data type's or class's static members seen
   everywhere and a built-in type's by import (two rules for one form).
-- Proposed (branch `impl-visibility`): **whose method a trait's is where impls and classes meet.** A
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **whose method a trait's is where impls and classes meet.** A
   trait of type constructors is still met by the type's own method (`Vector`'s `map` for `Functor`).
   The traits a class names in its header share its methods and defaults. A subclass's own method
   overrides what an impl of a trait gave its superclass. An extension gives way to the method of a
   trait the file can name, unless the extension is of the file's own module. ALTERNATIVES: each impl
   restating the method (every constructor trait's impl would repeat the collection's); an extension
   and a trait's method equal (a call ambiguous for a module's import alone).
-- Proposed (branch `impl-visibility`): **the methods of an impl for one instance, `impl Show for
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **the methods of an impl for one instance, `impl Show for
   Box[int]`, are their trait's as any impl's are**: they replace neither the type's own method nor
   another trait's. The default bodies the impl takes are methods of those values too, so
   `Box(1).describe` calls one, as `Show.describe(Box(1))` does. ALTERNATIVE: the instance's methods
   hiding all of the name (a comprehension over a `Box[int]` would take an unrelated trait's `map`).
-- Proposed (branch `real-methods`): **every method `Float` gives a `real` is one of `real`'s own**:
+- Settled on the user's delegation 2026-12-26 (branch `real-methods`): **every method `Float` gives a `real` is one of `real`'s own**:
   `abs`, `copySign`, `signBit`, `sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
   `atan2`, `sinh`, `cosh`, `tanh`, `hypot` and `pow`, beside `isNaN`, `isInfinite` and `isFinite`
   ([the methods of a `real`](/spec/system-library/#the-methods-of-a-real)). They need no import.
@@ -21258,7 +21258,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls nested very deeply can overflow a profiled program's stack where the plain program's does not.
   ALTERNATIVE: counting the library's functions too, unshown, at a cost to every call.
   **Review with the user**: it is the one way a profiled program can behave differently.
-- Proposed (branch `literal-types`; [union types](/spec/unions/#literal-types)): **a literal written as a
+- Settled on the user's delegation 2026-12-26 (branch `literal-types`; [union types](/spec/unions/#literal-types)): **a literal written as a
   type is the type of its one value, and the literals of one root in a union are one type, a set of
   values laid out as the root.** The set is a predicate type the checker declares, so it has what those
   have: its root's traits and members, a test at run time, checked fields in `build`.
@@ -22077,7 +22077,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call.** The record holds the check only in a program that asks for it, so a program whose classes have no
   invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
   for by every program).
-- Proposed (branch `invariants-actors`; [contracts](/spec/contracts/#on-actors)): **how the invariants of
+- Settled on the user's delegation 2026-12-26 (branch `invariants-actors`; [contracts](/spec/contracts/#on-actors)): **how the invariants of
   actors are checked and reported, where the chapter was silent.** (1) The check runs once the arm is over,
   so what the arm sent stands: an ask it answered keeps its `Ok`, and the actor then fails. WHY: a message
   sent cannot be called back, and it is what a trap after a reply does already. ALTERNATIVES: holding an
@@ -22093,7 +22093,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   that has nothing to do with the mistake); `made at` the declaration's own line for the start (nothing
   is made there). (5) A context's methods the library calls are no boundary, since only the actor's own
   code reaches its state.
-- Proposed (branch `invariants-actors`; [contracts](/spec/contracts/#on-state-machines)): **a machine is held
+- Settled on the user's delegation 2026-12-26 (branch `invariants-actors`; [contracts](/spec/contracts/#on-state-machines)): **a machine is held
   to its invariants as a class is, and after every call of `handle`, one on `self` too; a clause in a
   `state` block is an error that says to write it beside the states.** WHY: the chapter says they hold in
   every state, and a method that handles two events passes through one between them. ALTERNATIVES: the
@@ -22400,7 +22400,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
   `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
   ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
-- Proposed 2026-12-25 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
   **a type's description says what a ranged or predicate type narrows, in a new member of
   `FieldType` after `parameter`, `narrowing: Option[TypeNarrowing] = None`**: the base's description, the declaration's own
   interval and whether it has a `where`; `root()`, `interval()` and `hasPredicate()` read down the chain.
@@ -22414,7 +22414,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing of a type's arguments; the interval of the whole chain only, which hides that a `Teen` is a
   `Percent`; the predicate's source text beside the flag (a reader can show it and not test it).
 
-- Proposed 2026-12-25 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
   **an interval is a `TypeInterval` of one of three variants, for integers with `long` ends, for `real` and
   for `char`, with both ends always there; an integer or `char` one written `lo..<hi` is given by its last
   value.** WHY: the ends are exact and of one type, a reader compares them with no parsing, and one
@@ -22423,14 +22423,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `highExcluded` on every variant, which makes `0..<8` and `0..7` two descriptions of one type of values;
   one variant whose ends are `real`, which loses a `long`.
 
-- Proposed 2026-12-25 (branch `type-bounds`; [which instance](/spec/derivation/#which-instance-typeof)):
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`; [which instance](/spec/derivation/#which-instance-typeof)):
   **`typeOf[A]()` is a public function of the core library, describing any type; in generic code, the
   instance's, a ranged type as itself.** *Replaces* the rejection of it settled 2026-12-16, that it was more
   than templates needed. WHY: a decoder's `A` may be a ranged type with no derived impl of its own, so no
   `T.typeOf()` reaches it. ALTERNATIVES: a function answering only the interval (a second description of a
   type beside `FieldType`); keeping it to templates.
 
-- Proposed 2026-12-25 (branch `literal-descriptions`; [what a literal type admits](/spec/derivation/#what-a-literal-type-admits)):
+- Settled on the user's delegation 2026-12-26 (branch `literal-descriptions`; [what a literal type admits](/spec/derivation/#what-a-literal-type-admits)):
   **a literal type's description has its values, in a last member of `TypeNarrowing`, `literals:
   Vector[TypeLiteral] = []`, each a `StringLiteral`, `IntegerLiteral` (a `long`), `CharLiteral` or
   `BoolLiteral`; `FieldType.literals()` answers every value a type may have, or none.** WHY: a schema
@@ -22441,14 +22441,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   compiler does not lay out as read-only data; a member of `FieldType`, which every description would
   carry; the literals of a mixed union with a flag beside them, which a reader can forget to read.
 
-- Proposed 2026-12-25 (branch `literal-descriptions`): **a type written in two orders has one
+- Settled on the user's delegation 2026-12-26 (branch `literal-descriptions`): **a type written in two orders has one
   description: a literal type's name and values are in the order the program first writes them, and
   unions are compared and hashed as sets of members.** WHY: `"GET" | "POST"` and `"POST" | "GET"` are one
   type, as `int | string` and `string | int` are, but their descriptions were not `==`, so a type could
   be entered twice in a set of types met. ALTERNATIVES: the values sorted, which loses the order a reader
   of a form expects; each place's own order, which code compiled once for the type cannot have.
 
-- Proposed 2026-12-25 (branch `prompt-actor-trap`; [the interactive
+- Settled on the user's delegation 2026-12-26 (branch `prompt-actor-trap`; [the interactive
   session](/getting-started/#the-interactive-session)): **a trap an actor's failure contains is
   reported at the prompt once, by the first run it happens in, whichever input that run is for**;
   nothing else an earlier input writes is shown again. Two reports are of one trap where they name the
@@ -22467,7 +22467,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   exact but is code every program carries; showing a stopping trap for the first refused input only,
   which leaves the next refusal unexplained.
 
-- Proposed 2026-12-25 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
   description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
   them, since the declaration is public in the module's page.
 - Settled by the user 2026-12-25 (branch `trait-super`;
@@ -22480,7 +22480,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled by the user 2026-12-25 (branch `trait-super`): **`super` inside a trait calls the default it
   overrides, of the trait it requires.** It is fixed by the declaration and never depends on the
   class that conforms. WHY: as for the last.
-- Proposed (branch `trait-super`): **the choice is written `super[Base].m()`**, `Base` the superclass
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **the choice is written `super[Base].m()`**, `Base` the superclass
   or a trait the type conforms to, bare or through its module and without type arguments. WHY:
   brackets after a name hold a type everywhere in Avin, and `super` is no value and takes no type
   arguments, so nothing else could be meant; a method's own type arguments stay after its name,
@@ -22488,18 +22488,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `super(Base).m()`, which reads as a call; `Base.m(self)`, which is how a static member is called
   and would look like a virtual call; taking the type arguments too, `super[Source[int]]`, which say
   nothing, since a type conforms to a trait once.
-- Proposed (branch `trait-super`): **`super` reaches a trait's default wherever a method can take its
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **`super` reaches a trait's default wherever a method can take its
   place**: in a class, an object, a trait, and an impl for a class, a `data` type, some instances of
   one, or a built-in type; and in any method of the type, as `super` on a superclass is. An impl
   that adds methods to another module's type or to a trait has none, nor has one of a trait for a
   trait type, whose objects need not conform to the trait the default is written for.
   ALTERNATIVES: only in a method marked `override`, which an impl's are not; only the method of the
   same name, which a class's `super` never was held to.
-- Proposed (branch `trait-super`): **`super[Base].m()` reaches only what the type inherits.** Where a
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **`super[Base].m()` reaches only what the type inherits.** Where a
   trait or the superclass overrides `Base`'s `m`, naming `Base` is an error that says whose stands.
   WHY: a parent that replaces a default has a reason to, as a superclass's superclass cannot be
   reached past it. ALTERNATIVE: calling any trait's default by name, overridden or not.
-- Proposed (branch `merge-super`): **plain `super.m()` means the method written there would take the
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **plain `super.m()` means the method written there would take the
   place of, by the rules of branch `impl-visibility`.** In an impl of `Tell` that is `Tell`'s `m` or
   that of a trait it requires, and never one that an impl of an apart trait gives; in a class's own body,
   the superclass's and the defaults of the header's traits. Where those have no `m`, it is the one the
@@ -22509,14 +22509,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `super` of another; only the impl's own trait's, so that a method no trait of its own declares could
   be reached by naming the trait alone; choosing by which trait the file can name, as a call does, which
   would decide in silence what the rule above has the program say.
-- Proposed (branch `merge-super`): **`super[B].m()` in an impl of a trait apart from `B` calls `B`'s
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **`super[B].m()` in an impl of a trait apart from `B` calls `B`'s
   default**, where the type conforms to `B` in any way and no trait overrides the default, though the
   type's own impl of `B` may replace it; where the superclass has its `B` by an impl, it is what that
   impl gives. WHY: `super[B]` says whose, `super` may be called in any method of the type, and `B.m(x)`
   already calls the type's own `m` of `B`, so both can be written. ALTERNATIVES: an error, since the
   impl replaces nothing of `B`'s; `B`'s method as the type has it, which is `B.m(x)`, and would make
   `super[B].m()` in the impl of `B` call itself.
-- Proposed (branch `merge-super`): **an impl for one instance of a type owes the methods of the traits
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **an impl for one instance of a type owes the methods of the traits
   its trait requires, as an impl for the whole type does.** `impl Plus for Cell[int]`, with `Plus`
   requiring `Base`, gives `Cell[int]` the defaults of `Base`, or an override of one that any trait of
   the instance has, and is refused where no impl gives a method `Base` leaves abstract. Naming the
@@ -22524,10 +22524,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   as on any other. WHY: such an impl was accepted with nothing in the places of `Base`'s methods, and a
   call through `Base` crashed. ALTERNATIVE: requiring an impl of `Base` to be written beside it, which
   an impl for the whole type does not need.
-- Proposed (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **every type keeps its own `hash`
+  whatever impl of a trait that requires `Hash` it has**: a module that does not see the impl calls the
+  type's `hash` all the same, and so does code whose type misses the impl's bounds. WHY: every value has
+  `==` and a hash of its own, so such an impl states no more than the type had, and may take nothing
+  away. ALTERNATIVE: `hash` seen as any other method of an impl is, which made an impl in one module
+  hide the `hash` of a type in another.
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
   it lacks. ALTERNATIVE: `super.zero` in an impl's static member calling the trait's static default,
   which can be added without breaking a program.
-- Proposed (branch `sysl-0241`; [Sysl bindings](/spec/sysl-bindings/#handles)): **a handle goes
+- Settled on the user's delegation 2026-12-26 (branch `sysl-0241`; [Sysl bindings](/spec/sysl-bindings/#handles)): **a handle goes
   into a generic Sysl function whose parameter holds the function's own type parameter**, as a
   `&Signal[T]`, `*Signal[T]` or `Signal[T]` does. Sysl's inference takes the type from the parameter,
   which says none here, so the shims are built again with the form written out: the counted
@@ -22540,11 +22546,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   binds no such function: `avin.net` listens and connects at a Unix address through functions of the
   runtime's that are not generic. ALTERNATIVES: refusing such a binding; the form written in the
   binding.
-- Proposed (branch `sysl-0241`): **a shim archive's key holds the size and date of the `sysl` command's
+- Settled on the user's delegation 2026-12-26 (branch `sysl-0241`): **a shim archive's key holds the size and date of the `sysl` command's
   file** beside the version it says. WHY: two builds of one version made different shims and shared
   their archives; reading a file's size and date costs one call to the system. ALTERNATIVES: the
   version alone; a hash of the command's file, tens of megabytes at every build.
-- Proposed (branch `whole-import`): **a type is written through a module only where the file imports
+- Settled on the user's delegation 2026-12-26 (branch `whole-import`): **a type is written through a module only where the file imports
   the module whole**, as a value is. `shapes.Mark` with only `import shapes.Stop`, `a.b.T` with only
   `import a`, a module's own path inside it and a path the import renames are errors, in every place
   of a type, a pattern or a `derives` entry, with the error an expression has: the import, or the
@@ -22616,7 +22622,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   may read it. ALTERNATIVES: exempt only the unnamed `resN`, which warns of a `val` before its reader
   can be typed.
 
-- Proposed 2026-12-25 (branch `unknown-pattern-names`; [Names that
+- Settled on the user's delegation 2026-12-26 (branch `unknown-pattern-names`; [Names that
   bind](/spec/operators-and-control-flow/#names-that-bind)): **a bare name in a pattern that starts with
   a capital and names no variant or type in scope is an error**, whole or nested, wherever a pattern
   stands. The message gives the variant of the matched value's type by its type and by its import, or a
@@ -22627,19 +22633,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   last arm and `is`, the places the unreachable-arm error does not see, which makes the meaning of a
   name depend on its place.
 
-- Proposed 2026-12-25 (branch `unknown-pattern-names`): **a capital name in a pattern that is a value or
+- Settled on the user's delegation 2026-12-26 (branch `unknown-pattern-names`): **a capital name in a pattern that is a value or
   a function in scope is the same error**, `n is Limit` with `val Limit = 3`, and the message says to
   compare with `==`. WHY: a pattern has never tested for a constant by name, so it bound a new name and
   matched everything, the same fault. ALTERNATIVES: leave it binding, silently; let a constant's name
   test for its value, a feature of its own.
 
-- Proposed 2026-12-25 (branch `unknown-pattern-names`): **`e is x` where nothing reads `x`, and `e is _`,
+- Settled on the user's delegation 2026-12-26 (branch `unknown-pattern-names`): **`e is x` where nothing reads `x`, and `e is _`,
   are warned of as always true** (`is not`, always false), and the warning says to write `e == x` where
   `x` is also a value in scope of the same type. It is silent where the name is read, `next() is x and
   x > 3`. WHY: the test decides nothing, and is mostly `==` meant. ALTERNATIVES: an error, which refuses
   a harmless program; a warning for every such test, which refuses a use that binds on purpose.
 
-- Proposed 2026-12-26 (branch `narrow-variance`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+- Settled on the user's delegation 2026-12-26 (branch `narrow-variance`; [contracts](/spec/contracts/#generics-collections-and-unions)):
   **a predicate or literal type whose root is a reference varies as its root does.** A `List[Name]` over
   `string` is a `List[Any]` and a `List[Name | Dog]`, a predicate type over a class is seen as the
   class's parents, and functions and the program's own `+A` and `-A` types vary by it. WHY: it is a
@@ -22653,7 +22659,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **Two such types with no base in common agree on what their roots agree on**: a predicate type over
     `Dog` and a `Cat` on `Animal`. ALTERNATIVE: an error, with the type to be written.
 
-- Proposed 2026-12-26 (branch `clang-limits`): **no program that compiles, assembles or links for a build
+- Settled on the user's delegation 2026-12-26 (branch `clang-limits`): **no program that compiles, assembles or links for a build
   has a time limit**, and no more clangs run at once than there are processors. A question a tool answers
   at once (`--version`, `pkg-config`) keeps its minute, and git its ten. WHY: the limits were two to ten
   minutes, and a large test program on a machine of few processors met one with every clang at work, which
@@ -22662,11 +22668,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   healthy work on some machine and gains only that a clang gone wrong ends after hours; a limit on
   processor time, which a machine under load does not run down, but which guesses all the same.
 
-- Proposed 2026-12-26 (branch `clang-limits`): **the units and C sources that compiled are kept when
+- Settled on the user's delegation 2026-12-26 (branch `clang-limits`): **the units and C sources that compiled are kept when
   another fails**, and none is started after a failure. WHY: the next build then compiles only what is
   left. ALTERNATIVES: start the rest all the same, so more is kept, which delays the error.
 
-- Proposed 2026-12-26 (branch `guard-bindings`; [is](/spec/operators-and-control-flow/#is)): **what a
+- Settled on the user's delegation 2026-12-26 (branch `guard-bindings`; [is](/spec/operators-and-control-flow/#is)): **what a
   guard's `is` tests bind for holding is in scope in what the guard stands before**: an arm's body
   (`match`, `match` functions, `receive`, a machine's state, lambdas written as clauses), the one body
   of a clause it selects, a `select` arm's operation and body, and everything after it in a `for`. The
@@ -22675,14 +22681,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   twice. ALTERNATIVES: extractors or nested matches, which cannot go on to the next arm where the inner
   test fails.
 
-- Proposed 2026-12-26 (branch `guard-bindings`): **a guard may bind a name its own arm's pattern
+- Settled on the user's delegation 2026-12-26 (branch `guard-bindings`): **a guard may bind a name its own arm's pattern
   binds**, and the body reads the guard's. In a `select` the guard is tested before the arm receives, so
   there the arm's name is the later one, and is what the body reads. WHY: an `if` written in the arm's
   body may shadow the arm's names, a loop's guard is such an `if`, and one rule serves every form; a
   guard written so before kept compiling. ALTERNATIVES: an error, as for a name bound twice in one
   pattern, which refuses guards that compile today and makes a `for`'s guard differ from the `if` it is.
 
-- Proposed 2026-12-26 (branch `guard-bindings`; [for
+- Settled on the user's delegation 2026-12-26 (branch `guard-bindings`; [for
   comprehensions](/spec/collections/#generators-guards-and-yield)): **from the first guard that binds a
   name, a `for` with `yield` passes the rest of the generator's clauses to `flatMap` as one function**
   answering an option, or the next generator's elements, so nothing is tested twice; a source that is no
