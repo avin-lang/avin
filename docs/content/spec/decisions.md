@@ -971,8 +971,8 @@ Settled by the user on 2026-11-04:
   or a literal's items two columns in and a parameter list's four, a comma after the last item, the
   closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
-  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's value with no list to break is broken before its loosest operators
-  as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
+  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's or an assignment's value, a body and an expression are broken before their loosest operators
+  as continuation lines before anything inside an operand is (Proposed, under [Proposed](#proposed)), though only after the last `then`, `elif` or `else` of a one-line `if`
   (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A one-line
   `if`, `while` or `for` statement too wide for its line goes in block form first, a definition's,
   binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
@@ -21607,6 +21607,30 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   laid out for itself, so a lambda's body goes under its `->` in one link whatever the others hold.
   WHY: a second run reads these lines one by one. ALTERNATIVES: one choice for the whole statement
   (the second run then changed what the first wrote).
+- Proposed 2026-12-26 (branch `fmt-layout-0087`; from reports of programs it laid out badly): **`avin fmt` breaks a line too
+  wide at its outermost, loosest place first, and what stands inside brackets only where its own line is
+  still too wide**:
+  - an assignment (`a = …`, `a += …`, `xs(i) = …`), an expression, and a definition's or an arm's body
+    break before their loosest operators as a `val`'s value does, never inside `(f(x) << 16)` first. A
+    body goes under its `=` or `->` for it. Each operand is then whole where it fits its line, a list
+    the source broke in it joined, and one still too wide breaks at its chain's dots or before its own
+    operators a step deeper. A tighter operator that starts no line under an `and`, an `or` or a comparison
+    is left on its line;
+  - a chain opens its last call's arguments only where that call is too wide for a line of its own:
+    `.flag("all", short = 'a')` stands whole under the calls before it. One call with links after it,
+    `orders.filter(…).length`, breaks at its dots too where the call then fits its line;
+  - a chain that is a call's sole argument starts beside the call, `assert(client`, its calls two
+    columns in and the closing bracket after the last. It has lines of its own between the brackets
+    only where a chain follows the call;
+  - an annotation's arguments stand two columns in, named ones (`timeout: 120`) too: they are a call's,
+    not parameters.
+
+  This changes three entries above: where a chain opens its last call, that a chain as a sole argument
+  starts on its own line, and that `Weighted(xs.….map(…).toVector)` has the whole chain on one line
+  between the brackets. WHY: the reader sees a line's parts at one depth each, and no bracket stands on
+  a line for one argument. ALTERNATIVES: keep a chain that fits a line whole between the call's brackets
+  (shorter by a line or more, but the argument stands alone); open a last lambda beside the calls before
+  it (`xs.filter(p).map(x ->`, two steps on one line and the third below).
 - Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
   the `=`, whole where it fits a line there and in block form where not**, as a definition's body
   does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
