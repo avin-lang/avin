@@ -51,6 +51,21 @@ struct Recovery
     /** Whether the thread was checking an invariant when the turn began (`Context.checking`). */
     checking: u32 = 0
 
+/** The program's closure runner: called with the calling thread's context and a closure that takes
+ * nothing and returns nothing, it runs the closure. It is compiled code, reached by its address, so
+ * the type is a promise Sysl takes on trust: the call borrows the context, and no address of a local
+ * that the context holds is kept past it. A caller may therefore store the address of a record on its
+ * own stack in the context (`top`, `recovery`, `cancel_point`), call the runner, and take the address
+ * out again.
+ *
+ * The promise holds because the closure copies those three only into records and frames of the calls
+ * it makes, each taken out before its function returns, and into the frame of a thread it starts,
+ * which is cleared before that thread is ready (`prepare_thread`). A trap or a cancellation that drops
+ * those frames puts back what the context held when the record it returns to was made. What a closure
+ * does let outlive the call, the request context and an actor's name, is on the collected heap. A
+ * change that stores one of the three anywhere else breaks this. */
+type Runner = *extern(*Context, *u8) -> unit
+
 /** Runs `run`, a closure that takes nothing and returns nothing, as the code of the actor shown as
  * `name`, and answers whether it trapped. A trap the actor's failure can contain is reported, the
  * frames of `run` are dropped, and its reason is stored as element 0 of `outcome`, an array of one
@@ -63,7 +78,7 @@ private guarded_from(ctx: *Context, doubt: u32, run: *u8, name: *u8, outcome: *u
     var r = Recovery([0u64; 64], ctx.top, ctx.caller, ctx.owner, doubt, name, outcome, ctx.recovery, null, ctx.uncancellable, ctx.cancel_point, ctx.defer_count, profile_depth(ctx), ctx.checking)
     ctx.recovery = &r
     if save_point(&r.env[0]) == 0
-        val entry: *extern(@lets_out *Context, *u8) -> unit = ptr_cast(runner)
+        val entry: Runner = ptr_cast(runner)
         entry(ctx, run)
         ctx.recovery = ctx.recovery.previous
         return false
@@ -97,7 +112,7 @@ act_for(c: *Context, from: *Context)
 @export("avin_rt_acting_guarded")
 acting_guarded(ctx: *Context, run: *u8, outcome: *u8, runner: *u8) -> bool
     if ctx.acts_for == null
-        val entry: *extern(@lets_out *Context, *u8) -> unit = ptr_cast(runner)
+        val entry: Runner = ptr_cast(runner)
         entry(ctx, run)
         return false
     // Where the thread began in doubt, every trap is in doubt: the code counts from no region.
