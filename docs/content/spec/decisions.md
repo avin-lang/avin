@@ -22626,3 +22626,16 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     letting functions vary by every ranged type, whose layout allows it too.
   - **Two such types with no base in common agree on what their roots agree on**: a predicate type over
     `Dog` and a `Cat` on `Animal`. ALTERNATIVE: an error, with the type to be written.
+
+- Proposed 2026-12-26 (branch `clang-limits`): **no program that compiles, assembles or links for a build
+  has a time limit**, and no more clangs run at once than there are processors. A question a tool answers
+  at once (`--version`, `pkg-config`) keeps its minute, and git its ten. WHY: the limits were two to ten
+  minutes, and a large test program on a machine of few processors met one with every clang at work, which
+  lost the whole build; these programs read files, write one and wait for nothing, so they end by
+  themselves. ALTERNATIVES: a limit far above any real compile, named in its message, which still stops
+  healthy work on some machine and gains only that a clang gone wrong ends after hours; a limit on
+  processor time, which a machine under load does not run down, but which guesses all the same.
+
+- Proposed 2026-12-26 (branch `clang-limits`): **the units and C sources that compiled are kept when
+  another fails**, and none is started after a failure. WHY: the next build then compiles only what is
+  left. ALTERNATIVES: start the rest all the same, so more is kept, which delays the error.
