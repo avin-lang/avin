@@ -854,6 +854,14 @@ which is the only way its state changes. A failure is a trap in the actor and is
 [supervised](/spec/actors/#supervision) as any trap is:
 
 ```avin
+import avin.actors.{ActorRef, Restart, spawn}
+import avin.time
+
+data CounterMsg
+  Increment(by: int)
+  Get(replyTo: ActorRef[int])
+  Reset
+
 actor Counter(start: int) receives CounterMsg
   var count = start
   invariant count >= 0
@@ -862,15 +870,91 @@ actor Counter(start: int) receives CounterMsg
     Increment(by) -> count += by
     Get(replyTo) -> replyTo.tell(count)
     Reset -> count = 0
+
+main()
+  val counter = spawn(Counter(1), onFailure = Restart(3, time.minutes(1)))
+  counter.tell(Increment(-4))
+  println(counter.ask(r -> Get(r), timeout = time.seconds(5)).await())
 ```
 
 ```text
-avin: trap in Counter#3: invariant of Counter failed: count >= 0
-  at counter.avin:3:3
+avin: trap in Counter#1: invariant of Counter failed: `count >= 0`; `count`
+                         was -3
+  at main.avin:11:13
   after Increment
+avin: restarting Counter#1
+Ok(1)
 ```
 
-A state machine's invariants hold in every state.
+- The clauses stand among the members of the actor's body, and read its fields, its parameters, its own
+  methods and `self`, its reference.
+- **When it has started** is once its body has run, its first state's `enter` included, and the report
+  then says `after starting`. The fresh state a restart makes is checked too, so an actor whose
+  start is broken every time runs out of restarts and escalates.
+- **After a message** is once its arm is over, whichever way it left it, and before the next message.
+  An arm may pass through states that break the invariant and call the actor's methods meanwhile. A
+  timer's message, one from an adapter or a watch, and a future's value piped to the actor are messages
+  as any is.
+- The report names the message by its variant, or by its type where it is no `data` value: ``after a
+  message of type `int` ``. For one whose type is a type parameter of the actor's it says `after a message`.
+- **What the arm did stands.** A reply it sent has been sent, so an ask it answered has its `Ok`, though
+  the actor then fails; one it had not answered times out, as after any trap. An arm that calls `stop()`
+  and leaves the state broken fails the actor rather than stopping it.
+- A message whose arm traps by itself fails the actor with that trap alone: the state is dropped, and
+  nothing is asked of it. The `stopping` block runs unchecked, since it may meet a state a trap left
+  half changed.
+
+### On state machines
+
+A state machine's invariants hold **in every state**: they are checked when the machine is made, after
+its first state's `enter`, and after every event it handles, once the new state's `enter` has run. An
+event an arm answers with `stay` is checked too, since the arm may change the machine's fields:
+
+```avin
+data DoorEvent
+  Open
+  Close
+
+machine Door(limit: int) receives DoorEvent
+  var opened = 0
+  invariant opened <= limit, s"opened $opened times"
+  invariant state() is Closed or opened > 0
+
+  state Closed
+    Open -> Opened
+
+  state Opened
+    enter
+      opened += 1
+    Close -> Closed
+
+  receive
+    _ -> stay
+
+main()
+  val door = Door(1)
+  println(door.handle(Open))
+  println(door.handle(Close))
+  println(door.handle(Open))
+```
+
+```text
+Opened
+Closed
+avin: trap: invariant of Door failed: opened 2 times
+  at main.avin:7:13
+  after Door.handle at main.avin:25:11
+```
+
+- A clause stands beside the `state` blocks and holds in all of them; one about some states asks
+  `state()`, as the second one above does. Inside a `state` block a clause is an error.
+- **Every call of `handle` is checked, one on `self` included**: a method of the machine that handles two
+  events passes through a state between them, and the invariants hold there. Otherwise a machine is a
+  [class](#on-classes): its other methods and its fields are checked after a call or an assignment from
+  outside, its methods may pass through states that break an invariant, and it is held to the clauses of
+  the traits it has.
+- An [actor's states](/spec/actors/#an-actors-states) are checked as an actor's state is: when it has
+  started and after every message.
 
 ### Threads and memory
 
@@ -959,6 +1043,7 @@ avin: trap: requirement failed: `n >= 0`; `n` was -3
 | …with a message | `requirement failed: half of a negative number, -3` | `at main.avin:2:11`, `called at main.avin:9:3` |
 | A postcondition | ``guarantee failed: `result * 2 <= n`; `result * 2` was 8, `n` was 7`` | `at main.avin:3:10`, `returning at main.avin:5:3` |
 | An invariant | `invariant of Account failed: ada is over the limit` | `at bank.avin:2:13`, `after Account.lower at main.avin:14:3` |
+| …of an actor | ``invariant of Counter failed: `count >= 0`; `count` was -3`` | `at main.avin:11:13`, `after Increment` |
 | …of a data type | ``invariant of Span failed: `lo <= hi`; `lo` was 3, `hi` was 2`` | `at main.avin:2:13`, `made at main.avin:9:3` |
 | A range | `110 is out of range for Percent (0..100)` | `at main.avin:3:45` |
 | A predicate | `7 is not an Even (self rem 2 == 0)` | `at main.avin:6:12` |
@@ -1105,7 +1190,8 @@ A contract costs what it says, where it says it, and nothing elsewhere:
 | `old(e)` | evaluating `e` on entry, and a slot that holds it until the return |
 | A class invariant | a call of the type's check after each call from outside, and after each assignment from outside |
 | A data invariant | a call of the check each time a value is made |
-| An actor invariant | a call of the check after each message |
+| An actor invariant | a call of the check when the actor has started and after each message, and finding which message it was |
+| A machine invariant | as a class invariant, and a call after each `handle` on `self` |
 | `within` | one or two comparisons where a value enters the type: a binding, an argument, a return, a field, a conversion, a value crossing back from a binding; one where a bound is the base's own limit; none in arithmetic, which is the root's |
 | `where` | a call of the predicate at the same places |
 | A ranged, predicate or distinct value at rest | nothing: it is laid out as its base, in a field, a collection or a register |
@@ -1177,6 +1263,7 @@ are [verification](/spec/verification/)'s.
 | An invariant on a mirror | `` a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one `` |
 | A derived `build` of a type with invariants, by a builder that cannot report one | `` `Span` cannot derive `Decode`: it has invariants, which `build` checks, and the builder `Reader` declares no method `invalid(v: VariantShape, reason: string) -> E` to report a value that breaks one `` |
 | An invariant on a handle | `` a handle's objects are made by the code it is a handle on, which checks no invariant of Avin's; check the condition with `require` in the methods that rely on it `` |
+| An invariant in a `state` block | `` an invariant holds in every state, so it stands beside the `state` blocks; … `` |
 | An invariant in an impl | `` an impl declares no invariant: it stands in the body of the type itself, whose values it is true of `` |
 | A trait with invariants implemented for a type that is no class | `` `Sized` has invariants, which only the objects of a class are held to; `Point` cannot conform to it `` |
 | …or for some instances of a class | `` `Sized` has invariants, which every object of a class is held to, so an impl of it has no bounds of its own `` |

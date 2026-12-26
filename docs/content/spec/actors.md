@@ -71,6 +71,9 @@ actor Counter(start: int) receives CounterMsg
 - **Methods** in the body are the actor's own helpers, with the implicit receiver a class's methods
   have. They are private: an actor has no members anyone else can call, since only its messages
   reach it.
+- **`invariant` clauses** in the body say what is true of its state whenever it is handling no message:
+  [`invariant count >= 0`](/spec/contracts/#on-actors) is checked when the actor has started and after
+  every message, and a broken one is a trap in the actor.
 - **`self` is the actor's reference**, an `ActorRef[M]`, which it hands out so others can reply to
   it or send it more work. The object holding the actor's fields is never a value the program sees,
   so no reference to an actor's state can escape the actor.
@@ -404,7 +407,7 @@ doubt. **An actor shares no mutable state**, so a trap in one leaves only that a
 doubt, and the runtime can contain it:
 
 - **A trap in an actor fails the actor**: in its body, an arm, a timer's message, or an `enter` or
-  `leave` block. The runtime unwinds the actor's frames back to the worker running it, drops the
+  `leave` block, or an [invariant](/spec/contracts/#on-actors) a message leaves broken. The runtime unwinds the actor's frames back to the worker running it, drops the
   message being handled, and reports the trap as it reports any, naming the actor:
 
   ```text
@@ -749,6 +752,8 @@ machine Door receives DoorEvent
   error: state `Locked` of `Door` does not handle `Open`, `Close`, `Lock(_)` or `Unlock(_)` where the guard is false
   ```
 
+- **`invariant` clauses** beside the states hold [in every one](/spec/contracts/#on-state-machines): they
+  are checked when the machine is made and after every event.
 - **Using a machine.** `Door()` makes one in its first state. `handle(event) -> Door.State` applies
   one event and answers the new state, and `state() -> Door.State` reads the current one, where
   `Door.State` is a `data` type the declaration makes, with a variant for each state and the state's
