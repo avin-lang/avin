@@ -16786,13 +16786,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     ALTERNATIVE: parameters without names in the override, which would be sound (every override's
     parameter types are the overridden method's own, so this follows the rule there is).
 - Proposed (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
-  `partNames: Vector[string] = []`, the names of a tuple's parts, its last member, which `text()`
-  writes and which `==`, `hash` and printing leave out, as they do `narrowing`.** WHY: a codec writing a
-  field's row as an object needs the names, and the default leaves every `FieldType(…)` written before
-  compiling. An instance is compiled without the names, so `typeOf` cannot have them, and comparing them
-  would give one type two unequal descriptions, a field's and `typeOf`'s; and a program that never asks
-  carries no code for them (comparing and printing them added 18 functions to one printing a line). COST:
-  each description is one reference longer, and two that `text()` writes differently may be equal.
+  `partNames: Option[Vector[string]] = None`, the names of a tuple's parts, its last member, which
+  `text()` writes and which `==`, `hash` and printing leave out, as they do `narrowing`.** WHY: a codec
+  writing a field's row as an object needs the names, and the default leaves every `FieldType(…)`
+  written before compiling. An instance is compiled without the names, so `typeOf` cannot have them, and
+  comparing them would give one type two unequal descriptions, a field's and `typeOf`'s; and a program
+  that never asks carries no code for them (an empty `Vector[string]` in place of `None` added 17
+  functions to one printing a line). COST: each description is one reference longer, and two that
+  `text()` writes differently may be equal.
   ALTERNATIVES: the name kept in each argument (every type would have an empty one); names compared by
   `==` (a type met as a field's and as an instance's would be two keys of a map).
 - Proposed (branch `named-tuples`; [the editor service](/getting-started/editors/)): **for an editor,
@@ -20985,6 +20986,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   invariant**. ALTERNATIVE: `[T] -> (T) -> Vector[T]` seen as `[T] -> (T) -> Iterable[T]`, which
   needs a wrapping object at the conversion, a cost and a change of identity nothing on the page
   shows; the lambda that does it is short.
+- Proposed (branch `merge-named-tuples`; [subtyping](/spec/generics/#subtyping)): **the names of a tuple's
+  parts are in a generic function type's part that names one of its own parameters, and are compared
+  exactly there**: an `[T] -> (T) -> (item: T, n: int)` is a type of its own beside
+  `[T] -> (T) -> (T, int)`, and neither is the other. WHY: a call gives the names to its result, as any
+  function's does, and the rule for such a part is already the exact one. COST: two traits where the code
+  is alike, and names that a value of such a type keeps when the program runs, where a tuple's are gone;
+  a lambda makes either from the other. ALTERNATIVE: one trait for both with the names kept beside it in
+  the type, which would let the named one pass for the plain one, at a second notion of a type's identity.
 - Proposed (branch `generic-lambdas`): **no generic function type is inferred**, not even for `x -> x`
   where one is expected. WHY: what a lambda without a list means would depend on the expected type,
   and its errors would name type parameters nobody wrote. ALTERNATIVE: taking the list from the

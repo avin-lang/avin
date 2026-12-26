@@ -69,7 +69,7 @@ data FieldType(
     arguments: Vector[FieldType],
     parameter: bool,
     narrowing: Option[TypeNarrowing] = None,
-    partNames: Vector[string] = []
+    partNames: Option[Vector[string]] = None
 )
 
 data TypeNarrowing(base: FieldType, interval: Option[TypeInterval], hasPredicate: bool)
@@ -110,7 +110,7 @@ impl FieldShape // and the same on TypeShape and VariantShape
   - A type with no name is named for its form, in lower case, with the empty module: `tuple` with
     its items, `function` with its parameters and then its result, `union` with its members.
   - `partNames` has the names of the parts of a [named tuple](/spec/types/#named-tuples), one for each
-    item, and is empty for every other type. `text()` writes them, `(name: string, age: int)`.
+    item, and is `None` for every other type. `text()` writes them, `(name: string, age: int)`.
     `==`, `hash` and printing leave them out: a tuple is one type whatever its parts are called, so a
     field's `(name: string, age: int)` is `==` to what `typeOf` answers for the tuple, which has no names.
   - A type alias is seen through; an opaque type is itself.
@@ -235,8 +235,9 @@ impl Encode for int
 impl[A: Encode, B: Encode] Encode for (A, B)
   encode(t: FieldType) -> string =
     val parts = [self.0.encode(t.arguments(0)), self.1.encode(t.arguments(1))]
-    if t.partNames.isEmpty then parts.mkString("[", ",", "]")
-    else t.partNames.zip(parts).map((n, p) -> s"\"$n\":$p").mkString("{", ",", "}")
+    t.partNames match
+      Some(names) -> names.zip(parts).map((n, p) -> s"\"$n\":$p").mkString("{", ",", "}")
+      None -> parts.mkString("[", ",", "]")
 
 data Fields(out: Vector[string])
 
@@ -330,7 +331,7 @@ Box[string].id().text()            // Box[string]
 Box[int].id() == Box[string].id()  // false
 ```
 
-- **Every argument is resolved**: `parameter` is set nowhere in it, and `partNames` is empty, since an
+- **Every argument is resolved**: `parameter` is set nowhere in it, and `partNames` is `None`, since an
   instance is compiled without the names of tuples' parts. A type argument of any form is
   described as a field's declared type is, a tuple, a function type and a union by their forms, an
   alias seen through; a union is the same whatever order its members are written in.
