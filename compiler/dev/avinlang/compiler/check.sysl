@@ -23368,11 +23368,42 @@ private bare_placeholder(args: Buf[Argument]) -> Option[Span]
         if !a.block && a.value.kind is Name("_") then return Some(a.value.span)
     None
 
-// The diagnostic for a lambda's parameter whose type nothing gives; a placeholder lambda's
-// parameter is one of its `_`s, which has no place for a type, so the lambda is written out.
+/** The types a placeholder lambda of `count` parameters would be written out with: each as `wanted`
+ * gives it, and `sample` for one it leaves open. */
+private placeholder_types(c: *Checker, count: usize, wanted: Buf[&Type], sample: string) -> Buf[string]
+    var types: Buf[string] = buf()
+    for i in 0..<count
+        val known: &Type = if i < wanted.len() then zonk(c, wanted[i]) else ErrorType
+        types.push(if has_unknowns(known) || holds_error(known) then sample else type_name(known))
+    types
+
+/** A placeholder lambda written out with `types`, one for each `_`: `(x: int, y: int) -> body`. */
+private written_out(types: Buf[string]) -> string
+    val letters = ["x", "y", "z"]
+    var params = ""
+    for i in 0..<types.len()
+        if i > 0 then params = params + ", "
+        params = params + (if i < 3 then letters[i] else s"x${i + 1}") + ": " + types[i]
+    s"($params) -> body"
+
+/** The diagnostic for a placeholder lambda whose parameters nothing gives types: a `_` has no place
+ * for one, so the lambda is written out. */
+private untyped_placeholder(types: Buf[string]) -> string = s"cannot infer the type of this `_`; write the lambda out with the type${if types.len() > 1 then "s" else ""}, as in `${written_out(types)}`"
+
+/** Reports `message`, that the type of a lambda's parameter `p` cannot be inferred. A placeholder
+ * lambda is mended by writing it out, once for every `_` it has, so what is said of one `_` is not
+ * said again of the next: `said` holds what this lambda's have been told. A named parameter has a
+ * place of its own for its type, so each is reported. */
+private cannot_infer_param(c: *Checker, unit: usize, p: LambdaParam, message: string, said: *Buf[string])
+    if p.name.starts_with("_$")
+        for i in 0..<said.len()
+            if said[i] == message then return
+        said.push(message)
+    cannot_infer(c, unit, p.span, message)
+
+// The diagnostic for a lambda's named parameter whose type nothing gives.
 private untyped_param(name: string, more: bool) -> string
     val rest = if more then ", other: int" else ""
-    if name.starts_with("_$") then return s"cannot infer the type of this `_`; write the lambda out with the type, as in `(x: int$rest) -> body`"
     if name.starts_with("yield ") then return untyped_generator(name)
     if name.starts_with(PatternParam)
         val shown = shown_param_name(name)
@@ -23409,10 +23440,11 @@ private literal_untyped(c: *Checker, beside: Option[LiteralLambda], params: Buf[
     Some(s"$lead; write it, as in `($written) -> $shown_body`, or declare the collection's type, as in `${at.collection}[${type_name(agreed_type)}]`")
 
 /** `untyped_param` for a parameter whose type is a call's type argument held to bounds, which no
- * example type is known to meet: the diagnostic names the bounds the written type conforms to. */
-private untyped_bounded_param(name: string, of: BoundedVar) -> string
+ * example type is known to meet: the diagnostic names the bounds the written type conforms to.
+ * `placeholders` are the types a placeholder lambda is shown written out with. */
+private untyped_bounded_param(name: string, of: BoundedVar, placeholders: Buf[string]) -> string
     val held = s"where `T` is a type that conforms to `${of.bounds}`, the bound of `${of.param}`"
-    if name.starts_with("_$") then return s"cannot infer the type of this `_`; write the lambda out with the type, as in `(x: T) -> body`, $held"
+    if name.starts_with("_$") then return s"cannot infer the type of this `_`; write the lambda out with the type${if placeholders.len() > 1 then "s" else ""}, as in `${written_out(placeholders)}`, $held"
     if name.starts_with("yield ") then return untyped_generator(name)
     if name.starts_with(PatternParam) then return s"cannot infer the type of `${shown_param_name(name)}`; write it after the pattern, as in `(${shown_param_name(name)}: T) -> body`, $held"
     s"cannot infer the type of `$name`; write it, as in `($name: T) -> body`, $held"
@@ -23426,8 +23458,13 @@ private untyped_generator(name: string) -> string
     s"cannot infer the type of $written, which comes from this generator's source; give the source its type arguments where it is made, as in `Err[int, string](message)`, or the collection a type, as in `val source: Vector[int] = items`"
 
 /** The diagnostic for a partial application's `_` whose parameter fixes no type, `pair(5, _)` of a
- * generic `pair[A, B]`. */
-private untyped_partial() -> string = "cannot infer the type of this `_`: the parameter it stands for does not fix one; declare the value's type, as in `val f: (int) -> int = …`, or write the lambda out, as in `(x: int) -> body`"
+ * generic `pair[A, B]`, with the types the lambda is shown written out with. */
+private untyped_partial(types: Buf[string]) -> string
+    var params = ""
+    for i in 0..<types.len()
+        if i > 0 then params = params + ", "
+        params = params + types[i]
+    s"cannot infer the type of this `_`: the parameter it stands for does not fix one; declare the value's type, as in `val f: ($params) -> int = …`, or write the lambda out, as in `${written_out(types)}`"
 
 private placeholder_lambda(params: Buf[LambdaParam]) -> bool = params.len() > 0 && params[0].name.starts_with("_$")
 
@@ -39858,6 +39895,7 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
     var names: Buf[string] = buf()
     var local_types: Buf[&Type] = buf()
     var open_params: Buf[usize] = buf()
+    var said: Buf[string] = buf()
     for i in 0..<params.len()
         val p = params[i]
         names.push(p.name)
@@ -39898,8 +39936,10 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
                     open_params.push(i)
                 elif !mismatched && !orphan
                     bounded_var(c, known) match
-                        Some(of) -> cannot_infer(c, unit, p.span, untyped_bounded_param(p.name, of))
-                        None -> cannot_infer(c, unit, p.span, literal_untyped(c, beside, params, i, body).unwrap_or(untyped_param(p.name, false)))
+                        Some(of) -> cannot_infer_param(c, unit, p, untyped_bounded_param(p.name, of, placeholder_types(c, params.len(), wanted, "T")), &said)
+                        None ->
+                            val message = if placeholder_lambda(params) then untyped_placeholder(placeholder_types(c, params.len(), wanted, "int")) else literal_untyped(c, beside, params, i, body).unwrap_or(untyped_param(p.name, false))
+                            cannot_infer_param(c, unit, p, message, &said)
                     // A placeholder lambda written where no function is expected is reported
                     // once, here, rather than again as a function of errors meeting that type.
                     if placeholder_lambda(params) then untyped = true
@@ -39984,7 +40024,8 @@ private lambda_expr(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &Expr
         val left = zonk(c, types[i])
         if has_unknowns(left)
             if partial
-                if !call_failed then cannot_infer(c, unit, params[i].span, untyped_partial())
+                if !call_failed then cannot_infer_param(c, unit, params[i], untyped_partial(placeholder_types(c, params.len(), types, "int")), &said)
+            elif placeholder_lambda(params) then cannot_infer_param(c, unit, params[i], untyped_placeholder(placeholder_types(c, params.len(), types, "int")), &said)
             else cannot_infer(c, unit, params[i].span, untyped_param(params[i].name, false))
             give_up_unknowns(c, left)
     c.body.visible.truncate(mark)
@@ -40098,6 +40139,7 @@ private untupled_lambda(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &
     val whole = s"untupled ${e.span.start}"
     var ok = true
     var declared: Buf[Option[&TypeExpr]] = buf()
+    var said: Buf[string] = buf()
     for i in 0..<params.len()
         val p = params[i]
         val element = zonk(c, elements[i])
@@ -40111,7 +40153,8 @@ private untupled_lambda(c: *Checker, e: &Expr, params: Buf[LambdaParam], body: &
                 keep = None
                 ok = false
         elif has_unknowns(element) && p.name != "_"
-            cannot_infer(c, unit, p.span, untyped_param(p.name, true))
+            val message = if placeholder_lambda(params) then untyped_placeholder(placeholder_types(c, params.len(), elements, "int")) else untyped_param(p.name, true)
+            cannot_infer_param(c, unit, p, message, &said)
             ok = false
         declared.push(keep)
     if !ok || has_unknowns(zonk(c, Tuple(elements)))
