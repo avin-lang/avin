@@ -5527,6 +5527,13 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   longer add "expected int, found (<error>) -> <error>" or "the branches agree on no type". Why: the
   second message only repeats the first in worse words. Alternative weighed: keeping the function of
   errors, which is what a written lambda's unknown parameter still gives.
+- Settled on the user's delegation 2026-12-26 (branch `error-once`): **a placeholder lambda whose types nothing gives is one error, at its
+  first `_` with no type**, however many `_` it has, and the lambda it shows written out has a parameter
+  for each, with the type of any that is known: `(x: int, y: int) -> body` for `_ + _`. A second `_`
+  held to a bound of its own is still told of it, and a lambda's named parameters are an error each. Why:
+  the mend is one, writing the lambda out, while a named parameter is given its type where it stands.
+  Alternatives weighed: an error at each `_`, which repeats one message; and dropping equal messages when
+  a file's errors are shown, which would hide one fault made in two places.
 - Settled on the user's delegation 2026-12-17 (branch `partial-infer`): **a partial application needs no declared type.**
   A `val` or `var` with no declared type whose value is a call with a `_` alone as an argument,
   `val add5 = add(5, _)`, is a placeholder lambda; each `_` is an unknown that its use as the
