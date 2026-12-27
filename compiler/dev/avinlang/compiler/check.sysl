@@ -519,6 +519,9 @@ struct BodyState
     /** The locals that are givens, `given name = value` in a block, each with its declaration: a
      * call fills a contextual parameter from those of them in scope. */
     givens: Buf[GivenLocal]
+    /** What the operands of the body's `?`s were found to be, by `span_key`, each in every scene it was
+     * checked in (`propagated_operand`). */
+    operands: Map[string, Buf[OperandVisit]] = map()
 
 fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
 
@@ -1192,6 +1195,8 @@ struct Checker
     kept_bindings: Buf[(usize, &Type)] = buf()
     /** The checks bodies already checked deferred to `late_sendables`, which no undone trial drops. */
     kept_sendables: Buf[LateSendable] = buf()
+    /** How many expressions have been checked, one checked again counted again. */
+    forms_checked: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -1334,6 +1339,9 @@ struct Checked
     /** What may be written where the check was asked to complete, and what kind of place that is
      * (`completion.sysl`). */
     completions: Completions
+    /** How many expressions the check went through, one it went through again counted again: what the
+     * work of a check is measured by. */
+    forms_checked: usize
 
     has_errors(self) -> bool
         for u in self.units
@@ -2118,7 +2126,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var failed = false
     for u in c.units
         if u.report.has_errors() then failed = true
-    if failed then return Checked(c.units, None, references, overrides, completions)
+    if failed then return Checked(c.units, None, references, overrides, completions, c.forms_checked)
     var functions: Buf[TFunction] = buf()
     for i in 0..<c.symbols.len()
         functions.push(TFunction(i, c.bodies[i], c.locals[i], c.contracts.get(i).unwrap_or(no_contract())))
@@ -2140,7 +2148,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for s in c.sites
         sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
     forget_part_names(&c)
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions, c.forms_checked)
 
 /** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
  * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
@@ -22298,8 +22306,12 @@ private check_value(c: *Checker, e: &Expr, wanted: Option[&Type], used: bool) ->
     if !(*zonk(c, want) is AnyType) then return to_trait(c, none_as(c, results_as(c, to_sendable(c, to_plain(c, check_form(c, e, expected, used), want), want), want), want), zonk(c, want))
     to_any(c, check_form(c, e, if yields_a_part(e) then expected else None, used))
 
-/** Whether `e` is a call. */
-private calls(e: &Expr) -> bool = e.kind is Call(_, _) || e.kind is InfixCall(_, _, _, _)
+/** Whether `e` is a call, or a `?` on one. */
+private calls(e: &Expr) -> bool = e.kind match
+    Call(_, _) -> true
+    InfixCall(_, _, _, _) -> true
+    Propagate(value) -> calls(value)
+    _ -> false
 
 // Whether `e`, expected as `want`, is the body of a lambda made at that type: `want` is a function type
 // whose parameters are all contextual, and `e` is neither a lambda nor a function value already. A
@@ -22415,7 +22427,7 @@ private to_any(c: *Checker, given: &TExpr) -> &TExpr
 // literal, a lambda, `None`, a variant's constructor and a collection literal are checked as the one
 // member they can be, which decides their types; anything else is checked on its own.
 private union_value(c: *Checker, e: &Expr, want: &Type, used: bool) -> &TExpr
-    val passes = e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _)
+    val passes = e.kind is Block(_, _) || e.kind is If(_, _, _) || e.kind is Match(_, _) || e.kind is While(_, _, _) || e.kind is Loop(_) || e.kind is DoWhile(_, _, _) || e.kind is Propagate(_)
     if passes then return inject(c, check_form(c, e, Some(want), used), want)
     // A name that is no value is in error, which names the variant a member of the union has.
     if names_no_value(c, e) then return check_form(c, e, Some(want), used)
@@ -22898,6 +22910,7 @@ private boxes_to(c: *Checker, t: &Type, want: &Type) -> bool
     is_trait_type(c, w) && (is_builtin_or_opaque(x) || is_tuple(x)) && conforms_to_bound(c, x, w)
 
 private check_form(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -> &TExpr
+    c.forms_checked += 1
     if completing_expr(c, e) then return TExpr(e.span, ErrorType, UnitConst)
     val reported = c.reported_count
     if used then keep_function(c, e)
@@ -23342,7 +23355,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         c.note(unit_of(c), e.span, "a `defer` is a statement of a block, run when that block is left; it is written on a line of its own in an indented body of a function, a lambda, a branch or a loop")
         check_ignored(c, body)
         TExpr(e.span, ErrorType, UnitConst)
-    Propagate(value) -> propagate_expr(c, e, value)
+    Propagate(value) -> propagate_expr(c, e, value, expected)
     Splice(value) ->
         c.note(unit_of(c), e.span, "`*` after an argument passes a sequence as a repeated parameter's arguments; it is written only as the last argument of a call to a function with one")
         check_ignored(c, value)
@@ -32793,9 +32806,9 @@ private variant_index(c: *Checker, d: usize, name: string) -> usize
 // or an `Err` returns from the enclosing function, which must yield an `Option` or a `Result` with an
 // error type the failure's conforms to. It checks as the `match` it means, whose failure arm makes a
 // fresh `None` or an `Err` of the function's own result type, so the error is passed on unchanged.
-private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
+private propagate_expr(c: *Checker, e: &Expr, value: &Expr, expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
-    val s = check_expr(c, value, None)
+    val s = propagated_operand(c, value, expected)
     val ty = zonk(c, s.ty)
     if *ty is ErrorType then return TExpr(e.span, ErrorType, UnitConst)
     val option = core_data(c, "Option")
@@ -32874,6 +32887,310 @@ private propagate_expr(c: *Checker, e: &Expr, value: &Expr) -> &TExpr
     arms.push(TArm(TPattern(e.span, ty, PVariant(variant_index(c, d, "Ok"), success, None)), None, TExpr(e.span, args[0], Local(held))))
     arms.push(TArm(TPattern(e.span, ty, PVariant(variant_index(c, d, "Err"), failed, None)), None, TExpr(e.span, Nothing, Return(Some(err)))))
     TExpr(e.span, args[0], Match(s, arms))
+
+/** Where the checker stood before an expression was checked: how many of the marks a check leaves, for
+ * the end of its scope to judge, there were. */
+struct CheckMark
+    unknowns: usize
+    sendables: usize
+    holes: usize
+    threaded: usize
+
+private check_mark(c: *Checker) -> CheckMark = CheckMark(c.unknowns.len(), c.late_sendables.len(), c.pending_holes.len(), c.body.threaded.len())
+
+/** Drops what was left to be judged between `from` and `to` by a check another took the place of. The
+ * inference variables it made stay, so none made later takes the number of one it named. */
+private drop_check(c: *Checker, from: CheckMark, to: CheckMark)
+    var unknowns: Buf[Unknown] = buf()
+    for i in 0..<c.unknowns.len()
+        if i < from.unknowns || i >= to.unknowns || c.unknowns[i].kept then unknowns.push(c.unknowns[i])
+    c.unknowns = unknowns
+    c.late_sendables = without_between(c.late_sendables, from.sendables, to.sendables)
+    c.pending_holes = without_between(c.pending_holes, from.holes, to.holes)
+    c.body.threaded = without_between(c.body.threaded, from.threaded, to.threaded)
+
+private without_between[T](items: Buf[T], from: usize, to: usize) -> Buf[T]
+    var out: Buf[T] = buf()
+    for i in 0..<items.len()
+        if i < from || i >= to then out.push(items[i])
+    out
+
+/** The inference variables of `saved` as they were, with every one made since kept. */
+private reset_vars(c: *Checker, saved: Buf[Option[&Type]])
+    for i in 0..<saved.len()
+        c.vars[i] = saved[i]
+    for (v, t) in c.kept_bindings
+        if v < saved.len() then c.vars[v] = Some(t)
+
+/** Whether a value of type `got` may be used where `want` is expected, converted as `check_value`
+ * converts one. Nothing it asks settles an unknown. */
+private suits(c: *Checker, got: &Type, want: &Type) -> bool
+    val g = zonk(c, got)
+    val w = zonk(c, want)
+    if *g is Nothing || *g is ErrorType || *w is ErrorType || *w is Var(_) || *w is AnyType || *w is Unit then return true
+    if *w is Union(members)
+        for m in members
+            if suits(c, g, m) then return true
+    val saved: Buf[Option[&Type]] = if has_unknowns(g) || has_unknowns(w) then save_vars(c) else buf()
+    val plain_wanted = !is_sendable_function(w)
+    val ok = fits(c, if plain_wanted then strict(g) else g, w) || boxes_to(c, g, w) || converts_none(c, g, w) || widens_results(c, g, w)
+    if saved.len() > 0 then reset_vars(c, saved)
+    ok
+
+/** How the operand of a `?` turned out to check, among the ways `propagated_operand` tries. */
+enum OperandWay
+    /** By itself. */
+    Alone
+    /** As the `Option` or the `Result` of what is expected of the success value; also one that checks
+     * no way, which is reported so. */
+    Hinted
+    /** By itself, its success value of no use where it is expected. */
+    Unfit
+
+/** What checking the operand of a `?` in one scene found: the way it checks and, where it was taken
+ * as one with the errors of the enclosing function (`with_way_out`), that it was, with the success
+ * type it was given in that, `None` for one left open. `failed` is the type of an operand that is in
+ * error, where nothing of that type is unknown. */
+struct OperandOutcome
+    way: OperandWay
+    exits: bool
+    success: Option[&Type]
+    failed: Option[&Type]
+    /** Whether the first check made of it served, so finding this again costs no more than it did. */
+    at_once: bool
+
+/** All that can change from one check of an expression to the next within the check of one body: the
+ * names in scope and the types of those names, of what is expected and of what a jump may leave with,
+ * and the state that decides what a function's name or a lambda may be. Unknowns are numbered in the
+ * order the types name them, so two scenes that differ only in which variables stand for them are
+ * equal. */
+struct Scene
+    names: Buf[string]
+    types: Buf[&Type]
+    whole_names: bool
+    orphan_lambda: bool
+    trying_reference: bool
+
+struct OperandVisit
+    scene: Scene
+    outcome: OperandOutcome
+
+/** The owner of the type variables that stand for the unknowns of a `Scene`, below every other. */
+private scene_owner() -> usize = 1usize << 43
+
+private operand_scene(c: *Checker, wanted: &Type) -> Scene
+    var names: Buf[string] = buf()
+    var written: Buf[&Type] = buf()
+    written.push(wanted)
+    written.push(c.symbols[c.current].result.unwrap_or(ErrorType))
+    for label in c.body.loops
+        written.push(c.body.loop_expected[label].unwrap_or(ErrorType))
+    for i in c.body.visible
+        names.push(c.body.locals[i].name)
+        written.push(c.body.locals[i].ty)
+    for q in c.body.equalities
+        for i in c.body.visible
+            if i == q.marker then written.push(q.ty)
+    var unknowns: Buf[usize] = buf()
+    for t in written
+        collect_unknowns(zonk(c, t), &unknowns)
+    for k in 0..<unknowns.len()
+        c.vars[unknowns[k]] = Some(TypeVar(scene_owner(), k, "_"))
+    var types: Buf[&Type] = buf()
+    for t in written
+        types.push(zonk(c, t))
+    for v in unknowns
+        c.vars[v] = None
+    Scene(names, types, c.whole_names, c.orphan_lambda, c.trying_reference > 0)
+
+private same_scene(a: Scene, b: Scene) -> bool
+    if a.names.len() != b.names.len() || a.types.len() != b.types.len() then return false
+    if a.whole_names != b.whole_names || a.orphan_lambda != b.orphan_lambda || a.trying_reference != b.trying_reference then return false
+    for i in 0..<a.names.len()
+        if a.names[i] != b.names[i] then return false
+    for i in 0..<a.types.len()
+        if !same_type(a.types[i], b.types[i]) then return false
+    true
+
+/** What the operand `value` was found to be in the scene it is about to be checked in, if it was
+ * checked in that scene before. */
+private operand_outcome(c: *Checker, value: &Expr, wanted: &Type) -> Option[OperandOutcome]
+    val visits = c.body.operands.get(span_key(unit_of(c), value.span)) match
+        Some(vs) -> vs
+        None -> return None
+    val scene = operand_scene(c, wanted)
+    for v in visits
+        if same_scene(v.scene, scene) then return Some(v.outcome)
+    None
+
+/** Records what the operand `value` was found to be, in the scene it had with the inference variables
+ * as `before` has them. */
+private record_operand(c: *Checker, value: &Expr, wanted: &Type, before: Buf[Option[&Type]], outcome: OperandOutcome)
+    val after = save_vars(c)
+    reset_vars(c, before)
+    val scene = operand_scene(c, wanted)
+    reset_vars(c, after)
+    val key = span_key(unit_of(c), value.span)
+    var visits = c.body.operands.get(key).unwrap_or(buf())
+    visits.push(OperandVisit(scene, outcome))
+    c.body.operands.put(key, visits)
+
+/** The operand of a `?` whose success value is expected to be an `expected`.
+ *
+ * It is checked by itself first, and stays as that finds it wherever its success value is of use as an
+ * `expected`, so an expectation changes nothing of an operand that needs none. Where it does not check
+ * so, or its success value is of another type, it is checked as the `Option` or the `Result` of an
+ * `expected` that the enclosing function yields: a literal, a lambda or a type argument inside it then
+ * takes its type from there, as it does where the operand is written with its type and no `?`. The
+ * error type is left open in that, since `?` may convert an error on its way out; only an operand
+ * whose error would have no way out is checked against the error type of the enclosing function.
+ *
+ * Each of those checks repeats the ones of every `?` inside the operand, so what was found is kept for
+ * the scene it was found in, and an operand met again in that scene is checked once, the way it is
+ * known to check, or not at all where it is known to be in error and nothing is being reported.
+ * Without that the checks would multiply at each level of nesting. */
+private propagated_operand(c: *Checker, value: &Expr, expected: Option[&Type]) -> &TExpr
+    val declared: &Type = c.symbols[c.current].result match
+        Some(r) -> zonk(c, r)
+        None -> Unit
+    // What the enclosing function yields, where a `?` can leave it.
+    val left: Option[(usize, string, Buf[&Type])] = *declared match
+        Data(id, name, xs) if core_data(c, "Option") == Some(id) || core_data(c, "Result") == Some(id) -> Some((id, name, xs))
+        _ -> None
+    // `Unit` where nothing is known of the success value, or whatever it is serves.
+    var wanted: &Type = Unit
+    if left is Some(_)
+        if expected is Some(w)
+            val known = zonk(c, w)
+            if !(*known is Var(_) || *known is AnyType || *known is ErrorType) then wanted = known
+    if operand_outcome(c, value, wanted) is Some(known) then return known_operand(c, value, wanted, left, known)
+    val before = save_vars(c)
+    val muted_notes = c.muted_notes
+    val (typed, found) = left match
+        Some((d, name, exits)) -> tried_operand(c, value, wanted, d, name, exits, before)
+        None -> (check_expr(c, value, None), OperandOutcome(Alone, false, None, None, true))
+    val in_error = c.muted_notes > muted_notes
+    if in_error || !found.at_once
+        var outcome = found
+        if in_error
+            val ty = zonk(c, typed.ty)
+            if !has_unknowns(ty) then outcome.failed = Some(ty)
+        record_operand(c, value, wanted, before, outcome)
+    typed
+
+/** The operand `value` of a `?`, checked the way `known` says it checks in this scene. */
+private known_operand(c: *Checker, value: &Expr, wanted: &Type, left: Option[(usize, string, Buf[&Type])], known: OperandOutcome) -> &TExpr
+    if c.muted > 0
+        if known.failed is Some(t)
+            count_reported(c)
+            return TExpr(value.span, t, UnitConst)
+    val (d, name, exits) = left match
+        Some(l) -> l
+        None -> return check_expr(c, value, None)
+    if known.exits
+        var hinted: Buf[&Type] = buf()
+        hinted.push(known.success.unwrap_or(fresh_var(c)))
+        hinted.push(zonk(c, exits[1]))
+        return check_expr(c, value, Some(Data(d, name, hinted)))
+    val alone = known.way match
+        Alone -> true
+        Hinted -> false
+        Unfit -> misfit_stays(c, wanted)
+    check_expr(c, value, if alone then None else Some(operand_hint(c, wanted, d, name, exits)))
+
+/** Whether an operand whose success value does not suit `wanted` stays as it checks by itself: a value
+ * no literal type takes is said to be so where it is written. */
+private misfit_stays(c: *Checker, wanted: &Type) -> bool = literal_values(c, wanted) is None || c.muted > 0
+
+/** The type the operand of a `?` is expected to be where its success value is to be a `wanted`, in a
+ * function whose result type is the type `name`, `d`, of `exits`. */
+private operand_hint(c: *Checker, wanted: &Type, d: usize, name: string, exits: Buf[&Type]) -> &Type
+    var hinted: Buf[&Type] = buf()
+    hinted.push(wanted)
+    if exits.len() > 1 then hinted.push(fresh_var(c))
+    Data(d, name, hinted)
+
+/** The operand of a `?` met for the first time in its scene, and the way it was found to check, in a
+ * function whose result type is the type `name`, `d`, of `exits`; the inference variables are as
+ * `before` has them. */
+private tried_operand(c: *Checker, value: &Expr, wanted: &Type, d: usize, name: string, exits: Buf[&Type], before: Buf[Option[&Type]]) -> (&TExpr, OperandOutcome)
+    val start = check_mark(c)
+    if *wanted is Unit then return with_way_out(c, value, check_expr(c, value, None), Alone, d, name, exits, None, start)
+    val alone = muted_check(c, value, None)
+    if alone is Some(t)
+        val success = data_arguments(c, t.ty, d) match
+            Some(xs) -> xs[0]
+            None -> return (t, OperandOutcome(Alone, false, None, None, true))
+        if suits(c, success, wanted) then return with_way_out(c, value, t, Alone, d, name, exits, Some(wanted), start)
+    val middle = check_mark(c)
+    val after = save_vars(c)
+    if alone is Some(_) then reset_vars(c, before)
+    val hint = operand_hint(c, wanted, d, name, exits)
+    if muted_check(c, value, Some(hint)) is Some(t)
+        val serves = data_arguments(c, t.ty, d) match
+            Some(xs) -> alone is None || suits(c, xs[0], wanted)
+            None -> alone is None
+        if serves
+            drop_check(c, start, middle)
+            return with_way_out(c, value, t, Hinted, d, name, exits, Some(wanted), start)
+    drop_check(c, middle, check_mark(c))
+    val way: OperandWay = if alone is Some(_) then Unfit else Hinted
+    alone match
+        Some(t) if misfit_stays(c, wanted) ->
+            reset_vars(c, after)
+            (t, OperandOutcome(way, false, None, None, false))
+        _ ->
+            drop_check(c, start, middle)
+            (check_expr(c, value, Some(hint)), OperandOutcome(way, false, None, None, false))
+
+/** The operand `typed` of a `?`, checked `way` since `start`, or, where its errors do not convert to
+ * those of the enclosing function, whose result type is the type `name`, `d`, of `exits`, the operand
+ * checked as one with that function's errors, if it is one: `ensure(n > 0, "low")?` where the errors
+ * are the literal type `"low" | "high"`. With it, what was found. */
+private with_way_out(c: *Checker, value: &Expr, typed: &TExpr, way: OperandWay, d: usize, name: string, exits: Buf[&Type], wanted: Option[&Type], start: CheckMark) -> (&TExpr, OperandOutcome)
+    val at_once = way is Alone
+    val kept = (typed, OperandOutcome(way, false, None, None, at_once))
+    if exits.len() < 2 then return kept
+    val passed = zonk(c, exits[1])
+    if has_unknowns(passed) || holds_error(passed) then return kept
+    val found = data_arguments(c, typed.ty, d) match
+        Some(xs) -> xs
+        None -> return kept
+    val error = zonk(c, found[1])
+    if has_unknowns(error) || holds_error(error) || leaves_as(c, error, passed) then return kept
+    val known = wanted match
+        Some(w) -> Some(w)
+        None -> if has_unknowns(zonk(c, found[0])) then None else Some(zonk(c, found[0]))
+    val success = known.unwrap_or(fresh_var(c))
+    val middle = check_mark(c)
+    val before = save_vars(c)
+    var hinted: Buf[&Type] = buf()
+    hinted.push(success)
+    hinted.push(passed)
+    if muted_check(c, value, Some(Data(d, name, hinted))) is Some(t)
+        if data_arguments(c, t.ty, d) is Some(xs)
+            if suits(c, xs[0], success) && leaves_as(c, zonk(c, xs[1]), passed)
+                drop_check(c, start, middle)
+                return (t, OperandOutcome(way, true, known, None, false))
+    reset_vars(c, before)
+    drop_check(c, middle, check_mark(c))
+    (typed, OperandOutcome(way, false, None, None, false))
+
+/** Whether `?` passes an error of `error` on, or could but for a choice it reports, from a function
+ * whose errors are `passed`. */
+private leaves_as(c: *Checker, error: &Type, passed: &Type) -> bool
+    if error_converts(c, error, passed) then return true
+    *error match
+        Union(kinds) ->
+            for k in kinds
+                if !error_converts(c, k, passed) then return false
+            true
+        _ -> false
+
+/** The type arguments of `t`, where it is the data type `d`. */
+private data_arguments(c: *Checker, t: &Type, d: usize) -> Option[Buf[&Type]] = *zonk(c, t) match
+    Data(id, _, xs) if id == d -> Some(xs)
+    _ -> None
 
 /** Whether the code being checked is what a REPL's reader typed at the prompt, outside every function:
  * it is written into the session's `main`, which the reader never sees. */
@@ -38609,6 +38926,7 @@ private asks_other_collection(c: *Checker, e: &Expr, t: &Type, inside: bool) -> 
         // where `t` names another collection anywhere inside it: the call's own parameters carry
         // what is expected of it on to the literal.
         Call(_, _) -> holds_collection_literal(e) && names_other_collection(c, now) && open_collection(c, e, inside)
+        Propagate(_) -> holds_collection_literal(e) && names_other_collection(c, now) && open_collection(c, e, inside)
         // A block yields its last value, and a nested `if` or `match` any of its branches.
         Block(items, _) -> items.len() > 0 && asks_other_collection(c, items[items.len() - 1], now, true)
         If(_, yes, no) -> no match
@@ -38628,6 +38946,7 @@ private holds_collection_literal(e: &Expr) -> bool = e.kind match
     MapLit(_, _) -> true
     Tuple(items) -> any_holds_collection_literal(items)
     Labeled(_, tuple) -> holds_collection_literal(tuple)
+    Propagate(value) -> holds_collection_literal(value)
     Call(_, args) ->
         for a in args
             if holds_collection_literal(a.value) then return true
@@ -38689,6 +39008,7 @@ private holds_literal(e: &Expr) -> bool
     e.kind match
         Tuple(items) -> any_holds_literal(items)
         Labeled(_, tuple) -> holds_literal(tuple)
+        Propagate(value) -> holds_literal(value)
         ListLit(items) -> any_holds_literal(items)
         SetLit(items) -> any_holds_literal(items)
         MapLit(keys, values) -> any_holds_literal(keys) || any_holds_literal(values)
@@ -38719,6 +39039,7 @@ private open_literal(c: *Checker, e: &Expr, inside: bool) -> bool
         SetLit(items) -> any_open_literal(c, items, inside)
         MapLit(keys, values) -> any_open_literal(c, keys, inside) || any_open_literal(c, values, inside)
         Call(callee, args) -> any_open_literal(c, open_values(c, e, callee, args, inside), inside)
+        Propagate(value) -> open_literal(c, value, inside)
         _ -> true
 
 private any_open_literal(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
@@ -38735,6 +39056,7 @@ private open_decimal(c: *Checker, e: &Expr, inside: bool) -> bool
         SetLit(items) -> any_open_decimal(c, items, inside)
         MapLit(keys, values) -> any_open_decimal(c, keys, inside) || any_open_decimal(c, values, inside)
         Call(callee, args) -> any_open_decimal(c, open_values(c, e, callee, args, inside), inside)
+        Propagate(value) -> open_decimal(c, value, inside)
         _ -> true
 
 private any_open_decimal(c: *Checker, items: Buf[&Expr], inside: bool) -> bool
@@ -38748,6 +39070,7 @@ private open_collection(c: *Checker, e: &Expr, inside: bool) -> bool
     e.kind match
         Tuple(items) -> any_open_collection(c, items, inside)
         Call(callee, args) -> any_open_collection(c, open_values(c, e, callee, args, inside), inside)
+        Propagate(value) -> open_collection(c, value, inside)
         Block(items, _) -> open_collection(c, items[items.len() - 1], true)
         If(_, yes, no) -> no match
             Some(n) -> open_collection(c, yes, inside) || open_collection(c, n, inside)
@@ -38868,6 +39191,7 @@ private holds_decimal(e: &Expr) -> bool
     e.kind match
         Tuple(items) -> any_holds_decimal(items)
         Labeled(_, tuple) -> holds_decimal(tuple)
+        Propagate(value) -> holds_decimal(value)
         ListLit(items) -> any_holds_decimal(items)
         SetLit(items) -> any_holds_decimal(items)
         MapLit(keys, values) -> any_holds_decimal(keys) || any_holds_decimal(values)
