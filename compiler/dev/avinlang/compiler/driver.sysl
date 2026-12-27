@@ -180,6 +180,9 @@ struct TestEntry
     teardown: string
     setup_all: string
     teardown_all: string
+    /** Whether the executable holds the test: one built for some of the program's tests names them all
+     * and holds only those. */
+    built: bool = true
 
 /** A source file of a program, with the module its place under the program's root directory gives
  * it. A program of one file has no root directory: its `module_name` is `None`, and its header, if it has
@@ -279,18 +282,21 @@ compile_files(tc: Toolchain, files: Buf[ProgramFile]) -> Compilation = compile_p
 /** Compiles a program as `compile_files` does, its bindings reaching the Sysl packages `sysl` as well
  * as Sysl's standard library and its C bindings the C libraries `c`; with `testing`, into a program
  * that runs one of its tests in each process rather than `main`, which it then need not have, and
- * whose traps name a file as the report of its tests does, from `root`, the program's root. */
+ * whose traps name a file as the report of its tests does, from `root`, the program's root. With
+ * `wanted`, that program holds only the tests it answers true of, and what they reach
+ * (`lower_program_cached`); the whole program is checked all the same, so it reports what it would with
+ * every test. */
 //
 // With the instance cache open (`open_incremental`), the build reads and writes it; in its `verify`
 // mode the program is then built again without it, and the two texts must be the same. A program built
 // with a profile numbers its functions across the whole program, so it neither reads nor writes it.
-compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled) -> Compilation
+compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Compilation
     if profile != NotProfiled then return compile_with(tc, files, testing, sysl, c, false, debug, resources, root, profile)
     val mode = incremental_now()
-    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root)
-    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root)
+    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root, wanted = wanted)
+    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root, wanted = wanted)
     if cached.diagnostics != "" then return cached
-    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root)
+    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root, wanted = wanted)
     if clean.diagnostics != "" then return clean
     val differs = first_difference(cached.llvm.unwrap_or(""), clean.llvm.unwrap_or(""))
     if differs != "" then return Compilation(differs, None, None, buf(), buf())
@@ -302,8 +308,8 @@ compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf
 // Each phase lets go of what no later phase reads, so its memory is free for the next: the parsed
 // units once the shims are built, and once the text is written, the MIR but for what the cache
 // stores of it, and the cache's text entries.
-private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string, profile: int = NotProfiled) -> Compilation
-    var lowered = lower_units(tc, files, testing, c, caching, debug, resources, root, profile) match
+private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string, profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Compilation
+    var lowered = lower_units(tc, files, testing, c, caching, debug, resources, root, profile, wanted) match
         Ok(l) -> l
         Err(diagnostics) -> return Compilation(diagnostics, None, None, buf(), buf())
     var archive: Option[string] = None
@@ -801,7 +807,7 @@ private modules_under(modules: Map[string, bool], prefix: string) -> string
 // The library's modules a compilation reads are the prelude and those imported, and every module in
 // it is the core library's, `avin` or under it; the program's own modules may not be. A program's
 // C unit is built between checking and lowering, which converts at the widths it measured.
-private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled) -> Result[Lowered, string]
+private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Result[Lowered, string]
     val front = check_units(tc, files, testing)?
     var program = front.program
     val loaded = front.loaded
@@ -810,6 +816,15 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
         val f = program.symbols[t.symbol]
         val src = program.sources[f.unit]
         tests.push(TestEntry(t.name, f.name, src.name, src.locate(f.decl.name_span.start).line, t.module_name, t.should_trap, t.ignore, t.timeout, hook_name(program, t.setup), hook_name(program, t.teardown), hook_name(program, t.setup_all), hook_name(program, t.teardown_all)))
+    // Every test wanted is the whole program, as with no `wanted`.
+    var picked: Buf[bool] = buf()
+    if wanted is Some(want)
+        var count = 0usize
+        for i in 0..<tests.len()
+            tests[i].built = want(tests[i])
+            picked.push(tests[i].built)
+            if tests[i].built then count += 1
+        if count == tests.len() then picked = buf()
     var began = phase_start()
     val c_unit = ensure_c_unit_of(tc, c_parts(program, files, loaded.library), c, program.sources)?
     // The C sources the program's packages ship, linked before the libraries' flags, which may need
@@ -828,19 +843,22 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
     if embedded.object is Some(o) then c_link.push(o)
     for flag in c_unit.link
         c_link.push(flag)
-    var store = if caching then read_instance_store(incremental_directory()) else instance_store_at("")
+    // A build keeps only the entries it used, so one of some of the tests has a directory of its own and
+    // leaves the whole program's as they are.
+    val kept_in = incremental_directory() + (if picked.len() > 0 then SomeTests else "")
+    var store = if caching then read_instance_store(kept_in) else instance_store_at("")
     if caching then began = phase_done("cache", began, s"files=${store.files} damaged=${store.damaged} lowered=${store.lowered.len()} texts=${store.texts.len()}")
     var shown: Buf[string] = buf()
     if testing && root != ""
         for src in program.sources
             shown.push(shown_file(src.name, root))
-    var mir = lower_program_cached(program, store.lowered, caching, debug, shown, profile)
+    var mir = lower_program_cached(program, store.lowered, caching, debug, shown, profile, picked)
     // Lowering is the last reader of the cache's lowered entries.
     store.lowered = map()
     var reused = 0usize
     for r in mir.reused
         if r then reused += 1
-    began = phase_done("lower", began, s"functions=${mir.functions.len()} strings=${mir.strings.len()} descriptors=${mir.descriptors.len()} tests=${tests.len()} reused=$reused")
+    began = phase_done("lower", began, s"functions=${mir.functions.len()} strings=${mir.strings.len()} descriptors=${mir.descriptors.len()} tests=${mir.tests.len()} reused=$reused")
     val counted = instance_keys(program, mir)
     mir.keys = counted.keys
     _ = phase_done("keys", began, s"instances=${counted.keys.len()} bodies=${counted.bodies} distinct=${counted.distinct}")

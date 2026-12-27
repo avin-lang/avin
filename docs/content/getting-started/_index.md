@@ -204,8 +204,15 @@ runs every test of that file ([tests](/spec/declarations/#tests)). A filter foun
 mistyped filter rather than a run that passed: `avin test` writes ``avin: no test matches `low bund` ``
 to standard error and exits with 1.
 
+A run of some of the tests, by a filter or by a file or directory, compiles only what those tests
+reach, so after an edit it is ready sooner than a run of them all. The whole program is still checked,
+so an error in any of its files is reported whichever tests are asked for. Run without a filter first,
+`avin test` leaves an executable of every test, and any filter then runs from that until a source
+changes; of filters used in turn on the same sources, each adds its tests to the executable the last
+one left.
+
 Inside a package, naming one of its source files or directories runs only the tests in it. The whole
-package is built, its `tests` directory being one program with it, and the first line says what ran:
+package is checked, its `tests` directory being one program with it, and the first line says what ran:
 
 ```sh
 cd my-package

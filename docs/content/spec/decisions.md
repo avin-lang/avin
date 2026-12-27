@@ -22585,6 +22585,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   anywhere, which types had only where another file had loaded the module; a module's own name
   bound in its files, which would make two names for each of its declarations.
 
+- Settled on the user's delegation 2026-12-26 (branch `test-filter-speed`): **`avin test` with a filter, a file or a directory builds an
+  executable of the tests it selects alone**: the module-level values, the selected tests with their
+  modules' hooks, and what those reach. The whole program is checked, and every Sysl and C binding of
+  the program and its packages is compiled, so what is reported does not depend on the filter. An
+  executable of every test, where the cache has one of the same sources, is used instead; and a filter
+  asked for after another on the same sources builds the tests of both, so filters used in turn come to
+  need no build. A filter that selects every test is a run without one. WHY: a few tests after an edit
+  is the commonest run there is, and most of its time went on code none of them reach.
+  ALTERNATIVES: an executable per filter, which keeps as many as there are filters and builds for each;
+  a build of every test from the second filter on, which costs a large package minutes; module-level
+  values left out where no selected test reads them, which changes what a test sees when a value's
+  initializer has an effect.
+
 - **Proposed** (branch `unicode-18`): **Unicode 18.0.0**. Avin's tables are those of 18.0.0,
   `Script` gains `Jurchen`, `ProtoCuneiform` and `Seal`, and grapheme clusters follow the rule of
   UAX #29 for 18.0.0 that joins a consonant to a conjunct linker before it, whether or not a
