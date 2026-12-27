@@ -519,9 +519,8 @@ struct BodyState
     /** The locals that are givens, `given name = value` in a block, each with its declaration: a
      * call fills a contextual parameter from those of them in scope. */
     givens: Buf[GivenLocal]
-    /** What the operands of the body's `?`s were found to be, by `span_key`, each in every scene it was
-     * checked in (`propagated_operand`). */
-    operands: Map[string, Buf[OperandVisit]] = map()
+    /** What was found of the body's expressions checked on trial, by `span_key` (`Remembered`). */
+    remembered: Map[string, Buf[Remembered]] = map()
 
 fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
 
@@ -1197,6 +1196,8 @@ struct Checker
     kept_sendables: Buf[LateSendable] = buf()
     /** How many expressions have been checked, one checked again counted again. */
     forms_checked: usize = 0
+    /** How many names were found not to be defined, whatever is expected of them, on trial or not. */
+    undefined_names: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -1589,6 +1590,11 @@ private failed_name(c: *Checker, name: string) -> bool
 private count_reported(c: *Checker)
     if c.muted > 0 then c.muted_notes = c.muted_notes + 1
     else c.reported_count = c.reported_count + 1
+
+/** Reports that no value is named `name`. */
+private note_undefined(c: *Checker, unit: usize, at: Span, name: string)
+    c.undefined_names += 1
+    c.note_with(unit, at, s"`$name` is not defined", value_name_note(c, name))
 
 /** Whether class or trait `k`, or a class it inherits from, names a parent that was refused. */
 private refused_parent(c: *Checker, k: usize) -> bool
@@ -23761,7 +23767,7 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     elif alias_not_value(c, unit_of(c), name) is Some(message) then c.note(symbol.unit, at, misnamed_variant(c, name, expected, false).unwrap_or(message))
     elif outside_repr(c, name) is Some(id) then c.note(symbol.unit, at, opaque_hidden(c, id))
     elif name == "result" then c.note(symbol.unit, at, "`result` names the returned value only in an `ensure` clause")
-    elif !failed_name(c, name) then c.note_with(symbol.unit, at, s"`$name` is not defined", value_name_note(c, name))
+    elif !failed_name(c, name) then note_undefined(c, symbol.unit, at, name)
     TExpr(at, ErrorType, UnitConst)
 
 /** The representation's type where `name` is `repr` in a method an impl adds to an opaque type inside
@@ -27001,7 +27007,7 @@ private assignable(c: *Checker, target: &Expr) -> Option[usize]
             elif is_type_name(c, resolve_type_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is a type, which cannot be assigned")
             elif lookup_function(c, name) is Some(_) then c.note(unit, target.span, s"`$name` is a function, which cannot be assigned")
             elif declared(c, resolve_name(c, unit, name)) then c.note(unit, target.span, s"`$name` is not a variable; only a `var` can be assigned")
-            elif !failed_name(c, name) then c.note_with(unit, target.span, s"`$name` is not defined", value_name_note(c, name))
+            elif !failed_name(c, name) then note_undefined(c, unit, target.span, name)
     None
 
 /** What an assignment's target that is no place is, as the end of the message refusing it; empty for
@@ -32923,80 +32929,338 @@ struct OperandOutcome
     at_once: bool
 
 /** All that can change from one check of an expression to the next within the check of one body: the
- * names in scope and the types of those names, of what is expected and of what a jump may leave with,
- * and the state that decides what a function's name or a lambda may be. Unknowns are numbered in the
- * order the types name them, so two scenes that differ only in which variables stand for them are
- * equal. */
+ * locals it may name and their types, the types of what is expected and of what a jump may leave with,
+ * the givens in scope, and the state that decides what a function's name, a lambda or a jump may be.
+ * Unknowns are numbered in the order the types name them, so two scenes that differ only in which
+ * variables stand for them are equal. */
 struct Scene
     names: Buf[string]
     types: Buf[&Type]
+    /** What inference knows of the unknowns beside their bounds, which are among `types`: the number
+     * of each that a lower bound widens or that a `@sendable` lambda decides. */
+    marks: Buf[usize]
+    unknowns: usize
+    state: SceneState
+
+struct SceneState
+    expects: bool
     whole_names: bool
     orphan_lambda: bool
     trying_reference: bool
+    sendable_match: bool
+    delayed: bool
+    deferred: bool
+    quiet: bool
+    contract_mode: u8
+    yields: usize
 
-struct OperandVisit
+/** What checking an expression in one scene found, by what was asked of it. */
+struct Finding
+    /** It does not check: something would be reported. */
+    refused: bool = false
+    /** Whether it checks as a type that fits the type expected (`argument_trial`). */
+    taken: Option[bool] = None
+    /** The type it checks as (`trial_type`). */
+    yielded: Option[&Type] = None
+    /** Which of its arguments decide its type cannot be told (`open_values`). */
+    unanswered: bool = false
+    /** How it checks as the operand of a `?` (`propagated_operand`). */
+    operand: Option[OperandOutcome] = None
+
+struct Visit
     scene: Scene
-    outcome: OperandOutcome
+    finding: Finding
+
+/** An expression checked on trial and what was found of it, in each scene it was met in. Choosing an
+ * overload, asking what a call's type depends on and taking a `?` apart each check an expression to
+ * learn how it checks, and check it again once that is known, as every one of those written around it
+ * does in turn. Without this the checks would multiply at each level of nesting. */
+struct Remembered
+    value: &Expr
+    /** The names written in it, each of which may be a local's; `None` where not all are known. */
+    names: Option[Buf[string]]
+    visits: Buf[Visit]
 
 /** The owner of the type variables that stand for the unknowns of a `Scene`, below every other. */
 private scene_owner() -> usize = 1usize << 43
 
-private operand_scene(c: *Checker, wanted: &Type) -> Scene
-    var names: Buf[string] = buf()
+/** The place of `value` among what is remembered under its `span_key`. An expression is known by its
+ * identity, since the checker writes some at the place of others. */
+private place_remembered(kept: Buf[Remembered], value: &Expr) -> Option[usize]
+    for i in 0..<kept.len()
+        if kept[i].value === value then return Some(i)
+    None
+
+private remembered(c: *Checker, value: &Expr) -> Option[Remembered]
+    val kept = c.body.remembered.get(span_key(unit_of(c), value.span))?
+    Some(kept[place_remembered(kept, value)?])
+
+/** The scene `value` is checked in where `expected` is expected of it. Only the locals it names take
+ * part, so what is found of it serves wherever those have the same types; every local does where it
+ * names a local function, whose type and captures may follow from any of them. */
+private scene_of(c: *Checker, value: &Expr, expected: Option[&Type]) -> Scene
+    val named = remembered(c, value) match
+        Some(r) -> r.names
+        None -> names_in(value)
     var written: Buf[&Type] = buf()
-    written.push(wanted)
+    written.push(expected.unwrap_or(ErrorType))
     written.push(c.symbols[c.current].result.unwrap_or(ErrorType))
     for label in c.body.loops
         written.push(c.body.loop_expected[label].unwrap_or(ErrorType))
-    for i in c.body.visible
-        names.push(c.body.locals[i].name)
-        written.push(c.body.locals[i].ty)
-    for q in c.body.equalities
+    var names: Buf[string] = buf()
+    var whole = true
+    if named is Some(ns)
+        whole = names_local_function(c, ns)
+        if !whole
+            for n in ns
+                if innermost_local(c, n) is Some(i)
+                    names.push(n)
+                    written.push(c.body.locals[i].ty)
+            if innermost_local(c, "self") is Some(i)
+                names.push("self")
+                written.push(c.body.locals[i].ty)
+    if whole
         for i in c.body.visible
-            if i == q.marker then written.push(q.ty)
+            names.push(c.body.locals[i].name)
+            written.push(c.body.locals[i].ty)
+    for g in c.body.givens
+        if contains_index(c.body.visible, g.local)
+            names.push(if g.repeated then "repeated given" else "given")
+            written.push(c.body.locals[g.local].ty)
+    for q in c.body.equalities
+        if contains_index(c.body.visible, q.marker) then written.push(q.ty)
     var unknowns: Buf[usize] = buf()
     for t in written
         collect_unknowns(zonk(c, t), &unknowns)
-    for k in 0..<unknowns.len()
-        c.vars[unknowns[k]] = Some(TypeVar(scene_owner(), k, "_"))
+    var marks: Buf[usize] = buf()
+    var k = 0usize
+    while k < unknowns.len()
+        val v = unknowns[k]
+        val from = written.len()
+        for cap in c.capped
+            if cap.id == v then written.push(cap.upper)
+        for b in c.bounded
+            if b.id == v
+                for held in b.held
+                    written.push(held)
+        for i in from..<written.len()
+            marks.push(k)
+            collect_unknowns(zonk(c, written[i]), &unknowns)
+        if contains_id(c.widening, v) || contains_index(c.sendable_args, v) then marks.push(k)
+        k += 1
+    for i in 0..<unknowns.len()
+        c.vars[unknowns[i]] = Some(TypeVar(scene_owner(), i, "_"))
     var types: Buf[&Type] = buf()
     for t in written
         types.push(zonk(c, t))
     for v in unknowns
         c.vars[v] = None
-    Scene(names, types, c.whole_names, c.orphan_lambda, c.trying_reference > 0)
+    val state = SceneState(expected is Some(_), c.whole_names, c.orphan_lambda, c.trying_reference > 0, c.sendable_match, c.symbols[c.current].delayed, c.body.defer_floor is Some(_), c.body.quiet_discards > 0, c.contract_mode, c.yield_results.len())
+    Scene(names, types, marks, unknowns.len(), state)
+
+/** The innermost local in scope named `name`. */
+private innermost_local(c: *Checker, name: string) -> Option[usize]
+    var i = c.body.visible.len()
+    while i > 0
+        i -= 1
+        if c.body.locals[c.body.visible[i]].name == name then return Some(c.body.visible[i])
+    None
+
+/** Whether one of `names` is that of a local function in scope. */
+private names_local_function(c: *Checker, names: Buf[string]) -> bool
+    for f in c.body.functions
+        for n in names
+            if c.symbols[f].name == n then return true
+    false
 
 private same_scene(a: Scene, b: Scene) -> bool
-    if a.names.len() != b.names.len() || a.types.len() != b.types.len() then return false
-    if a.whole_names != b.whole_names || a.orphan_lambda != b.orphan_lambda || a.trying_reference != b.trying_reference then return false
+    if a.names.len() != b.names.len() || a.types.len() != b.types.len() || a.marks.len() != b.marks.len() || a.unknowns != b.unknowns then return false
+    if !same_scene_state(a.state, b.state) then return false
     for i in 0..<a.names.len()
         if a.names[i] != b.names[i] then return false
+    for i in 0..<a.marks.len()
+        if a.marks[i] != b.marks[i] then return false
     for i in 0..<a.types.len()
         if !same_type(a.types[i], b.types[i]) then return false
     true
 
+private same_scene_state(a: SceneState, b: SceneState) -> bool =
+    a.expects == b.expects && a.whole_names == b.whole_names && a.orphan_lambda == b.orphan_lambda && a.trying_reference == b.trying_reference && a.sendable_match == b.sendable_match && a.delayed == b.delayed && a.deferred == b.deferred && a.quiet == b.quiet && a.contract_mode == b.contract_mode && a.yields == b.yields
+
+/** What was found of `value` in the scene it is about to be checked in, if it was checked there before. */
+private found_before(c: *Checker, value: &Expr, expected: Option[&Type]) -> Option[Finding]
+    if c.body.remembered.len() == 0 then return None
+    val r = remembered(c, value)?
+    found_in(r.visits, scene_of(c, value, expected))
+
+private found_in(visits: Buf[Visit], scene: Scene) -> Option[Finding]
+    for v in visits
+        if same_scene(v.scene, scene) then return Some(v.finding)
+    None
+
+/** Whether `value` was taken in `scene` as an argument of the type expected there, if it was tried. */
+private taken_before(c: *Checker, value: &Expr, scene: Scene) -> Option[bool]
+    val f = found_in(remembered(c, value)?.visits, scene)?
+    if f.refused then Some(false) else f.taken
+
+/** Records what was `found` of `value` in `scene`, beside what is known of it there. */
+private remember(c: *Checker, value: &Expr, scene: Scene, found: Finding)
+    val key = span_key(unit_of(c), value.span)
+    var kept = c.body.remembered.get(key).unwrap_or(buf())
+    val at = place_remembered(kept, value) match
+        Some(i) -> i
+        None ->
+            kept.push(Remembered(value, names_in(value), buf()))
+            kept.len() - 1
+    var r = kept[at]
+    var visits = r.visits
+    var met = false
+    for i in 0..<visits.len()
+        if !met && same_scene(visits[i].scene, scene)
+            visits[i] = Visit(scene, both_findings(visits[i].finding, found))
+            met = true
+    if !met then visits.push(Visit(scene, found))
+    r.visits = visits
+    kept[at] = r
+    c.body.remembered.put(key, kept)
+
+private both_findings(a: Finding, b: Finding) -> Finding =
+    Finding(a.refused || b.refused, if b.taken is Some(_) then b.taken else a.taken, if b.yielded is Some(_) then b.yielded else a.yielded, a.unanswered || b.unanswered, if b.operand is Some(_) then b.operand else a.operand)
+
+/** The names written in `e` that may be a local's, or `None` where it holds a form whose names are not
+ * all followed here. */
+private names_in(e: &Expr) -> Option[Buf[string]]
+    var out: Buf[string] = buf()
+    if gather_names(e, &out) then Some(out) else None
+
+private gather_name(name: string, out: *Buf[string])
+    for n in *out
+        if n == name then return
+    out.push(name)
+
+private gather_names(e: &Expr, out: *Buf[string]) -> bool = e.kind match
+    UnitLit -> true
+    IntLit(_) -> true
+    RealLit(_, _) -> true
+    CharLit(_) -> true
+    StringLit(_) -> true
+    BoolLit(_) -> true
+    Name(name) ->
+        gather_name(name, out)
+        true
+    Interpolate(_, _, _, holes) -> gather_all_names(holes, out)
+    Tuple(items) -> gather_all_names(items, out)
+    Labeled(_, tuple) -> gather_names(tuple, out)
+    ListLit(items) -> gather_all_names(items, out)
+    SetLit(items) -> gather_all_names(items, out)
+    MapLit(keys, values) -> gather_all_names(keys, out) && gather_all_names(values, out)
+    Block(items, _) -> gather_all_names(items, out)
+    Binding(_, _, value, _) -> gather_names(value, out)
+    Destructure(pattern, _, value, _) -> gather_pattern_names(pattern, out) && gather_names(value, out)
+    LazyBinding(_, _, value) -> gather_names(value, out)
+    GivenBinding(_, _, value) -> gather_names(value, out)
+    Lambda(params, body) ->
+        for p in params
+            if p.pattern is Some(q)
+                if !gather_pattern_names(q, out) then return false
+        gather_names(body, out)
+    Assign(target, _, value, _, _) -> gather_names(target, out) && gather_names(value, out)
+    MultiAssign(targets, _, value, _) -> gather_all_names(targets, out) && gather_names(value, out)
+    SymbolAssign(target, _, value, _) -> gather_names(target, out) && gather_names(value, out)
+    Update(target, _, _, _) -> gather_names(target, out)
+    If(condition, yes, no) -> gather_names(condition, out) && gather_names(yes, out) && gather_option_names(no, out)
+    While(condition, body, otherwise) -> gather_names(condition, out) && gather_names(body, out) && gather_option_names(otherwise, out)
+    Loop(body) -> gather_names(body, out)
+    DoWhile(body, condition, otherwise) -> gather_names(body, out) && gather_names(condition, out) && gather_option_names(otherwise, out)
+    For(pattern, source, body, otherwise) -> gather_pattern_names(pattern, out) && gather_names(source, out) && gather_names(body, out) && gather_option_names(otherwise, out)
+    ForYield(generators, body) ->
+        for g in generators
+            if !gather_pattern_names(g.pattern, out) || !gather_names(g.source, out) || !gather_all_names(g.guards, out) then return false
+            for d in g.definitions
+                if !gather_pattern_names(d.pattern, out) || !gather_names(d.value, out) || !gather_all_names(d.guards, out) then return false
+        gather_names(body, out)
+    Break(value) -> gather_option_names(value, out)
+    Continue -> true
+    Return(value) -> gather_option_names(value, out)
+    Defer(body) -> gather_names(body, out)
+    Match(subject, arms) -> gather_names(subject, out) && gather_arm_names(arms, out)
+    MatchFunction(arms) -> gather_arm_names(arms, out)
+    Unary(_, operand) -> gather_names(operand, out)
+    Binary(_, left, right, _) -> gather_names(left, out) && gather_names(right, out)
+    Compare(operands, _) -> gather_all_names(operands, out)
+    Range(lower, upper, _) -> gather_names(lower, out) && gather_names(upper, out)
+    Cons(head, tail, _) -> gather_names(head, out) && gather_names(tail, out)
+    Is(value, pattern, _) -> gather_names(value, out) && gather_pattern_names(pattern, out)
+    Propagate(value) -> gather_names(value, out)
+    Call(callee, args) ->
+        for a in args
+            if !gather_names(a.value, out) then return false
+        gather_names(callee, out)
+    GroupedOperand(value) -> gather_names(value, out)
+    Splice(value) -> gather_names(value, out)
+    Member(target, _) -> gather_names(target, out)
+    InfixCall(target, _, _, arg) -> gather_names(target, out) && gather_names(arg, out)
+    TupleIndex(target, _) -> gather_names(target, out)
+    With(base, changes) ->
+        for change in changes
+            if !gather_names(change.value, out) then return false
+        gather_names(base, out)
+    TypeApply(target, _) -> gather_names(target, out)
+    Ascribe(value, _) -> gather_names(value, out)
+    _ -> false
+
+private gather_all_names(items: Buf[&Expr], out: *Buf[string]) -> bool
+    for e in items
+        if !gather_names(e, out) then return false
+    true
+
+private gather_option_names(e: Option[&Expr], out: *Buf[string]) -> bool = e match
+    Some(x) -> gather_names(x, out)
+    None -> true
+
+private gather_arm_names(arms: Buf[Arm], out: *Buf[string]) -> bool
+    for a in arms
+        if !gather_pattern_names(a.pattern, out) || !gather_option_names(a.guard, out) || !gather_names(a.body, out) then return false
+    true
+
+/** The names in a pattern that a value may be read by: its bounds' and its literals'. What it binds is
+ * among them where it is written as a bare name, which costs no more than a scene told apart. */
+private gather_pattern_names(p: &Pattern, out: *Buf[string]) -> bool = p.kind match
+    Wildcard -> true
+    Name(name) ->
+        gather_name(name, out)
+        true
+    Literal(value) -> gather_names(value, out)
+    Constructor(path, args, _) ->
+        gather_name(path.split(".")[0], out)
+        gather_all_pattern_names(args, out)
+    Field(_, pattern) -> gather_pattern_names(pattern, out)
+    Tuple(items) -> gather_all_pattern_names(items, out)
+    Cons(head, tail) -> gather_pattern_names(head, out) && gather_pattern_names(tail, out)
+    Sequence(items) -> gather_all_pattern_names(items, out)
+    Alternatives(options) -> gather_all_pattern_names(options, out)
+    Named(_, pattern) -> gather_pattern_names(pattern, out)
+    Typed(binder, _) -> gather_pattern_names(binder, out)
+    Rest(binder) -> gather_pattern_names(binder, out)
+    _ -> false
+
+private gather_all_pattern_names(items: Buf[&Pattern], out: *Buf[string]) -> bool
+    for p in items
+        if !gather_pattern_names(p, out) then return false
+    true
+
 /** What the operand `value` was found to be in the scene it is about to be checked in, if it was
  * checked in that scene before. */
-private operand_outcome(c: *Checker, value: &Expr, wanted: &Type) -> Option[OperandOutcome]
-    val visits = c.body.operands.get(span_key(unit_of(c), value.span)) match
-        Some(vs) -> vs
-        None -> return None
-    val scene = operand_scene(c, wanted)
-    for v in visits
-        if same_scene(v.scene, scene) then return Some(v.outcome)
-    None
+private operand_outcome(c: *Checker, value: &Expr, wanted: &Type) -> Option[OperandOutcome] = found_before(c, value, Some(wanted))?.operand
 
 /** Records what the operand `value` was found to be, in the scene it had with the inference variables
  * as `before` has them. */
 private record_operand(c: *Checker, value: &Expr, wanted: &Type, before: Buf[Option[&Type]], outcome: OperandOutcome)
     val after = save_vars(c)
     reset_vars(c, before)
-    val scene = operand_scene(c, wanted)
+    val scene = scene_of(c, value, Some(wanted))
     reset_vars(c, after)
-    val key = span_key(unit_of(c), value.span)
-    var visits = c.body.operands.get(key).unwrap_or(buf())
-    visits.push(OperandVisit(scene, outcome))
-    c.body.operands.put(key, visits)
+    remember(c, value, scene, Finding(operand = Some(outcome)))
 
 /** The operand of a `?` whose success value is expected to be an `expected`.
  *
@@ -33550,7 +33814,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
             None ->
                 // `require` is a clause at the head of a body, never a function the prelude declares.
                 if name == "require" then c.note(unit, at, "`require` is a precondition, the clause `require condition` at the head of a function's body; to check a condition at this point, call `assert(…)`")
-                elif !failed_name(c, name) then c.note_with(unit, named.span, s"`$name` is not defined", value_name_note(c, name))
+                elif !failed_name(c, name) then note_undefined(c, unit, named.span, name)
         return TExpr(at, ErrorType, UnitConst)
     // A call the functions in scope refuse may be one a function they hide would take: the error
     // then says so, since nothing else tells the reader that function is out of reach.
@@ -34153,6 +34417,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // Each argument tried against each candidate: where exactly one candidate takes it, that one is
     // chosen; otherwise the argument is checked as it would have been, and reports what is wrong.
     var only: Option[usize] = None
+    // Whether an argument reported here names a value that is not defined, which no candidate could
+    // take whatever the others are, so the call has no error of its own.
+    var undefined = false
     var dropped: Buf[bool] = buf()
     for k in 0..<bound.len()
         dropped.push(false)
@@ -34205,7 +34472,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 for k in 0..<bound.len()
                     if meant is None && argument_type(c, bound_signatures[k], views[k], bindings[k], args, j) is Some(p)
                         if misnamed_hint(c, value, Some(strict(p))) != "" then meant = Some(strict(p))
+            val names = c.undefined_names
             typed[j] = Some(check_expr(c, value, meant))
+            if c.undefined_names > names then undefined = true
     // The body of a lambda that writes every parameter type chooses among the candidates those types
     // leave: where they expect functions with different results, it is tried against each, and one
     // whose result the body's type does not fit is no candidate, so `get(h: (Req) -> Response)`
@@ -34250,11 +34519,13 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         // An argument holding the type of an expression that already failed fits no candidate, and
         // its error is reported once, where it was found. One set aside while choosing, a tuple
         // holding a number literal beside the failure, is checked by itself now to report it.
-        var failed = false
+        var failed = undefined
         for j in 0..<args.len()
             if typed[j] is None && !takes_parameter_type(argument_value(args[j]))
+                val names = c.undefined_names
                 val t = check_expr(c, argument_value(args[j]), None)
                 typed[j] = Some(t)
+                if c.undefined_names > names then failed = true
             if typed[j] is Some(x)
                 if holds_error(zonk(c, x.ty)) then failed = true
         if failed then return Choice(None, typed)
@@ -34598,9 +34869,9 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
             if !is_literal(value) && !takes_parameter_type(value) && holds_literal(value)
                 // A value built around number literals fits where it checks against the parameter,
                 // its literals taking the numbers the parameter decides.
-                muted_check(c, value, Some(loosen_for(c, declared, &open, true, true))) match
+                trial_type(c, value, Some(loosen_for(c, declared, &open, true, true))) match
                     Some(t) ->
-                        val q = strict(t.ty)
+                        val q = strict(t)
                         if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, p)) then ok = false
                     None -> ok = false
             elif is_number_literal(value)
@@ -34624,9 +34895,9 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
                 val value = argument_value(args[j])
                 if !follows_parameter(c, value) || (pass == 0) != decimal_first(c, value) then continue
                 val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
-                muted_check(c, value, follower_expected(c, value, declared, &open)) match
+                trial_type(c, value, follower_expected(c, value, declared, &open)) match
                     Some(t) ->
-                        val q = strict(t.ty)
+                        val q = strict(t)
                         if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, zonk(c, declared))) then ok = false
                     None -> ok = false
     while c.late_sendables.len() > sendables
@@ -34869,6 +35140,8 @@ private writes_every_parameter(value: &Expr) -> bool
 /** `e` checked against `expected` with nothing reported: the checked expression where that reports
  * nothing, or None, with the inference variables and the deferred sendability checks as they were. */
 private muted_check(c: *Checker, e: &Expr, expected: Option[&Type]) -> Option[&TExpr]
+    if found_before(c, e, expected) is Some(f)
+        if f.refused then return None
     val saved = save_vars(c)
     val sendables = c.late_sendables.len()
     c.muted = c.muted + 1
@@ -34882,7 +35155,23 @@ private muted_check(c: *Checker, e: &Expr, expected: Option[&Type]) -> Option[&T
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
+    remember(c, e, scene_of(c, e, expected), Finding(refused = true))
     None
+
+/** The type `e` checks as against `expected` with nothing reported, or `None` where something would be;
+ * for a trial that wants no more than the type, which is remembered where no unknown takes part. */
+private trial_type(c: *Checker, e: &Expr, expected: Option[&Type]) -> Option[&Type]
+    val scene = scene_of(c, e, expected)
+    if remembered(c, e) is Some(r)
+        if found_in(r.visits, scene) is Some(f)
+            if f.refused then return None
+            if f.yielded is Some(t) then return Some(t)
+    muted_check(c, e, expected) match
+        Some(t) ->
+            val ty = zonk(c, t.ty)
+            if scene.unknowns == 0 && !has_unknowns(ty) then remember(c, e, scene, Finding(yielded = Some(ty)))
+            Some(ty)
+        None -> None
 
 /** Whether `t` is a function whose result is `Nothing`: one that never returns. */
 private returns_nothing(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
@@ -34905,8 +35194,14 @@ private argument_trial(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     val saved = save_vars(c)
     val sendables = c.late_sendables.len()
     val p = trial_expected(c, s, binding, args, j, written)
+    val value = argument_value(args[j])
+    val scene = scene_of(c, value, Some(p))
+    val known = taken_before(c, value, scene)
     var ok = false
-    if muted_check(c, argument_value(args[j]), Some(p)) is Some(t) then ok = fits(c, strict(t.ty), p)
+    if known is Some(k) then ok = k
+    elif muted_check(c, value, Some(p)) is Some(t)
+        ok = fits(c, strict(t.ty), p)
+        remember(c, value, scene, Finding(taken = Some(ok)))
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
@@ -39063,6 +39358,8 @@ private open_values(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument], i
     c.open_answers.get(key) match
         Some(positions) -> return values_at(all, positions)
         None -> ()
+    if found_before(c, e, None) is Some(f)
+        if f.unanswered then return all
     val saved = save_vars(c)
     val sendables = c.late_sendables.len()
     val holes = c.pending_holes.len()
@@ -39091,7 +39388,9 @@ private open_values(c: *Checker, e: &Expr, callee: &Expr, args: Buf[Argument], i
         Some(positions) ->
             c.open_answers.put(key, positions)
             values_at(all, positions)
-        None -> all
+        None ->
+            remember(c, e, scene_of(c, e, None), Finding(unanswered = true))
+            all
 
 private values_at(all: Buf[&Expr], positions: Buf[usize]) -> Buf[&Expr]
     var out: Buf[&Expr] = buf()

@@ -1,0 +1,116 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// How much checking an overloaded call inside an argument of another costs. An argument is tried
+// against each overload, and tried again for each overload of the call around it, so checking each
+// level afresh every time would multiply the work at every level. The work is counted in expressions
+// checked, not timed, as in `question_work_tests.sysl`.
+
+private const Overloads: string = "add(a: int, b: int) -> int = a\n\nadd(a: long, b: long) -> long = a\n\nadd(a: string, b: string) -> string = a\n\nwrap(f: int -> int) -> int = f(1)\n\nwrap(f: string -> string) -> string = f(\"\")\n\nsame[T](a: T, b: T) -> T = a\n\nnamed(a: int, scale: int = 1) -> int = a * scale\n\nnamed(a: string, scale: int = 1) -> string = a\n\ntotal(xs: Vector[int]) -> int = 1\n\ntotal(xs: Vector[string]) -> int = 2\n\nlongs(xs: Vector[long]) -> long = 1\n\nlongs(xs: Vector[string]) -> long = 2\n\npaired(p: (int, int)) -> int = 1\n\npaired(p: (string, int)) -> int = 2\n\napplied[A, B](a: A, f: A -> B) -> B = f(a)\n\napplied[A, B](a: A, b: A, f: A -> B) -> B = f(a)\n\nshown(x: int | string) -> int = 1\n\nshown(x: bool) -> int = 2\n\nopt(x: Option[int]) -> int = 1\n\nopt(x: Option[string]) -> int = 2\n\nclass Box(n: int)\n  put(k: int) -> int = k\n  put(k: string) -> string = k\n  +(o: int) -> Box = self\n  +(o: Box) -> Box = self\n  each(f: int -> int) -> int = f(n)\n  each(f: string -> string) -> string = f(\"\")\n\nclass Pt(val n: int)\n\nobject Pt\n  apply(s: string) -> Pt = Pt(1)\n  apply(p: Pt) -> Pt = p\n\nval box: Box = Box(1)\n\n"
+
+private holding(ty: string, value: string) -> string = Overloads + s"main()\n  val x: $ty = $value\n  println(\"done\")\n"
+
+/** Holds the work of `leaf` with `before` and `after` around it 6 and 12 times to `assert_growth`. */
+private assert_nests(good: bool, ty: string, before: string, leaf: string, after: string) =
+    assert_growth(s"$before$leaf$after", good, work(holding(ty, "1"), ty != "Box" && ty != "Pt"), d -> holding(ty, nested(d, before, leaf, after)))
+
+/** The messages checking the program whose `x`, of type `ty`, is `value` gives. */
+private said(ty: string, value: string) -> Buf[string]
+    val tc = repository_toolchain()
+    val loaded = load_units(tc.library_dir(), single_file(source_of("test.avin", holding(ty, value))), false, src -> src) match
+        Ok(l) -> l
+        Err(m) -> panic(m)
+    val result = check_program(loaded.units, loaded.root_module, false)
+    var out: Buf[string] = buf()
+    for u in result.units
+        for k in 0..<u.report.len()
+            out.push(u.report.at(k).message)
+    out
+
+private assert_says(ty: string, value: string, messages: []const string)
+    val got = said(ty, value)
+    assert_eq(got.len(), messages.len, value)
+    for i in 0..<messages.len
+        assert(got[i].contains(messages[i]), s"$value: ${got[i]}")
+
+@test("an undefined name under nested overloaded calls does not multiply the checking at each level")
+undefined_in_calls()
+    assert_nests(false, "int", "add(", "missing", ", 1)")
+    assert_nests(false, "int", "add(1, ", "missing", ")")
+    assert_nests(false, "int", "add(same(", "missing", ", 1), 1)")
+    assert_nests(false, "int", "(1 + add(", "missing", ", 1))")
+    assert_nests(false, "int", "add(if true then ", "missing", " else 1, 1)")
+    assert_nests(false, "int", "applied(add(", "missing", ", 1), k -> k)")
+
+@test("an undefined name under nested overloaded methods, operators and constructors does not multiply the checking")
+undefined_in_members()
+    assert_nests(false, "int", "box.put(", "missing", ")")
+    assert_nests(false, "int", "(box put ", "missing", ")")
+    assert_nests(false, "Box", "(box + ", "missing", ")")
+    assert_nests(false, "Pt", "Pt(", "missing", ")")
+    assert_nests(false, "int", "([1] ++ [add(", "missing", ", 1)]).length")
+
+@test("an undefined name under nested named arguments, literals and conversions does not multiply the checking")
+undefined_in_arguments()
+    assert_nests(false, "int", "named(a = ", "missing", ", scale = 2)")
+    assert_nests(false, "int", "total([", "missing", ", 1])")
+    assert_nests(false, "long", "longs([", "missing", ", 1])")
+    assert_nests(false, "int", "paired((", "missing", ", 1))")
+    assert_nests(false, "int", "shown(", "missing", ")")
+    assert_nests(false, "int", "opt(Some(", "missing", "))")
+
+@test("an undefined name under nested lambdas of overloaded calls does not multiply the checking")
+undefined_in_lambdas()
+    assert_nests(false, "int", "wrap(y -> ", "missing", ")")
+    assert_nests(false, "int", "wrap((y: int) -> ", "missing", ")")
+    assert_nests(false, "int", "wrap(y -> add(", "missing", ", 1))")
+    assert_nests(false, "int", "box.each(k -> ", "missing", ")")
+    assert_nests(false, "int", "applied(1, k -> ", "missing", ")")
+    assert_nests(false, "int", "[1, 2].map(x -> x * 2).filter(x -> x > 0).foldRight(0, (a, b) -> a + add(b, ", "missing", "))")
+
+@test("a wrong or an ambiguous argument under nested overloaded calls does not multiply the checking")
+wrong_or_ambiguous()
+    assert_nests(false, "int", "add(", "true", ", 1)")
+    assert_nests(false, "int", "add(add(1, true), add(", "true", ", 1))")
+    assert_nests(false, "int", "wrap(y -> ", "y", ")")
+    assert_nests(false, "int", "wrap(y -> add(", "y", ", 1))")
+    assert_nests(false, "int", "box.each(k -> ", "k", ")")
+
+@test("a right program's nested overloaded calls do not multiply the checking at each level")
+right_overloads()
+    assert_nests(true, "int", "add(", "1", ", 1)")
+    assert_nests(true, "int", "add(same(", "1", ", 1), 1)")
+    assert_nests(true, "int", "wrap((y: int) -> ", "y", ")")
+    assert_nests(true, "long", "longs([", "1", ", 1])")
+    assert_nests(true, "int", "total([", "1", ", 1])")
+    assert_nests(true, "int", "named(a = ", "1", ", scale = 2)")
+    assert_nests(true, "int", "applied(1, k -> ", "1", ")")
+    assert_nests(true, "Box", "(box + ", "box", ")")
+    assert_nests(true, "int", "[1, 2].map(x -> x * 2).filter(x -> x > 0).foldRight(0, (a, b) -> a + add(b, ", "1", "))")
+
+@test("a call given an undefined name reports the name and not that no overload takes it")
+undefined_name_alone()
+    assert_says("int", "add(add(missing, 1), 1)", ["`missing` is not defined"])
+    assert_says("int", "named(a = named(a = missing, scale = 2), scale = 2)", ["`missing` is not defined"])
+    assert_says("int", "total([total([missing, 1]), 1])", ["`missing` is not defined"])
+    assert_says("int", "add(add(gone(1), 1), 1)", ["`gone` is not defined"])
+    // Any other argument no overload takes is still said to be one.
+    assert_says("int", "add(add(true, 1), 1)", ["no overload of `add` accepts these arguments"])
+    assert_says("int", "add(true, 1)", ["no overload of `add` accepts these arguments"])
+
+@test("what is remembered of an expression serves only where the locals it names have the same types")
+told_apart_by_locals()
+    // Each inner call fails where the lambda's parameter is an `int` and checks where it is a `string`.
+    assert_says("string", "wrap(y -> wrap(z -> add(y, \"a\") + z))", [])
+    assert_says("string", "wrap(y -> wrap((z: string) -> add(add(y, z), \"a\")))", [])
+    assert_says("int", "wrap(y -> wrap((z: int) -> add(add(y, z), y)))", [])
+    // And by the innermost of two locals of one name.
+    assert_says("int", "wrap((y: int) -> add(wrap((y: string) -> add(y, \"a\")).byteLength, y))", [])
+
+@test("what is remembered of an expression that calls a local function follows the locals that function reads")
+told_apart_by_local_functions()
+    val body = "wrap(y ->\n    g() = y\n    wrap((z: string) -> add(g(), z)))"
+    assert_says("string", body, [])
