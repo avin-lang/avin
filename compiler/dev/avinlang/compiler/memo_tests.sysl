@@ -114,6 +114,33 @@ remembered_answers_are_fresh_ones()
     assert(always > types.len())
     assert(always < types.len() * types.len())
 
+@test("whether a value has a type is answered by the instance of that type's class it is seen as, for generic instances, conditional impls and traits conformed to by two paths")
+the_viewed_instance_answers()
+    val p = checked(Shapes)
+    val f = finished(p)
+    val types = instances(p, pool_of(p))
+    var asked = 0usize
+    var yes = 0usize
+    for t in types
+        for u in types
+            val head = *u match
+                Class(k, _, _) -> k
+                _ -> continue
+            if *t is Class(k, _, _) && k == head then continue
+            if !(*t is Class(_, _, _) || *t is Data(_, _, _)) then continue
+            val up = viewed_ancestor(f, t, head) match
+                Some(up) -> up
+                None ->
+                    assert(!value_always_is(f, t, u))
+                    continue
+            assert(same_type(viewed_ancestor(f, up, head).unwrap(), up))
+            val answer = value_always_is(f, t, u)
+            assert(answer == value_always_is(f, up, u), s"${type_name(t)} and ${type_name(up)} as ${type_name(u)}")
+            asked = asked + 1
+            if answer then yes = yes + 1
+    assert(yes > 0)
+    assert(yes < asked)
+
 @test("a conditional conformance is remembered per instance: Wrap[Square] is a Shape, Wrap[string] is not")
 conditional_answers_are_per_instance()
     val p = checked(Shapes)
@@ -388,6 +415,104 @@ remembered_bounds_are_fresh_ones()
                 if fresh then yes += 1 else no += 1
     assert(yes > 0)
     assert(no > 0)
+
+private const Varied: string = "trait Source[+A]\n  get() -> A\n\ntrait Sink[-A]\n  put(a: A) -> int\n\ntrait Cell[A]: Source[A]\n  set(a: A) -> int\n\ndata Leaf[+T](item: T)\n\nclass Stone\n\nopen class Animal\n\nclass Dog: Animal()\n\nclass One[+A](val item: A): Source[A]\n  override get() -> A = item\n\nclass Bin[A]: Sink[A]\n  override put(a: A) -> int = 1\n\nclass Slot[A](var item: A): Cell[A]\n  override get() -> A = item\n  override set(a: A) -> int = 2\n\nimpl[T] Source[T] for Leaf[T]\n  get() -> T = item\n\nmain()\n  println(One(1).get())\n"
+
+/** Types of every shape an argument may have: settled ones, and those seen as others inside a type. */
+private varied_pool(p: TProgram) -> Buf[&Type]
+    val animal: &Type = Class(class_named(p, "Animal"), "Animal", buf())
+    val dog: &Type = Class(class_named(p, "Dog"), "Dog", buf())
+    val leaf = data_named(p, "Leaf")
+    var pool: Buf[&Type] = buf()
+    pool.push(int_type())
+    pool.push(Str)
+    pool.push(AnyType)
+    pool.push(Nothing)
+    pool.push(animal)
+    pool.push(dog)
+    pool.push(Class(class_named(p, "Stone"), "Stone", buf()))
+    pool.push(Data(leaf, "Leaf", one(int_type())))
+    pool.push(Data(leaf, "Leaf", one(Nothing)))
+    pool.push(Data(leaf, "Leaf", one(dog)))
+    pool.push(Data(leaf, "Leaf", one(animal)))
+    pool.push(Tuple(two(int_type(), Str)))
+    pool.push(Tuple(two(dog, Str)))
+    pool.push(Tuple(two(animal, Str)))
+    pool.push(Function(one(animal), dog, false))
+    pool.push(Function(one(dog), animal, false))
+    pool.push(Union(two(int_type(), Str)))
+    pool.push(Union(two(dog, Str)))
+    pool
+
+@test("under every variance a value has a type where the instance of that type's class it is seen as has it, and two instances whose arguments are settled are one another only where they are the same")
+varied_instances_answer()
+    val p = checked(Varied)
+    val f = finished(p)
+    val types = instances(p, varied_pool(p))
+    var through = 0usize
+    var settled_same = 0usize
+    var apart = 0usize
+    for t in types
+        for u in types
+            val (head, wanted) = *u match
+                Class(k, _, args) -> (k, args)
+                _ -> continue
+            *t match
+                Class(k, _, args) ->
+                    if k == head
+                        if all_settled(p.classes, args) && all_settled(p.classes, wanted)
+                            assert(value_always_is(f, t, u) == same_type(t, u), s"${type_name(t)} as ${type_name(u)}")
+                            settled_same = settled_same + 1
+                        elif value_always_is(f, t, u) && !same_type(t, u) then apart = apart + 1
+                        continue
+                Data(_, _, _) -> ()
+                _ -> continue
+            viewed_ancestor(f, t, head) match
+                None -> assert(!value_always_is(f, t, u))
+                Some(up) ->
+                    assert(value_always_is(f, t, u) == value_always_is(f, up, u), s"${type_name(t)} and ${type_name(up)} as ${type_name(u)}")
+                    through = through + 1
+    assert(through > 0)
+    assert(settled_same > 0)
+    // Types that are not settled are seen as others, so the rule is not one of every type.
+    assert(apart > 0)
+
+@test("a type seen as others inside a type is not settled, nor is one that names it")
+unsettled_types()
+    val p = checked(Varied)
+    val dog: &Type = Class(class_named(p, "Dog"), "Dog", buf())
+    val leaf = data_named(p, "Leaf")
+    for t in [int_type(), Str, Unit, dog, Data(leaf, "Leaf", one(dog)), Tuple(two(dog, Str))]
+        assert(settled(p.classes, t), type_name(t))
+    for t in [AnyType, Nothing, Class(class_named(p, "Animal"), "Animal", buf()), trait_type(p, "Source"), Function(buf(), dog, false), Union(two(int_type(), Str)), Labeled(two_names("a", "b"), Tuple(two(dog, Str)))]
+        assert(!settled(p.classes, t), type_name(t))
+        assert(!settled(p.classes, Data(leaf, "Leaf", one(t))), type_name(t))
+        assert(!settled(p.classes, Tuple(two(dog, t))), type_name(t))
+
+private two_names(a: string, b: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push(a)
+    out.push(b)
+    out
+
+/** How many times lowering asks whether a value of one type always has another, in a program calling
+ * `get` on `Source`s of `n` data types, each implemented by `m` classes. */
+private asked_with(n: usize, m: usize) -> usize
+    var text = "trait Source[+A]\n  get() -> A\n\n"
+    var body = ""
+    for j in 0..<m
+        text = text + s"class C$j[A](val item: A): Source[A]\n  override get() -> A = item\n\n"
+    for i in 0..<n
+        text = text + s"data D$i(n: int)\n\nread$i(s: Source[D$i]) -> int = s.get().n\n\n"
+        for j in 0..<m
+            body = body + s"  println(read$i(C$j(D$i($j))))\n"
+    lower_program(checked(text + "main()\n" + body)).key_inputs.asked
+
+@test("a call at each of n instances of a trait, each a value of m classes, asks a number of questions that grows with n, not its square")
+questions_grow_with_the_types()
+    val few = asked_with(10, 10)
+    val many = asked_with(20, 10)
+    assert(many <= few * 2, s"$few, then $many")
 
 /** How many ancestors `f` works out to say of each of `n` types whether it is each of `n` instances of
  * one trait. */

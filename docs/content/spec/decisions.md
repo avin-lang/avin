@@ -7158,6 +7158,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Alternatives: the difference in lowering's state before and after each instance (state is keyed by
   the checker's indices, which an edit moves); a module's whole lowered program (a change anywhere
   in the module loses all of it).
+- Settled on the user's delegation 2026-12-27 (built on branch `lowered-cache-reach`): **The functions lowering makes, closure entries
+  and bindings go on having no lowered entry** ([the instance cache](/compiler/#incremental-builds)).
+  Measured on a program of 81,283 instances: the 36,266 with none are the equality, hash, display and
+  debug functions of type records (31,000), the structural equality and hash, the bindings and the
+  closure entries, and lowering all of them takes 3 s of a 53 s lowering, about 0.08 ms each, where
+  reading an entry back takes about 0.16 ms. No instance that an entry can hold was without one. WHY:
+  an entry for them would make a rebuild slower and the cache larger. What the rest of the time went
+  to was asking whether each type with a method table has the type of each receiver a call goes
+  through; the question is now asked of the instance of the receiver's class or trait a type is seen
+  as, once for all the types seen as it, and answered by comparing the two where their arguments are
+  types no other type is seen as inside another. Alternatives: an entry for each (measured slower);
+  keeping the answers between builds (they are the whole program's, and an edit adds types).
 - Settled on the user's delegation 2026-11-11 (built on branch `instance-cache`): **Only the program's functions with bodies get lowered
   entries.** Closure entries, bindings and the functions lowering makes (equality, hashing, rendering,
   adapters, C callbacks) are lowered every build; every function gets a text entry. WHY: they are

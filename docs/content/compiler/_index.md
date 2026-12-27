@@ -843,7 +843,8 @@ open classes, impl-added methods and trait defaults keep their meaning:
   the call's position. An instance at other type arguments is left out unless variance lets it be seen
   as the receiver's: the `Vector[Any]` a call of `println` makes never reaches a call on a
   `Vector[int]` or a `Vector[string]`, and a `Vector[Dog]` reaches one on a `Vector[Animal]`. It is the
-  test that decides which method tables have an entry for the call at all. A trait with one implementing class, or an open class no subclass overrides, needs no
+  test that decides which method tables have an entry for the call at all. It is made once for each
+  instance of the receiver's class or trait, whichever types are seen as that instance. A trait with one implementing class, or an open class no subclass overrides, needs no
   table load. A boxed value's descriptor belongs to no class or data type, so it always counts as a
   method of its own.
 - **Guarded.** Otherwise, when the descriptors of the types the receiver's exact static type admits
