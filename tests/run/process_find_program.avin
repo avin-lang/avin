@@ -1,0 +1,150 @@
+// expect: exit 0
+// `process.findProgram` answers the file that running the name runs. Each case is a copy of this
+// program, started in a directory made here and with a `PATH` made here, which looks the name up and
+// then runs it: every program there is a script that prints the path it was started as, so the two
+// are the same file or the case prints what differs. Covered: the order of the entries; a directory
+// and a file that may not be run passed over; entries that are missing, relative, empty, ended by
+// `/`, or a file; names holding a `/`; symbolic links, whose own path is answered; a `PATH` that is
+// empty or not set; and names that nothing could be called.
+import avin.fs
+import avin.process
+import avin.process.Command
+
+@sysl("sysl.fs.IoError")
+private data SyslIoError
+  NotFound
+  PermissionDenied
+  AlreadyExists
+  NotADirectory
+  IsADirectory
+  DirectoryNotEmpty
+  TooManyOpenFiles
+  NoSpaceLeft
+  Interrupted
+  NotOpen
+  NotPermitted
+  InvalidUtf8(offset: long)
+  NoAttribute
+  Other(code: int)
+
+@sysl("sysl.fs.symlink")
+private symlinkRaw(target: string, link: string) -> Result[unit, SyslIoError]
+
+script(file: string, mode: int = 0o755)
+  fs.writeText(file, "#!/bin/sh\necho \"$0\"\n", createParents = true).get
+  fs.setPermissions(file, mode).get
+
+// Whether starting `name` agrees with the answer `found`.
+agrees(name: string, found: Option[string]) -> string = (Command(name).output(), found) match
+  (Ok(text), Some(file)) ->
+    if fs.isSameFile(text.trim, file).getOrElse(false) then "as run" else s"but ran ${text.trim}"
+  (Ok(text), None) -> s"but ran ${text.trim}"
+  (Err(e), Some(_)) -> s"but ${e.message}"
+  (Err(_), None) -> "as run"
+
+// What a copy of this program does: looks `name` up, runs it, and prints both.
+look(name: string)
+  val found = process.findProgram(name)
+  println(s"$found ${agrees(name, found)}")
+
+// What a copy with no `PATH` does: whether a program is found is whether it starts, for some that are
+// in every system's own directories, some that are only in the administrator's, and one nowhere.
+system()
+  println(process.findProgram("true").isDefined)
+  for name in ["true", "ls", "id", "sysctl", "ifconfig", "nosuch"]
+    val started = Command(name).errorsToOutput().output() match
+      Ok(_) -> true
+      Err(e) -> not (e.message.startsWith("cannot run"))
+    if started != process.findProgram(name).isDefined then println(s"$name: started $started")
+
+main()
+  if process.args().length == 2 and process.args()(0) == "look"
+    look(process.args()(1))
+    return
+  if process.args() == ["system"]
+    system()
+    return
+  val me = process.executable().get
+  val dir = fs.createTempDir("avin-find-program").get
+  script(s"$dir/first/tool")
+  script(s"$dir/second/tool")
+  script(s"$dir/second/only")
+  script(s"$dir/plain/tool", 0o644)
+  script(s"$dir/others/tool", 0o001)
+  script(s"$dir/here")
+  script(s"$dir/two words/tool")
+  script(s"$dir/outils été/tool")
+  script(s"$dir/second/日本")
+  fs.createDirAll(s"$dir/folder/tool").get
+  fs.createDirAll(s"$dir/links").get
+  fs.createDirAll(s"$dir/dangling").get
+  fs.createDirAll(s"$dir/tolder").get
+  symlinkRaw("../second/tool", s"$dir/links/tool").isOk
+  symlinkRaw("../nowhere", s"$dir/dangling/tool").isOk
+  symlinkRaw("../first", s"$dir/tolder/tool").isOk
+
+  // Looks `name` up in a copy of this program whose `PATH` is `entries`, or which has none, and
+  // prints the answer with this run's directory as `DIR`.
+  def lookUp(label: string, name: string, entries: Option[string])
+    val copy = Command(me, "look", name).inDir(dir)
+    val given = entries match
+      Some(p) -> copy.withEnv("PATH", p)
+      None -> copy.withoutEnv("PATH")
+    given.output() match
+      Ok(text) -> println(s"$label: ${text.trim.replace(dir, "DIR")}")
+      Err(e) -> println(s"$label: ${e.message}")
+
+  def on(label: string, entries: string, name: string = "tool") = lookUp(label, name, Some(entries))
+
+  on("the first entry wins", s"$dir/first:$dir/second")
+  on("the order decides", s"$dir/second:$dir/first")
+  on("a later entry", s"$dir/first:$dir/second", "only")
+  on("nowhere", s"$dir/first:$dir/second", "nosuch")
+  on("a directory", s"$dir/folder:$dir/second")
+  on("a directory alone", s"$dir/folder")
+  on("may not be run", s"$dir/plain:$dir/second")
+  on("may not be run alone", s"$dir/plain")
+  on("a missing entry", s"$dir/missing:$dir/second")
+  on("an entry that is a file", s"$dir/here:$dir/second")
+  on("an entry ended by a slash", s"$dir/second/")
+  on("an entry with a space", s"$dir/two words")
+  on("an entry beyond ASCII", s"$dir/outils été")
+  on("a name beyond ASCII", s"$dir/second", "日本")
+  on("a relative entry", "missing:second")
+  on("the entry .", ".", "here")
+  on("an empty entry first", s":$dir/second", "here")
+  on("an empty entry between", s"$dir/first::$dir/second", "here")
+  on("an empty entry last", s"$dir/second:", "here")
+  on("an empty entry in its turn", s"$dir/first::$dir/second")
+  on("an empty PATH", "", "here")
+  on("no empty entry", s"$dir/second", "here")
+  on("a link", s"$dir/links:$dir/first")
+  on("a link to nothing", s"$dir/dangling:$dir/second")
+  on("a link to a directory", s"$dir/tolder:$dir/second")
+  on("an absolute path", s"$dir/first", s"$dir/second/tool")
+  on("a relative path", s"$dir/first", "second/tool")
+  on("a path from .", s"$dir/first", "./here")
+  on("a path is not searched for", dir, "tool/tool")
+  on("a path that is missing", s"$dir/first", "./tool")
+  on("a path to a directory", s"$dir/first", "./folder")
+  on("a path to a directory, ended by a slash", s"$dir/first", "first/")
+  on("a path that may not be run", s"$dir/first", "plain/tool")
+  on("a path that is a link", s"$dir/first", "links/tool")
+  on("the empty name", s"$dir/first", "")
+  on("the name .", s"$dir/first", ".")
+  on("the name ..", s"$dir/first", "..")
+  on("spaces are part of a name", s"$dir/first", " tool")
+  // Only others may run it: the superuser may too, and either way the start agrees.
+  val forOthers = Command(me, "look", "tool").inDir(dir).withEnv("PATH", s"$dir/others:$dir/second")
+  println(s"for others only: ${forOthers.output().get.trim.endsWith(" as run")}")
+  // An entry that is not UTF-8 hides no other.
+  val entries = "PATH=\"$(printf '\\377'):$1\" exec \"$0\" look tool"
+  println(Command("/bin/sh", "-c", entries, me, "second").inDir(dir).output().get.trim)
+  // No `PATH`: the system's own directories, and not the current one.
+  lookUp("no PATH", "here", None)
+  lookUp("a path with no PATH", "./here", None)
+  println(Command(me, "system").inDir(dir).withoutEnv("PATH").output().get.trim)
+  // A zero byte is in no file's name.
+  println(process.findProgram("a\u0000b"))
+  println(process.findProgram("/bin/sh\u0000b"))
+  fs.removeDirAll(dir).get

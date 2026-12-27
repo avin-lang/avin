@@ -211,7 +211,12 @@ Windows machine.
     backslashes; a `.cmd`), the `PATHEXT` search, the environment without case, exit codes and
     crashes, `kill`, the console control events in `avin.signal`, children ended with the runner,
     hidden input and color at the console. Test: the process and signal tests on the runner, an
-    argument round trip over every awkward character, and a child's crash reported as one. Waits for
+    argument round trip over every awkward character, and a child's crash reported as one.
+    `process.findProgram` answers what the start runs, by one search the two share: a name holding
+    `\`, `/` or a drive is a path; any other is looked for in the program's own directory, the current
+    one (unless `NoDefaultCurrentDirectoryInExePath` is set), the system's, Windows' and then those of
+    `Path`; in each, a name that ends in one of `PATHEXT`'s suffixes as it is, and any other with each
+    suffix in turn, all compared without case. Test: `process_find_program` with those forms. Waits for
     7 and Sysl's `sysl.process`, `sysl.signal`, `sysl.env`, `sysl.args` and `sysl.tty`.
 11. **`windows-net`** (M): sockets (TCP, UDP, `AF_UNIX`, dual-stack IPv6), name lookup, and TLS over
     the zip's OpenSSL with the trusted certificates read from the Windows store. Test: the net and

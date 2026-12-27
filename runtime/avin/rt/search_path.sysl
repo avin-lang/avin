@@ -1,0 +1,68 @@
+module avin.rt
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get
+import sysl.fs.{executable, metadata}
+import sysl.text.from_utf8
+
+// Where a program named to be started is found. The answer is the file `sysl.process.spawn` would run,
+// so the search is the C library's: the directories of `PATH` in order, an empty one the current
+// directory, and its default list where there is no `PATH` at all.
+//
+// It works on bytes, since a directory on the `PATH` need not be UTF-8 and one that is not must not
+// hide the others.
+
+private extern "avin_rt_default_search_path" c_default_search_path(into: *u8, room: usize) -> usize
+
+/** Whether `file` is one a start would run: a regular file, through any symbolic links, that this
+ * program may execute. A directory is not, though its execute bits may be set. */
+private runs(file: []const u8) -> bool =
+    executable(file) && (metadata(file) match
+        Ok(m) -> m.is_file()
+        Err(_) -> false)
+
+/** The directories a bare name is looked for in, separated by colons. */
+private search_directories() -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    get("PATH".bytes) match
+        Some(dirs) -> for b in dirs do out.push(b)
+        None ->
+            var room: [1024]u8 = [0; 1024]
+            val n = c_default_search_path(&room[0], 1024)
+
+            for i in 0..<n do out.push(room[i])
+
+    out
+end search_directories
+
+/** The path of the file that starting `name` runs, or `None` where there is none. A name holding a `/`
+ * is that path itself; any other is looked for in each directory of the search in turn. A path found
+ * that is not UTF-8 is `None`: a later one would not be the file that runs. */
+find_program(name: string) -> Option[string]
+    if name.len == 0 then return None
+
+    for b in name.bytes
+        if b == u8('/') then return if runs(name.bytes) then Some(name) else None
+
+    val dirs = search_directories()
+    var from: usize = 0
+
+    for i in 0..dirs.len()
+        if i == dirs.len() || dirs[i] == u8(':')
+            var file: Buf[u8] = buf()
+
+            if i == from then file.push(u8('.'))
+
+            for k in from..<i do file.push(dirs[k])
+
+            if i == from || dirs[i - 1] != u8('/') then file.push(u8('/'))
+
+            for b in name.bytes do file.push(b)
+
+            if runs(file.view()) then return from_utf8(file.view()).ok()
+
+            from = i + 1
+
+    None
+end find_program

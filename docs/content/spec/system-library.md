@@ -138,24 +138,8 @@ knows is asked for by name, and a program's own settings are its own values.
 | `setCurrentDir(dir) -> Result[unit, IoError]` | Makes `dir` the directory relative paths are read from, for the whole program; `NotFound`, `NotADirectory` or `PermissionDenied` leave it as it was. |
 | `tempRoot() -> string` | The directory for temporary files: `TMPDIR` when it is an absolute path, else `/tmp`. |
 | `cacheDir()`, `configDir()`, `dataDir()` `-> Option[string]` | Where the machine keeps a program's cache, settings and data; see below. A path only: nothing is made. |
-
-**Well-known directories follow the platform's convention.** On macOS `cacheDir()` is
-`~/Library/Caches`, and `configDir()` and `dataDir()` are both `~/Library/Application Support`: the
-platform draws no line between settings and data, and the XDG variables are not read. Elsewhere each
-is its freedesktop variable (`XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) when that is set
-to an **absolute** path, and otherwise a leaf under the home directory: `~/.cache`, `~/.config`,
-`~/.local/share`. A variable that is empty or relative is ignored, as the specification requires. All
-three are `None` when no home is known and the variable does not answer (`HOME` unset or empty).
-`homeDir` joins its leaf with exactly one `/`. A program adds its own name:
-
-```avin
-import avin.fs
-import avin.process
-
-settingsFile() -> Option[string] =
-  process.configDir().map(d -> fs.join([d, "myprogram", "settings.conf"]))
-```
 | `executable() -> Option[string]` | The absolute path of the running program's file, where the platform can tell. |
+| `findProgram(name: string) -> Option[string]` | The path of the program that running `name` starts, `None` where there is none; see [finding a program](#finding-a-program). |
 | `processors() -> int` | How many processors the program may run on: the number the futures' pool grows to. |
 | `pid() -> long` | The process's identifier. |
 | `userId() -> long` | The user id the program acts as: the one the file system checks a permission against and the `owner` of a file it creates; `0` is the superuser. |
@@ -177,6 +161,23 @@ settingsFile() -> Option[string] =
 | `childrenCpuTime() -> CpuTime` | The CPU time of the program's children that have ended and been reaped, each with the children it reaped in turn. |
 | `os() -> Os` | The operating system the program was compiled for: `MacOS`, `Linux`, `Windows`, `Android`, `Wasi` or `Freestanding`. |
 
+**Well-known directories follow the platform's convention.** On macOS `cacheDir()` is
+`~/Library/Caches`, and `configDir()` and `dataDir()` are both `~/Library/Application Support`: the
+platform draws no line between settings and data, and the XDG variables are not read. Elsewhere each
+is its freedesktop variable (`XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) when that is set
+to an **absolute** path, and otherwise a leaf under the home directory: `~/.cache`, `~/.config`,
+`~/.local/share`. A variable that is empty or relative is ignored, as the specification requires. All
+three are `None` when no home is known and the variable does not answer (`HOME` unset or empty).
+`homeDir` joins its leaf with exactly one `/`. A program adds its own name:
+
+```avin
+import avin.fs
+import avin.process
+
+settingsFile() -> Option[string] =
+  process.configDir().map(d -> fs.join([d, "myprogram", "settings.conf"]))
+```
+
 Listing a group replaces a `pgrep -g` subprocess, for instance to signal or count everything a
 command left running:
 
@@ -191,6 +192,44 @@ match Command("/bin/sh", "-c", "sleep 30 & wait").inNewGroup.start()
 **Nothing sets a variable.** The environment is the program's to read; a program that runs another
 gives it the variables it needs through its [command](#commands), which changes nothing in its own.
 Text ends lines with `\n` on every platform, so there is no line separator to ask for.
+
+### Finding a program
+
+`findProgram(name)` answers where the program `Command(name)` would run is, without running it: for
+a program that needs another and would say so before it begins, or that takes whichever of several is
+installed.
+
+```avin run
+import avin.process.findProgram
+
+// The first of `names` that is installed.
+firstOf(names: string*) -> Option[string] = names.flatMap(findProgram).headOption
+
+main()
+  println(firstOf("no-such-shell", "/bin/sh"))
+  println(findProgram("no-such-shell"))
+```
+
+```text output
+Some(/bin/sh)
+None
+```
+
+**It looks where the start looks.** A name with a `/` in it is a path already: it is the answer as it
+stands, or `None` where it is not a program. Any other name is looked for in each directory of `PATH`
+in turn, an empty entry being the current directory; where `PATH` is not set, in the system's default
+directories, and where it is set to nothing, in the current directory alone. A directory called that,
+a link to nothing and a file the program may not run are passed over.
+
+**The answer is the path found.** It is relative where the name or the entry of `PATH` is, always
+holds a `/`, and names a symbolic link rather than the file the link leads to. A path that is not
+UTF-8 is `None`.
+
+**Where a start can still differ.** The file is not opened, so a script whose interpreter is missing
+is found, though a start passes it over or fails. A command given a `PATH` of its own is looked for on
+that one, which `findProgram` does not see, and a relative answer or entry is read from the
+[command's directory](#commands) where it has one. And the files may change in between: a program
+that is found may still fail to start, so the start's own error is handled all the same.
 
 ### Becoming another program
 
