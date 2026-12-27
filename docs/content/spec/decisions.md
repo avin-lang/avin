@@ -21039,7 +21039,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
-- Proposed 2026-12-27 (branch `areas-review`): **the optimizer is told that frames, array lengths, elements and
+- Settled on the user's delegation 2026-12-27 (branch `areas-review`): **the optimizer is told that frames, array lengths, elements and
   fields never overlap, and a poll still counts as changing all of them**, so a loop reads an array's
   length word once an iteration and sees another thread's plain writes there. ALTERNATIVE: declare that
   a poll changes nothing, which the memory model allows (a racing read may return any value that was
