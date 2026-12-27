@@ -5527,6 +5527,13 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   longer add "expected int, found (<error>) -> <error>" or "the branches agree on no type". Why: the
   second message only repeats the first in worse words. Alternative weighed: keeping the function of
   errors, which is what a written lambda's unknown parameter still gives.
+- Settled on the user's delegation 2026-12-26 (branch `error-once`): **a placeholder lambda whose types nothing gives is one error, at its
+  first `_` with no type**, however many `_` it has, and the lambda it shows written out has a parameter
+  for each, with the type of any that is known: `(x: int, y: int) -> body` for `_ + _`. A second `_`
+  held to a bound of its own is still told of it, and a lambda's named parameters are an error each. Why:
+  the mend is one, writing the lambda out, while a named parameter is given its type where it stands.
+  Alternatives weighed: an error at each `_`, which repeats one message; and dropping equal messages when
+  a file's errors are shown, which would hide one fault made in two places.
 - Settled on the user's delegation 2026-12-17 (branch `partial-infer`): **a partial application needs no declared type.**
   A `val` or `var` with no declared type whose value is a call with a `_` alone as an argument,
   `val add5 = add(5, _)`, is a placeholder lambda; each `_` is an unknown that its use as the
@@ -15935,8 +15942,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   to standard error and exits with 1, the status of a run with a failing test (2 stays the status of
   a command that is not well formed) ([tests](/spec/declarations/#tests)). A filter that selects only
   ignored tests selected them and passes; with no filter, a program without tests still reports
-  `running 0 tests` and passes; a filter given to a program without tests matches nothing. `avin
-  test` takes one filter, a second being refused with the usage, so there is no rule for several.
+  `running 0 tests` and passes; a filter given to a program without tests matches nothing. What
+  several filters do is settled apart (branch `test-filters`).
   Why: a filter that matched nothing printed `0 passed` and exited 0, so a mistyped filter in a
   script or a gate read as a green run that had tested nothing; reported by programs written in
   Avin. It replaces "a filter found nowhere runs nothing and passes", which branch
@@ -20862,6 +20869,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
   its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
   comment).
+- Settled on the user's delegation 2026-12-26 (branch `fmt-lambda-comment`): **a comment between the line that opens a body
+  and the body's first statement is written at that statement's indentation**, whatever column it was
+  in, for a lambda's body, an arm's, a branch's, a loop's, a value's and a declaration's alike. A comment deeper than
+  the margin after a top-level declaration's last line belongs to that declaration: the blank line
+  between declarations goes after it. The same holds for a `class`, `trait`, `object`, `data`, `impl`,
+  `actor` or `machine` with nothing in it but comments, which stay indented under it. ALTERNATIVES:
+  a comment written shallower than the body it opens keeping the enclosing block's indentation (it
+  would stand between a header and its body at neither's place); a comment that is a whole body moved to
+  the margin (it would then read as being about the next declaration).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
@@ -22598,12 +22614,49 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   values left out where no selected test reads them, which changes what a test sees when a value's
   initializer has an effect.
 
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **`avin test` takes any number of filters, and a test runs when any of them
+  selects it**, once, from one executable built for them all ([tests](/spec/declarations/#tests)). The
+  first line stays `running 3 of 9 tests` and names no filter. WHY: filters used in turn after an edit
+  cost a build each; asked for by programs written in Avin. ALTERNATIVES: a test every filter selects,
+  which narrows a run no one had trouble narrowing and still leaves a build a filter; one filter with a
+  separator in it, when any character may stand in a description. An empty filter among several is no
+  filter, as it is alone; were it one that selects every test, an unset variable in a script would
+  widen the run in silence.
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **a filter that selects no test fails the run whatever the others
+  select.** Nothing runs, each such filter is named on standard error, and the status is 1, as for one
+  filter alone. WHY: a mistyped filter passed over leaves a green run that did not test what was asked.
+  ALTERNATIVES: a warning and the others' tests, which a gate that reads the status misses; running the
+  others' tests and then failing, which puts the mistake after a report that may be long.
+  Over a workspace a filter needs a test in one member only, so whether one selects nothing is known
+  after the last member: the others' tests have run, the filter is named after the last line and the
+  status is 1. A member whose program is refused may hold the test, so no filter is named then. The
+  ALTERNATIVE there, compiling every member before any test runs, holds back the first report until the
+  last member is built.
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **one path is the program, the first argument that names an existing one,
+  and every other argument is a filter, a path too.** Files after the package's directory are
+  filters that select the tests in them, `avin test . tests/a.avin tests/b.avin`. WHY: it is the rule
+  there was, so no command changes its meaning, and a word that is also a file's name stays a
+  filter after the program. ALTERNATIVES: every existing path narrowing the run, which turns
+  `avin test . shapes` from a filter into a directory where there is one of that name; an option for
+  further paths, a second way to say what the filters say already.
+
 - **Proposed** (branch `unicode-18`): **Unicode 18.0.0**. Avin's tables are those of 18.0.0,
   `Script` gains `Jurchen`, `ProtoCuneiform` and `Seal`, and grapheme clusters follow the rule of
   UAX #29 for 18.0.0 that joins a consonant to a conjunct linker before it, whether or not a
   consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
   of one version. ALTERNATIVES: staying at 17.0.0.
 
+- Settled on the user's delegation 2026-12-26 (branch `try-expected-type`; [the `?` operator](/spec/errors/#the--operator)):
+  **`?` expects of its operand's success value what is expected of it, after the operand has been
+  checked by itself.** The operand is checked against the expected type only where it does not check
+  alone, or its value is of no use as the type expected; the error type is left open, and the
+  enclosing function's is tried only where the operand's error has no way out. WHY: `val m: Method =
+  keep("GET")?` was refused where the same call without `?` was accepted, and checking the operand
+  alone first leaves every program accepted before as it was, down to the type arguments its calls
+  are made at. ALTERNATIVES: checking against the expected type first, as a call without `?` does,
+  which is one rule fewer and makes `keep(Dog())?` where an `Animal` is expected a call at `Animal`,
+  so a program's meaning could change; expecting the function's error type as well, which refuses
+  operands whose error `?` converts.
 - **Settled on the user's delegation 2026-12-26** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
   and the same clang would build it, and which they are is read from their files, not asked.** A tool
   is told by the path of its file, through links, its size and the time it was written, with the

@@ -13,13 +13,21 @@ import sysl.path.parent
 const WorkspaceFlag: string = "--workspace"
 
 /** The option a compiler that is handed the link of one member's tests is run with (`link_handoff.sysl`):
- * its value is how the members before that one came out, a letter each, so it goes on where the
+ * its value is how the members before that one came out (`members_so_far`), so it goes on where the
  * compiler that compiled the tests was. It is read only by a compiler that was handed a link. */
 const WorkspaceFromFlag: string = "--workspace-from"
 
-/** What a member's `avin test` answers when the filter selects none of its tests, which is a mistake
+/** What a member's `avin test` answers when no filter selects any of its tests, which is a mistake
  * only when no member has one. */
 const NoTestSelected: int = 3
+
+/** What a command run over one member of a workspace is told, and tells, besides its arguments. */
+struct MemberRun
+    /** Whether an earlier member has run. */
+    later: bool
+    /** Where `avin test` says, for each of its filters in turn, whether it selects a test of the
+     * member. It stays empty when the member's tests were never found, its program being refused. */
+    matched: *Buf[bool]
 
 private const MemberPassed: string = "p"
 private const MemberFailed: string = "f"
@@ -62,15 +70,43 @@ member_path(root: string, path: string, dir: string) -> string
     // A name that begins with `-` would be read as an option.
     if inside.starts_with("-") then "./" + inside else inside
 
+/** How the members of a workspace that have run came out, as `WorkspaceFromFlag` carries it: a letter
+ * a member in `outcomes`, and when `avin test` has filters, `/` and a digit a filter in `found`, `1`
+ * for one that has found a test. */
+members_so_far(outcomes: string, found: Buf[bool]) -> string
+    if found.len() == 0 then return outcomes
+    var text = outcomes + "/"
+    for f in found
+        text = text + (if f then "1" else "0")
+    text
+
+/** What `members_so_far` wrote as `text`, for a command with `filters` filters: the outcomes, and
+ * which filters have found a test, none of them where `text` does not say. */
+read_members_so_far(text: string, filters: usize) -> (string, Buf[bool])
+    val parts = text.split("/")
+    val digits = if parts.len > 1 then parts[1] else ""
+    var found: Buf[bool] = buf()
+    for i in 0..<filters
+        found.push(i < digits.len && digits[i..<i + 1] == "1")
+    (parts[0], found)
+
+/** What `avin test` says of a filter, one of several, that selects no test of any member. */
+no_member_matches(filter: string) -> string = s"avin: no test of any member matches `$filter`"
+
 /** Runs a command over every member of `ws`, each by `run`, which is given the member's arguments and
- * whether an earlier member has run, and answers 0 when none failed.
+ * a `MemberRun`, and answers 0 when none failed.
  *
  * `args` is the command as it was given, whose path is at `path_at` (0 when it has none) and is
  * `path`. A member's arguments are the command, the member's directory, and every option and filter
  * given, `--features` naming those of its features the member declares; a name no member declares is
  * an error. A member that does not build for `target` is passed over, saying so. `from` is how the
- * members before the first to run came out, for a compiler that was handed that one's link. */
-run_members(ws: Workspace, args: []const string, path_at: usize, path: string, flags: FeatureFlags, target: string, from: string, say: string -> unit, note: string -> unit, run: (Buf[string], bool) -> int) -> int
+ * members before the first to run came out, for a compiler that was handed that one's link.
+ *
+ * `filters` are `avin test`'s. A test of one member is enough for each; when there are several, one
+ * that selects no test of any member is named after the last line and the answer is 1, the tests the
+ * others selected having run. A member whose program was refused may hold the test, so nothing is
+ * said of a filter then, and the run has failed as it is. */
+run_members(ws: Workspace, args: []const string, path_at: usize, path: string, flags: FeatureFlags, target: string, from: string, say: string -> unit, note: string -> unit, run: (Buf[string], MemberRun) -> int, filters: Buf[string] = buf()) -> int
     if ws.members.len() == 0
         note(no_members(ws))
         return 1
@@ -88,21 +124,26 @@ run_members(ws: Workspace, args: []const string, path_at: usize, path: string, f
         if !declared
             note(s"avin: no member of the workspace at ${ws.root} has a feature `$name`")
             return 1
-    var outcomes = from
-    for i in from.len..<ws.members.len()
+    val (before, known) = read_members_so_far(from, filters.len())
+    var outcomes = before
+    var found = known
+    for i in before.len..<ws.members.len()
         val shown = member_path(ws.root, path, ws.members[i])
         val m = manifests[i]
         // A compiler that was handed this member's link named it before it was handed.
-        val resumed = i == from.len && link_handed()
+        val resumed = i == before.len && link_handed()
         if !resumed then say(s"== $shown ==")
         if !builds_for(m.targets, target)
             say(s"skipped: `${m.name}` builds for ${targets_listing(m.targets)}, not for $target")
             outcomes = outcomes + MemberSkipped
             continue
         flush_now()
-        if !resumed then hand_off_as(resumed_command(args, outcomes))
+        if !resumed then hand_off_as(resumed_command(args, members_so_far(outcomes, found)))
         val later = outcomes.contains(MemberPassed) || outcomes.contains(MemberFailed) || outcomes.contains(MemberUnselected)
-        val code = run(member_arguments(args, path_at, shown, m, flags), later)
+        var matched: Buf[bool] = buf()
+        val code = run(member_arguments(args, path_at, shown, m, flags), MemberRun(later, &matched))
+        for k in 0..<found.len()
+            if k >= matched.len() || matched[k] then found[k] = true
         // A link the member did not take is no other member's.
         forget_handed()
         flush_now()
@@ -110,7 +151,16 @@ run_members(ws: Workspace, args: []const string, path_at: usize, path: string, f
     var shown: Buf[string] = buf()
     for dir in ws.members
         shown.push(member_path(ws.root, path, dir))
-    members_summary(outcomes, shown, say, note)
+    var code = members_summary(outcomes, shown, say, note)
+    // One filter that selects nothing is what the last line has said, and members all skipped were
+    // asked for no test.
+    val ran = outcomes.contains(MemberPassed) || outcomes.contains(MemberFailed) || outcomes.contains(MemberUnselected)
+    if filters.len() < 2 || !ran then return code
+    for k in 0..<filters.len()
+        if found[k] then continue
+        note(no_member_matches(filters[k]))
+        code = 1
+    code
 
 /** The letter for a member whose run answered `code`. */
 member_outcome(code: int) -> string = if code == 0 then MemberPassed elif code == NoTestSelected then MemberUnselected else MemberFailed
@@ -169,8 +219,8 @@ private member_arguments(args: []const string, path_at: usize, shown: string, m:
     out
 
 // The command `args` for the compiler a member's link is handed to, the members before it having come
-// out as `outcomes`.
-private resumed_command(args: []const string, outcomes: string) -> Buf[string]
+// out as `so_far` says (`members_so_far`).
+private resumed_command(args: []const string, so_far: string) -> Buf[string]
     var out: Buf[string] = buf()
     var i = 0usize
     while i < args.len
@@ -179,5 +229,5 @@ private resumed_command(args: []const string, outcomes: string) -> Buf[string]
             out.push(args[i])
             i += 1
     out.push(WorkspaceFromFlag)
-    out.push(outcomes)
+    out.push(so_far)
     out

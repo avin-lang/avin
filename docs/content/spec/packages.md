@@ -427,9 +427,11 @@ workspace: 2 passed
 - **A member that fails does not stop the rest.** The last line counts how the members came out and
   names those that failed, `workspace: 2 passed, 1 failed (libs/geometry)`, and the command then
   exits with 1.
-- **Options and the filter of `avin test` are every member's.** A filter need find a test in one
-  member only: a member with none says `running 0 of 4 tests` and is counted apart, and the command
-  fails when no member has one. `--features` gives each member the names it declares, and a name no
+- **Options and the filters of `avin test` are every member's.** A filter need find a test in one
+  member only: a member where none does says `running 0 of 4 tests` and is counted apart, and the
+  command fails when no member has a test for a filter. Of several filters, one like that is named
+  after the last line, ``avin: no test of any member matches `readsaword` ``, the tests the others
+  select having run. `--features` gives each member the names it declares, and a name no
   member declares is refused.
 - **A member that does not build for the machine is skipped**, saying which it builds for: the machine
   the command runs on, or the one `avin check --target` names. `avin fmt` skips none.
