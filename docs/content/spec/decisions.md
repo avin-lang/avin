@@ -22614,7 +22614,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   values left out where no selected test reads them, which changes what a test sees when a value's
   initializer has an effect.
 
-- **Proposed** (branch `test-filters`): **`avin test` takes any number of filters, and a test runs when any of them
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **`avin test` takes any number of filters, and a test runs when any of them
   selects it**, once, from one executable built for them all ([tests](/spec/declarations/#tests)). The
   first line stays `running 3 of 9 tests` and names no filter. WHY: filters used in turn after an edit
   cost a build each; asked for by programs written in Avin. ALTERNATIVES: a test every filter selects,
@@ -22622,7 +22622,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   separator in it, when any character may stand in a description. An empty filter among several is no
   filter, as it is alone; were it one that selects every test, an unset variable in a script would
   widen the run in silence.
-- **Proposed** (branch `test-filters`): **a filter that selects no test fails the run whatever the others
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **a filter that selects no test fails the run whatever the others
   select.** Nothing runs, each such filter is named on standard error, and the status is 1, as for one
   filter alone. WHY: a mistyped filter passed over leaves a green run that did not test what was asked.
   ALTERNATIVES: a warning and the others' tests, which a gate that reads the status misses; running the
@@ -22632,7 +22632,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   status is 1. A member whose program is refused may hold the test, so no filter is named then. The
   ALTERNATIVE there, compiling every member before any test runs, holds back the first report until the
   last member is built.
-- **Proposed** (branch `test-filters`): **one path is the program, the first argument that names an existing one,
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **one path is the program, the first argument that names an existing one,
   and every other argument is a filter, a path too.** Files after the package's directory are
   filters that select the tests in them, `avin test . tests/a.avin tests/b.avin`. WHY: it is the rule
   there was, so no command changes its meaning, and a word that is also a file's name stays a
