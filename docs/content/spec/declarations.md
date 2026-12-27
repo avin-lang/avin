@@ -200,7 +200,8 @@ their parameter types differ. A call chooses among them by its arguments:
 - When more than one candidate remains, the most specific wins: the one whose every parameter type
   conforms to the corresponding parameter type of each other. A call with no candidate, or with no
   single most specific one, is an error that lists the overloads, except that an integer literal
-  breaks a tie in favour of its own type (below).
+  breaks a tie in favour of its own type (below). A call whose argument uses a name that is not
+  defined is reported for that name alone, since no overload could take the argument.
 - Overloads must differ in their parameter types; differing only in result type or parameter names
   is an error. Where a default argument makes two overloads accept the same call, the one the call
   fills without a default is chosen; where both need one, the call is ambiguous (below).
