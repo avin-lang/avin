@@ -20862,7 +20862,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
   its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
   comment).
-- Proposed 2026-12-26 (branch `fmt-lambda-comment`): **a comment between the line that opens a body
+- Settled on the user's delegation 2026-12-26 (branch `fmt-lambda-comment`): **a comment between the line that opens a body
   and the body's first statement is written at that statement's indentation**, whatever column it was
   in, for a lambda's body, an arm's, a branch's, a loop's, a value's and a declaration's alike. A comment deeper than
   the margin after a top-level declaration's last line belongs to that declaration: the blank line
