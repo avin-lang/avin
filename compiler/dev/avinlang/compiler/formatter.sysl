@@ -645,9 +645,7 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
         if lines[l].count == 0
             if lines[l].comment != "" then waiting.push(l)
             continue
-        if head_next
-            for c in waiting
-                lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, lines[l].column)
+        if head_next then fmt_place_comments(lines, toks, waiting, owner, lay, stack)
         lines[l].brackets = lay.brackets
         // A line that goes on with the statement above outside brackets opens and closes no block:
         // it keeps the depth it was written at under that statement's head line.
@@ -686,6 +684,10 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
                         val items = h.indent + FormatCallIndent * (if lay.brackets > h.brackets then lay.brackets - h.brackets else 0)
                         if items > base then base = items
                     stack.push(base + FormatIndent)
+                    // A comment between the line that opens a block and the block's first line stands
+                    // above that line, wherever the source has it.
+                    for c in waiting
+                        lines[c].indent = base + FormatIndent
                     owners.push(owner)
                     opened.push(lay.brackets)
                 Shallower(k) ->
@@ -709,7 +711,8 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
                     h.indent + FormatCallIndent * rel
                 None -> stack[stack.len() - 1]
             lines[l].level = stack.len() - 1
-            owner = l
+            // A line that is one of a bracket's own again leaves them all measured from their head.
+            owner = among.unwrap_or(l)
             heads.push(l)
         else
             val h = lines[owner]
@@ -749,8 +752,7 @@ private fmt_measure(lines: *Buf[FmtLine], toks: Buf[FmtToken], n: usize, argumen
         if (!lines[l].head || lines[owner].statement > 0) && lay.brackets <= lines[owner].brackets
             prev_indent = lines[if lines[owner].statement > 0 then lines[owner].statement else owner].indent
         head_next = lay.significant()
-    for c in waiting
-        lines[c].indent = fmt_comment_indent(lay, stack, lines[c].column, 0)
+    fmt_place_comments(lines, toks, waiting, owner, lay, stack)
     for i in 0..<heads.len()
         val h = heads[i]
         if i + 1 < heads.len()
@@ -785,13 +787,28 @@ private offset_listed(offsets: Buf[usize], offset: usize) -> bool
 private opens_select(toks: Buf[FmtToken], k: usize) -> bool =
     toks[k].text == "select" && !(k > 0 && toks[k - 1].text == "end")
 
-// The indentation of a comment on a line of its own: that of the block whose margin it sits at or
-// inside, or, deeper than every open block, of the block the next line opens.
-private fmt_comment_indent(lay: Layout, stack: Buf[usize], column: usize, next: usize) -> usize
-    val top = lay.blocks.len() - 1
-    if column > lay.blocks[top].column
-        return if next > lay.blocks[top].column then stack[top] + FormatIndent else stack[top]
-    var i = top
+// Gives the comment lines `waiting` for the line under them their indentation among the open blocks.
+// Those deeper than a declaration with no members above them, the head line `owner`, are its body.
+private fmt_place_comments(lines: *Buf[FmtLine], toks: Buf[FmtToken], waiting: Buf[usize], owner: usize, lay: Layout, stack: Buf[usize])
+    var body = stack.len() == 1 && owner > 0 && fmt_takes_members(toks, lines[owner].first)
+    for c in waiting
+        if lines[c].column <= lay.blocks[0].column then body = false
+        lines[c].indent = if body then FormatIndent else fmt_comment_indent(lay, stack, lines[c].column)
+
+// Whether the top-level line whose first token is `from` begins a declaration whose body is members.
+private fmt_takes_members(toks: Buf[FmtToken], from: usize) -> bool
+    var k = from
+    while k + 1 < toks.len() && (toks[k].text == "private" || toks[k].text == "open" || toks[k].text == "abstract")
+        k += 1
+    if k + 1 >= toks.len() || toks[k + 1].line != toks[from].line then return false
+    val word = toks[k].text
+    if word == "impl" then return toks[k + 1].kind == Word || toks[k + 1].text == "["
+    (word == "class" || word == "trait" || word == "object" || word == "data" || word == "actor" || word == "machine") && toks[k + 1].kind == Word
+
+// The indentation of a comment on a line of its own among the open blocks: that of the deepest whose
+// margin it sits at or inside.
+private fmt_comment_indent(lay: Layout, stack: Buf[usize], column: usize) -> usize
+    var i = lay.blocks.len() - 1
     while i > 0 && lay.blocks[i].column > column
         i -= 1
     stack[i]
@@ -2425,7 +2442,7 @@ private struct FmtOut
     blanks: usize
     /** A blank line or prose since the last line of code. */
     separated: bool
-    /** Where the run of comment lines just written began. */
+    /** Where the run of comment lines just written at the margin began. */
     run: usize
     /** Whether a top-level declaration has begun, how many lines of code it has, whether the one
      * before it had more than one, and, while it may need one, where the blank line before it goes. */
@@ -2460,10 +2477,16 @@ private struct FmtOut
         self.push(text, 3)
         self.separated = true
 
-    comment(*self, text: string)
+    /** A comment on a line of its own; `inside` when it stands in the body of a top-level declaration,
+     * which it belongs to as a line of code does, and not to the declaration under it. */
+    comment(*self, text: string, inside: bool)
         self.flush(1)
         if self.kinds.len() == 0 || self.kinds[self.kinds.len() - 1] != 1 then self.run = self.lines.len()
         self.push(text, 1)
+        if inside
+            self.run = self.lines.len()
+            self.item_code += 1
+            self.separated = false
 
     /** Before a clause: the clauses of one function are one declaration, so no blank line separates
      * a clause from its signature or the clause before it, around the comments between them too.
@@ -2619,7 +2642,7 @@ private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow:
             l += 1
             continue
         if ln.count == 0
-            if ln.comment == "" then out.blank() else out.comment(pad + fmt_spaces(ln.indent) + ln.comment)
+            if ln.comment == "" then out.blank() else out.comment(pad + fmt_spaces(ln.indent) + ln.comment, ln.indent > 0)
             l += 1
             continue
         // A clause belongs to the signature or clause before it at its level: the function's name
@@ -2655,7 +2678,7 @@ private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow:
                 for i in 0..<rendered.len()
                     val text = if i + 1 == rendered.len() then fmt_with_comment(pad + rendered[i], f.lines[last].comment) else pad + rendered[i]
                     if rendered[i] == "" then out.blank()
-                    elif rendered[i].trim_start().starts_with("//") then out.comment(text)
+                    elif rendered[i].trim_start().starts_with("//") then out.comment(text, true)
                     else out.code(text, if i == 0 then item else 0u8)
                 l = last + 1
                 continue

@@ -20862,6 +20862,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
   its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
   comment).
+- Settled on the user's delegation 2026-12-26 (branch `fmt-lambda-comment`): **a comment between the line that opens a body
+  and the body's first statement is written at that statement's indentation**, whatever column it was
+  in, for a lambda's body, an arm's, a branch's, a loop's, a value's and a declaration's alike. A comment deeper than
+  the margin after a top-level declaration's last line belongs to that declaration: the blank line
+  between declarations goes after it. The same holds for a `class`, `trait`, `object`, `data`, `impl`,
+  `actor` or `machine` with nothing in it but comments, which stay indented under it. ALTERNATIVES:
+  a comment written shallower than the body it opens keeping the enclosing block's indentation (it
+  would stand between a header and its body at neither's place); a comment that is a whole body moved to
+  the margin (it would then read as being about the next declaration).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
