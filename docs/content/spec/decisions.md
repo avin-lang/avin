@@ -20862,6 +20862,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
   its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
   comment).
+- Settled on the user's delegation 2026-12-26 (branch `fmt-lambda-comment`): **a comment between the line that opens a body
+  and the body's first statement is written at that statement's indentation**, whatever column it was
+  in, for a lambda's body, an arm's, a branch's, a loop's, a value's and a declaration's alike. A comment deeper than
+  the margin after a top-level declaration's last line belongs to that declaration: the blank line
+  between declarations goes after it. The same holds for a `class`, `trait`, `object`, `data`, `impl`,
+  `actor` or `machine` with nothing in it but comments, which stay indented under it. ALTERNATIVES:
+  a comment written shallower than the body it opens keeping the enclosing block's indentation (it
+  would stand between a header and its body at neither's place); a comment that is a whole body moved to
+  the margin (it would then read as being about the next declaration).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
@@ -22616,6 +22625,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
   of one version. ALTERNATIVES: staying at 17.0.0.
 
+- Settled on the user's delegation 2026-12-26 (branch `try-expected-type`; [the `?` operator](/spec/errors/#the--operator)):
+  **`?` expects of its operand's success value what is expected of it, after the operand has been
+  checked by itself.** The operand is checked against the expected type only where it does not check
+  alone, or its value is of no use as the type expected; the error type is left open, and the
+  enclosing function's is tried only where the operand's error has no way out. WHY: `val m: Method =
+  keep("GET")?` was refused where the same call without `?` was accepted, and checking the operand
+  alone first leaves every program accepted before as it was, down to the type arguments its calls
+  are made at. ALTERNATIVES: checking against the expected type first, as a call without `?` does,
+  which is one rule fewer and makes `keep(Dog())?` where an `Animal` is expected a call at `Animal`,
+  so a program's meaning could change; expecting the function's error type as well, which refuses
+  operands whose error `?` converts.
 - **Settled on the user's delegation 2026-12-26** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
   and the same clang would build it, and which they are is read from their files, not asked.** A tool
   is told by the path of its file, through links, its size and the time it was written, with the
