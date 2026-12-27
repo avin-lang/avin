@@ -1,0 +1,195 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.Stdio
+import sysl.text.parse_int
+
+// A run of some of a program's tests builds an executable of those tests alone: what it holds, what it
+// still reports, and which executable a run is of. What a build compiled is read from the build log.
+
+// What a command answered and wrote.
+private struct Answer
+    status: int
+    said: string
+    noted: string
+
+// One `avin test` with `args` after the program, and what its build log says.
+private struct Filtered
+    ran: Answer
+    log: string
+
+private filtered(root: string, dir: string, args: []const string) -> Filtered
+    var words: Buf[string] = buf()
+    for w in ["avin", "test", root, "--no-times"]
+        words.push(w)
+    for w in args
+        words.push(w)
+    val file = dir + "/build.log"
+    open_build_log(Some(file)).unwrap()
+    var said = ""
+    var noted = ""
+    val status = run_cli_in(".", words.view(), Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n", Stdio.ToPath(dir + "/run.out"), Stdio.ToPath(dir + "/run.err"))
+    close_build_log()
+    Filtered(Answer(status, said, noted), read_text(file).unwrap_or(""))
+
+// The count `field` of the build log's `lower` phase, or "" where the run compiled nothing.
+private lowered_count(log: string, field: string) -> string
+    for line in log.lines()
+        if !line.starts_with("phase=lower ") then continue
+        for word in line.split(" ")
+            if word.starts_with(field + "=") then return word[field.len + 1..]
+    ""
+
+// A program of four tests in three files: a module-level value and a given two of them need, the hooks
+// of one module, and functions only one test, or `main`, reaches.
+private write_filtered_program(dir: string) -> string
+    val root = dir + "/prog"
+    make_dir_all(root + "/shapes").unwrap()
+    make_dir_all(root + "/words").unwrap()
+    write_text(root + "/main.avin", "import shapes.area\n\nmain() = println(onlyMain(area(2)))\n\nonlyMain(n: int) -> string = s\"main $n\"\n\n@test(\"the root's own\")\nrootTest()\n  assertEq(area(3), 9)\n").unwrap()
+    write_text(root + "/shapes/shapes.avin", "module shapes\n\nval scale = start()\n\nstart() -> int = 1\n\narea(n: int) -> int = n * n * scale\n\nonlyVolume(n: int) -> int = area(n) * n\n\n@test(\"volume of a cube\")\nvolumeTest()\n  assertEq(onlyVolume(2), 8)\n").unwrap()
+    write_text(root + "/words/words.avin", "module words\n\ndata Greets(greeting: string)\n\ngiven polite = Greets(\"hello\")\n\ngreet(name: string, using g: Greets) -> string = s\"${g.greeting} $name\"\n\nvar ready = 0\n\n@setup\nprepare()\n  ready = 5\n\n@test(\"a greeting is given\")\ngreetTest()\n  assertEq(greet(\"you\"), \"hello you\")\n  assertEq(ready, 5)\n\n@test(\"fails on purpose\")\nfailTest()\n  assertEq(ready, 6)\n").unwrap()
+    root
+
+@test("a filtered avin test compiles what its tests reach and nothing else, with the report the whole program gives")
+filtered_build_holds_what_it_reaches()
+    for level in ["-O0", "-O2"]
+        val dir = make_temp_dir("avin-filtered").unwrap()
+        defer _ = remove_dir_all(dir)
+        val root = write_filtered_program(dir)
+        for asked in ["volume", "greet", "purpose", "words/", "t"]
+            val some = filtered(root, dir, [asked, level])
+            val fresh = make_temp_dir("avin-filtered").unwrap()
+            defer _ = remove_dir_all(fresh)
+            val other = write_filtered_program(fresh)
+            // The same filter on the executable of every test, which an unfiltered run leaves.
+            val all = filtered(other, fresh, [level])
+            assert_eq(lowered_count(all.log, "tests"), "4")
+            val same = filtered(other, fresh, [asked, level])
+            assert_eq(lowered_count(same.log, "tests"), "", same.log)
+            assert_eq(some.ran.said, same.ran.said)
+            assert_eq(some.ran.status, same.ran.status)
+            assert_eq(some.ran.noted, same.ran.noted)
+
+@test("a filtered avin test compiles its own tests alone, with the functions and hooks only others reach left out")
+filtered_build_is_smaller()
+    val dir = make_temp_dir("avin-filtered").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_filtered_program(dir)
+    val one = filtered(root, dir, ["volume", "-O0"])
+    assert_eq(one.ran.status, 0, one.ran.said + one.ran.noted)
+    assert(one.ran.said.starts_with("running 1 of 4 tests\n"), one.ran.said)
+    assert_eq(lowered_count(one.log, "tests"), "1")
+    val all = filtered(root, dir, ["-O0"])
+    assert_eq(lowered_count(all.log, "tests"), "4")
+    val fewer = parse_int(lowered_count(one.log, "functions")).unwrap()
+    val more = parse_int(lowered_count(all.log, "functions")).unwrap()
+    assert(fewer < more, s"$fewer functions of $more")
+    // The executable of every test serves any filter after it.
+    val after = filtered(root, dir, ["greet", "-O0"])
+    assert(after.log.contains("phase=cached"), after.log)
+    assert(after.ran.said.starts_with("running 1 of 4 tests\n"), after.ran.said)
+
+@test("a second filter on the same sources adds its tests to the executable of the first, and both then need no build")
+filters_in_turn()
+    val dir = make_temp_dir("avin-filtered").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_filtered_program(dir)
+    assert_eq(lowered_count(filtered(root, dir, ["volume", "-O0"]).log, "tests"), "1")
+    val second = filtered(root, dir, ["greet", "-O0"])
+    assert_eq(lowered_count(second.log, "tests"), "2")
+    assert_eq(second.ran.status, 0, second.ran.said)
+    for asked in ["volume", "greet"]
+        val again = filtered(root, dir, [asked, "-O0"])
+        assert(again.log.contains("phase=cached"), again.log)
+        assert_eq(again.ran.status, 0, again.ran.said)
+        assert(again.ran.said.starts_with("running 1 of 4 tests\n"), again.ran.said)
+    // After an edit the executable is of the filter's tests alone again, and of the new source.
+    write_text(root + "/shapes/shapes.avin", read_text(root + "/shapes/shapes.avin").unwrap().replace_all("area(n) * n", "area(n) * n + 1")).unwrap()
+    val edited = filtered(root, dir, ["volume", "-O0"])
+    assert_eq(lowered_count(edited.log, "tests"), "1")
+    assert_eq(edited.ran.status, 1)
+    assert(edited.ran.said.contains("FAIL  volume of a cube"), edited.ran.said)
+    // The rest of the program's tests, asked for with no filter, are all there.
+    val all = filtered(root, dir, ["-O0"])
+    assert_eq(lowered_count(all.log, "tests"), "4")
+    assert(all.ran.said.contains("2 passed, 2 failed"), all.ran.said)
+
+@test("several filters build one executable of the tests they select between them, which then serves each filter alone")
+several_filters_one_build()
+    for level in ["-O0", "-O2"]
+        val dir = make_temp_dir("avin-filtered").unwrap()
+        defer _ = remove_dir_all(dir)
+        val root = write_filtered_program(dir)
+        val both = filtered(root, dir, ["volume", "greet", level])
+        assert_eq(both.ran.status, 0, both.ran.said + both.ran.noted)
+        assert_eq(lowered_count(both.log, "tests"), "2")
+        assert_eq(both.ran.said, "running 2 of 4 tests\n\nshapes/shapes.avin\n  ok    volume of a cube\n\nwords/words.avin\n  ok    a greeting is given\n\n2 passed, 0 failed\n")
+        for asked in ["volume", "greet"]
+            val alone = filtered(root, dir, [asked, level])
+            assert(alone.log.contains("phase=cached"), alone.log)
+            assert(alone.ran.said.starts_with("running 1 of 4 tests\n"), alone.ran.said)
+        // One that finds nothing keeps the others from running.
+        val mistaken = filtered(root, dir, ["volume", "nowhere", level])
+        assert_eq(mistaken.ran.status, 1)
+        assert_eq(mistaken.ran.said, "")
+        assert_eq(mistaken.ran.noted, "avin: no test matches `nowhere`\n")
+
+@test("a filter matching nothing says so as before, and one matching every test builds the executable an unfiltered run uses")
+filters_of_none_and_all()
+    val dir = make_temp_dir("avin-filtered").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_filtered_program(dir)
+    val none = filtered(root, dir, ["nowhere", "-O0"])
+    assert_eq(none.ran.status, 1)
+    assert_eq(none.ran.said, "")
+    assert(none.ran.noted.contains("no test matches `nowhere`") || none.ran.noted.contains("nowhere"), none.ran.noted)
+    assert_eq(lowered_count(filtered(root, dir, ["Test", "-O0"]).log, "tests"), "4")
+    val plain = filtered(root, dir, ["-O0"])
+    assert(plain.log.contains("phase=cached"), plain.log)
+
+@test("an error in a file whose tests the filter does not select is reported all the same")
+filtered_errors_elsewhere()
+    val dir = make_temp_dir("avin-filtered").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_filtered_program(dir)
+    make_dir_all(root + "/broken").unwrap()
+    write_text(root + "/broken/broken.avin", "module broken\n\n@test\nbrokenTest()\n  val n: int = \"text\"\n  assertEq(n, 1)\n").unwrap()
+    val some = filtered(root, dir, ["volume", "-O0"])
+    val all = filtered(root, dir, ["-O0"])
+    assert_eq(some.ran.status, 1)
+    assert_eq(some.ran.said, "")
+    assert(some.ran.noted.contains("broken.avin"), some.ran.noted)
+    assert_eq(some.ran.noted, all.ran.noted)
+
+@test("a Sysl binding Sysl refuses is reported by a filtered avin test that never calls it")
+filtered_binding_errors()
+    val dir = make_temp_dir("avin-filtered").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_filtered_program(dir)
+    make_dir_all(root + "/bound").unwrap()
+    write_text(root + "/bound/bound.avin", "module bound\n\n@sysl(\"sysl.math.noSuchFunction\")\nmissing(x: real) -> real\n\n@test\nboundTest()\n  assertEq(missing(1.0), 1.0)\n").unwrap()
+    val some = filtered(root, dir, ["volume", "-O0"])
+    val all = filtered(root, dir, ["-O0"])
+    assert_eq(some.ran.status, 1)
+    assert(some.ran.noted.contains("bound.avin"), some.ran.noted)
+    assert_eq(some.ran.noted, all.ran.noted)
+
+@test("a filtered build and a whole one keep their instances apart, and each finds its own after the other")
+filtered_instances_apart()
+    val dir = make_temp_dir("avin-filtered").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_filtered_program(dir)
+    _ = filtered(root, dir, ["-O0"])
+    val shapes = root + "/shapes/shapes.avin"
+    val text = read_text(shapes).unwrap()
+    write_text(shapes, text.replace_all("area(n) * n", "area(n) * n * 1")).unwrap()
+    assert_eq(filtered(root, dir, ["volume", "-O0"]).ran.status, 0)
+    write_text(shapes, text.replace_all("area(n) * n", "area(n) * n * 1 * 1")).unwrap()
+    val warm = filtered(root, dir, ["volume", "-O0"])
+    assert(parse_int(lowered_count(warm.log, "reused")).unwrap() > 0, warm.log)
+    val whole = filtered(root, dir, ["-O0"])
+    val functions = parse_int(lowered_count(whole.log, "functions")).unwrap()
+    assert(parse_int(lowered_count(whole.log, "reused")).unwrap() * 2 > functions / 2, whole.log)

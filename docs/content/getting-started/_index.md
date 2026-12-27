@@ -45,7 +45,7 @@ A missing tool is reported by name, with what installs it.
 
 Working on the compiler, the library or the runtime needs:
 
-- Sysl 0.21.0, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
+- Sysl 0.24.2 or later, with a checkout of Sysl's `parsing` package at `../../sysl-lang/parsing` relative to
   the repository: the repository is cloned into a directory named for its organization
   (`avin-lang/avin`), beside a `sysl-lang` directory holding `sysl-lang/parsing`
 - clang on `PATH`
@@ -193,19 +193,32 @@ test — passed, failed, trapped or timed out — and with `avin test` itself, h
 ```sh
 ./compiler/avin test my-program
 ./compiler/avin test my-program "low bound"
+./compiler/avin test my-program "low bound" "high bound" clamp
 ```
 
-With no program named, `avin test` tests the current directory. Its first argument is the program
-when it names an existing file or directory, and the filter otherwise: `avin test "low bound"` filters
-the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
+With no program named, `avin test` tests the current directory. The first argument that names an
+existing file or directory is the program, and every other argument is a filter: `avin test "low bound"`
+filters the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
 A filter runs the tests that have its text, in the same case, anywhere in their description, in the
 name of their function, or in their file's path as the report shows it; one found in a file's path
 runs every test of that file ([tests](/spec/declarations/#tests)). A filter found in no test is a
 mistyped filter rather than a run that passed: `avin test` writes ``avin: no test matches `low bund` ``
 to standard error and exits with 1.
 
+Several filters run every test that any of them selects, each test once, from one executable, so after
+an edit they cost one build where the same filters in turn cost one each. A filter found in no test is
+named, and none of the tests the others select are run. The tests of several files are run by
+their paths, after the program: `avin test . tests/clamp_tests.avin tests/range_tests.avin`.
+
+A run of some of the tests, by a filter or by a file or directory, compiles only what those tests
+reach, so after an edit it is ready sooner than a run of them all. The whole program is still checked,
+so an error in any of its files is reported whichever tests are asked for. Run without a filter first,
+`avin test` leaves an executable of every test, and any filter then runs from that until a source
+changes; of filters used in turn on the same sources, each adds its tests to the executable the last
+one left.
+
 Inside a package, naming one of its source files or directories runs only the tests in it. The whole
-package is built, its `tests` directory being one program with it, and the first line says what ran:
+package is checked, its `tests` directory being one program with it, and the first line says what ran:
 
 ```sh
 cd my-package
@@ -326,9 +339,11 @@ the program's own; `avin run tool.avin -O0 -- data.json` keeps the usual rule, w
 built and run at once. An expression's value is shown with its type and kept under the next name
 `res0`, `res1`, …; a `val` or `var` is shown by its own name, and a function by its header. A
 value is shown by its `Debug`, and an instance of a class the session declared with no `Debug` of
-its own by its constructor's `val` and `var` fields, `hall: Light = Light(on = false)`, each field
-shown the same way, a function as `<function>`, and an instance already being shown further out as
-`…`; `println` and interpolation still need the class's `Display`. A declaration is echoed as it
+its own in the form [a derived `Debug`](/spec/equality-and-memory/#display-and-debug) writes, the
+class's name and its constructor's parameters, `hall: Light = Light(false)`: each `val` and `var`
+shown the same way, a parameter that is neither, or is private, as `_`, a function as `<function>`,
+and an instance already being shown further out as `…`. A class none of whose parameters can be read
+is shown by its name. `println` and interpolation still need the class's `Display`. A declaration is echoed as it
 would be written, a data type's variants two columns in:
 
 ```avin
@@ -390,6 +405,18 @@ earlier input runs again each time, so its side effects repeat, unseen, and a va
 afresh (a random number, the time) may differ from the one shown when it was entered. An input that
 does not check, traps, or ends the program is left out, and the session goes on without it; a
 diagnostic or a trap names its place in the input as it was typed.
+
+A trap in an actor's code can come after its input has ended, when nothing is running any more, or
+only when a later input runs the earlier ones again. The next run in which it happens reports it,
+before what the newest input shows, and no run after that does. A trap in an earlier input that stops
+the program, such as one in a thread, refuses the newest input, so it is reported for each input it
+refuses, followed by a line saying so. `:reset` clears the session of what traps.
+
+```text
+avin: trap in Counter#1: division by zero
+  at an earlier input
+res3: int = 2
+```
 
 The compiler's warnings about an input are written as `avin check` writes them, before what the input
 shows, or beside its errors where it has some too:
@@ -495,7 +522,7 @@ error: `undefinedName` is not defined
 
 `avin fmt` rewrites every `.avin` and `.lavin` file under the paths it is given (the current
 directory when there are none) in Avin's one style, and `avin fmt --check` lists the files that are
-not in it and fails, for a build or a commit hook:
+not in it, names the command that rewrites them, and fails, for a build or a commit hook:
 
 ```sh
 ./compiler/avin fmt hello
@@ -514,9 +541,8 @@ inside, and a line that cannot be made to fit, a long name or string, is left as
 written one item per line, its opening bracket ending a line and its closing one starting one,
 stays that way though it would fit, and a list written on one line that fits stays on it. A parameter
 list with comments above its parameters or after them is written one parameter per line, laid out as it
-would be without them. A comma
-after the last item is left out where the closing bracket follows it on the same line, except in a
-tuple of one item, `(x,)`, which the comma makes.
+would be without them, and so is a tuple whose parts have names. A comma after the last item is left
+out where the closing bracket follows it on the same line.
 
 The width is the package's to choose, in its `avin.hocon`, and `--width` chooses it for one run:
 
@@ -533,7 +559,8 @@ none; `--width` overrides both. A width is a whole number above zero, and any ot
 A sequence or set literal of short numbers, characters, strings, booleans or names is
 instead filled, as many items to a line as fit, so a table stays a table, and so are a call's
 arguments when they are all such literals, as in `Vector(0, 1, 2, …)`. A line `/// text` of a
-[doc comment](/spec/declarations/#doc-comments) is written `// text`. Comments and blank lines stay where they are, at most one blank line in a row, except
+[doc comment](/spec/declarations/#doc-comments) is written `// text`. A comment above a
+statement is written at the statement's indentation, and one that ends a body at the body's. Comments and blank lines stay where they are, at most one blank line in a row, except
 that a function's signature and its clauses stay together with no blank line among them. In a
 literate file only the program is formatted, inside its four-column margin. A file that does not
 parse is left alone and its errors are reported. The [decisions](/spec/decisions/) list the style

@@ -28,7 +28,7 @@ module avin.signal
 
 import avin.io
 import avin.io.IoError
-import avin.threads
+import avin.threads.Readiness
 import avin.time
 import avin.time.Duration
 
@@ -84,51 +84,104 @@ val TerminalStop: int = jobSignal(3)
 // unless it is watched.
 val Child: int = jobSignal(4)
 
-// How long `wait` parks between two looks at a watch: 20 milliseconds, the most a wait answers late.
-private val Interval: Duration = time.millis(20)
-
 // Starts watching the signal `sig` for this program, answering the `Watch` to ask about it. From
 // then on the signal no longer does what it did, ending the program among them, until every watch of
-// it has been collected. A number the platform does not have, `Kill`, and the stop signal, which
-// nothing may catch, are refused with `Err(Other("Invalid argument"))`.
-watch(sig: int) -> Result[Watch, IoError] = startWatch(sig) match
-  Ok(w) -> Ok(Watch(w, sig))
-  Err(e) -> Err(IoError(io.Other(syslMessage(e)), "watch", s"signal $sig"))
+// it has been closed or collected. A number the platform does not have, `Kill`, and the stop signal,
+// which nothing may catch, are refused with `Err(Other("Invalid argument"))`.
+//
+// A thread waiting for a signal keeps the program from being reported as deadlocked, since the signal
+// can still come. With `background`, a thread's wait for it does not, nor does the wait's time limit:
+// it is for a watch the program's work does not depend on, such as a library's own. The main thread's
+// own wait for a signal always counts.
+//
+// A signal the program ignores as the watch starts stays ignored, and the watch never hears it. A
+// script's `program &` starts its program with `Interrupt` ignored, and `nohup` with `Hangup`. With
+// `evenIfIgnored` the watch hears it all the same, for a signal the program gives a meaning of its
+// own, such as reading its settings again.
+watch(sig: int, background: bool = false, evenIfIgnored: bool = false) -> Result[Watch, IoError] =
+  startWatch(sig, background, evenIfIgnored) match
+    Ok(w) -> Ok(Watch(w, sig))
+    Err(e) -> Err(IoError(io.Other(syslMessage(e)), "watch", s"signal $sig"))
+
+// Whether a watch of `sig` that is not in the background is open and hears it: the signal is then the
+// program's own to answer, and a library watching it in the background leaves it alone.
+@sysl("avin.rt.signal_asked")
+isWatched(sig: int) -> bool
 
 // A signal being watched for this program. It belongs to one thread at a time, as a connection does:
-// a thread of its own may wait on it.
-class Watch private (private val counted: SyslWatch, private val number: int): Sendable
+// a thread of its own may wait on it, and a `select` may, beside channels and an `after`
+// (`w.readable() -> …`), since it is a `Readiness`. It holds a descriptor until it is closed or
+// collected.
+class Watch private (
+    private val counted: SyslWatch,
+    private val number: int,
+): Sendable, io.Close, Readiness
   // The signal this watch is for.
   signal() -> int = number
 
   // Whether the signal has arrived since the last `take`, or since the watch began, marking every
   // arrival so far seen: several arrivals between two takes are one `true`, and one arriving during
-  // a take is left for the next. Two watches of one signal each see every arrival.
+  // a take is left for the next. Two watches of one signal each see every arrival. After `close` it
+  // still answers for what arrived before it.
   take() -> bool = counted.take()
 
-  // Waits until the signal has arrived, then takes it, as `take` does. The thread parks between two
-  // looks, every 20 milliseconds, its worker free meanwhile.
+  // Waits until the signal has arrived, then takes it, as `take` does. The thread parks and nothing
+  // runs meanwhile; the signal wakes it at once. On a closed watch it traps.
   wait()
-    while not counted.take() do threads.sleep(Interval)
+    while not counted.take()
+      select
+        self.readable() -> ()
 
   // Waits until the signal has arrived or `limit` has passed, and answers whether it arrived, taking
-  // it. A limit of zero or less looks once.
+  // it. A limit of zero or less looks once. On a closed watch with nothing to take it traps, unless
+  // it only looks.
   wait(limit: Duration) -> bool
     val until = time.monotonic() + limit
     loop
       if counted.take() then return true
       val left = until - time.monotonic()
       if left.micros <= 0 then return false
-      threads.sleep(if left < Interval then left else Interval)
+      select
+        self.readable() -> ()
+        after left -> ()
 
-// The Sysl side: its counted watch and its error.
+  // Whether the signal has arrived and `take` would answer `true`. Takes nothing, and never waits.
+  override readable() -> bool = counted.arrived()
 
-@sysl("sysl.signal.Watch", named: "Watch")
+  // The descriptor a `select` watches for the signal. On a closed watch it traps.
+  override readinessDescriptor() -> int
+    val fd = counted.descriptor()
+    if fd < 0 then fail("a wait for a signal on a closed watch")
+    fd
+
+  // Does to the program now what the signal does to one that does not watch it: `Terminate`,
+  // `Interrupt` and most others end it, by the signal, so that whoever started it sees that, running
+  // no exit hook and writing out nothing still held; `TerminalStop` stops it, and this returns once
+  // it is continued. Answers whether it did so. It does not where the signal is ignored or the watch
+  // closed, and a watch in the background does not while the program watches the signal itself
+  // (`isWatched`).
+  defaultAction() -> bool = counted.act()
+
+  // Stops watching: once no watch of the signal is left, it does again what it did before the first.
+  // A signal that arrived before that is still there to `take`. Always `Ok`, and closing again does
+  // nothing.
+  override close() -> Result[unit, IoError]
+    counted.end()
+    Ok(())
+
+// The runtime's side: its watch, and Sysl's error.
+
+@sysl("avin.rt.SignalWatch", named: "Watch")
 private class SyslWatch
   take() -> bool
+  arrived() -> bool
+  descriptor() -> int
+  act() -> bool
+  @sysl("close")
+  end() -> unit
 
-@sysl("sysl.signal.watch")
-private startWatch(sig: int) -> Result[SyslWatch, SyslError]
+@sysl("avin.rt.signal_watch")
+private startWatch(sig: int, background: bool, evenIfIgnored: bool) -> Result[SyslWatch, SyslError]
 
 @sysl("sysl.fs.IoError")
 private data SyslError

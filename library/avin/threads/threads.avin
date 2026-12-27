@@ -73,8 +73,60 @@ private mainStep() -> long
 // order they became ready, and answers how many ran; one made ready meanwhile runs at the next call.
 // The frame loop of a window calls it once a frame, and the main thread's own waits run pinned threads
 // as they become ready, so a program calls it itself only where it runs a loop of its own that does
-// not wait. Called from a pinned thread, or from another thread, it runs nothing and answers 0.
+// not wait. Called from a pinned thread, or from another thread, it runs nothing and answers 0. Such a
+// loop that has nothing to do may sleep instead, once it has said how it is woken: see `setMainWaker`.
 runMainThreads() -> int = int(mainStep())
+
+// Whether a thread pinned to the main thread is ready and waits for the main thread to run it. A loop
+// that sleeps asks this last, after `runMainThreads()`, and sleeps only on `false`: see `setMainWaker`.
+@sysl("avin.rt.main_threads_ready")
+mainThreadsReady() -> bool
+
+@sysl("avin.rt.set_main_waker")
+private setWaker(@threaded wake: () -> unit)
+
+@sysl("avin.rt.clear_main_waker", blocking)
+private clearWaker()
+
+// Has `wake` called whenever a thread pinned to the main thread is ready and the main thread is not in
+// a wait of Avin's own, which would run it. It is for a library whose loop owns the main thread and
+// sleeps where Avin cannot wake it, in a window system's wait for events: `wake` ends that sleep, by
+// pushing an event, say. The loop keeps this order:
+//
+//     setMainWaker(() -> wakeLoop())
+//     while running()
+//       handleEvents()
+//       runMainThreads()
+//       if not mainThreadsReady() then sleepUntilWoken()
+//     clearMainWaker()
+//
+// A thread ready before `mainThreadsReady()` is seen by it, and one ready after has `wake` called
+// after, so no thread is left waiting, provided a wake that comes before the sleep begins ends it: one
+// that is remembered, as an event on a queue is, and that nothing takes between the question and the
+// sleep.
+//
+// `wake` runs on a thread of the runtime's own, never on the main thread or the one that made the pinned
+// thread ready, and no lock is held around it. So it may be any function another thread may run, a
+// binding of C or Sysl or Avin code that allocates and takes locks, checked as `spawn` checks its body.
+// Calls never overlap, and the threads made ready before a call begins share it, so it should return
+// soon; it must not wait for the main thread, which may be waiting for it to return. It may be called
+// when the thread it was for has just run, so a loop woken with nothing to do sleeps again.
+//
+// The waker set last is the one called, for the threads ready already too. Set or cleared on the main
+// thread only; on another it stops the program. It stays set until `clearMainWaker()`.
+setMainWaker(@sendable wake: () -> unit)
+  if not isMainThread()
+    fail(
+      "the main thread's waker is set on the main thread, and `setMainWaker` was called on another"
+    )
+  setWaker(wake)
+
+// Has the function given to `setMainWaker` called no more: once this returns no call of it is running
+// or will begin, so what it wakes may be closed. With none set it does nothing.
+clearMainWaker()
+  if not isMainThread()
+    fail("the main thread's waker is cleared on the main thread, and `clearMainWaker` was called on another")
+  clearWaker()
 
 // Starts a thread running `run` on a stack of `stack` bytes, and gives back the object it is joined
 // by. The thread's context is attached before it starts, so `run` is never out of the collector's

@@ -5,6 +5,7 @@ import sh.sysl.gc
 import sysl.buf.{Buf, buf}
 import sysl.raw.ptr_cast
 import sysl.sync.*
+import sysl.threads.{Condvar, Mutex}
 import sysl.threads.yield_now as os_yield
 import sysl.time.{millis, sleep}
 
@@ -1404,6 +1405,176 @@ main_step_elsewhere()
     join_n(me, 1)
     assert_eq(pinning.runs.load(), 1u32)
     assert_eq(pinning.elsewhere.load(), 0u32)
+    without_joints(me)
+    no_longer_main()
+
+// The main waker. A loop of the test's sleeps on a condition of its own, which the runtime knows nothing
+// of, as a window's does in the system's wait for events; a wake is remembered until the sleep takes it.
+private var nap_lock: Mutex[unit] = Mutex.new(())
+private var nap_woken: Condvar = Condvar.new()
+private var nap_owed: bool = false
+private var nap_calls: Atomic[u32] = Atomic(0)
+private var nap_held: Atomic[u32] = Atomic(0)
+
+private nap_wake() -> unit
+    _ = nap_calls.add(1)
+    nap_lock.lock_raw()
+    nap_owed = true
+    nap_woken.notify_one()
+    nap_lock.unlock_raw()
+
+// Sleeps until a wake, taking it, or two seconds: answers whether it was woken.
+private nap() -> bool
+    val until = now_micros() + 2000000
+    nap_lock.lock_raw()
+    while !nap_owed && now_micros() < until do _ = nap_woken.wait_for(&nap_lock, (until - now_micros()) * 1000)
+    val woken = nap_owed
+    nap_owed = false
+    nap_lock.unlock_raw()
+    woken
+
+private reset_naps()
+    nap_owed = false
+    nap_calls.store(0)
+    nap_held.store(0)
+
+// Waits until the calling thread is done with everything asked of it.
+private waker_settled()
+    while waker_busy() do sleep(millis(1))
+
+// A pinned thread that sleeps again and again, each time a little longer, so that its timer falls due
+// at every moment of the loop's turn, the going to sleep among them.
+private sweeping_run(c: *Context, run: *u8) -> unit
+    val s: *Pinning = ptr_cast(run)
+    for us in 1..400
+        sleep_for(c, long(us))
+        pinned_check(s)
+        _ = s.runs.add(1)
+
+private sweeping_runner() -> *u8
+    val runner: *extern(@lets_out *Context, *u8) -> unit = &sweeping_run
+    ptr_cast(runner)
+
+// A pinned thread that ends at once.
+private brief_run(c: *Context, run: *u8) -> unit
+    val s: *Pinning = ptr_cast(run)
+    pinned_check(s)
+    _ = s.runs.add(1)
+
+private brief_runner() -> *u8
+    val runner: *extern(@lets_out *Context, *u8) -> unit = &brief_run
+    ptr_cast(runner)
+
+@test("a loop that sleeps where the runtime cannot wake it is woken for every pinned thread a timer makes ready, whenever that falls")
+waker_wakes_a_sleeping_loop()
+    reset_pinning()
+    reset_naps()
+    val me = as_main()
+    with_joints(me)
+    set_main_waker(() -> nap_wake())
+    for i in 0..<4
+        joints.slots[i] = thread_start_main(me, ptr_cast(&pinning), LeastStack, sweeping_runner())
+    var missed = 0
+    while pinning.runs.load() < 1600 && missed == 0
+        _ = main_step()
+        // The last thread's end leaves nothing to sleep for.
+        if pinning.runs.load() < 1600 && !main_threads_ready() && !nap() then missed += 1
+    assert_eq(missed, 0)
+    assert(nap_calls.load() > 0)
+    clear_main_waker()
+    join_n(me, 4)
+    assert_eq(pinning.elsewhere.load(), 0u32)
+    without_joints(me)
+    no_longer_main()
+
+@test("the threads made ready while the waker runs share one call, made with no lock of the runtime held")
+waker_calls_are_shared()
+    reset_pinning()
+    reset_naps()
+    val me = as_main()
+    with_joints(me)
+    // Held in its first call until the test lets it go, it then takes the lock a ready thread is queued
+    // under.
+    set_main_waker(() ->
+        while nap_held.load() == 1 do sleep(millis(1))
+        _ = main_threads_ready()
+        nap_wake())
+    nap_held.store(1)
+    for i in 0..<40
+        joints.slots[i] = thread_start_main(me, ptr_cast(&pinning), LeastStack, brief_runner())
+        // The first call is under way before the other threads are made ready.
+        if i == 0 then sleep(millis(20))
+    nap_held.store(0)
+    waker_settled()
+    assert_eq(nap_calls.load(), 2u32)
+    assert_eq(main_step(), 40)
+    clear_main_waker()
+    join_n(me, 40)
+    without_joints(me)
+    no_longer_main()
+
+@test("a waker is called for a thread ready before it was set, is replaced and cleared once its call has returned, and is let go of then")
+waker_set_and_cleared()
+    reset_pinning()
+    reset_naps()
+    val me = as_main()
+    with_joints(me)
+    clear_main_waker()
+    joints.slots[0] = thread_start_main(me, ptr_cast(&pinning), LeastStack, brief_runner())
+    set_main_waker(() -> nap_wake())
+    assert(nap())
+    // Cleared while a call is under way, it answers after that call.
+    var ended: Atomic[u32] = Atomic(0)
+    val at = usize(&ended)
+    set_main_waker(() ->
+        nap_held.store(1)
+        sleep(millis(30))
+        val done: *Atomic[u32] = ptr_cast(at)
+        done.store(1))
+    while nap_held.load() == 0 do sleep(millis(1))
+    clear_main_waker()
+    assert_eq(ended.load(), 1u32)
+    assert_eq(wakers_held.load(), 0u64)
+    // With none set nothing is called, nor is the flag raised.
+    waker_settled()
+    val before = nap_calls.load()
+    joints.slots[1] = thread_start_main(me, ptr_cast(&pinning), LeastStack, brief_runner())
+    assert(!waker_busy())
+    // A waker set anew, as a second loop sets one, is called for it.
+    set_main_waker(() -> nap_wake())
+    assert(nap())
+    assert(nap_calls.load() > before)
+    clear_main_waker()
+    assert_eq(wakers_held.load(), 0u64)
+    join_n(me, 2)
+    without_joints(me)
+    no_longer_main()
+
+@test("the main thread's own waits run pinned threads with no call of the waker")
+waker_rests_in_main_waits()
+    reset_pinning()
+    reset_naps()
+    val me = as_main()
+    with_joints(me)
+    set_main_waker(() -> nap_wake())
+    joints.slots[0] = thread_start_main(me, ptr_cast(&pinning), LeastStack, sweeping_runner())
+    // It runs to its first sleep, and whatever was owed for its start is over, before the wait begins.
+    _ = main_step()
+    waker_settled()
+    while main_threads_ready()
+        _ = main_step()
+        waker_settled()
+    sleep_for(me, 1000)
+    waker_settled()
+    val before = nap_calls.load()
+    val ran = pinning.runs.load()
+    sleep_for(me, 20000)
+    waker_settled()
+    assert(pinning.runs.load() > ran)
+    // The wait may have ended with the thread ready and not run, which is one call.
+    assert(nap_calls.load() - before <= 1)
+    clear_main_waker()
+    join_n(me, 1)
     without_joints(me)
     no_longer_main()
 

@@ -78,7 +78,8 @@ The same answer comes seventy times sooner, for more memory.
 A row is a function the program or one of its packages declares, with the file and line of its name.
 A generic function has one row for all the types it is used at, and each overload has its own. A
 function declared inside another is `outer.inner`, a lambda is `lambda in outer`, and what an actor
-does with a message is `Actor.receive`.
+does with a message is `Actor.receive`. Two lambdas of one function on one line are told apart by
+the column each begins at: `lambda in main words.avin:9:12` and `lambda in main words.avin:9:38`.
 
 The standard library's functions have no row: what `sorted` costs is part of the function that called
 it. So is the code of an argument passed by name and of a parameter's default.

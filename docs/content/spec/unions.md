@@ -115,6 +115,85 @@ the union back: `data Node(kids: Vector[Node | string])`.
 Compiler messages print a union with its aliases expanded and its members flattened, in the order
 they were written: `int | long | string`.
 
+## Literal types
+
+A literal written where a type is written is the type whose one value it is, and a union of literals
+is a small closed set of values, checked while compiling:
+
+```avin run
+type Method = "GET" | "POST" | "PUT"
+
+send(method: Method, path: string) -> string = s"$method $path"
+
+safe(method: Method) -> bool = method match
+  "GET" -> true
+  "POST" | "PUT" -> false
+
+known(s: string) -> string = s match
+  m: Method -> send(m, "/known")
+  _ -> s"no method $s"
+
+main()
+  println(send("GET", "/"))
+  println(safe("PUT"))
+  println(known("POST"))
+  println(Method.values)
+  println(Method.from("PATCH"))
+```
+
+```text output
+GET /
+false
+POST /known
+[GET, POST, PUT]
+None
+```
+
+- **The literals** are a string without interpolation, an integer with its sign, a `char`, `true` and
+  `false`. An integer literal type is an `int`, or a `long` where the literal is too large for one. A
+  `real` is not one, since equal reals need not be one value.
+- **The literals of one root in a union are one type**, whatever their order and wherever they come
+  from: `Method | "DELETE"` holds four strings. `true | false` is `bool`. Beside other types the set is
+  one member: `"auto" | int` has two.
+- **A literal type is a subtype of its root** (`string`, `int`, `long`, `char` or `bool`) and of every
+  literal type that holds its values. It is laid out as its root, so a union of string literals costs
+  what a string does, a `Vector[Method]` is a `Vector[string]` with no conversion, and `"GET" | string`
+  is `string`, an error naming the type to write. A function varies by it too: a `() -> Method` is a
+  `() -> string`, and a `(string) -> int` a `(Method) -> int`. Inside another type one over
+  `string` stands beside a class and as an `Any` as a string does: a `Vector[Method]` is a
+  `Vector[Method | Dog]` and a `Vector[Any]`. One over a number, a `char` or a `bool` is rebuilt for
+  that, as its root is. It has its root's members, traits and operators, and an operation yields the
+  root, as on a [ranged or predicate type](/spec/contracts/#ranged-and-predicate-types).
+- **A literal has a literal type only where one is expected.** `val m = "GET"` is a `string`, and so is
+  the element type of `["GET", "POST"]`; `val m: Method = "GET"` and `val ms: Vector[Method] = ["GET"]`
+  are checked against the set. So is a call: with `o: Option[Method]`, `val m: Method =
+  o.getOrElse("POST")` checks `"POST"`, since the type expected of the call decides its type
+  parameters. A `var` of a literal type takes only its values. Where a value of a
+  literal type and a literal agree on a type nothing declares, that type is the root.
+- **No other value enters without a test.** A `string` given where a `Method` is expected is an error,
+  since nothing says which string it is. A `match` or `is` with a type pattern tests it, as `known`
+  does above. A literal outside the set is an error listing the set, with the value it most likely
+  misspells: `` `"PSOT"` is not `"GET" | "POST"`; did you mean `"POST"`? ``. So is comparing a value of
+  the type with such a literal by `==` or `!=`.
+- **An alias of a literal type names its queries**: `Method.values` is every value, in the order
+  written; `Method.from(s)` an `Option[Method]`, `Method.contains(s)` a `bool`, `Method.admit(s)` `Ok` or
+  the reason, and `Method(s)` a conversion that stops the program on any other value.
+- **A `match` is covered by the values**, and one left out is named. A pattern for a value outside the
+  set never matches, and an arm after every value is taken is unreachable; both are errors. A type
+  pattern for part of the set, `m: ("GET" | "POST")`, counts as those values.
+- **Beside a ranged or predicate type in a union, a literal is the literal type that names it**: of
+  `0 | Percent`, `0` is the `0` and `50` the `Percent`. A pattern `0` there could be either and is an
+  error; the type pattern `_: 0` takes both.
+- **Among overloads** a literal takes its root first, `f(s: string)` for `f("GET")`, and otherwise the
+  literal, ranged or predicate type that admits it. Of two literal types that hold it, the one whose
+  values are all the other's is the more specific.
+- **A decoder reads a field of a literal type at its root** and answers its error for any other value,
+  naming the ones allowed: `` method: the value is not "GET" | "POST" ``. As with a ranged type, that is the
+  field itself: a `Vector[Method]` has no decoder, since a collection's elements are not admitted one
+  by one.
+- Written as a type argument in an expression, a literal is an index, `m["GET"]`; name the type by an
+  alias there, `parse[Method](s)`.
+
 ## Unions are written, never inferred
 
 Inference never forms a union from values of different types. The branches of an `if` and the arms
@@ -189,6 +268,11 @@ and a field given in [`with { … }`](/spec/declarations/#changing-fields-with).
 - `None`, an empty collection literal and `Ok(x)` take their type from the member they are given to,
   where exactly one member is an instance of their type: `val o: Option[int] | string = None` is an
   `Option[int]`.
+- A tuple written out takes its parts' types, and [their names](/spec/types/#named-tuples), from the
+  member that is a tuple of as many parts, where there is one: with `type Row = (name: string, age:
+  int)`, `val r: Row | long = ("Ada", 36)` is a `Row`. One written with names is not matched with a
+  member of other names. Where several members fit, or a trait is a member, the tuple's own parts
+  decide.
 - A union value given where a wider union is expected is the same value in the wider union:
   `int | string` converts to `int | string | bool`.
 - A value of another union converts only where each of its members converts to a member of the
@@ -233,7 +317,8 @@ A union takes part in subtyping by its members:
 
 - **`A <: A | B`**: a member converts to the union.
 - **`A | B` converts to `C` exactly when each member does**: `Dog | Cat` is an `Animal`, `int | long`
-  an `Any`, and `int | string` a `Display`.
+  an `Any`, and `int | string` a `Display`. A `Percent | Score` of two ranged types over `int` is an
+  `int` where one is expected.
 - **`A | B` converts to `C | D` exactly when each member converts to a member of `C | D`.**
 - **Through generics, variance holds where the layouts agree**, as the
   [variance rules](/spec/generics/#variance) already say for `Any`: where every member of the union
@@ -242,7 +327,28 @@ A union takes part in subtyping by its members:
   with no conversion: `List[Dog] <: List[Dog | Cat]`, `Option[Dog | Cat] <: Option[Animal]`,
   `Result[T, IoError] <: Result[T, IoError | ParseError]`. A union with a member that would need a box
   (a number, a `char`, a `bool`, `unit`) is a value laid out by its tag, so `List[int]` is not a
-  `List[int | string]`, nor is a `List[int | string]` a `List[int | string | bool]`.
+  `List[int | string]`, nor is a `List[int | string]` a `List[int | string | bool]`. Two such unions
+  are laid out alike where they differ only in a [ranged or predicate
+  type](/spec/contracts/#ranged-and-predicate-types) and its base, so a `List[Percent | string]` is a
+  `List[int | string]`.
+- **A type whose own declaration makes a union with its parameter** varies only where that union keeps
+  its layout too. With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a `D[Dog]` a
+  `D[Animal]`, while a `D[string]` is no `D[Any]`: the one holds a `string | long`, a tag and its
+  payload, and the other an `Any`, one pointer. With `T | int` a `D[Percent]` is no `D[int]` either,
+  which holds a plain `int`. The rule reads every union a value is reached through: in the type's fields
+  and parents, in what the methods called through its method table take and answer, and in the generic
+  types those name. The error says which union differs and, where it can, the value to build instead. A field or method of a class whose inferred type would be
+  the first to bring it such a union is asked to write the type:
+
+```avin
+data D[+T](x: T | int)
+
+show(d: D[Any]) -> string = s"${d.x}"
+
+show(d)              // error, for d: D[string]: write `D[Any](d.x)`
+show(D[Any](d.x))
+```
+
 - **Function types** follow the same terms: `(Dog | Cat) -> int` is a `(Dog) -> int`, and
   `() -> Dog` a `() -> Dog | Cat`; `(int | string) -> int` is not an `(int) -> int` as a value already
   made, though a named function is made into one where it is written, as above.
@@ -494,7 +600,8 @@ same at `-O0` and `-O2`:
   `==`, hashing it or showing it, each of which reads the tag. Seen as an `Any` or as a trait, a
   scalar member is boxed there, as any scalar is.
 - The tag numbering is fixed by the normal form, not by the order written, so `int | string` and
-  `string | int` are one layout.
+  `string | int` are one layout. A ranged or predicate member is numbered as its base would be, so
+  `Percent | long` and `int | long` are one layout too.
 - An integer member wider than 64 bits does not fit the bits slot: the union keeps it boxed in its
   reference slot, as it keeps a reference, so `i128 | int` has a reference slot and injecting an
   `i128` allocates its box. Every bit of it is kept.

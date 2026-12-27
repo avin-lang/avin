@@ -134,7 +134,7 @@ much the next sweep takes. `avin cache trim` sweeps now; `avin cache clean`
 removes all of it that is not in use, `--older-than 30m`/`12h`/`7d` only what no build has used for that long, and
 `--packages` the fetched packages too, and `--target <target>` only the entries built for that
 machine. **Every entry is named by the machine it was built for**: `<target>-<key>` under `units/`,
-`shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>.a` under `runtime/`, and
+`shims/`, `cunit/`, `csources/` and `resources/`, `libavinrt-<target>-<key>-<tools>.a` under `runtime/`, and
 `<name>-<target>-<key>` for a program's directory under `build/` (whose instance cache and
 executables are inside it); the key carries the target too, so builds for two machines in one cache
 never find each other's entries. A machine with no cache directory keeps the compiler's own
@@ -317,7 +317,9 @@ hour old. A build that finds a file trimmed under it writes it again.
 build`, `avin run`, `avin test` and `avin emit-llvm`. It is kept in
 `incremental/<kind><level>/` in the program's build cache, beside the executables `run` and `test`
 build ([running and testing](#running-and-testing)): `program-O2` or `tests-O0`, since a build for
-tests is another program, with keys of its own, and the two kinds never share a file. Every program,
+tests is another program, with keys of its own, and the two kinds never share a file. A build of some of
+a program's tests, which `avin test` makes for a filter, keeps `tests-O2-some`, so it leaves the
+instances of the whole program's tests as they are. Every program,
 a program of one file too, has a build cache of its own, so two programs never trim each other's
 entries. On a machine with no cache directory, where a program of one file shares its directory's
 `.avin/build` with every other file there, its directories are named after it (`hello-program-O2`
@@ -542,6 +544,13 @@ whose text it changed; a build that compiled a unit trims the directory to 1 GiB
 sparing whatever was used in the last hour. The test corpus, which builds each program once,
 keeps none.
 
+No more clangs run at once than there are processors (`clangs.sysl`), whatever number of units
+`AVIN_CODEGEN_UNITS` asks for, and the next starts as soon as any ends. When a unit fails, no other is
+started, those running are waited for, the first that failed in order is reported, and every unit that
+compiled is kept, so the next build compiles only the rest. The C sources of packages are compiled the
+same way. No program that compiles, assembles or links has a time limit: a slow machine takes as long as
+it needs, and Ctrl-C stops a build with its clangs.
+
 A Sysl diagnostic is placed by its line in the shim: the driver records the line of each binding's
 import and the lines of its function, and reports the message at the binding's name as `the Sysl
 binding \`name\` does not match \`module.name\`: …`. A mirror's import and its conversions are its
@@ -551,7 +560,7 @@ own lines, reported at its declaration as `the Sysl mirror \`Name\` does not mat
 The archive is cached under `shims/` in the user's cache for this compiler version
 (`~/Library/Caches/avin/<version>` on macOS, `AVIN_CACHE` when it is set), never in the toolchain's
 root, which an installed compiler only reads. It is named by a SHA-256 of the manifest, which names each Sysl package
-at its release or commit, the shim source, the `sysl --version` output, the runtime's source files,
+at its release or commit, the shim source, the `sysl --version` output, the files of the `sysl` and the `clang` that build it, the runtime's source files,
 each named by its path in the runtime, and the source files of each Sysl package named by directory;
 a package's source files are its Sysl, manifest, sum and C files, outside its `.sysl` working
 directory. The executables `avin run` and `avin test` cache are keyed by the same Sysl packages. A build with
@@ -584,7 +593,7 @@ binding is **not** a shim: it is a direct call from the program's own code.
   by value (taking and answering it through pointers, so clang does the platform's aggregate
   classification). A clang diagnostic is placed back at the binding by the line the driver recorded
   for it. The object is cached under `cunit/` in the user's cache by a SHA-256 of the C source, the
-  `pkg-config --cflags` and `--libs` answers and `clang --version`. The C files a library's
+  `pkg-config --cflags` and `--libs` answers, `clang --version` and the clang's file. The C files a library's
   `sources` name are compiled beside it (`c_sources.sysl`), each clang at once, into objects under
   `csources/` keyed by the file's text, its flags, the target, the compiler and every header clang
   lists for it (a record beside the objects keeps that list; a file with none is scanned with
@@ -650,7 +659,11 @@ binding is **not** a shim: it is a direct call from the program's own code.
   `view:`) is glued like `array:`, the glue writing its `length:`; lowering allocates the view, fills it
   and stores it in the lender's fifth word, which every bound method, field accessor and `close()` of
   the lender clears after setting the view's closed flag. A block is passed as its address and length
-  after `avin_rt_c_memory_check`, never copied. With `attach:`, the C unit defines
+  after `avin_rt_c_memory_check`, never copied. The closed flag also counts the Sysl calls reading the
+  bytes: a `ByteView` parameter of a Sysl binding is checked the same way, and the shim adds to the count
+  (`view_lend`), roots the view, and takes from it after the call; `avin_rt_c_view_close`, which every
+  use of the lender calls for the view it lent, stops the program while the count is not zero. The shim
+  makes the call through a trait's method, whose parameters Sysl holds to be borrowed. With `attach:`, the C unit defines
   `avin_c_attach_i(pointer, record)` over a static `key:` object and `avin_rt_c_attach_destroy`;
   lowering makes the record at a handle's first keep (`avin_rt_c_attach_new`, kept in the sixth word),
   gives it to C, and after each keep hands it the head of the handle's kept list
@@ -668,7 +681,11 @@ per program, and linked into every executable. The archive is named by the targe
 version, the target and the runtime's sources: a release ships it prebuilt as
 `share/avin/lib/<target>/libavinrt-<target>-<key>.a`,
 and otherwise it is built into `runtime/` in the user's cache, so a program that reaches no Sysl
-binding is built without Sysl. It contains:
+binding is built without Sysl. One built there is `libavinrt-<target>-<key>-<tools>.a`, whose second
+key is of the Sysl and the clang that built it, so it is linked only while the same ones would build
+it. Each is told by its file (its path through links, its size and the time it was written), so a
+build whose archive is there starts nothing to ask; the executables `avin run` and `avin test` cache are
+keyed by the two as well. It contains:
 
 - program entry, arguments and exit status;
 - the collector interface over `sh.sysl.gc` — heap setup and growth, collect-on-pressure, a
@@ -826,7 +843,8 @@ open classes, impl-added methods and trait defaults keep their meaning:
   the call's position. An instance at other type arguments is left out unless variance lets it be seen
   as the receiver's: the `Vector[Any]` a call of `println` makes never reaches a call on a
   `Vector[int]` or a `Vector[string]`, and a `Vector[Dog]` reaches one on a `Vector[Animal]`. It is the
-  test that decides which method tables have an entry for the call at all. A trait with one implementing class, or an open class no subclass overrides, needs no
+  test that decides which method tables have an entry for the call at all. It is made once for each
+  instance of the receiver's class or trait, whichever types are seen as that instance. A trait with one implementing class, or an open class no subclass overrides, needs no
   table load. A boxed value's descriptor belongs to no class or data type, so it always counts as a
   method of its own.
 - **Guarded.** Otherwise, when the descriptors of the types the receiver's exact static type admits
@@ -1161,7 +1179,11 @@ body for the type (`derive_through_template`), declared in the template's file s
 names resolve as the template's do, and carrying a `DeriveSite` that names the type, its unit and
 the entry. The impl's type parameters are the type's, by position, each bounded by the trait and
 renamed to a name no source can spell, so the template's `T`, `Writer` or any other name it uses
-means what its author meant whatever the type calls its parameters. The type gains its shape, as
+means what its author meant whatever the type calls its parameters. Once every conformance is known,
+and before any type argument is held to a bound, the bounds the fields do not need are dropped
+(`settle_derived_bounds`): every such impl starts with none, and gains the ones its fields fall short
+without, until no impl gains any, which is the least set and settles types that hold each other. The
+type gains its shape, as
 private module values of its module. A template is checked once over its `T`; in each impl made
 from it, every call of a member of `Shaped` on `T` is replaced by code written for the type's
 variants and fields (`shaped_call`), checked in the type's file, and what goes wrong in the impl is
@@ -1284,7 +1306,7 @@ runtime flushes what the program has written to standard output first, so no out
 writes the message and stops.
 
 A thread that runs out of stack stops the program the same way, with `avin: trap: stack overflow`
-and no place. The runtime's C handler (`runtime/avin/rt/__posix__/stack_guard.c`) is installed by
+and the name of the function it was in, with no place. The runtime's C handler (`runtime/avin/rt/__posix__/stack_guard.c`) is installed by
 each thread before it runs Avin code, on the main thread when the runtime starts and on a started
 thread before its closure runs, and removed when that closure returns. Installing it records the
 lowest address of the thread's own stack, read from the operating system, and gives the thread an

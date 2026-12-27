@@ -307,6 +307,17 @@ long long as_wait_named(const as_named *n, int timeout_ms) {
     return as_named_length(n);
 }
 
+int64_t as_placed(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, bool p, int8_t q, uint8_t r, int16_t s, bool t, as_three u, uint16_t v, as_two w, int8_t x) {
+    int64_t values[] = { a, b, c, d, e, f, g, p, q, r, s, t, u.a, u.b, u.c, v, w.a, x };
+    int64_t h = 0;
+    for (size_t i = 0; i < sizeof values / sizeof *values; i++) h = (h * 31 + values[i]) % 1000000007;
+    return h;
+}
+
+int64_t as_placed_back(int64_t (*f)(void *ud, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, bool p, int8_t q, uint8_t r, int16_t s, bool t, uint16_t v, int8_t x), void *ud) {
+    return f(ud, 1, 2, 3, 4, 5, 6, true, -128, 255, -32768, false, 65535, 127);
+}
+
 int32_t as_wait_event(as_event e, int timeout_ms) {
     if (aa_wait_flag(timeout_ms) != 1) return -1;
     return e.i;

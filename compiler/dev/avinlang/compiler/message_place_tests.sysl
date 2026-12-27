@@ -1,0 +1,66 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// Where the errors about a C prototype, a `require` written as a call and a value shared with a
+// thread point: at the part that is wrong, not at what holds it.
+
+/** The diagnostics `avin check` renders for `text`, or "" when it compiles. */
+private placed_diagnostics(text: string) -> string = lower_source(repository_toolchain(), source_of("test.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> d
+
+/** The line and the underline an error shows for line `line`, `text`, from `column` for `width`. */
+private underlined(line: usize, text: string, column: usize, width: usize) -> string
+    val number = s"$line"
+    var under = ""
+    for _ in 1..<column do under = under + " "
+    for _ in 0..<width do under = under + "^"
+    var pad = ""
+    for _ in 0..<number.bytes.len do pad = pad + " "
+    s"$number | $text\n$pad | $under\n"
+
+private assert_underlined(program: string, line: usize, text: string, column: usize, width: usize)
+    val rendered = placed_diagnostics(program)
+    if !rendered.contains(underlined(line, text, column, width)) then panic(s"expected\n${underlined(line, text, column, width)}in\n$rendered")
+
+@test("a C prototype with other parameters than its binding is marked itself, not the function's name")
+prototype_marked()
+    val proto = "@c(\"long labs(long x, int y)\")"
+    assert_underlined(proto + "\nlabs(x: long) -> long\n\nmain() = println(labs(1))\n", 1, proto, 4, 26)
+
+@test("`require(…)` is marked whole wherever it is misplaced: at the head of a body, after a statement, or as a body")
+require_marked_whole()
+    val head = "  require(n > 0)"
+    assert_underlined("f(n: int) -> int\n" + head + "\n  n\n\nmain() = println(f(1))\n", 2, head, 3, 14)
+    val late = "  require(n > 0, \"positive\")"
+    assert_underlined("f(n: int) -> int\n  println(n)\n" + late + "\n  n\n\nmain() = println(f(1))\n", 3, late, 3, 26)
+    val body = "f(n: int) = require(n > 0)"
+    assert_underlined(body + "\n\nmain() = f(1)\n", 1, body, 13, 14)
+
+@test("a value a thread may not share is marked where the lambda uses it")
+shared_value_marked()
+    val head = "import avin.threads.spawn\nimport avin.collections.mutable.Map as MutableMap\n\n"
+    // A captured `var`, read or assigned.
+    val step = "    n += 1"
+    assert_underlined(head + "main()\n  var n = 0\n  spawn(() ->\n    println(\"x\")\n" + step + "\n  ).join()\n", 8, step, 5, 6)
+    val read = "    println(n)"
+    assert_underlined(head + "main()\n  var n = 0\n  spawn(() ->\n    println(\"x\")\n" + read + "\n  ).join()\n  n = 1\n", 8, read, 13, 1)
+    // A mutable collection.
+    val put = "    m(\"k\") = 1"
+    assert_underlined(head + "main()\n  val m = MutableMap[string, int]()\n  spawn(() ->\n    println(\"x\")\n" + put + "\n  ).join()\n", 8, put, 5, 1)
+    // Inside a lambda in it.
+    val inner = "    val g = () -> m.size"
+    assert_underlined(head + "main()\n  val m = MutableMap[string, int]()\n  spawn(() ->\n" + inner + "\n    println(g())\n  ).join()\n", 7, inner, 19, 1)
+
+@test("module-level state a thread may not reach is marked at the call that leads to it, or where the lambda reads it")
+shared_state_marked()
+    val head = "import avin.threads.spawn\nimport avin.collections.mutable.Map as MutableMap\n\nval shared = MutableMap[string, int]()\ncount() -> int = shared.size\ndeep() -> int = count() + 1\n\n"
+    val call = "    println(deep())"
+    assert_underlined(head + "main()\n  spawn(() ->\n    println(\"x\")\n" + call + "\n  ).join()\n", 11, call, 13, 6)
+    val read = "    println(shared.size)"
+    assert_underlined(head + "main()\n  spawn(() ->\n    println(\"x\")\n" + read + "\n  ).join()\n", 11, read, 13, 6)
+    // A function passed by its name is marked where it is passed.
+    val named = "  spawn(deep).join()"
+    assert_underlined(head + "main()\n" + named + "\n", 9, named, 9, 4)

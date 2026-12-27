@@ -181,6 +181,12 @@ long long as_wait_named(const as_named *n, int timeout_ms);
 int32_t as_wait_event(as_event e, int timeout_ms);
 double as_wait_glyphs(const as_glyph *glyphs, int count, int timeout_ms);
 
+/* Narrow values past the argument registers, scalars and structs, each weighed by its place:
+ * `as_placed` folds `(h * 31 + x) % 1000000007` over its arguments in order, a struct's fields one by
+ * one, and `as_placed_back` calls `f` with narrow values of its own and answers what `f` does. */
+int64_t as_placed(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, bool p, int8_t q, uint8_t r, int16_t s, bool t, as_three u, uint16_t v, as_two w, int8_t x);
+int64_t as_placed_back(int64_t (*f)(void *ud, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, bool p, int8_t q, uint8_t r, int16_t s, bool t, uint16_t v, int8_t x), void *ud);
+
 /* Structs no mirror matches, for the header check. */
 typedef struct { int32_t a; int32_t b; } as_pair;
 typedef struct { char a; char hidden; int32_t c; } as_hidden;

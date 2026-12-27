@@ -1,0 +1,115 @@
+module avin.rt
+
+import sysl.fs.{IoError, from_errno}
+import sysl.signal.{Listener, listen}
+import sysl.sync.*
+import sysl.threads.SleepLock
+
+// Watching for signals, for `avin.signal`. Sysl's handler counts each arrival, which is all that runs
+// as a signal arrives, and a watch owns a descriptor that becomes readable then (`sysl.signal.listen`).
+// A thread waits for it as it waits for a socket, on the runtime's poller, through a `select`; so a
+// signal wakes its waiter at once, whatever the main thread is doing, and nothing runs until one comes.
+//
+// A signal comes from outside the program, so a wait for one keeps the deadlock check (`diagnostics.sysl`)
+// quiet as a socket's does. A watch in the background is one the program's work does not depend on: its
+// descriptor is marked so on the poller (`mark_signal`), and a lightweight thread's wait for it, with
+// the wait's time limit, is left out of the check and of its report. The main thread's own wait is
+// counted whichever watch it is for: a program whose main thread waits for a signal asked to.
+
+private extern "avin_rt_signal_ignored" c_signal_ignored(sig: i32) -> i32
+private extern "avin_rt_signal_silence" c_signal_silence() -> i32
+private extern "avin_rt_signal_default" c_signal_default(sig: i32) -> unit
+private extern "avin_rt_signal_silence_end" c_signal_silence_end(fd: i32) -> unit
+
+/** One more than the highest signal number of any platform. */
+private const SignalLimit: usize = 65
+
+// How many open watches that are not in the background hear each signal, and the lock that keeps the
+// count still while a signal's default action is taken.
+private var asked_lock: SleepLock = SleepLock.new()
+private var asked: [65]u32
+
+/** A signal being watched. */
+struct SignalWatch
+    sig: int
+    background: bool
+    /** What hears the signal, or none once the watch is closed or where the signal is ignored. */
+    private listener: Option[&Listener]
+    /** The descriptor that becomes readable when the signal arrives, or -1 once the watch is closed. */
+    private desc: int
+    /** Whether the signal has been seen to arrive and has not been taken. */
+    private came: bool
+
+    /** Whether the signal has arrived since the last `take`, leaving it to be taken. */
+    arrived(*self) -> bool
+        self.listener match
+            Some(l) -> if l.take() then self.came = true
+            None -> ()
+        self.came
+
+    /** Whether the signal has arrived since the last `take`, marking every arrival so far seen. */
+    take(*self) -> bool
+        val came = self.arrived()
+        self.came = false
+        came
+
+    /** The descriptor to wait on, or -1 once the watch is closed. */
+    descriptor(self) -> int = self.desc
+
+    /** Stops watching. The signal does what it did before once nothing watches it; one that arrived
+     * until then is still there to take. */
+    close(*self)
+        if self.desc < 0 then return
+        // Before the descriptor is closed, since its number may be another's at once.
+        mark_signal(self.desc, NoSignal)
+        self.listener match
+            Some(_) ->
+                if !self.background then count_asked(self.sig, false)
+                _ = self.arrived()
+                self.listener = None
+            None -> c_signal_silence_end(self.desc)
+        self.desc = -1
+
+    /** Has the signal act on the program as it does on one that does not watch it, and answers whether
+     * it did, where the program goes on after it. It does not where the program was told to ignore the
+     * signal, once the watch is closed, or, for a watch in the background, while another that is not
+     * hears the signal. */
+    act(self) -> bool
+        if self.listener.is_none() then return false
+        asked_lock.lock()
+        val act = !self.background || asked[self.sig] == 0
+        if act then c_signal_default(self.sig)
+        asked_lock.unlock()
+        act
+end SignalWatch
+
+impl Drop for SignalWatch
+    drop(*self) = self.close()
+
+private count_asked(sig: int, more: bool)
+    asked_lock.lock()
+    if more then asked[sig] += 1 else asked[sig] -= 1
+    asked_lock.unlock()
+
+/** Whether an open watch that is not in the background hears `sig`. */
+signal_asked(sig: int) -> bool
+    if sig < 0 || usize(sig) >= SignalLimit then return false
+    asked_lock.lock()
+    val n = asked[sig]
+    asked_lock.unlock()
+    n != 0
+
+/** Starts watching `sig`, in the background where `background`. A signal the program ignores, as one
+ * started with it ignored does, stays ignored, and the watch never hears it, unless `take_ignored`. */
+signal_watch(sig: int, background: bool, take_ignored: bool) -> Result[&SignalWatch, IoError]
+    if !take_ignored && c_signal_ignored(sig) != 0
+        val silent = c_signal_silence()
+        if silent < 0 then return Err(from_errno(-silent))
+        mark_signal(silent, if background then BackgroundSignal else AskedSignal)
+        return Ok(SignalWatch(sig, background, None, silent, false))
+    val l = listen(sig)?
+    val fd = l.fd()
+    mark_signal(fd, if background then BackgroundSignal else AskedSignal)
+    if !background then count_asked(sig, true)
+    Ok(SignalWatch(sig, background, Some(l), fd, false))
+end signal_watch

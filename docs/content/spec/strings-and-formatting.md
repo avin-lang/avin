@@ -390,7 +390,8 @@ writeDebugged[T: Debug](out: Writer, value: T, spec: FormatSpec)
   by its type's own `Display`, or by the type's name for a type with none, so `println(pet)` with
   `pet: Pet`, `println(xs)` with `xs: Seq[int]` and `println(Cat())` for a class with no `Display` all
   print, the last as `Cat`, and a function value as `<function>`; `println(1, pet, xs)` writes
-  `1, Cat, [1, 2, 3]`. A sequence is one argument: `println(xs)` prints it whole, and only `xs*`
+  `1, Cat, [1, 2, 3]`. A `data` type that has no `Display` because a field has none is shown with its
+  fields, each in the same way: `Owner(ada, Cat)`. A sequence is one argument: `println(xs)` prints it whole, and only `xs*`
   spreads it into the repeated parameter, where it has to be a sequence of `Any` or of references
   (`words*` with `words: Seq[string]`), since a number is never boxed inside a container. As a
   value, `println` is a `(Vector[Any]) -> unit`. Printing costs what any `Any` parameter does: a

@@ -107,7 +107,7 @@ start first.
 ## Unicode properties
 
 The properties beyond the general category answer from tables generated from the Unicode Character
-Database 17.0.0, the version the general categories come from, by `scripts/unicode_tables.avin`;
+Database 18.0.0, the version the general categories come from, by `scripts/unicode_tables.avin`;
 a table is read the first time a pattern names it. The categories and scripts are those
 [`avin.unicode`](/spec/system-library/#character-properties) answers.
 
@@ -124,7 +124,7 @@ of them.
 **Binary properties** after `Is`: `Alphabetic`, `Ideographic`, `Letter`, `Lowercase`, `Uppercase`,
 `Titlecase`, `Punctuation`, `Control`, `White_Space`, `Digit`, `Hex_Digit`, `Join_Control`,
 `Noncharacter_Code_Point`, `Assigned`, `Emoji`, `Emoji_Presentation`, `Emoji_Modifier`,
-`Emoji_Modifier_Base`, `Emoji_Component`, `Extended_Pictographic`, and `Word` (alphabetic
+`Emoji_Modifier_Base`, `Emoji_Component`, `Extended_Pictographic`, `Modifier_Combining_Mark`, and `Word` (alphabetic
 characters, marks, decimal digits, connector punctuation and the two joiners); `Hex_Digit`,
 `Join_Control`, `White_Space` and `Noncharacter_Code_Point` are also written without their `_`. After them come the POSIX classes over Unicode, which `U` gives the
 names without `Is` too: `Alpha` is `Alphabetic`, `Lower` and `Upper` are `Lowercase` and

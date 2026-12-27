@@ -186,9 +186,12 @@ class Command private (
   followedBy(next: Command) -> Command = joined(Joined(self, Always, next))
 
   // Runs the command with the program's own streams, waits for it, and answers how it ended. A
-  // status other than success is a value; the `Err` is a command that could not be started.
+  // status other than success is a value; the `Err` is a command that could not be started. A program's
+  // name, an argument, a variable, a directory or a redirection's file that holds a zero byte is that
+  // `Err`, whichever part of the command has it, and no part is then started.
   run() -> Result[ExitStatus, IoError]
     unpipedFor("run")
+    withoutZeroBytes()?
     val job = launch(Context.outermost(Track()), Streams.own())?
     job.finish()
     job.outcome()
@@ -198,6 +201,7 @@ class Command private (
   // but success is `Failed(status)`, and the output is then dropped.
   output() -> Result[string, CommandError]
     unpipedFor("output")
+    withoutZeroBytes().mapErr(e -> Io(e))?
     val dir = fs.createTempDir("avin-output").mapErr(e -> Io(e))?
     val file = dir + "/output"
     val opened = createFile(file)
@@ -223,6 +227,7 @@ class Command private (
   // output has ended the command is waited for.
   lines() -> Result[Iterator[string], IoError]
     unpipedFor("lines")
+    withoutZeroBytes()?
     val (from, into) = makePipe().mapErr(failed("create a pipe for", describe))?
     // A sequence starts its later parts as its earlier ones end, which has to happen while the
     // output is read, so a command holding one is started and driven on a thread of its own, which
@@ -262,6 +267,7 @@ class Command private (
   // Starts the command and answers at once, with the `Child` it is waited for and stopped by, and
   // whose `stdin()`, `stdout()` and `stderr()` are the pipes the command asked for.
   start() -> Result[Child, IoError]
+    withoutZeroBytes()?
     val track = Track()
     if not piped()
       return launch(Context.outermost(track), Streams.own()).map(job ->
@@ -319,6 +325,38 @@ class Command private (
   private unpipedFor(method: string)
     if piped()
       fail(s"`$method()` hands over no pipe, and the command asks for one: start it with `start()`, whose `Child` answers its pipes")
+
+  // The `Err` a command answers, before any part of it starts or any file is opened, where a text it
+  // hands to the system holds a zero byte: the system reads a text only up to one, so it would run
+  // with another text than the one given.
+  private withoutZeroBytes() -> Result[unit, IoError] = zeroByte(None, []) match
+    Some(e) -> Err(e)
+    None -> Ok(())
+
+  // The first such text of the command's parts, which run in `outerDir` and with `outerEnv` beneath
+  // their own settings, as an error.
+  private zeroByte(outerDir: Option[string], outerEnv: Vector[EnvEdit]) -> Option[IoError]
+    var found: Option[IoError] = None
+    feed match
+      InputFrom(file) -> found = zeroByteInFile(file, "standard input")
+      _ -> ()
+    sink match
+      OutputTo(file, _) -> found = found.orElse(zeroByteInFile(file, "standard output"))
+      _ -> ()
+    errors match
+      ErrorsTo(file, _) -> found = found.orElse(zeroByteInFile(file, "standard error"))
+      _ -> ()
+    if found.isDefined then return found
+    val within = dir.orElse(outerDir)
+    val edits = outerEnv ++ env
+    shape match
+      Program(program, args) ->
+        zeroByteInProgram(program, args)
+          .orElse(zeroByteIn(within.getOrElse(""), "the directory to run it in", program))
+          .orElse(zeroByteInEdits(edits, program))
+      Piped(from, into) -> from.zeroByte(within, edits).orElse(into.zeroByte(within, edits))
+      Joined(first, _, second) ->
+        first.zeroByte(within, edits).orElse(second.zeroByte(within, edits))
 
   // The programs the command runs, for an error to name: `ls`, `ls | wc`, `make && ./app`.
   private describe -> string = shape match
@@ -767,6 +805,58 @@ private data EnvEdit
   SetVar(name: string, value: string)
   RemoveVar(name: string)
   ClearVars
+
+// The error running `program` answers where `text`, which the message calls `what`, holds a zero byte.
+// The message says where the byte is and shows nothing of the text, which may be a secret.
+private zeroByteIn(text: string, what: -> string, program: string) -> Option[IoError]
+  val at = text indexOf '\u{0}'
+  if at < 0 then None
+  else Some(IoError(io.Other(s"$what holds a zero byte at byte $at"), "run", program))
+
+// `zeroByteIn` for the program's name, which the message then leaves out, and its arguments, which it
+// counts from 1.
+private zeroByteInProgram(program: string, args: Vector[string]) -> Option[IoError]
+  val name = zeroByteIn(program, "the program's name", "")
+  if name.isDefined then return name
+  for i in 0..<args.length
+    val found = zeroByteIn(args(i), s"argument ${i + 1}", program)
+    if found.isDefined then return found
+  None
+
+// `zeroByteIn` for an environment variable set to `value`: its name, then its value, which the
+// message names the variable of.
+private zeroByteInVar(name: string, value: string, program: string) -> Option[IoError] =
+  zeroByteIn(name, "the name of an environment variable", program)
+    .orElse(zeroByteIn(value, s"the value of the environment variable `$name`", program))
+
+// `zeroByteInVar` for the variables `edits` leave set: one a later edit sets again, removes or clears
+// away is not handed to the program.
+private zeroByteInEdits(edits: Vector[EnvEdit], program: string) -> Option[IoError]
+  for i in 0..<edits.length
+    edits(i) match
+      SetVar(name, value) ->
+        val found = zeroByteInVar(name, value, program)
+        if found.isDefined and not edits.drop(i + 1).exists(later -> replaces(later, name))
+          return found
+      _ -> ()
+  None
+
+// Whether `edit` undoes an earlier setting of the variable `name`.
+private replaces(edit: EnvEdit, name: string) -> bool = edit match
+  SetVar(other, _) -> other == name
+  RemoveVar(other) -> other == name
+  ClearVars -> true
+
+// The error opening `file` for a command's stream, `stream`, answers where its name holds a zero byte.
+private zeroByteInFile(file: string, stream: string) -> Option[IoError]
+  val at = file indexOf '\u{0}'
+  if at < 0 then None
+  else
+    Some(IoError(
+      io.Other(s"its name holds a zero byte at byte $at"),
+      "open",
+      s"the file for $stream",
+    ))
 
 // The variables a program is started with and whether the running program's are passed on beneath
 // them. Setting and removing alone leave the running program's environment to Sysl; once the edits

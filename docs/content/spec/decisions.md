@@ -65,13 +65,15 @@ a decision changes, this page and the chapter change together.
 - An abstract method is a method without a body, allowed only in an `abstract` class; an abstract
   class cannot be instantiated, and every concrete subclass implements each abstract method.
 - A call through a receiver whose static type is an `open` or `abstract` class reaches the override
-  of the object's class; a call through a final class's type, and `super.m()`, are direct.
+  of the object's class; a call through a final class's type, and `super.m()`, are direct. `super`
+  names a trait's default as well as a superclass's method (settled by the user 2026-12-25, below).
 - `if` and `match` branches yielding different classes join to their nearest common superclass;
   where they have none, to the expected type when both conform to it, such as a trait.
 - A class implementing a trait's method marks it `override`, whether the trait's method is abstract
   or has a default body, as an override of a superclass's method is marked. A trait's methods are
   public. A trait may override a default of a trait it requires, marked `override` and with a body;
-  in every type conforming to it, its body replaces the default. Redeclaring a required trait's
+  in every type conforming to it, its body replaces the default, of each required trait that has the
+  method. Redeclaring a required trait's
   method without `override` is an error.
 - A class conforms to a trait once: two different type argument lists for one trait, reached by any
   paths, are an error. A trait's own default bodies count as inherited implementations, so a
@@ -969,15 +971,15 @@ Settled by the user on 2026-11-04:
   or a literal's items two columns in and a parameter list's four, a comma after the last item, the
   closing bracket on its own line; a list the source wrote one item
   per line stays so, except that a broken sequence or set literal of short, simple items is filled
-  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's value with no list to break is broken before its loosest operators
-  as continuation lines, though only after the last `then`, `elif` or `else` of a one-line `if`
+  as many to a line as fit, and so is a call's or tuple's list of short literals too long for its line (settled 2026-12-16, branch `fmt-pack-literals`); a binding's or an assignment's value, a body and an expression are broken before their loosest operators
+  as continuation lines before anything inside an operand is (settled 2026-12-26, branch `fmt-layout-0087`), though only after the last `then`, `elif` or `else` of a one-line `if`
   (a line after an `if`'s test is its block, so a test and an earlier branch stay whole). A one-line
   `if`, `while` or `for` statement too wide for its line goes in block form first, a definition's,
   binding's or `match` arm's body goes on the line under its `=` or `->` before any list is broken,
   and brackets holding one short item are never broken (Proposed, under [Proposed](#proposed)). A comma
   is added after the last item of a list broken one item per line (not a filled one, and not in
-  parentheses holding one item), and one before a closing bracket on the same line is left out but
-  in a tuple of one item, `(x,)`; an `else if` in a chain put in block form is written `elif`
+  parentheses holding one item), and one before a closing bracket on the same line is left
+  out; an `else if` in a chain put in block form is written `elif`
   (Proposed, under [Proposed](#proposed)); the formatter keeps every other token and
   refuses a file that does not parse; its result parses to the same syntax tree.
 
@@ -2915,7 +2917,7 @@ their words are reserved.
 - Settled on the user's delegation 2026-11-05 (built on branch `unicode-identifiers`): **Names in any script** (branch `unicode-identifiers`, 2026-11-05; [names](/spec/declarations/#names)).
   A name starts with a character of Unicode's `XID_Start` or `_` and continues with `XID_Continue`
   (UAX #31, the Unicode identifier rule), at the Unicode version the compiler's tables were cut
-  from (17.0.0). Why: domain vocabulary is written in the programmer's own language, and the XID
+  from (18.0.0). Why: domain vocabulary is written in the programmer's own language, and the XID
   properties are the ones designed to be stable under normalization and across Unicode versions.
   Alternatives weighed: ASCII only (what the lexer had; refuses `größe` for no reason a reader
   could guess); any non-ASCII character that is not a space (admits emoji, arrows and operators
@@ -4052,6 +4054,14 @@ spelling is better, as each entry says.
   - **Visibility**: a shared name is seen from another module where any of its types is public, and
     a private type's variant is left out there, so where only one type is public its variant needs
     no deciding (`signals.Stop`). Where all are private the name is private to its module.
+    Proposed (branch `shared-variant-names`): the same holds of a name declarations of different
+    kinds share, a type and another type's variant, or a type and a module-level value or function:
+    it is importable where one of them is public, reaches only the public ones, and a use that needs
+    a private one is told so. Each kind's privacy is its own, so the order of declaration never
+    matters. Why: a private declaration should not take a public one's name from the module's
+    readers, nor a public one uncover a private one. *Alternative*: refusing the shared name in one
+    module, which would break mirrors that need it. An import of such a name means each public
+    declaration of it to an editor.
   - Machines: two machines' states, and a state and an event's variant, may share a name, by the same
     rule (amending the settled machine entry above). An arm's result is its own `State`, `handle`'s
     argument the event type, so machine code needs nothing written.
@@ -4913,7 +4923,8 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   stays in `avin.process` beside the process ids it takes. Alternatives: the POSIX short names
   (`TERM`), against Avin's naming; a `data Signal` (a closed set, while numbers are open, and
   `ExitStatus.Signalled` speaks `int`); a wake from the handler through the scheduler, which needs a
-  runtime handler that is async-signal-safe, for a latency no program has needed yet.
+  runtime handler that is async-signal-safe, for a latency no program has needed yet. **Replaced**
+  (branch `signal-wait`, [proposed](#proposed)): a signal wakes its waiter, with no look in between.
 
 - Settled on the user's delegation 2026-11-06 (branch `nested-literal-typing`): **A number literal nested in an argument takes the
   numbers the other arguments decide** ([generics](/spec/generics/#inference)). An argument that is
@@ -5516,6 +5527,13 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   longer add "expected int, found (<error>) -> <error>" or "the branches agree on no type". Why: the
   second message only repeats the first in worse words. Alternative weighed: keeping the function of
   errors, which is what a written lambda's unknown parameter still gives.
+- Settled on the user's delegation 2026-12-26 (branch `error-once`): **a placeholder lambda whose types nothing gives is one error, at its
+  first `_` with no type**, however many `_` it has, and the lambda it shows written out has a parameter
+  for each, with the type of any that is known: `(x: int, y: int) -> body` for `_ + _`. A second `_`
+  held to a bound of its own is still told of it, and a lambda's named parameters are an error each. Why:
+  the mend is one, writing the lambda out, while a named parameter is given its type where it stands.
+  Alternatives weighed: an error at each `_`, which repeats one message; and dropping equal messages when
+  a file's errors are shown, which would hide one fault made in two places.
 - Settled on the user's delegation 2026-12-17 (branch `partial-infer`): **a partial application needs no declared type.**
   A `val` or `var` with no declared type whose value is a call with a `_` alone as an argument,
   `val add5 = add(5, _)`, is a placeholder lambda; each `_` is an unknown that its use as the
@@ -7140,6 +7158,18 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Alternatives: the difference in lowering's state before and after each instance (state is keyed by
   the checker's indices, which an edit moves); a module's whole lowered program (a change anywhere
   in the module loses all of it).
+- Settled on the user's delegation 2026-12-27 (built on branch `lowered-cache-reach`): **The functions lowering makes, closure entries
+  and bindings go on having no lowered entry** ([the instance cache](/compiler/#incremental-builds)).
+  Measured on a program of 81,283 instances: the 36,266 with none are the equality, hash, display and
+  debug functions of type records (31,000), the structural equality and hash, the bindings and the
+  closure entries, and lowering all of them takes 3 s of a 53 s lowering, about 0.08 ms each, where
+  reading an entry back takes about 0.16 ms. No instance that an entry can hold was without one. WHY:
+  an entry for them would make a rebuild slower and the cache larger. What the rest of the time went
+  to was asking whether each type with a method table has the type of each receiver a call goes
+  through; the question is now asked of the instance of the receiver's class or trait a type is seen
+  as, once for all the types seen as it, and answered by comparing the two where their arguments are
+  types no other type is seen as inside another. Alternatives: an entry for each (measured slower);
+  keeping the answers between builds (they are the whole program's, and an edit adds types).
 - Settled on the user's delegation 2026-11-11 (built on branch `instance-cache`): **Only the program's functions with bodies get lowered
   entries.** Closure entries, bindings and the functions lowering makes (equality, hashing, rendering,
   adapters, C callbacks) are lowered every build; every function gets a text entry. WHY: they are
@@ -7746,7 +7776,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Map` needs no change), and each concrete map overrides it with its own kind, so a call through
   `Map` answers maps of the receiver's kind. Sets keep `Iterable`'s `(Vector, Vector)` through
   `Set`, since a set is not a vector and `Set` cannot narrow it; the own-kind set `partition`
-  stays on the concrete types. Alternatives weighed: a `Set.partition` answering `(Set, Set)`
+  stays on the concrete types (amended below, branch `tour-wishes`: `Set` declares it too).
+  Alternatives weighed: a `Set.partition` answering `(Set, Set)`
   (conflicts with `Iterable`'s result, which is not a supertype of it). Alternatives weighed
   originally: trait methods answering `(Map, Map)` (the concrete type then could not
   narrow the result); two `filter` calls (calls `p` twice, which a predicate with an effect
@@ -7886,6 +7917,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   converts, and such a call read the one layout as the other. *Alternatives*: refusing the value
   itself too (a number at the head of a `List[Any]` is what `::` is for); rebuilding the collection (an
   allocation and a copy nothing in the source shows).
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
+  **an instance of a generic type is seen as another only where every union the type makes with its
+  parameter keeps its layout.** With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a
+  `D[string]` is no `D[Any]`; the unions counted are those of the fields, the parents, the methods in the
+  method table and the generic types these name. The error names the union and the value to build. *Why*:
+  a view passes the value unchanged, so an `int` was read as a `long`, and a tag as a pointer.
+  *Alternatives*: rebuilding the value where it is passed (an allocation and a new identity nothing in
+  the source shows, and impossible inside a collection or behind a trait); refusing `T | X` in a
+  covariant type (refuses the many views that are sound); one layout for every instance of such a union
+  (every scalar in it boxed).
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`): **the scalar members of a union are numbered by
+  what each is laid out as, then by its own type**, so `Percent | long` and `int | long` have one layout
+  and a `Vector[Percent | string]` is a `Vector[int | string]`. *Why*: a ranged type is laid out as its
+  base everywhere else, and the order of two type names decided whether a view was sound.
+  *Alternatives*: refusing every such view (a rebuild for no change of a bit).
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`): **a union of ranged or predicate types over one
+  type is that type where it is expected**, `val n: int = u` with `u: Percent | Score`. *Why*: the
+  chapter's rule that a union converts where each member does; it was refused.
+- Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`): **a class whose field or table method has an
+  inferred type holding a union with the class's parameter, which no written type of it has, must write
+  that type.** *Why*: how the class's instances are laid out must be known before any body using them is
+  checked, and an inferred result is known only after. *Alternatives*: checking every view again at the
+  end (each would have to keep its place, for a case this rare).
 
 - Settled on the user's delegation 2026-11-11 (built on branch `incremental-default`): **The instance cache is on by default** for
   every command that builds: `avin build`, `run`, `test` and `emit-llvm`. `AVIN_INCREMENTAL=off`
@@ -10362,6 +10416,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the section as for a declared one; by-name and positional modes already work this way.
   Alternatives weighed: converting `(Tx) -> R` to `(using Tx) -> R` (a value would change mode by
   being passed).
+- Settled on the user's delegation 2026-12-26 (branch `context-functions`): **a contextual function value thrown away is an
+  error**, where a dropped `Result` is one, and `_ = e` drops it on purpose. Why: a call where a block
+  is expected is the block's body, so `server(host, presets())` with a `presets` that answers a
+  `(using Server) -> unit` compiled and configured nothing, and so did `rule` for `rule()` in a
+  builder's block: with a `unit` result nothing else reports it. Alternatives weighed: passing on a
+  call that answers a function of the expected type (the call would have to be tried before it is known
+  to be a body, twice per level of nested blocks, and a call's meaning would turn on its type); every
+  function value (a method that answers one, called for its effect, would need `_ =`); the warning any
+  other function gets (one rule for all of them, but a builder would go on making a page with parts
+  missing). It is judged where that warning is, each branch and arm by itself, and is the only message;
+  a deferred one, where a `Result` may be dropped, gets the warning.
+- Settled on the user's delegation 2026-12-26 (branch `context-functions`): **a block among overloads.** An overload that takes
+  an argument as it is written is chosen before one that would make it a block's body, whatever the
+  argument is: a number literal, `3 + 4`, `[1, 2]` where the value is a `Vector[long]`. It becomes a
+  body only where no overload takes it as a value. Of several arguments, the overload making fewer of
+  the same ones bodies is chosen; two making different ones bodies are not told apart by this. A lambda's `using` chooses
+  the contextual parameter over the positional one, and its absence the positional. Why: adding a
+  builder overload then changes no call already written, and the mode a lambda writes is the only thing
+  that tells the two parameters apart. Alternatives weighed: reporting each as ambiguous (the lambda
+  has said which it means).
 - Settled on the user's delegation 2026-11-19 (proposed 2026-11-13 on branch `given-design`; to be
   built at step 5 of the plan): **a given does not cross `spawn` by itself**; a
   closure that uses one captures it and is checked as any capture (sendability, no `var`). Why: a
@@ -10924,7 +10998,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-19 (branch `target-keys`): **every cache entry names the
   machine it was built for, in its name and in its key**. A toolchain has a `target` (the compiler's
   own machine unless a build names another). Under `units/`, `shims/`, `cunit/` and `csources/` an
-  entry is `<target>-<key>`; the runtime archive is `libavinrt-<target>-<key>.a`, in the cache and
+  entry is `<target>-<key>`; the runtime archive is `libavinrt-<target>-<key>.a`, in the cache (where
+  branch `runtime-archive-key` puts the key of the tools that built it after that one) and
   shipped as `share/avin/lib/<target>/libavinrt-<target>-<key>.a`; a program's directory under
   `build/` is `<name>-<target>-<key>`, which holds its executables and its instance cache; the key
   hashed into each entry also holds the target, and an executable's record does too. Without a cache
@@ -11250,7 +11325,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   first character, each character after it adding its own width, except that a variation selector 16
   after an emoji, or a skin tone, makes it 2, two regional indicators are one flag of 2, and a
   pictograph a zero-width joiner joins adds nothing. The table is generated from
-  the Unicode Character Database 17.0.0 (the version `sysl.unicode` answers with) by
+  the Unicode Character Database 18.0.0 (the version `sysl.unicode` answers with) by
   `scripts/display_width_table.avin` into `library/avin/display_width_table.avin`, about 3 KB of
   base-32 runs decoded on the first character beyond ASCII; ASCII is answered without it. Choices,
   each with its rationale and the alternatives weighed:
@@ -12675,9 +12750,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   collection literal against every candidate first (a literal that fits as it stands would then
   choose differently than it did).
 - Settled on the user's delegation 2026-11-24 (branch `idna`): **Internationalized domain names are
-  `avin.net.idna`, in Avin, from tables of Unicode 17.0.0, and a `Url` holds a host beyond ASCII in
+  `avin.net.idna`, in Avin, from tables of Unicode 18.0.0, and a `Url` holds a host beyond ASCII in
   its ASCII form** ([system library](/spec/system-library/#internationalized-domain-names)).
-  - **Unicode 17.0.0**, the version `string.normalize` answers from (its utf8proc), so a name is
+  - **Unicode 18.0.0**, the version `string.normalize` answers from (its utf8proc), so a name is
     mapped by the same database it is normalized by. Alternatives: the latest IDNA table with an
     older normalizer (a mapped character could then come out of NFC unnormalized), or binding a C
     library (macOS ships none for UTS #46; libidn2 is IDNA2008 without UTS #46's mapping by
@@ -15243,14 +15318,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Settled on the user's delegation 2026-11-15 (branch `real-bits-normalize`): **Unicode
   normalization is `string.normalize(form: NormalizationForm)` and `isNormalized(form)`, the forms
   `Nfc`, `Nfd`, `Nfkc`, `Nfkd`** ([types](/spec/types/#normalization)). `NormalizationForm` mirrors
-  `sysl.unicode.Form`, so the data is utf8proc's Unicode 17.0.0, the database `char`'s methods and
+  `sysl.unicode.Form`, so the data is utf8proc's Unicode 18.0.0, the database `char`'s methods and
   `avin.regex` already answer from, and no table is generated or carried for it; a mirror's
   variants must have the Sysl names, and `Nfc` is also how Avin spells an acronym in a name
-  (`Utf8Error`, `TlsStream`), so the brief's `NFC` became `Nfc`. A code point unassigned in 17.0.0
+  (`Utf8Error`, `TlsStream`), so the brief's `NFC` became `Nfc`. A code point unassigned in 18.0.0
   is left alone (utf8proc's `STABLE`). A string of ASCII characters only is answered without
   crossing into Sysl, since it is in every form; `isNormalized` normalizes and compares rather than
   using the quick-check property, which utf8proc does not expose. Tested against every line of
-  `NormalizationTest.txt` 17.0.0 (committed as `tests/fixtures/unicode/NormalizationTest.txt`,
+  `NormalizationTest.txt` 18.0.0 (committed as `tests/fixtures/unicode/NormalizationTest.txt`,
   1 MB with the character-name comments removed; the original's SHA-256 is in the test) and every
   code point its part 1 does not list. Alternatives weighed: variants `NFC` … (refused by the
   mirror, and against the naming rule); four methods `toNfc` … (four names for one operation with
@@ -15879,8 +15954,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   to standard error and exits with 1, the status of a run with a failing test (2 stays the status of
   a command that is not well formed) ([tests](/spec/declarations/#tests)). A filter that selects only
   ignored tests selected them and passes; with no filter, a program without tests still reports
-  `running 0 tests` and passes; a filter given to a program without tests matches nothing. `avin
-  test` takes one filter, a second being refused with the usage, so there is no rule for several.
+  `running 0 tests` and passes; a filter given to a program without tests matches nothing. What
+  several filters do is settled apart (branch `test-filters`).
   Why: a filter that matched nothing printed `0 passed` and exited 0, so a mistyped filter in a
   script or a gate read as a green run that had tested nothing; reported by programs written in
   Avin. It replaces "a filter found nowhere runs nothing and passes", which branch
@@ -16553,7 +16628,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   interpolation, and a line that cannot be made to fit stays long. A list the source wrote one item
   per line stays so though it fits, with or without the comma; a list on one line that fits stays
   on it, a comma after its last item left out (kept until branch `fmt-tuple-comma`, 2026-12-22).
-  The comma is not added in parentheses holding one item (`(x,)` is a one-item tuple), nor to a
+  The comma is not added in parentheses holding one item (`(x,)` is refused), nor to a
   filled literal, which keeps the source's. The parser now
   takes a comma after a repeated parameter, the last in its list (`f(xs: int*,)`), which it refused,
   so a parameter list ending in one can be broken. Two instabilities a narrower width exposed are
@@ -16684,6 +16759,116 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Settled on the user's delegation 2026-12-26 (branch `command-zero-byte`; [commands](/spec/system-library/#commands)): **a text holding
+  a zero byte is refused where it would be handed to the system or to a C library, which reads it
+  only up to that byte.** A `Command` and `process.exec` answer an `IoError` of kind `Other`,
+  `TlsStream` a `Handshake` error for a host's name, and `sqlite.open` a `Misuse` for a path. A
+  path given to `avin.fs`, a socket's path, a host to resolve and a time zone's name are refused
+  too, each with its function's own error.
+  - **The whole command is looked through before any of it starts**, so a later part's text refuses
+    the command though that part might not have been reached. A variable a later edit sets again or
+    drops is not looked at. WHY: the text is wrong whatever the parts before it do, and a pipeline
+    half started, or a file emptied for a command that never ran, is harder to put right.
+    ALTERNATIVES: refusing each part as its turn comes, as a program that is not there is.
+  - **The message names the text and the byte's place, and shows none of it.** WHY: an argument or a
+    variable's value may be a secret. ALTERNATIVES: showing the text up to the byte, or escaped.
+  - **It is an `Err`, not a trap.** WHY: the text is often data the program was given, and the
+    function already answers a `Result`. ALTERNATIVES: a trap, as at a
+    [C binding's](/spec/c-bindings/) `string` parameter, whose function may have no `Result` to
+    answer with; a kind of its own in `ErrorKind`, which every `match` on kinds would meet.
+
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [tuples](/spec/types/#tuples)): **a tuple has two parts or more,
+  and a comma after the only part in parentheses is refused**, in a value, a type and a pattern.
+  `(3,)` made a tuple whose type could not be written (`(int,)` read as `int`), which had no
+  `Display` and which `(n,)` did not match. A function type of one parameter and a call still take
+  a comma after their last. WHY: one part alone says nothing the part does not, and a comma that
+  changes a value's type is easy to miss. ALTERNATIVES: a one-part type written `(int,)`, with its
+  own impls (a type for one spelling, and a comma left over from an edit changes a program's
+  meaning); reading `(3,)` as `3` (hides a part left out).
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [named tuples](/spec/types/#named-tuples)): **a tuple's parts may
+  have names, `(name: string, age: int)`, which are part of its type and not of its value.**
+  - **Names and order are in the type, and a named tuple is a subtype of the tuple without them.**
+    WHY: names that did not count would let a `(first, last)` pass for a `(last, first)`, the
+    mistake they are there to catch. ALTERNATIVES: names as documentation only; names without an
+    order (the layout would need one of its own, and `.0` would mean nothing).
+  - **A written tuple takes the names expected; one already made does not.** WHY: the literal's
+    parts stand beside the type they fill, while a value from elsewhere is the case a swap hides
+    in. ALTERNATIVE: converting any tuple of the right types, which can still be allowed later,
+    where the reverse would break programs.
+  - **A tuple written where a union is expected takes the names, and its parts' types, of the one
+    member with as many parts.** A trait among the members leaves the tuple to its own parts. WHY: the
+    literal is written beside the type as anywhere else, and a collection literal and `None` take
+    theirs so. ALTERNATIVE: an error asking for the names, or for a `val` of the member's type first.
+  - **Names are erased once a program is checked.** WHY: the conversion to the plain tuple is then
+    free at any depth, a generic function is compiled once, and `Any` holds one kind of pair.
+    COST: a value held as `Any` has no names, it displays as `(Ada, 36)` (a data value displays its
+    fields without names too), and a codec reached through a type argument (`encode(rows)`) sees a
+    tuple, so it writes an array; only a named tuple that is a field of a `data` type or class shows
+    its names, through the field's declared type. ALTERNATIVE: names in the instance and in the run-time type record,
+    which lets `encode(rows)` write objects, and makes the conversion to a plain tuple a copy or a
+    second record for one value. Review with the user: rows written as objects may be wanted enough
+    to pay for that.
+  - **A part's name comes before a method's**, as a data field's does. ALTERNATIVE: refusing names
+    a tuple's methods have (an extension imported later would break a type).
+  - **A pattern with names may leave parts out; one without may not.** WHY: naming the parts says
+    which are meant. ALTERNATIVE: every part always, `age = _` for the rest.
+  - **Names tell no two declarations apart.** Two overloads whose parameter types differ in the
+    names of tuples' parts alone, one of them having none included, are declared twice with the same
+    parameter types, at any depth (`Vector[(a: int, b: int)]` beside `Vector[(c: int, d: int)]`), and
+    so are a companion's `apply` and its constructor, and a method and one it inherits without
+    overriding it. WHY: the two are one function type when the program runs, and a plain tuple passed
+    to either could mean both. ALTERNATIVE: choosing by names at a call (a value that has lost its
+    names would then have no overload, or the wrong one).
+  - **An impl is for a type without names**, so a target with them at any depth is refused, for a
+    trait's impl and for one adding methods; and a trait at type arguments that differ in names alone
+    is one conformance, stated once. A trait's type argument may have names (`class Rows: Source[(name:
+    string, age: int)]`), which its members then have. WHY: a value held as an `Any` or a trait is
+    tested without its names, so two impls could not be told apart. ALTERNATIVE: an impl for one set of
+    names, for values whose static type has them (a value's methods would change where it loses them).
+  - **Members of a union that differ in names alone are refused**, as naming a member twice is. WHY: a
+    value does not say which it is. ALTERNATIVE: reading the union as the plain tuple (the names
+    written would do nothing).
+  - **An override's parameters have the names of the method it overrides, and its result may add names
+    but not change them.** WHY: a caller seeing the overridden method passes a tuple by its names, so
+    another order would exchange the parts unseen; a result with names added is a subtype.
+    ALTERNATIVE: parameters without names in the override, which would be sound (every override's
+    parameter types are the overridden method's own, so this follows the rule there is).
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [shapes](/spec/derivation/#shapes)): **a `FieldType` has
+  `partNames: Option[Vector[string]] = None`, the names of a tuple's parts, its last member, which
+  `text()` writes and which `==`, `hash` and printing leave out, as they do `narrowing`.** WHY: a codec
+  writing a field's row as an object needs the names, and the default leaves every `FieldType(…)`
+  written before compiling. An instance is compiled without the names, so `typeOf` cannot have them, and
+  comparing them would give one type two unequal descriptions, a field's and `typeOf`'s; and a program
+  that never asks carries no code for them (an empty `Vector[string]` in place of `None` added 17
+  functions to one printing a line). COST: each description is one reference longer, and two that
+  `text()` writes differently may be equal.
+  ALTERNATIVES: the name kept in each argument (every type would have an empty one); names compared by
+  `==` (a type met as a field's and as an instance's would be two keys of a map).
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [the editor service](/getting-started/editors/)): **for an editor,
+  a tuple's part is the same part in every tuple of the same names in the same order.**
+  - Its definition is each type written with those names, or each value where no type is; its
+    references are every place naming it; and a rename changes them all. WHY: the names are the type,
+    declared nowhere, and a value goes from any such tuple to any other, so a rename of some would
+    break the program. COST: `x` of two unrelated `(x: int, y: int)`s is renamed in both, under type
+    aliases too, since an alias is seen through; a `data` type keeps them apart. ALTERNATIVE:
+    following each value to the type it came from, which finds one type to go to, and leaves a rename
+    to guess which tuples meet.
+  - Hover shows `age: int  // a part of (name: string, age: int)`, and a comment above a part on a
+    line of its own in the type is its documentation. A part is coloured as a field is.
+  - A rename that would give a tuple the names another of the program has is refused, since the two
+    would become one kind of record.
+  - A field or part changed by `with { x = 1 }` is a use of it, as hover, references and rename see it.
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [narrower types](/spec/contracts/#ranged-and-predicate-types)): **a
+  value of a predicate type is taken apart, and copied with `with`, as its root is**: by a tuple's or a
+  variant's pattern, by a lambda of as many parameters, by `.0` and by a part's name. The copy is of
+  the root, `(low: int, high: int)`, and not of the narrower type. WHY: its operations are its root's,
+  whose results are the root's too, and a copy may break the rule. ALTERNATIVE: a copy of the narrower
+  type, checked as it is made, which may trap where none is written.
+- Settled on the user's delegation 2026-12-26 (branch `named-tuples`; [formatting](/getting-started/)): **a named tuple's type is broken as
+  its values are, one part a line and two columns in**, where a parameter list has four; and comments
+  between its parts keep their places in both. WHY: it is written where values are, inside other types
+  and lists, with no body under it that the extra columns would tell it from. ALTERNATIVE: four columns,
+  as any list of `name: T`.
 - Settled on the user's delegation 2026-12-24 (branch `format-limits`; [`avin.net.redis`](/spec/system-library/#redis)): **RESP
   attributes that directly follow attributes are one level deeper than those, against `maxDepth`.**
   A value keeps its depth after its attributes, as before. WHY: a run of empty attributes
@@ -19617,7 +19802,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   needs the functions as methods of `T`; it lives in `avin.math` beside the functions it names, so
   the core library does not depend on `avin.math`. ALTERNATIVES: `impl Complex[real]` only (no other
   float type could reuse it); putting the trait in the core module. `Float` requires `Field`, so
-  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. `real` gains these as methods where `avin.math` is imported.
+  every `T: Float` reaches the field operations and `Complex[T: Float]` is a field. The methods are also `real`'s own, seen with no import (branch `real-methods`, below).
 - Settled on the user's delegation 2026-12-19 (built on branch `contracts-inherit`; [contracts](/spec/contracts/#inheritance)):
   **an inherited clause is checked again in the inheriting method, as written in its own
   declaration**: by the parameter names that declaration gave, in its module's scope, against the
@@ -20054,7 +20239,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the general mismatch.
 - Proposed (branch `repl-graphemes`): **`string.graphemes` and `string.graphemeCount`**, the
   extended grapheme clusters (UAX #29) as a `Vector[string]`, the shape `chars` has, and their number.
-  They segment by the rules and Unicode 17.0.0 table a regular expression's `\X` and `\b{g}` use
+  They segment by the rules and Unicode 18.0.0 table a regular expression's `\X` and `\b{g}` use
   (`graphemeEnd` of `avin.unicode`, which module `avin` and `avin.regex` both import). WHY: a string
   had no way to give the one character a reader sees in `"👩🏽‍💻"` (four `char`s). ALTERNATIVES:
   segment by `displayWidth`'s former clusters (wrong for CRLF, Hangul jamo after a non-jamo, Indic
@@ -20200,8 +20385,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   shared field; not built.
 - Settled on the user's delegation 2026-12-22 (branch `tour-ch5`;
   [the interactive session](/getting-started/#the-interactive-session)): **the REPL echoes an instance of a class the session
-  declared with no `Debug` of its own as its debug form**, `Light(on = false)`: the class's name and
-  each `val`/`var` of its constructor in order, each field echoed the same way, `<function>` for a
+  declared with no `Debug` of its own as its debug form**: the class's name and
+  each `val`/`var` of its constructor in order (written as below), each field echoed the same way, `<function>` for a
   function, `…` for an instance already being echoed further out (a cycle); a class with no such
   field is its bare name, as a derived `Debug` writes one with no parameters. A value inside another
   type's `Debug` (an `Option`, a vector) is that type's to write, so a class there still shows by its
@@ -20212,6 +20397,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   nothing of the value. ALTERNATIVES: give every class a derived `Debug` (changes the language for a
   REPL nicety); show the name (the old echo). Review with the user: the echo of a class now differs
   from what `%?` writes.
+- Settled on the user's delegation 2026-12-25 (branch `tour-leftovers`): **the message for a missing bound shows the type parameter as
+  it is then written**, `` `+` on `T` needs `T` to have the bound `Add`; write `[T: Ord & Add]` ``,
+  the bounds and the variance it has kept, and only where the bound may be added: not on a method's
+  own parameter where the method may override or implement another, nor on one bounded by another
+  parameter. A trait's `Self` is told to have the trait require it. ALTERNATIVES: always show
+  `[T: Add]` (drops a bound the parameter has, and is refused on an override).
+- Settled on the user's delegation 2026-12-25 (branch `tour-leftovers`;
+  [the interactive session](/getting-started/#the-interactive-session)): **that echo has the shape of a derived `Debug`**,
+  `hall: Light = Light(false)`, no longer `Light(on = false)`, with `_` in the place of a
+  constructor parameter the session cannot read (one that is no `val` or `var`, or is private).
+  WHY: [Display and Debug](/spec/equality-and-memory/#display-and-debug) gives one shape for a
+  value written by its fields, and adding `derives Debug` to the class should not change how the
+  session writes it; the names made a third form. The `_` keeps each value in its parameter's place,
+  where leaving one out would put the next value there. ALTERNATIVES: name the fields in every
+  derived `Debug` (changes every data type's rendering, and each test that pins one); leave the
+  unreadable parameters out (reads as a constructor call of fewer arguments).
 - Proposed (branch `tour-ch5`): **clause coverage's message offers the call of wildcards for the
   rest in every form**, `missing `fee(Voucher(_))`; add a clause for it, or `fee(_)` for the rest`,
   as a `match` offers `_`; several parameters name one call, as a tuple's `match` names one value.
@@ -20346,6 +20547,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   call rather than one comparison. ALTERNATIVES: compile `Vector[Percent]` as `Vector[int]` (loses the
   per-instance entry checks the spec requires of generic code at `T` = `Percent`); refuse the widening
   (contradicts the spec).
+- Settled on the user's delegation 2026-12-26 (branch `narrow-over-data`; [contracts](/spec/contracts/#generics-collections-and-unions)): **a
+  predicate type over a data type or a class meets a bound its root meets, by looking at the root when
+  the bound is asked, and generic code at it runs the root's own code on the value.** `Diagonal`, a
+  `Point` with `Ord`, is an `Ord`; a predicate over a `Box[int]` has what a conditional impl gives a
+  `Box[int]`; one over a class is that class, and one over a trait is that trait, as a bound too. A
+  trait that writes `Self` inside another type stays out, and a `Self` answered is checked, as for a
+  root of any other kind. WHY: the chapter gives a narrowed type every trait of its root, and only
+  roots whose traits come from impls for built-in types, tuples and opaque types had them.
+  ALTERNATIVES: a conformance and a method table of its own for each such type and trait, as those
+  roots have (a predicate over a `Vector` would then be a second implementer of `Iterable`, which turns
+  off the direct calls of loops over every collection, and a conditional impl's bounds would have to
+  be weighed before all conformances are known).
+- Settled on the user's delegation 2026-12-26 (branch `narrow-over-data`; [contracts](/spec/contracts/#type-attributes)): **a member of the
+  root named as a discrete type's attribute, `name` or `ordinal` of a data type, a class or a tuple, a
+  static `first` or `valueOf` from a trait of the program's, is read through a predicate type over it**;
+  an enumeration's own `first`, `last`, `values` and `valueOf` stay refused on one. WHY: `p.name` of a
+  `type Paying = Tenant where …` was refused as an attribute `Paying` lacks, though `Tenant` has the
+  field; the enumeration's attributes would answer values the predicate does not admit. ALTERNATIVES:
+  reserving the names (a common field name lost to every narrowed type).
 - Settled on the user's delegation 2026-12-24 (branch `union-any-equality`; [contracts](/spec/contracts/#types-patterns-and-coverage)):
   **a ranged or predicate value is boxed as its root from every way in**, not only where its static type
   is the ranged type: out of a union, whose scalar members kept their own type in the box, in generic
@@ -20503,14 +20723,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   start of a body (they are part of the language).
 - Proposed (branch `diag-0082c`): **an error in one link of a comparison chain carries a note saying
   how the chain reads** ("comparisons chain: this is `1 < 2 and 2 == true`; write `(1 < 2) == true`
-  to compare the result"), the link before the failing one grouped, or at the first link the one
-  after it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
+  to compare the result"), every link before the failing one grouped, or every link after it, offered
+  only where a `bool` stands beside it; **a `for` loop's pattern that does not match every element** says so in the loop's terms
   and points at `.flatten` for `Option` elements, or a guard otherwise; **alternatives that bind
   names** are one error for the pattern, the names standing defined (as values in error) in the arm;
   **a rest pattern out of place** is quoted as written (`_*`, `middle*`); **a refined variant given to
   a field at another instance** says what the field needs, why (the type the enclosing variant has
   where it stands), and the type argument that differs by its parameter's name; **an arm binding a
-  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance.
+  capitalized name** "binds a new name" and offers a variant within the did-you-mean distance (now an
+  error of its own at the name, branch `unknown-pattern-names`).
   WHY: the tour book's proofread met each message stating no rule. ALTERNATIVES: none weighed beyond
   the wording.
 - Proposed (branch `diag-0082b`): **`===` and `!==` are refused on any type implementing `Numeric`**
@@ -20660,6 +20881,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVE: keep the line breaks of every commented list and only indent it by four (a list closed on
   its last parameter's line, or a parameter too wide, would be laid out otherwise for having a
   comment).
+- Settled on the user's delegation 2026-12-26 (branch `fmt-lambda-comment`): **a comment between the line that opens a body
+  and the body's first statement is written at that statement's indentation**, whatever column it was
+  in, for a lambda's body, an arm's, a branch's, a loop's, a value's and a declaration's alike. A comment deeper than
+  the margin after a top-level declaration's last line belongs to that declaration: the blank line
+  between declarations goes after it. The same holds for a `class`, `trait`, `object`, `data`, `impl`,
+  `actor` or `machine` with nothing in it but comments, which stay indented under it. ALTERNATIVES:
+  a comment written shallower than the body it opens keeping the enclosing block's indentation (it
+  would stand between a header and its body at neither's place); a comment that is a whole body moved to
+  the margin (it would then read as being about the next declaration).
 - Proposed 2026-12-22 (branch `ch14-tools`): **a trap in a program built for its tests names its file
   by the path from the program's root**, the form the report's headings have: an assertion, a trap
   the compiler places, and a contract's `called at`. A file outside the root (a dependency's, the
@@ -20809,12 +21039,205 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   type no actor of the program declares is reported where a `Behaviour` or an `ActorRef` of it is
   written or made, and not again by the functions either is passed to. ALTERNATIVE: a report at each
   `spawn` too, one mistake told many times.
-- Proposed (branch `bounds-slow-path`): **the optimizer is told that frames, array lengths, elements and
+- Proposed 2026-12-27 (branch `areas-review`): **the optimizer is told that frames, array lengths, elements and
   fields never overlap, and a poll still counts as changing all of them**, so a loop reads an array's
   length word once an iteration and sees another thread's plain writes there. ALTERNATIVE: declare that
   a poll changes nothing, which the memory model allows (a racing read may return any value that was
   written) and which would let a loop read a length once; a loop waiting on a plain `var` another
   thread sets would then never end at `-O2` though it ends at `-O0`.
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`; [generics](/spec/generics/#generic-function-values)): **a
+  generic function is a value**, written `[T] -> (x: T) -> x`, of type `[T] -> (T) -> T`. The feature
+  was asked for by the user; this replaces the rule that a generic function is only declared. WHY this
+  spelling: the list is the one a declaration has, and `[T] ->` cannot begin anything else where an
+  expression or a type begins. ALTERNATIVES: `[T](x: T) -> x` (in a type, `[T](T) -> T` is one token
+  from the vector type `[](T) -> T`, and a list literal followed by parentheses is a call of the
+  list); a keyword (a word for something the punctuation already says).
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **a generic function type is a trait with one generic method,
+  and a value of it an object of a class made for the function**. The compiler makes one trait for each
+  shape: the type with its parameters numbered and each largest part that names none of them taken out
+  as a parameter of the trait, covariant, contravariant or invariant as it stands in the type. So
+  equality up to names, subtyping, type patterns, reification, method tables, copies by instance and
+  the polymorphic-recursion check are those of traits, with no second mechanism. WHY it is sound: a
+  call through a trait's generic method already has a copy for each implementation and each list of
+  type arguments the whole program calls it at. COST: that product of copies, and a refusal of any
+  lambda calling a value of its own type at a larger instance. ALTERNATIVES: one copy of the code over
+  boxed values (needs a run-time representation Avin does not have, and boxes every `int`); values that
+  exist only while compiling, inlined where they are called (cannot be stored in a field or a list);
+  copies found by following each value from where it is made to where it is called (fewer copies, but
+  a value stored in a list is lost to it, so it is an optimization and never the rule).
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **parts of the type that name its own parameter are
+  invariant**. ALTERNATIVE: `[T] -> (T) -> Vector[T]` seen as `[T] -> (T) -> Iterable[T]`, which
+  needs a wrapping object at the conversion, a cost and a change of identity nothing on the page
+  shows; the lambda that does it is short.
+- Settled on the user's delegation 2026-12-26 (branch `merge-named-tuples`; [subtyping](/spec/generics/#subtyping)): **the names of a tuple's
+  parts are in a generic function type's part that names one of its own parameters, and are compared
+  exactly there**: an `[T] -> (T) -> (item: T, n: int)` is a type of its own beside
+  `[T] -> (T) -> (T, int)`, and neither is the other. WHY: a call gives the names to its result, as any
+  function's does, and the rule for such a part is already the exact one. COST: two traits where the code
+  is alike, and names that a value of such a type keeps when the program runs, where a tuple's are gone;
+  a lambda makes either from the other. ALTERNATIVE: one trait for both with the names kept beside it in
+  the type, which would let the named one pass for the plain one, at a second notion of a type's identity.
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **no generic function type is inferred**, not even for `x -> x`
+  where one is expected. WHY: what a lambda without a list means would depend on the expected type,
+  and its errors would name type parameters nobody wrote. ALTERNATIVE: taking the list from the
+  expected type, which can be added later and breaks nothing.
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **`@sendable` and `using` are refused in a generic function
+  type**. ALTERNATIVE: allowing them once a program needs them; neither changes what is accepted now.
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`, found while building it): **a function's name becomes a generic
+  function value as the generic lambda calling it would**, so it is checked as a call at unknown types,
+  a parameter with a default may be left out, an overload is chosen as a call chooses, and a variant or
+  a class is given by its constructor's name. A static member of a type is refused by name, the lambda
+  being as short. ALTERNATIVE: comparing signatures, a second set of rules that would part from a call's.
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **no class and no impl conforms to a generic function type**,
+  though a class may be a subtype of a plain function type. WHY: the trait has no name to implement and
+  its values stay what the page says they are. ALTERNATIVE: allowing `class C: [T] -> (T) -> T` with an
+  `apply`, which can be added later and breaks nothing.
+- Settled on the user's delegation 2026-12-26 (branch `generic-lambdas`): **a generic function value may capture a value of a type hidden
+  by a variant, and its type may not name one**. WHY: the class made for the value conforms to its type
+  everywhere, where the hidden type is unknown. ALTERNATIVE: refusing the capture too, which is sound
+  already and needed by the arm that shows a hidden value.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **the fields decide which
+  type parameters a derived trait is conditional on**, for the automatic `Display` and `Debug`, for
+  `derives Ord`, `Display` and `Debug` on a class or a data type, and for every trait a template
+  derives. A parameter is bounded only where a field has the trait only if the parameter does, so
+  `data Door[S](name: string)` displays at every `S`. The answer is the least set of bounds under
+  which every field conforms, worked out over all derived impls together, so recursive and mutually
+  recursive types ask nothing by holding each other. `Eq` and `Hash` hold of every type and are
+  unchanged, as are `Sendable` and `Boundary`, which already follow the structure. WHY: the chapter
+  said a data type displays wherever its fields do, and a parameter that only marks a state could not
+  be shown in generic code. A value of such an instance held as an `Any` now meets a `Display` test
+  it failed before, and prints as its fields do. ALTERNATIVES: bound every parameter, as before (refuses
+  what the fields allow); drop only a parameter no field names (`data House[S](doors: List[Door[S]])`
+  would still ask); have the program mark the parameter (a second way to say what the fields say).
+  Review with the user: adding a field that needs the trait of a parameter now narrows where the type
+  has it, seen at the uses.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **a type that derives a trait and also implements it
+  for one instance of itself keeps every parameter bounded.** WHY: the two are written together only
+  because the instance's argument lacks the trait; without the bound both would hold of it, and a
+  program that compiles would be refused. ALTERNATIVE: report the overlap and have the program drop
+  one.
+- Settled on the user's delegation 2026-12-23 (branch `phantom-display`): **the fields are asked for the derived trait, also under
+  a template whose hook asks another trait of them, and where a field lacks it at any arguments each
+  parameter a field names stays bounded.** WHY: the hook's bound is known only from the template's
+  body, checked after every conformance is known. So `data Labelled[A: FromText](value: A) derives
+  FromPairs` still holds only where `A` is a `FromPairs` too, as before. ALTERNATIVE: have a template
+  state its hook's bound in its header, which would free such a parameter and is a syntax of its own.
+  Review with the user.
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **an impl of a trait never clashes with
+  another trait's, and a call sees the methods of the traits its file sees.** Two modules that do not
+  know of each other can then always be in one program. The chapter's section is
+  [which method a call finds](/spec/declarations/#which-method-a-call-finds), and the four entries
+  after this one settle what it leaves open: the calls the language makes, static members, classes,
+  and impls for one instance.
+  - WHY: with one method of each name and parameter types for a type, whichever impl gave it, a
+    dependency's trait took its names from every program, a private trait's too; the second of two
+    impls was an error where it was declared, in a module that could be another package's; and where
+    `Tell` had a default `describe`, `impl Tell for int` without one took another trait's in silence.
+  - *Declaring*: impls of two traits may give a type one name, with the same parameter types or other
+    ones, with a parameter list or without, and so may an impl of a trait and the type itself. Within
+    one impl, one trait and the traits it requires, or the type's own methods, the overload rules stay.
+    A class that names both traits in its header still implements both with one method.
+  - *Implementing*: a trait's method is the one its own impl gives, or an impl of a trait requiring it;
+    then the trait's default; never an unrelated trait's. An impl that gives neither lacks the method,
+    and is refused where it is written.
+  - *Calling* `x.describe`, a method value and a bare name in an impl alike: (1) the type's own
+    methods, those of its class or of an impl without a trait in its module; (2) those of conformances
+    and extensions whose module the file sees, by the rule extensions have: it is the file's own, it is
+    imported, whole or a declaration of it, or it is the core library. A conformance written in its
+    type's module is seen wherever the type is, and a private trait's only in its own module. A method
+    of an earlier step hides only those of the same parameter types. Of two in step 2 with the same
+    ones, a trait the file can name (declares, imports, or has from the core library) comes before one
+    it cannot. Two that remain are an error at the call, naming both traits and the way to pick.
+  - *Picking*: **`Tell.describe(x)`, `Near.near(x, y)`**, the trait's method with its receiver as the
+    first argument, called directly, for every trait, one that mentions `Self` too. A member of the
+    trait's companion object with that name is found first. The ascription, `(x: Tell).describe`, still
+    works, but not for a trait that mentions `Self`, which is a bound and no type, and its receiver is
+    boxed. Static members are picked by a type parameter bounded by the trait.
+  - *The errors say what to write*, and what they say compiles. A method not seen: "`describe` is added
+    to `int` by module `a`, which this file does not import; add `import a`", every module that gives
+    it being named, the import under a name the file has free, and where the file's package may not
+    import the module, one that exports a declaration of it or else the entry its manifest lacks. Two
+    that fit: "name the trait meant, as in `Tell.describe(x)`", the trait written as the file writes
+    it, or with the import that would name it. A private trait's method is not told of.
+  - *Through the trait*: a bound (`T: Tell`) and a value of type `Tell` always get `Tell`'s, by its
+    place in the type's method table, and need no import. `is` and a type pattern test the conformance,
+    not a name. What the language calls by itself calls its own trait's method: a hole and `println`
+    `Display`'s, `==` `Eq`'s, `<` `Ord`'s, `for` `Iterable`'s, an operator the one of `Add` and its
+    like where the type has it. A derive template's code sees what the template's file sees, so a
+    derived codec never depends on the imports of the type's file. An interpolator is found by step
+    2's rule.
+  - *Tools*: completion offers what a call would find, and after a trait's name, `Tell.`, the methods
+    that form calls, the value first. It adds no import for any name, so an unseen trait's method is
+    not offered; the error names the import.
+  - *What it breaks*: a call of a trait's method in a file that imports nothing of the module its impl
+    is in. None of the 55 packages of the avin-lang repositories, texish and turbine, checked with
+    their tests, has such a call. Texish had 22, in eleven files, each `abs` on a `real`, which was
+    `avin.math`'s `Float`'s alone and is now `real`'s own (branch `real-methods`, below). An impl
+    that leaned on an unrelated trait's method is refused too, and none was found.
+  - *Compile time*: a type's methods are read comparing names, those of all built-in types for one of
+    them; the methods that extensions and impls for one instance add, and the default bodies the latter
+    take, are kept by name. The new test runs only on the methods whose name
+    matched. The impl's trait is recorded for every method, and such a method's symbol gets the suffix
+    static members have, `as a.Describe`, only where two share a name.
+    Measured in instructions against 0.0.85, `avin check` of the library with its tests takes 0.5%
+    more, of marshal 0.1% less, of texish 0.4% more and of turbine 0.2% less.
+  - ALTERNATIVES: *only traits the file can name are seen* (simpler, without the tie rule, but
+    `import avin.html.Html` would no longer bring `html"…"`, as `tests/run/html_page.avin` and every
+    other user of it expects); *every method callable as today, an error only where two are found
+    and neither trait is in scope* (breaks nothing, but a call that leans on an unseen trait breaks when
+    a second dependency adds the name, and no program was found that needs it); *no tie rule* (importing
+    a class from a module would make a program's own trait's call ambiguous); *the type's own methods
+    and traits' equal* (a method the library adds to `int` would break programs instead of being
+    taken in silence; an extension already gives way to the type's own); *the ascription alone to
+    pick* (no new form, but a trait that mentions `Self` needs a function written for the call).
+    **Review with the user**: a call can need an import it did
+    not need, and a type's new method takes over a call that found a trait's.
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **what the language calls by itself names its core trait
+  everywhere**: beside the holes, comparisons, operators and `for` of the entry above, a collection
+  literal's and a repeated parameter's builder (`Buildable`, `Builder`), a number literal of a type of
+  the program (`FromInteger`, `FromDecimal`), the conversion of an error by `?` (`From`), and the
+  visits a derived impl's code makes (`ShapeVisitor` and its like). An operator is the core trait's
+  where the type has it, so another trait's method named `+` is then called by its trait's name alone.
+  ALTERNATIVE: finding them by name as a program's call does (a second trait with a `next` or a `from`
+  would stop a loop or a literal from compiling, or change what it does in silence).
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **a static member and a method of one name may stand on a
+  built-in type when different traits give them, or a trait and the type**; what is written before the
+  dot, a type or a value, tells them apart. The type's own two still clash. A call on a type,
+  `Item.make(3)`, finds static members as a call on a value finds methods: the type's own, then those
+  whose impls the file sees. ALTERNATIVES: refusing the pair on built-in types alone (two modules that
+  do not know of each other could not be in one program); a data type's or class's static members seen
+  everywhere and a built-in type's by import (two rules for one form).
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **whose method a trait's is where impls and classes meet.** A
+  trait of type constructors is still met by the type's own method (`Vector`'s `map` for `Functor`).
+  The traits a class names in its header share its methods and defaults. A subclass's own method
+  overrides what an impl of a trait gave its superclass. An extension gives way to the method of a
+  trait the file can name, unless the extension is of the file's own module. ALTERNATIVES: each impl
+  restating the method (every constructor trait's impl would repeat the collection's); an extension
+  and a trait's method equal (a call ambiguous for a module's import alone).
+- Settled on the user's delegation 2026-12-26 (branch `impl-visibility`): **the methods of an impl for one instance, `impl Show for
+  Box[int]`, are their trait's as any impl's are**: they replace neither the type's own method nor
+  another trait's. The default bodies the impl takes are methods of those values too, so
+  `Box(1).describe` calls one, as `Show.describe(Box(1))` does. ALTERNATIVE: the instance's methods
+  hiding all of the name (a comprehension over a `Box[int]` would take an unrelated trait's `map`).
+- Settled on the user's delegation 2026-12-26 (branch `real-methods`): **every method `Float` gives a `real` is one of `real`'s own**:
+  `abs`, `copySign`, `signBit`, `sqrt`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `tan`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `hypot` and `pow`, beside `isNaN`, `isInfinite` and `isFinite`
+  ([the methods of a `real`](/spec/system-library/#the-methods-of-a-real)). They need no import.
+  - WHY: a call sees a trait's methods only where its file imports the module of the impl, so
+    `(-1.5).abs` needed `import avin.math` where `(-1).abs` needs nothing. All of them move, so there
+    is one rule and no list to remember.
+  - `impl Float for real` calls each by one line, so generic code gets the same bits. `Float`'s static
+    members (`pi`, `nan`, `infinity`, `fromReal`) stay the trait's, and `avin.math`'s functions stay.
+  - *What it breaks*: an extension that gives `real` a method of one of these names and parameter
+    types is an error where it is declared, as for any method a type has; and a trait of the program
+    that gives `real` an `abs` is reached by `Size.abs(x)` or a bound, `x.abs` being `real`'s. No
+    `avin.math` import that a program wrote for these methods is warned of, as no unused import is.
+  - The size of a program and the machine code of a loop of `abs` and `sqrt` at `-O2` are unchanged.
+  - ALTERNATIVES: `abs` and `sqrt` alone (a list to remember); `impl Float for real` in the core
+    library (the core library would depend on `avin.math`, and the static members would be seen
+    everywhere); leaving the import, which the error names. Whether `floor`, `ceil`, `rint`, `trunc`,
+    `round`, `cbrt`, `log2`, `log10`, `asin` and `acos`, which `Float` lacks, should be methods too is
+    open. **Review with the user.**
 - Settled on the user's delegation 2026-12-23 (branch `package-imports`): **a package imports only from
   the packages its own manifest names** ([packages](/spec/packages/#what-a-dependency-brings-in)). A
   module of a package that only a dependency names is refused, the error naming the package and the
@@ -20870,6 +21293,44 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls nested very deeply can overflow a profiled program's stack where the plain program's does not.
   ALTERNATIVE: counting the library's functions too, unshown, at a cost to every call.
   **Review with the user**: it is the one way a profiled program can behave differently.
+- Settled on the user's delegation 2026-12-26 (branch `literal-types`; [union types](/spec/unions/#literal-types)): **a literal written as a
+  type is the type of its one value, and the literals of one root in a union are one type, a set of
+  values laid out as the root.** The set is a predicate type the checker declares, so it has what those
+  have: its root's traits and members, a test at run time, checked fields in `build`.
+  - **Which**: strings, `int`, `long` where too large for `int`, `char`, `bool`. ALTERNATIVES: reals
+    (`NaN` and `-0.0` make "the same value" unclear); a suffix for other integer widths.
+  - **A literal keeps a literal type only where one is expected**; `val m = "GET"` is a `string`. WHY:
+    inference stays as it is, and no program without literal types changes. ALTERNATIVE: a literal type
+    for every literal, widened at a `var` or a type argument, which puts such types in every message.
+  - **A call written where a literal type is expected is checked as yielding that type**, so a type
+    parameter its result names is the literal type and its literal arguments are held to it:
+    `send(o.getOrElse("POST"))`. A ranged type is expected of a call as its root, and the result checked
+    as it enters. WHY: no value of the root enters a literal type, so the call would be refused.
+    ALTERNATIVE: writing the type argument at each such call.
+  - **Function types vary by literal types**, a `() -> "a"` being a `() -> string`, with no conversion.
+    ALTERNATIVE: as for a ranged type, whose functions vary by it nowhere; a lambda around each.
+  - **Inside another type a literal type over `string` stands for its root, for a wider set, for a union
+    with a class and for `Any`**, as every predicate type over a reference does (branch
+    `narrow-variance`, below). ALTERNATIVE: the first two alone, the value rebuilt for the others.
+  - **A value of the root never enters unproved**: it is an error, not a check at run time as for a
+    ranged type. WHY: the point of the type is that a wrong value is found while compiling.
+    ALTERNATIVE: the trap a ranged type has. `Method(s)` asks for it where it is wanted.
+  - **`match` and `is` with a type pattern narrow; `==` does not**, as nothing in the language narrows
+    by flow. `==` with a literal outside the set is an error.
+  - **An alias of one answers `values`, `from`, `contains`, `admit` and converts**, though another
+    alias of a union names no members. ALTERNATIVE: a declaration form of its own.
+  - **Beside a ranged or predicate type in a union, a literal is the literal type that names it**: `0`
+    is the `0` of `0 | Percent`, and `50` the `Percent`. WHY: a type that names one value is nearer it
+    than one that admits a hundred. ALTERNATIVE: the error two ranged members that admit it give.
+  - **Among overloads a string, `char` or `bool` literal enters a predicate or literal type, alone or in
+    a union, where no candidate takes it as its root**, as a number literal enters a ranged type.
+    ALTERNATIVE: refusing the call, though one function taking the type accepts the literal.
+  - **An editor offers the literals where one is expected**, `"GET"` and `"POST"` among the names in
+    scope. Inside a string being typed nothing is offered, as before.
+  - **A derive template lists a field's values with `f.fieldType.literals()`**, as the entry on
+    `TypeLiteral` below says. The decoders need nothing of it: the reason `build` hands them names the
+    values. ALTERNATIVE: a hook of its own, `literal[F]`, which every visitor written so far would lack.
+  Review with the user: the rule that a `string` is refused rather than checked as it enters.
 - Settled on the user's delegation 2026-12-24 (branch `union-ranged-literal`; [unions](/spec/unions/)): **a ranged or predicate type is
   a member a literal given to a union may fit, of any kind of literal; only a literal enters it of
   itself.** `40` is the `Percent` of `Percent | string`, and an `int` in a variable, or folded from
@@ -21025,9 +21486,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   the last item is written only where the closing bracket is on its own line**; one the source has
   before a bracket closing on the same line is left out, in every bracketed list. A value in
   parentheses, `(a + b)`, is no list and still breaks before its operators.
-  Settled on the user's delegation 2026-12-23: the comma of `(x,)` is kept wherever parentheses holding one item are not a call's
-  arguments or a declaration's parameters, so in a type, `(int,)`, and a lambda's `(x,) -> …` too,
-  since the tokens do not tell those from a tuple or its pattern; and an argument breaks before its
+  Settled on the user's delegation 2026-12-23: an argument breaks before its
   first operator also where one name or literal stands before it, which was left too long.
   With it, an infix call's name may follow the `)` of a receiver whose parentheses span lines,
   `(` … `) orElse b`, which was refused as not on its receiver's line though it was, and which the
@@ -21149,7 +21608,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   stays long. The same holds for an index, a constructor and a value in parentheses. In a line
   whose block follows, an `if` test say, the lines go four columns in and none ends at a `->`, whose
   body would stand where the block does. Several arguments keep one line each; a lone parameter
-  with a type, a one-item tuple and a one-item `[…]` or `{…}` keep the form of a list.
+  with a type and a one-item `[…]` or `{…}` keep the form of a list.
   WHY: a line holding only `(`'s one item costs two lines and says nothing. ALTERNATIVES: align the
   later lines with the argument (they drift right with the call's name); keep the argument on its own
   line when nothing inside it breaks (the form the rule is against).
@@ -21178,6 +21637,35 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   line of its own is opened with the chain going on after its `)`. WHY: each step of the chain
   reads alike. ALTERNATIVES: the first call beside the name (`xs.map(f)`, then `.filter(g)`: the
   steps stand at two depths); break only a chain of three calls (two long ones split one's arguments).
+- Settled on the user's delegation 2026-12-24 (branch `fmt-one-pass`): **one run of `avin fmt` is enough**: each link of a
+  chain broken at its dots, each operand on a line of its own and each statement of a block form is
+  laid out for itself, so a lambda's body goes under its `->` in one link whatever the others hold.
+  WHY: a second run reads these lines one by one. ALTERNATIVES: one choice for the whole statement
+  (the second run then changed what the first wrote).
+- Settled on the user's delegation 2026-12-26 (branch `fmt-layout-0087`; Review with the user: a chain as the sole argument of a call inside a call; from reports of programs it laid out badly): **`avin fmt` breaks a line too
+  wide at its outermost, loosest place first, and what stands inside brackets only where its own line is
+  still too wide**:
+  - an assignment (`a = …`, `a += …`, `xs(i) = …`), an expression, and a definition's or an arm's body
+    break before their loosest operators as a `val`'s value does, never inside `(f(x) << 16)` first. A
+    body goes under its `=` or `->` for it. Each operand is then whole where it fits its line, a list
+    the source broke in it joined, and one still too wide breaks at its chain's dots or before its own
+    operators a step deeper. A tighter operator that starts no line under an `and`, an `or` or a comparison
+    is left on its line;
+  - a chain opens its last call's arguments only where that call is too wide for a line of its own:
+    `.flag("all", short = 'a')` stands whole under the calls before it. One call with links after it,
+    `orders.filter(…).length`, breaks at its dots too where the call then fits its line;
+  - a chain that is a call's sole argument starts beside the call, `assert(client`, its calls two
+    columns in and the closing bracket after the last. It has lines of its own between the brackets
+    only where a chain follows the call;
+  - an annotation's arguments stand two columns in, named ones (`timeout: 120`) too: they are a call's,
+    not parameters.
+
+  This changes three entries above: where a chain opens its last call, that a chain as a sole argument
+  starts on its own line, and that `Weighted(xs.….map(…).toVector)` has the whole chain on one line
+  between the brackets. WHY: the reader sees a line's parts at one depth each, and no bracket stands on
+  a line for one argument. ALTERNATIVES: keep a chain that fits a line whole between the call's brackets
+  (shorter by a line or more, but the argument stands alone); open a last lambda beside the calls before
+  it (`xs.filter(p).map(x ->`, two steps on one line and the third below).
 - Settled on the user's delegation 2026-12-24 (branch `fmt-short-forms`): **a binding's value that is a one-line `if` goes under
   the `=`, whole where it fits a line there and in block form where not**, as a definition's body
   does, and before an operator in its last branch is broken. An assignment keeps its `=` and value
@@ -21238,7 +21726,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   trait, so it cannot be instantiated" is true and sends the reader looking for a class. ALTERNATIVES:
   the bare name taken as the expected type's variant (an import would no longer say what a name
   means); a note under the old message (the first line would still mislead).
-- Settled on the user's delegation 2026-12-23 (branch `default-clash`; [impl](/spec/declarations/#impl)): **a method an impl of one trait
+- (Superseded by the Proposed entry **an impl of a trait never clashes with another trait's**, branch
+  `impl-visibility`: each trait keeps its own method, and neither impl is refused.) Settled on the
+  user's delegation 2026-12-23 (branch `default-clash`; [impl](/spec/declarations/#impl)): **a method an impl of one trait
   declares never replaces an unrelated trait's default body**; the impl that would take the default is
   refused, as one writing the method out is, and the message names the trait whose impl has the
   method. WHY: the type has one method of a name and parameter types, and the second trait's bodies
@@ -21249,7 +21739,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   them, as before. Between an impl for every integer width and one width's, which may each write the
   method, the trait keeps its default. ALTERNATIVES: each trait keeping its own method (a change to
   the one-method rule); a warning (the program still runs the wrong method).
-- Settled on the user's delegation 2026-12-23 (built on branch `default-clash-subclass`;
+- (Superseded by the same Proposed entry, branch `impl-visibility`: the inherited default stays the
+  trait's method, beside the impl's.) Settled on the user's delegation 2026-12-23 (built on branch `default-clash-subclass`;
   [impl](/spec/declarations/#impl)): **nor does it replace a
   default body the class inherits**: a subclass's impl of an unrelated trait declaring the method is
   refused at that impl, and the message names the trait whose default it is and the class that
@@ -21398,6 +21889,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   value stays NaN. (7) A NaN key in a `HashMap` or a `HashSet` is never found, as `==` says;
   a sorted map or set holds and finds one. ALTERNATIVE: hashed keys compared by an equality of their
   own, a second meaning of "equal" that every key type would have to define.
+- Settled on the user's delegation 2026-12-25 (branch `real-order`): **on a type parameter `<`, `<=`, `>` and `>=` go by `Ord`'s
+  order whatever the type is, `real` included, and so do `real`'s `less`, `lessOrEqual`, `greater` and
+  `greaterOrEqual`; between two values written as `real`s, or as a distinct type of it, the operators
+  stay IEEE 754's** ([equality](/spec/equality-and-memory/#equality)). It replaces point (3) above. WHY:
+  `Ord` promises a total order and defines the four methods by `compare`, and generic code leans on it:
+  a heap's merge that swaps its arguments where `x <= y` fails never ended with a NaN in it, `<=` being
+  false both ways. ALTERNATIVES: point (3), one meaning for the operator everywhere, which leaves every
+  generic algorithm to remember `compare`; the total order on `real` too, which breaks with the numbers'
+  own standard. `==` through `T: Eq` stays false on NaN, as `equals` documents. `clamp` still leaves a
+  NaN as it is, and `max` and `min` still answer NaN: `real` has its own of each. In the library,
+  `Complex`'s `pow` asks for a NaN where it asked for a positive part, and zero raised to a NaN power
+  is now NaN, where it was infinite. **Review with the user**: one expression has two meanings by the
+  type it is written at.
 - Settled on the user's delegation 2026-12-24 (branch `regex-from`, asked for by texish's tokenizer): **[searching from a
   position](/spec/regex/#searching-from-a-position)** in `avin.regex`.
   - **A prepared text, `MatchInput(text)`**, is what a position is given in. It holds the characters
@@ -21580,6 +22084,614 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   wanted (a lambda yielding `unit` drops any value, and only this one is a mistake); names only, not
   what a call answers (misses a call short of its last argument list). Review with the user: whether a
   call that answers a function should be exempt, for functions called for their effect.
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#on-data-types)): **how a data type's
+  invariants are read and checked, where the chapter was silent.** (1) A variant's clauses are checked
+  before the whole type's, which may rest on them; each list goes top to bottom. (2) One for the whole
+  type is checked for a variant with no fields too, so that it holds of every value. (3) A value made
+  while an invariant is being checked is checked itself: every value of the type then keeps the rule,
+  at the price that a clause making a value of its own type without end runs out of stack.
+  ALTERNATIVES: leaving values made in a clause unchecked (a clause could then hand out a broken one).
+  (4) The second place of a failure is `made at`, the expression that made the value.
+  ALTERNATIVES: `called at` (a `with` calls nothing). (5) A mirror of a Sysl or C type takes no
+  invariant. ALTERNATIVES: checking the values a binding answers with (those inside a collection or
+  passed to a callback would come through unchecked, as a ranged type's would).
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` reports the first invariant broken, as an overload of the builder's `invalid` that takes the
+  variant's shape, and a builder without it cannot build a type with invariants**, an error at the
+  `derives` entry. The core library's decoders have it. WHY: it is the form the chapter gave, found as
+  the field's overload is; a builder written before still compiles until a type with invariants
+  derives through it. ALTERNATIVES: reporting every broken invariant (a later one may rest on an
+  earlier); trapping where the hook is missing (a decoder its input could stop).
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#display-and-derivation)): **a derived
+  `build` makes a class's object with its whole constructor, unchecked, and then asks each clause the
+  object is held to, answering the first one broken; what the program's own code makes on the way still
+  traps.** The constructor of a class some `build` makes checks nothing, and every other call of it goes
+  through a function that calls it and then checks, so a class no `build` makes has the code it had. WHY:
+  a class's clauses may read what its body sets, so they can be asked only once it is over. ALTERNATIVES:
+  asking before the constructor runs (a clause on a field the body sets cannot be); telling the
+  constructor at run time (a word every construction would write and read); answering the trap of an
+  object the body or a default makes (it is the code's mistake, and says so where it is).
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#on-classes)): **how a class's invariants are
+  read and checked, where the chapter was silent.** (1) Traits and objects take invariants as classes do.
+  A trait with one is implemented only by classes, and by every instance of a generic class or none, an
+  error at the impl. WHY: a data or built-in value is made with no call of the trait's check after it, so
+  it would be promised a rule nothing holds it to. ALTERNATIVES: checking a data type's values against
+  its traits' clauses as they are made (possible, since a data value never changes; worth adding once a
+  program wants it). (2) Clauses are checked the superclass's first, then those of the traits a class
+  adds, then its own, each once, and a failure names the type that declares the clause, which is where to
+  read it. (3) The second place is `made at` for construction, `after Account.lower at` for a call and
+  `after assigning Account.limit at` for a field; a method is named by the type the call sees.
+  ALTERNATIVES: naming the object's own class there (known only at run time). (4) A call the core library
+  makes on the object is a boundary, reported at the library's own line. (5) `val s = self; s.m()` and a
+  method value `other.m` are from outside, since the receiver as written decides, and reading a field
+  through a trait is not a call. (6) A multiple assignment is one assignment, so two related fields can be
+  changed together from outside. ALTERNATIVES: a check after each store (`(p.low, p.high) = (7, 9)` would
+  trap half-way). (7) A trap or a cancellation that leaves a check ends it: the deferred statements,
+  exit hooks and messages that follow are checked. (8) A handle on a Sysl or C type takes no invariant.
+  (9) An object called through a function type, `(int) -> int`, is not checked: the call names no method,
+  and every call of any function value would have to ask. ALTERNATIVES: checking inside the closure made
+  of the object (its own calls of itself would then be checked too).
+- Settled on the user's delegation 2026-12-25 (branch `invariants`; [contracts](/spec/contracts/#cost)): **a check goes through the object's
+  type record only where the type the call sees may have a subclass held to more; otherwise it is a direct
+  call.** The record holds the check only in a program that asks for it, so a program whose classes have no
+  invariants compiles to the same module as before. ALTERNATIVES: a position in every method table (paid
+  for by every program).
+- Settled on the user's delegation 2026-12-26 (branch `invariants-actors`; [contracts](/spec/contracts/#on-actors)): **how the invariants of
+  actors are checked and reported, where the chapter was silent.** (1) The check runs once the arm is over,
+  so what the arm sent stands: an ask it answered keeps its `Ok`, and the actor then fails. WHY: a message
+  sent cannot be called back, and it is what a trap after a reply does already. ALTERNATIVES: holding an
+  arm's messages back until the check passes (every `tell` would wait, and the order of messages among
+  actors would change with a clause); checking before each reply (the arm may be part-way through an
+  update). (2) An arm that calls `stop()` is checked, so a broken state fails the actor instead of
+  stopping it. ALTERNATIVES: no check for an actor that is ending (a bug the last message made would go
+  unseen). (3) The `stopping` block is not checked after, since it may run on a state a trap left half
+  changed. (4) The report's second place is `after Increment`, the message's variant, or ``after a message
+  of type `int` `` for one that is no `data` value, and `after starting`, with no line. ALTERNATIVES: the
+  arm's line (a message's arm depends on the state and on guards, so it would have to be recorded as each
+  message is handled); the line of the `tell` (a message would carry it, and most are queued by code
+  that has nothing to do with the mistake); `made at` the declaration's own line for the start (nothing
+  is made there). (5) A context's methods the library calls are no boundary, since only the actor's own
+  code reaches its state.
+- Settled on the user's delegation 2026-12-26 (branch `invariants-actors`; [contracts](/spec/contracts/#on-state-machines)): **a machine is held
+  to its invariants as a class is, and after every call of `handle`, one on `self` too; a clause in a
+  `state` block is an error that says to write it beside the states.** WHY: the chapter says they hold in
+  every state, and a method that handles two events passes through one between them. ALTERNATIVES: the
+  class's rule alone (a broken state between two events of one method would pass unseen); checking only on
+  a transition (an arm that answers `stay` may change the machine's fields); invariants per state, written
+  in the `state` block and reading its parameters (worth adding once a program needs one; until then a
+  clause asks `state()`).
+- Settled on the user's delegation 2026-12-24 (branch `debug-small-fields`): **no function of a compiled program takes a
+  structure as an LLVM parameter, and `-O0` keeps clang's own choice of instruction selector.** On
+  64-bit ARM, clang at `-O0` uses one selector and falls back to another for a function the first
+  cannot translate, and on macOS the two place a structure's narrow fields differently where it is
+  passed on the stack, so a caller and a callee of different selectors read different values. Avin
+  passes a data value by reference, a tuple as its object and a union as its words, so every
+  parameter is one word, which both place alike. Evidence: no structure among the parameters in the
+  LLVM text of 283 programs of `tests/run`, though functions of some of them do fall back; no wrong
+  value in 900 random signatures under each of two clangs (integers of 1 to 129 bits, results of up
+  to 16 words) across the selectors and `-O2`, where structures as parameters went wrong at once. The
+  compiler's tests hold the rule. The runtime's own bool and byte parameters are now declared
+  `zeroext`, as the C convention asks of a caller. ALTERNATIVE: `-fno-global-isel` at `-O0`. In cold
+  builds of five programs, the runtime's build included, by turns on a loaded machine, the median
+  processor time changed by -3% to +1%, and the three executables measured grew by at most 0.8%. It would guard against nothing Avin does today, needs
+  a clang that knows it, and would have to join the key of the cached unit objects, which does not
+  hold clang's flags. It is the way out if a structure ever becomes a parameter.
+
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal),
+  [deadlock](/spec/threads/#deadlock)): **a signal wakes its waiter through the runtime's poller, a wait
+  for one is no deadlock, and a watch made with `background = true` is left out of the check.** This
+  replaces the look every 20 milliseconds, which kept an idle program awake, and whose timer hid every
+  deadlock whoever waited. A `Watch` holds a descriptor that a signal makes readable, waited on as a
+  socket is, so it is a `Readiness` and works in a `select`. WHY the rule: the runtime cannot tell a
+  server that lives until `Terminate` from a library's thread that only listens for it; whoever makes the
+  watch can. The time limit of a wait on such a watch is left out with it, so a library can hear a signal
+  and give the program two seconds to answer without hiding anything. The main thread's own wait counts
+  whichever watch it is for, since a program whose main thread waits for a signal means to. ALTERNATIVES:
+  no wait for a signal counts, which reports a server waiting for `Terminate`; every one counts, by which
+  any library with a watch hides the program's deadlocks; only the main thread's counts, which reports a
+  server whose main thread joins the thread that waits; a background thread (`spawnBackground`) rather
+  than a watch, which would leave out its waits on channels and sockets too, and those are the program's;
+  a native thread calling back, which runs the program's code where none expects it.
+
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)): **a
+  signal ignored as a watch starts stays ignored, unless `evenIfIgnored = true`.** Until now a watch took
+  it over, so Ctrl-C at a terminal ended what a script had started with `&` to be left alone.
+  `log.reopenOnSignal` passes `true`: a log is reopened on `Hangup` under `nohup` too. ALTERNATIVES: the
+  watch takes it, and `isIgnored(sig)` lets a program ask first, which most will not; `Err` from `watch`,
+  which makes a program fail for having been started in the background; for `Interrupt` and `Hangup`
+  alone, a list to remember.
+
+- Settled on the user's delegation 2026-12-24 (branch `signal-wait`; [`avin.signal`](/spec/system-library/#avinsignal)):
+  **`w.defaultAction()` has the signal act as on a program that does not watch it, `isWatched(sig)` says
+  whether the program itself watches it, and `w.close()` ends a watch.** A watch in the background does
+  not act while the program watches the signal, checked under one lock with the act, so a library cannot
+  end a program that has the signal in hand. ALTERNATIVES: `process.exit(128 + sig)`, which a shell does
+  not take for a signal and which runs the exit hooks, on a thread that is not the main one; restoring
+  the default and leaving the program to send the signal, two steps between which the program may begin
+  a watch, refused while any other watch is open.
+
+- Settled on the user's delegation 2026-12-24 (branch `main-waker`; [Threads](/spec/threads/#pinned-to-the-main-thread)): **a
+  loop that owns the main thread is told when a pinned thread is ready, by a function it gives
+  `setMainWaker(wake)`, takes away with `clearMainWaker()`, and pairs with the question
+  `mainThreadsReady()`.** WHY: a window at rest sleeps in the window system's wait, which nothing of
+  Avin's ends, so it drew every frame while any pinned thread was alive. The parts:
+  - **`wake` runs on a thread of the runtime's own, started with the first waker, and never where the
+    pinned thread was made ready.** That place holds the guard of the lock, channel or future the
+    thread waited on, or the timers' lock: pushing an event there takes the window system's lock and
+    may run a watcher of the program's, which would wait for that guard, or for the main thread holding
+    the one lock and wanting the other. On a thread of its own it needs no rule: any function `spawn`
+    would take, checked where the program is compiled. The price is one more switch of threads on the
+    way out of a sleep.
+  - **No wake is lost.** The runtime notes the call owed in the same step that queues the thread, and
+    takes the note back before it looks at the queue. The loop's part is to ask `mainThreadsReady()`
+    last, and to sleep in a wait that a wake sent before it ends.
+  - **Calls are one at a time and shared** by the threads made ready before one begins; none is made
+    for threads the main thread has run already, or while it is in a wait of Avin's own, which runs
+    them. A wait that ends with one ready and not run has `wake` called.
+  - **Setting and clearing wait for a call under way**, so a loop may close what `wake` uses.
+  - **A program that sets none** reads one number as a pinned thread is made ready, and starts no thread.
+  - **The look for a deadlock** leaves the waker out, but for a call owed or under way.
+
+  ALTERNATIVES: calling `wake` where the thread is made ready, for bindings only (the locks above, and
+  no type says that a binding takes none); calling it there once the last guard is let go (every
+  unlock in the runtime would ask); the monitor calling it (a slow `wake` would hold up every timer
+  and slice); a lightweight thread that parks until one is ready (it waits its turn behind threads
+  that compute, when the window most needs waking); a descriptor to wait on (a window system's wait
+  takes none); a call for every thread (an event each, for one frame); a form that sets the waker
+  around a body, `withMainWaker(wake, body)` (a loop that a binding runs is as well served by the
+  pair, and it may be written over the pair). Review with the user: the names.
+- Settled on the user's delegation 2026-12-24 (branch `view-to-sysl`; [bytes lent for a
+  call](/spec/sysl-bindings/#bytes-lent-for-a-call)): **an `avin.c.ByteView` is a Sysl binding's own
+  parameter, and arrives as a `[]const u8` over the same bytes.** WHY: showing a page a C library drew
+  copied it into an array, which was all an array was for. The bytes are not on Avin's heap, so the rule
+  that Avin's heap never enters Sysl is kept.
+  - **A use of the lender during the call stops the program.** Only a callback can make one, and it could
+    free the bytes Sysl is reading. ALTERNATIVES: closing the view and leaving Sysl the slice (reads
+    freed memory); putting the use off until the call returns (a `close()` that has not closed, and a
+    method whose answer is wanted now cannot wait); copying whenever the binding also takes a callback
+    (a cost that depends on another parameter, and Sysl may hold a callback from an earlier call).
+  - **Sysl's compiler checks that the function keeps nothing.** The shim calls it from a trait's method,
+    whose parameters Sysl holds to be borrowed, so keeping the slice is an error at the binding.
+    It is not complete: what is stored in a handle held in an `Option`, a collection or a mirror, or one a
+    callback is given or answers, is not seen, nor is what C code Sysl calls keeps without its declaration
+    saying so.
+    ALTERNATIVES: the binding's promise, unchecked (a dangling slice found by a crash); a word on the
+    parameter saying it is borrowed (says what the type says already).
+  - **The parameter is written `ByteView` whatever is passed**, and `MutByteView` and `ByteBlock` are
+    refused there, since a Sysl `[]u8` over C's memory would write past the view's own checks of who may
+    write (an embedded resource's block is read-only). ALTERNATIVE: a `MutByteView` parameter as a
+    `[]u8`, filled in place, which would need that check at the call; to be added when a binding wants it.
+  - **`Option[ByteView]` is refused**: an empty view says there are no bytes. Results, callbacks' values,
+    mirrors' fields and collections are refused too: each may outlive the call.
+- Settled on the user's delegation 2026-12-25 (branch `number-pairs`; [number types together](/spec/types/#number-types-together)): **a
+  `BigInt` beside a `Rational` is converted to it, and every pair of number types that stays refused
+  names its conversion.** WHY: an integer beside a `Rational` and a `BigInt` beside a `BigDecimal` were
+  converted already, and a whole number over 1 loses nothing.
+  - **The compiler knows `Rational` by name**, and converts by `Rational(n)`, as it knows `BigInt`.
+    ALTERNATIVES: `FromDecimal` for `Rational` (it takes no decimal literal, which stands); a trait of
+    `fromBigInt` alone which `FromDecimal` requires (a program's type that takes decimals would have to
+    split its impl in two, for one type of the library's); a `fromBigInt` in `FromInteger` (every type
+    that takes integers would owe one). The trait is the way if a program's own type asks for it.
+  - **`Rational` with `BigDecimal` stays refused**, and the message converts the `BigDecimal`,
+    `Rational(d.toString)`, which is exact. ALTERNATIVES: converting it unasked (`/` on a `BigDecimal`
+    rounds to 34 digits, and the reader should see which arithmetic is meant); a `Rational(d)` (an
+    overload taking a `BigDecimal` would make `Rational(0.5)` a decimal literal's taker).
+  - **`real` with `BigInt` or `Rational` stays refused**, and the message converts the exact number,
+    `b.toReal`, as an `int` beside a `real` is told `real(n)`. ALTERNATIVE: naming the exact fraction the
+    `real` holds (longer, and seldom what is meant).
+  - **A compound assignment names the conversion of its value to the target's type**, saying what is
+    lost where something is. A `real` target with a `BigDecimal` value was told to convert the target.
+- Settled on the user's delegation 2026-12-25 (branch `lent-arrays`; [filled arrays](/spec/sysl-bindings/#filled-arrays)): **an
+  `Array[byte]` that is a binding's own parameter is lent for the call where Sysl's compiler finds that the
+  call keeps nothing of it, and copied in and back where it keeps the slice or the check cannot tell.** WHY:
+  the shims lent every such array in place, and a Sysl function that kept the slice read freed memory after
+  a collection. Lending is what makes reading a file or a socket cost no copy, and a copy is what the binding
+  promised, so a function that keeps its slice works as written, and only it pays.
+  ALTERNATIVES: refusing the binding, as a kept `ByteView` is (breaks bindings that are right by the
+  promise, and the cure it could name, a `Vector[byte]`, loses what the function writes); always copying
+  (slows every read and write). What it costs: whether a callback's writes to the array during the call are
+  seen depends on what the Sysl function does, which the chapter says.
+  - **The check sees every handle passed by itself**: a call lent bytes takes each handle's reference from a
+    parameter that is always empty where that holds one, so Sysl follows the value a `shared`, trait or
+    callback-lent handle holds too, and a `ByteView` gains the same. An array beside a handle in an
+    `Option`, a collection or a mirror, or one a callback is given or answers, is copied.
+
+- Settled on the user's delegation 2026-12-25 (branch `search-length`; [collections](/spec/collections/#methods-every-iterable-has)):
+  **a method of `Seq` walks a sequence whose `knownSize` is `-1`, and a `Queue`, instead of reading it by
+  index.** WHY: a loop that may see its sequence change asks for the length at every step, which on a
+  list counts the elements every time; and `toArraySeq`, `patch`, `flatten` and others took time in the
+  square of a list's or a queue's length. Every other sequence is still asked at each step, since the
+  program's function may change it, or what it is a view of. A sequence of the program's own that counts
+  its elements and leaves `knownSize` as it is, is taken for one that can change.
+  ALTERNATIVES: a new member of `Seq` that says whether a sequence can change (one more thing to write,
+  and wrong answers where it is forgotten); a binary search that steps through a list to each element
+  it looks at (no copy, but about as much time, and a second loop to keep right).
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **`partition` of a set or a map answers the receiver's own
+  kind, wherever its `filter` does** ([collections](/spec/collections/)). `Set`, `SortedSet` and
+  `SeqSet` declare it, so a set literal's or a `Set`'s parts are sets, as a `TreeSet`'s already were;
+  every map has the form that takes the entry as one pair beside the one that takes a key and a
+  value, as `filter` has both; and the mutable sets and maps have it, a map's parts keeping its
+  default. This replaces "a set's partition through a trait is `Iterable`'s" above. A trait's method
+  hides one `Iterable` adds, whatever each answers, as `Set.map` does, so nothing stood in the way.
+  WHY: `s.partition(p)` is `(s.filter(p), s.filter(x -> not p(x)))` with one pass, and what it answers
+  should not depend on whether the set's static type is `Set` or `TreeSet`. BREAKS: a program that
+  used the parts of a `Set`, of a mutable set or map, or of a map split by a function of one pair, as
+  vectors: indexing one, `sortBy`, `old.map(e -> e.0).sorted` on a map's part (now `old.keys.sorted`),
+  comparing it with a vector, or a `map` that relied on keeping equal
+  results. `s.toVector.partition(p)` is the old meaning. ALTERNATIVES: leaving vectors through the
+  trait (the inconsistency reported); vectors everywhere (loses the own kinds that exist). Left as they
+  are: `List`, `Array`, `ArraySeq`, `Buffer`, `Deque` and `Queue`, whose `filter` keeps their kind and
+  whose `partition` answers vectors by the user's decision of 2026-11-04 on `Iterable`'s methods.
+  Review with the user: whether they should follow.
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **`minFrom(k)` and `maxTo(k)` are the nearest entries that
+  may be `k` itself**, on `SortedMap`, `SortedSet` and the mutable tree and bit collections. The
+  slices already say it: `From` is at least, `To` at most, `Until` less than. So `minFrom(k)` is the
+  first of `rangeFrom(k)` and `maxTo(k)` the last of `rangeTo(k)`, which had no name. `maxBefore`
+  leaves its key out, as its name says, and stays. `minAfter` includes its key, which its name denies;
+  it stays as another name for `minFrom`, unchanged, since Avin has no way to mark a name deprecated.
+  In both traits `minFrom` is written on `minAfter` and `maxTo` on `rangeTo`, so a class implementing
+  one needs no change. ALTERNATIVES: `minAfter` made strict (a silent change of answers); `minAfter`
+  removed (breaks programs for a name); `maxUntil` for `maxBefore` (a second name for one that is
+  not wrong).
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **A `mutable.PriorityQueue` displays its elements greatest
+  first**, `[9, 5, 3]`, the order of `dequeue` and `toSortedVector()`, from a sorted copy. WHY: that is
+  the order the queue is for, and the same elements always show alike where no two compare equal.
+  ALTERNATIVE: the order it iterates in, as every other collection displays: O(n) and in step with
+  `mkString`, but heap order reads as a mistake and depends on the history of the queue.
+- Settled on the user's delegation 2026-12-25 (branch `tour-wishes`): **`toDeque()` is on every `Iterable`**, beside `toBuffer()`
+  and written with parentheses as it is, a new mutable object each time.
+- Settled on the user's delegation 2026-12-25 (branch `tour-checks`; [declarations](/spec/declarations/#tests)): **`should_trap: "text"`
+  looks for its text in the report of the trap that stopped the test**, and no longer in everything
+  the test printed. The report is whole: how it begins, an actor's name with it, the reason, the places
+  and a deadlock's threads. WHY: a test that prints the text it waits for passed on any trap at all, so
+  it proved nothing. ALTERNATIVES: standard error only (a test may print there too); the reason alone
+  (an escalated failure's actor and a deadlock's threads are worth expecting); counting a trap that
+  failed only an actor (the test did not stop by it: such a test reads the actor's end instead).
+- Settled on the user's delegation 2026-12-25 (branch `tour-checks`; [display](/spec/equality-and-memory/)): **a `data` type that a field
+  leaves without `Display` or `Debug` is shown, as an `Any`, with its fields all the same**, each by the
+  type it has: `Room(hall, 12, Light)`, where it was `Room`. The type still has no `Display`, so a hole of
+  an interpolated string and a `[T: Display]` bound refuse it, naming the field. WHY: one field hid all
+  the others, and `println` takes any value by a settled decision, so what it shows should lose nothing it
+  can show. ALTERNATIVES: refusing the value at `println`, as the chapter read (`print` and `println`
+  would be unlike every other `Any` parameter, a collection of such values or generic code would still
+  reach them, and a class with no `Display` prints today); showing a class's constructor parameters too
+  (they may be private, and a class says what it shows by declaring `Display`).
+- Settled on the user's delegation 2026-12-25 (branch `tour-checks`; [what givens are for](/spec/contextual-parameters/#what-givens-are-for)):
+  **the standard library's types that hold plain values are refused as a given's type and a contextual
+  parameter's, as built-in types are**: every type of the core library with type arguments (the
+  collections and their traits, `Option`, `Either`, `Result`), `Range`, `BitSet`, `BigInt`, `BigDecimal`,
+  `Rational`, `Complex`, `Quaternion` and the mutable collections. WHY: a given `Vector[int]` would be given
+  wherever a `Vector[int]` is asked for, the reason `int` is refused, and that these are declared as
+  classes is the library's own affair. No library module or package used one; two tests kept a log in a
+  `Buffer[string]`. ALTERNATIVES: refusing only what a literal makes (a `Buffer` and an `Option` say no
+  more of themselves); refusing every library type (a `Writer` or a `Logger` is what a given is for);
+  leaving them allowed and saying so (the rule would then turn on how the library is written).
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [maps](/spec/collections/)): **the trap for a key a map does not hold
+  shows the key: `key not found in the map: "Cy"`.** It is shown as `debug` does, so `"1"` and `1` differ,
+  in the first 60 characters and `…` where it is longer, for the immutable and the mutable maps alike.
+  Whether the key's type has a `Debug` is asked where the program is compiled for it, so `Map[K, V]` keeps
+  no bound on `K`, and a key without one is not shown. The text is made by a function of its own that is
+  called only where the key is missing, and each immutable map's `apply` looks the key up and traps in one
+  loop, since a caller that kept the key for the trap across `get` would pay for it on every lookup: a key
+  that is found is found in 12% to 50% less time than before. ALTERNATIVES: the key's `Display`, which shows no difference
+  between a text and a number; a bound on `K`, which a map of functions or handles would fail. Review with
+  the user: a key may be private, a session's token, and a contract's failure shows no string of its own
+  accord for that reason.
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [contracts](/spec/contracts/#a-trap-in-a-clause)): **a trap in the code of
+  a contract clause says so, on a line between its places: ``checking `require n div k > 0` ``, then `called
+  at` or `returning at`, as the clause's own failure has.** The reason stays the trap's own. The clause is
+  part of the trap site, constant data of the size it had, so only an operation in a clause that may trap
+  costs anything: a store of the clause's second place before a call, and nothing before a check compiled
+  in line. ALTERNATIVES: naming the clause for a trap in any function it calls too, which needs the
+  context to say for the whole of every check that one is being made; the clause in the reason,
+  which would change what a `should_trap` and an actor's `Failed` hold.
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [deadlock](/spec/threads/#deadlock)): **a deadlock's report says how many
+  futures and tasks given to a pool were never started**, on a line after the threads: `never started: 3
+  futures or tasks, every thread of their pool waiting`. They are counted by the pools as the report is
+  made, so nothing is counted before. A task may be a future's body, a function given to `map` or
+  `onComplete`, an actor's turn or an `execute`, which the pool does not tell apart. ALTERNATIVE: where
+  each was made, which every future would have to keep.
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [running out of stack](/spec/errors/)): **the report of a stack
+  overflow names the function the thread was in: `in Tree.depth`.** The handler reads the name from the
+  program's symbol table, with loads and system calls a signal handler may make, on its own stack. Avin
+  functions keep no frame records, so the function that called one of the standard library's is not
+  found, and the library's is named; nothing is guessed from what else the stack holds. ALTERNATIVES: a table
+  of functions in the program, which keeps every function's code and grows every program; a frame record in
+  every function, which costs each call.
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [profiling](/getting-started/profiling/#what-a-row-is)): **a function whose
+  name and line another function called has too is shown with its column, `lambda in main words.avin:9:38`**,
+  and no other is, so the reports there are stay as they were. ALTERNATIVE: the column always, one more
+  number on every line to tell apart what is rarely alike.
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`; [`avin.cli`](/spec/system-library/#avincli)): **an option may hold a `Date`,
+  a `Time` or a `DateTime`: `Parser.date`, `time` and `dateTime`, read by `Args.date`, `dateOption` and
+  `dates`, and so for the others.** A bad one names the option and how a date is written, `` `--today` needs a
+  date written YYYY-MM-DD, not `x` ``, or the part out of its range; a TOML file gives one as its own date and
+  not as a string, as for a number. Asking for one neither given nor defaulted traps, since no date
+  stands for none, and `dateOption` is how a program asks. ALTERNATIVES: 1970-01-01 for none, as an int
+  reads 0, which would pass for a date the user gave; `Args.date` answering an `Option`, which every
+  required or defaulted option would have to open. An instant or a zoned time is left out: either needs an
+  offset, which few type.
+
+- Settled on the user's delegation 2026-12-25 (branch `trap-details`): **`avin fmt --check` names the command that rewrites what it lists, its own
+  arguments without `--check`**: ``2 files are not formatted; `avin fmt --width 80 src` rewrites them``, each
+  argument quoted as a shell needs.
+- Settled on the user's delegation 2026-12-25: **`T.walkShape` gives its hook a field of a ranged or
+  predicate type at the declared type where that meets the hook's bound, and at its root where it does
+  not** ([contracts](/spec/contracts/#display-and-derivation)). WHY: a decoder's bound has a member
+  answering `Result[Self, …]`, which a `Percent` does not have from `int`, so a template that both
+  builds a type and describes it, as a JSON decoder with a schema does, could build such a field and not
+  describe it. ALTERNATIVES: always the root, as `build` does, which hides the declared type from a hook
+  that had it before; refusing, as before, which leaves each such template to do without a description.
+- Settled on the user's delegation 2026-12-25 (branch `advice-that-works`): **the first repair a message offers, applied word for word,
+  compiles and does what the program meant; where none can be known, the message says what is wrong
+  and offers nothing.** Each repair is applied in a test (`tests/run/advice_applied.avin`). So `as`
+  offers a call only where the call is accepted, a test where the type is narrower, and `toString` for
+  a `string`; a contextual parameter naming a type parameter is offered an ordinary parameter; an
+  `Atomic` is offered only for a sendable value, a mutable one being held in a `Mutex`; a member with
+  no parameter list is offered the lambda the function type takes (`_ -> x.head`); a `?` in a `map`
+  is offered `traverse` first; `m(k) += v` on an immutable map is offered a mutable one with a default
+  value; a comparison chain is offered a grouping only beside a `bool`; and a `break` with a value in
+  a `for` with several generators is offered a function that returns it. WHY: the tour book's readers
+  followed each message into a second error. ALTERNATIVES: an `else` allowed on a `for` with several
+  generators (no one loop owns its `break`s); a bound `[T: Codec[T]]` for a contextual parameter (it
+  asks the type itself to be the codec, another program); every grouping of a chain offered (most
+  compare a `bool` with a number).
+- Settled on the user's delegation 2026-12-25 (branch `messages-say-more`; [a `Result` kept and never
+  read](/spec/errors/#a-result-kept-and-never-read-is-warned-of)): **a `val` holding a `Result` that no
+  code reads is a warning**, but for `val _` and a name that begins with `_`. WHY: `val r = save()`
+  hides a failure as well as `save()` alone, which is an error. ALTERNATIVES: an error as for a dropped one (a value half used while a program is being
+  written would stop it compiling); every unread `val` (most hide nothing); a `Future` too (one is
+  often started and left to run on purpose, so the warning would fire on good code).
+- Settled on the user's delegation 2026-12-25 (branch `messages-say-more`; [Numbers](/spec/types/)): **a conversion of a literal
+  its type does not hold is a compile error**: `i8(300)`, `byte(-1)`, `int(3e10)`, `char(0xd800)`. WHY:
+  it could only trap, and `val x: i8 = 300` is refused already. `wrap` takes any. ALTERNATIVES: leaving
+  it to trap as the program runs; refusing a sum of literals too, `i8(100 + 100)` (`val x: i8 = 100 + 100`
+  traps as it runs as well, so the two would have to change together).
+- Settled on the user's delegation 2026-12-25 (branch `messages-say-more`): **a message writes a repair only where it is known to
+  check and to mean the same**, and says nothing more otherwise: the guard for an arm that binds the name
+  of a value in scope, only where the two have one type and the arms left cover every value;
+  `derives Ord` only where every field has an order, and never for a class, whose `==` would change;
+  `push[W >: T](x: W) -> Stack[W]` only for a method whose result names `T` and whose body does not.
+  ALTERNATIVE: writing the likely repair each time (advice that fails costs more than none).
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
+  **a type's description says what a ranged or predicate type narrows, in a new member of
+  `FieldType` after `parameter`, `narrowing: Option[TypeNarrowing] = None`**: the base's description, the declaration's own
+  interval and whether it has a `where`; `root()`, `interval()` and `hasPredicate()` read down the chain.
+  WHY: a library writing a schema could not see the limits a program had declared. As a member it stands
+  wherever the type does, inside an `Option` or a `Map` too, and its default keeps every `FieldType(…)` of
+  four arguments compiling; no code in the organization's repositories matches one by position. `==`, `hash`
+  and printing leave it out: the name, module and arguments decide the type, a description written by hand
+  stays equal to the compiler's, and a program that never asks carries no code for it (the derived ones
+  added 25 kilobytes to every program). ALTERNATIVES: a value
+  apart from the description (`narrowingOf[A]()`, and a member of `FieldShape` for fields), which says
+  nothing of a type's arguments; the interval of the whole chain only, which hides that a `Teen` is a
+  `Percent`; the predicate's source text beside the flag (a reader can show it and not test it).
+
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`; [what a ranged type admits](/spec/derivation/#what-a-ranged-type-admits)):
+  **an interval is a `TypeInterval` of one of three variants, for integers with `long` ends, for `real` and
+  for `char`, with both ends always there; an integer or `char` one written `lo..<hi` is given by its last
+  value.** WHY: the ends are exact and of one type, a reader compares them with no parsing, and one
+  interval has one description; a range is written with both ends, so none is missing. ALTERNATIVES: an
+  absent end where the declaration names the root's own limit, which a reader sees by comparing;
+  `highExcluded` on every variant, which makes `0..<8` and `0..7` two descriptions of one type of values;
+  one variant whose ends are `real`, which loses a `long`.
+
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`; [which instance](/spec/derivation/#which-instance-typeof)):
+  **`typeOf[A]()` is a public function of the core library, describing any type; in generic code, the
+  instance's, a ranged type as itself.** *Replaces* the rejection of it settled 2026-12-16, that it was more
+  than templates needed. WHY: a decoder's `A` may be a ranged type with no derived impl of its own, so no
+  `T.typeOf()` reaches it. ALTERNATIVES: a function answering only the interval (a second description of a
+  type beside `FieldType`); keeping it to templates.
+
+- Settled on the user's delegation 2026-12-26 (branch `literal-descriptions`; [what a literal type admits](/spec/derivation/#what-a-literal-type-admits)):
+  **a literal type's description has its values, in a last member of `TypeNarrowing`, `literals:
+  Vector[TypeLiteral] = []`, each a `StringLiteral`, `IntegerLiteral` (a `long`), `CharLiteral` or
+  `BoolLiteral`; `FieldType.literals()` answers every value a type may have, or none.** WHY: a schema
+  needs them for its enumeration, and had only the type's name to parse. They stand where the interval
+  of a ranged type does, so inside an `Option` or a `Map` too. A union that mixes literals with another
+  type answers none, since a reader taking `"auto"` for all of `"auto" | int` would refuse every number.
+  ALTERNATIVES: a `Vector[string | long | char | bool]`, which needs no new type, but whose cells the
+  compiler does not lay out as read-only data; a member of `FieldType`, which every description would
+  carry; the literals of a mixed union with a flag beside them, which a reader can forget to read.
+
+- Settled on the user's delegation 2026-12-26 (branch `literal-descriptions`): **a type written in two orders has one
+  description: a literal type's name and values are in the order the program first writes them, and
+  unions are compared and hashed as sets of members.** WHY: `"GET" | "POST"` and `"POST" | "GET"` are one
+  type, as `int | string` and `string | int` are, but their descriptions were not `==`, so a type could
+  be entered twice in a set of types met. ALTERNATIVES: the values sorted, which loses the order a reader
+  of a form expects; each place's own order, which code compiled once for the type cannot have.
+
+- Settled on the user's delegation 2026-12-26 (branch `prompt-actor-trap`; [the interactive
+  session](/getting-started/#the-interactive-session)): **a trap an actor's failure contains is
+  reported at the prompt once, by the first run it happens in, whichever input that run is for**;
+  nothing else an earlier input writes is shown again. Two reports are of one trap where they name the
+  same actor, number included, and the same places, counted in the inputs as typed; the reason is no
+  part of it, since it may show a value that changes from run to run. What one run writes more often
+  than any before it is new. A trap that stops the program refuses the newest input, and is reported
+  for every input it refuses, with the line `an earlier input failed when the session ran again, so
+  the input is not kept`; what the earlier inputs printed, which that line used to bring with it, is
+  not. An input that is not kept leaves no memory of its reports: entered again, it shows them again.
+  WHY: such a report was passed over with the output of the replay, and then lost for good. LIMITS: the
+  session finds a report by its form in what the program writes, so an earlier input that prints, itself,
+  a text of that exact form for the first time in a later run has it shown; an actor whose number
+  depends on which of two threads starts one first may be reported once under each; and a trap of an
+  earlier actor that first comes while an input that is then refused is running is reported once more.
+  ALTERNATIVES: the runtime marking its reports, or writing them to a descriptor of their own, which is
+  exact but is code every program carries; showing a stopping trap for the first refused input only,
+  which leaves the next refusal unexplained.
+
+- Settled on the user's delegation 2026-12-26 (branch `type-bounds`): **an opaque type's `within` and `where` are not in its
+  description.** WHY: they are of its representation, which only its module sees. ALTERNATIVES: showing
+  them, since the declaration is public in the module's page.
+- Settled by the user 2026-12-25 (branch `trait-super`;
+  [calling what an override replaces](/spec/declarations/#calling-what-an-override-replaces)): **where
+  a type inherits several implementations of a method, plain `super.m()` is an error that names them,
+  and the program chooses one by name.** The order of the traits never decides. WHY: the `:` list says
+  what a type conforms to, so reordering it must not change what a program does, and what
+  `super.m()` calls can be read from the declarations. Allowing more later breaks no program;
+  changing a silent choice would.
+- Settled by the user 2026-12-25 (branch `trait-super`): **`super` inside a trait calls the default it
+  overrides, of the trait it requires.** It is fixed by the declaration and never depends on the
+  class that conforms. WHY: as for the last.
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **the choice is written `super[Base].m()`**, `Base` the superclass
+  or a trait the type conforms to, bare or through its module and without type arguments. WHY:
+  brackets after a name hold a type everywhere in Avin, and `super` is no value and takes no type
+  arguments, so nothing else could be meant; a method's own type arguments stay after its name,
+  `super[Source].map[int](f)`. ALTERNATIVES: `Base.super.m()`, which reads as a member of `Base`;
+  `super(Base).m()`, which reads as a call; `Base.m(self)`, which is how a static member is called
+  and would look like a virtual call; taking the type arguments too, `super[Source[int]]`, which say
+  nothing, since a type conforms to a trait once.
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **`super` reaches a trait's default wherever a method can take its
+  place**: in a class, an object, a trait, and an impl for a class, a `data` type, some instances of
+  one, or a built-in type; and in any method of the type, as `super` on a superclass is. An impl
+  that adds methods to another module's type or to a trait has none, nor has one of a trait for a
+  trait type, whose objects need not conform to the trait the default is written for.
+  ALTERNATIVES: only in a method marked `override`, which an impl's are not; only the method of the
+  same name, which a class's `super` never was held to.
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **`super[Base].m()` reaches only what the type inherits.** Where a
+  trait or the superclass overrides `Base`'s `m`, naming `Base` is an error that says whose stands.
+  WHY: a parent that replaces a default has a reason to, as a superclass's superclass cannot be
+  reached past it. ALTERNATIVE: calling any trait's default by name, overridden or not.
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **plain `super.m()` means the method written there would take the
+  place of, by the rules of branch `impl-visibility`.** In an impl of `Tell` that is `Tell`'s `m` or
+  that of a trait it requires, and never one that an impl of an apart trait gives; in a class's own body,
+  the superclass's and the defaults of the header's traits. Where those have no `m`, it is the one the
+  type has from a trait whose impl the file sees, and several are an error naming them. WHY: impls of two
+  modules that do not know of each other never clash, so neither may make the other's `super`
+  ambiguous. ALTERNATIVES: every default the type inherits, so that an `impl` in one module breaks the
+  `super` of another; only the impl's own trait's, so that a method no trait of its own declares could
+  be reached by naming the trait alone; choosing by which trait the file can name, as a call does, which
+  would decide in silence what the rule above has the program say.
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **`super[B].m()` in an impl of a trait apart from `B` calls `B`'s
+  default**, where the type conforms to `B` in any way and no trait overrides the default, though the
+  type's own impl of `B` may replace it; where the superclass has its `B` by an impl, it is what that
+  impl gives. WHY: `super[B]` says whose, `super` may be called in any method of the type, and `B.m(x)`
+  already calls the type's own `m` of `B`, so both can be written. ALTERNATIVES: an error, since the
+  impl replaces nothing of `B`'s; `B`'s method as the type has it, which is `B.m(x)`, and would make
+  `super[B].m()` in the impl of `B` call itself.
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **an impl for one instance of a type owes the methods of the traits
+  its trait requires, as an impl for the whole type does.** `impl Plus for Cell[int]`, with `Plus`
+  requiring `Base`, gives `Cell[int]` the defaults of `Base`, or an override of one that any trait of
+  the instance has, and is refused where no impl gives a method `Base` leaves abstract. Naming the
+  trait whose method is overridden, `Base.m(x)`, calls the override, on a built-in type and an instance
+  as on any other. WHY: such an impl was accepted with nothing in the places of `Base`'s methods, and a
+  call through `Base` crashed. ALTERNATIVE: requiring an impl of `Base` to be written beside it, which
+  an impl for the whole type does not need.
+- Settled on the user's delegation 2026-12-26 (branch `merge-super`): **every type keeps its own `hash`
+  whatever impl of a trait that requires `Hash` it has**: a module that does not see the impl calls the
+  type's `hash` all the same, and so does code whose type misses the impl's bounds. WHY: every value has
+  `==` and a hash of its own, so such an impl states no more than the type had, and may take nothing
+  away. ALTERNATIVE: `hash` seen as any other method of an impl is, which made an impl in one module
+  hide the `hash` of a type in another.
+- Settled on the user's delegation 2026-12-26 (branch `trait-super`): **a static member has no `super`**: `super` works on `self`, which
+  it lacks. ALTERNATIVE: `super.zero` in an impl's static member calling the trait's static default,
+  which can be added without breaking a program.
+- Settled on the user's delegation 2026-12-26 (branch `sysl-0241`; [Sysl bindings](/spec/sysl-bindings/#handles)): **a handle goes
+  into a generic Sysl function whose parameter holds the function's own type parameter**, as a
+  `&Signal[T]`, `*Signal[T]` or `Signal[T]` does. Sysl's inference takes the type from the parameter,
+  which says none here, so the shims are built again with the form written out: the counted
+  reference, then a pointer, then a value, each until Sysl accepts one. WHY: Sysl's `UnixAddress` and
+  the functions that take it became generic, and any binding may meet the same. Sysl makes a
+  reference to a copy where it is given a value and takes a `&T`, so a choice with fewer values is
+  always tried first, and a `shared` handle where Sysl takes an ordinary reference is refused, never
+  copied. A binding with more than three such handles has them given as references only, since each
+  choice is a build. Each form tried is a build of the shims, so the library itself
+  binds no such function: `avin.net` listens and connects at a Unix address through functions of the
+  runtime's that are not generic. ALTERNATIVES: refusing such a binding; the form written in the
+  binding.
+- Settled on the user's delegation 2026-12-26 (branch `sysl-0241`): **a shim archive's key holds the size and date of the `sysl` command's
+  file** beside the version it says. WHY: two builds of one version made different shims and shared
+  their archives; reading a file's size and date costs one call to the system. ALTERNATIVES: the
+  version alone; a hash of the command's file, tens of megabytes at every build.
+- Settled on the user's delegation 2026-12-26 (branch `whole-import`): **a type is written through a module only where the file imports
+  the module whole**, as a value is. `shapes.Mark` with only `import shapes.Stop`, `a.b.T` with only
+  `import a`, a module's own path inside it and a path the import renames are errors, in every place
+  of a type, a pattern or a `derives` entry, with the error an expression has: the import, or the
+  name, to write. Where the module's last name is taken, the import it gives renames the module.
+  Inside the module itself the error says to write the bare name. WHY: one rule for each name of a
+  module, and a file's imports say all it uses. ALTERNATIVES: a whole path as a name of a type
+  anywhere, which types had only where another file had loaded the module; a module's own name
+  bound in its files, which would make two names for each of its declarations.
+
+- Settled on the user's delegation 2026-12-26 (branch `test-filter-speed`): **`avin test` with a filter, a file or a directory builds an
+  executable of the tests it selects alone**: the module-level values, the selected tests with their
+  modules' hooks, and what those reach. The whole program is checked, and every Sysl and C binding of
+  the program and its packages is compiled, so what is reported does not depend on the filter. An
+  executable of every test, where the cache has one of the same sources, is used instead; and a filter
+  asked for after another on the same sources builds the tests of both, so filters used in turn come to
+  need no build. A filter that selects every test is a run without one. WHY: a few tests after an edit
+  is the commonest run there is, and most of its time went on code none of them reach.
+  ALTERNATIVES: an executable per filter, which keeps as many as there are filters and builds for each;
+  a build of every test from the second filter on, which costs a large package minutes; module-level
+  values left out where no selected test reads them, which changes what a test sees when a value's
+  initializer has an effect.
+
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **`avin test` takes any number of filters, and a test runs when any of them
+  selects it**, once, from one executable built for them all ([tests](/spec/declarations/#tests)). The
+  first line stays `running 3 of 9 tests` and names no filter. WHY: filters used in turn after an edit
+  cost a build each; asked for by programs written in Avin. ALTERNATIVES: a test every filter selects,
+  which narrows a run no one had trouble narrowing and still leaves a build a filter; one filter with a
+  separator in it, when any character may stand in a description. An empty filter among several is no
+  filter, as it is alone; were it one that selects every test, an unset variable in a script would
+  widen the run in silence.
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **a filter that selects no test fails the run whatever the others
+  select.** Nothing runs, each such filter is named on standard error, and the status is 1, as for one
+  filter alone. WHY: a mistyped filter passed over leaves a green run that did not test what was asked.
+  ALTERNATIVES: a warning and the others' tests, which a gate that reads the status misses; running the
+  others' tests and then failing, which puts the mistake after a report that may be long.
+  Over a workspace a filter needs a test in one member only, so whether one selects nothing is known
+  after the last member: the others' tests have run, the filter is named after the last line and the
+  status is 1. A member whose program is refused may hold the test, so no filter is named then. The
+  ALTERNATIVE there, compiling every member before any test runs, holds back the first report until the
+  last member is built.
+- **Settled on the user's delegation 2026-12-26** (branch `test-filters`): **one path is the program, the first argument that names an existing one,
+  and every other argument is a filter, a path too.** Files after the package's directory are
+  filters that select the tests in them, `avin test . tests/a.avin tests/b.avin`. WHY: it is the rule
+  there was, so no command changes its meaning, and a word that is also a file's name stays a
+  filter after the program. ALTERNATIVES: every existing path narrowing the run, which turns
+  `avin test . shapes` from a filter into a directory where there is one of that name; an option for
+  further paths, a second way to say what the filters say already.
+
+- **Proposed** (branch `unicode-18`): **Unicode 18.0.0**. Avin's tables are those of 18.0.0,
+  `Script` gains `Jurchen`, `ProtoCuneiform` and `Seal`, and grapheme clusters follow the rule of
+  UAX #29 for 18.0.0 that joins a consonant to a conjunct linker before it, whether or not a
+  consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
+  of one version. ALTERNATIVES: staying at 17.0.0.
+
+- Settled on the user's delegation 2026-12-26 (branch `try-expected-type`; [the `?` operator](/spec/errors/#the--operator)):
+  **`?` expects of its operand's success value what is expected of it, after the operand has been
+  checked by itself.** The operand is checked against the expected type only where it does not check
+  alone, or its value is of no use as the type expected; the error type is left open, and the
+  enclosing function's is tried only where the operand's error has no way out. WHY: `val m: Method =
+  keep("GET")?` was refused where the same call without `?` was accepted, and checking the operand
+  alone first leaves every program accepted before as it was, down to the type arguments its calls
+  are made at. ALTERNATIVES: checking against the expected type first, as a call without `?` does,
+  which is one rule fewer and makes `keep(Dog())?` where an `Animal` is expected a call at `Animal`,
+  so a program's meaning could change; expecting the function's error type as well, which refuses
+  operands whose error `?` converts.
+- **Settled on the user's delegation 2026-12-26** (branch `runtime-archive-key`): **what the cache keeps is taken only while the same Sysl
+  and the same clang would build it, and which they are is read from their files, not asked.** A tool
+  is told by the path of its file, through links, its size and the time it was written, with the
+  library `SYSL_LIB` names for Sysl; `/usr/bin/clang` on macOS, which stands in for the clang of the
+  developer directory chosen, by the clangs of the directories it chooses from. The runtime's archive
+  in the cache is `libavinrt-<target>-<key>-<tools>.a`, and one a release ships keeps
+  `libavinrt-<target>-<key>.a` and is taken whatever Sysl there is, and where there is none. The
+  executables of `avin run` and `avin test` are keyed by the same two tools, and the objects clang makes
+  (`units/`, `cunit/`, `csources/`, `resources/`) and the shims by them beside the version the tool
+  says, which those builds asked already. WHY: a release candidate and the release say one version and
+  build different archives, and an executable holds the archive it was linked with; a few files'
+  attributes cost a warm run nothing, where a process does. ALTERNATIVES: the version alone, which
+  misses a candidate and starts a process for every build; a hash of the tool, which reads tens of
+  megabytes; the size and time without the path, by which two installations with libraries of their own
+  could pass for one. A Sysl reached through a script that is not itself changed, or whose library is
+  edited in place, is not told apart; `avin cache clean` is for that. An executable whose program
+  reaches no binding is linked again after a change of Sysl though a shipped runtime needs none, once.
 
 ## Open
 
@@ -21611,3 +22723,117 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   runtime's callback marks, so a parked lightweight thread's context keeps its exact shadow stack
   and is walked as an attached thread's is, and switching stacks happens only at the runtime's own
   safepoints, so no collection sees one half done.
+- Settled on the user's delegation 2026-12-25 (branch `indic-categories`): **the Indic syllabic and positional categories are character
+  properties of [`avin.unicode`](/spec/system-library/#character-properties)**,
+  `indicSyllabicCategory(c)` and `indicPositionalCategory(c)`, in the form of the other enumerated
+  properties: enumerations of every value the database names, by its long names, `NA`'s variant
+  therefore `NotApplicable`. Their numbers are in `avin.unicode.tables.indic`, not in
+  `avin.unicode.tables`, so that a program using `avin.regex` carries nothing of them. A program that
+  imports `avin.unicode` does carry the two enumerations' descriptions, about 29 kilobytes. WHY:
+  shaping the Indic scripts asks both, and one rule of naming and one home serve all the properties.
+  ALTERNATIVES: a module of their own, `avin.unicode.indic`, not exported by `avin.unicode`, which
+  spares its other users the 29 kilobytes until the compiler leaves out descriptions nothing reads;
+  only the values the Indic scripts of today use; `NA` as the variant's name.
+
+- Settled on the user's delegation 2026-12-25 (branch `indic-categories`): **`Modifier_Combining_Mark` is the method
+  `isModifierCombiningMark` of `char`, added by
+  [`avin.unicode`](/spec/system-library/#character-properties)**, and `avin.regex` names it
+  `\p{IsModifier_Combining_Mark}`, with its underscores as the database writes it. It has no form for
+  a code point as an `int`. WHY: a yes-or-no question of a character reads as `isLetter` does.
+  ALTERNATIVES: a pair of functions, `isModifierCombiningMark(c)` of a `char` and of an `int`, in the
+  form of the module's other properties.
+
+- Settled on the user's delegation 2026-12-25 (branch `repl-unread-result`): **a file with an error whose report has more
+  diagnostics than are shown is reported without its warnings**, and the count says how many errors
+  there are. A report that fits still shows both. WHY: the ones shown are the first by place, so five
+  warnings above an error hid what stopped the program. ALTERNATIVES: errors first, then warnings up
+  to the limit, which breaks the order of places; no limit on errors, which prints pages for one slip.
+
+- Settled on the user's delegation 2026-12-25 (branch `repl-unread-result`): **a `Result` an input of `avin repl` answers or
+  keeps in a `val` of its own is not [warned of as never read](/spec/errors/#a-result-kept-and-never-read-is-warned-of)**;
+  one inside a function or a block of the input is. WHY: the value has been shown, and a later input
+  may read it. ALTERNATIVES: exempt only the unnamed `resN`, which warns of a `val` before its reader
+  can be typed.
+
+- Settled on the user's delegation 2026-12-26 (branch `unknown-pattern-names`; [Names that
+  bind](/spec/operators-and-control-flow/#names-that-bind)): **a bare name in a pattern that starts with
+  a capital and names no variant or type in scope is an error**, whole or nested, wherever a pattern
+  stands. The message gives the variant of the matched value's type by its type and by its import, or a
+  note the import of a class the value may be, or the near spelling. A name written with what it binds
+  (`Whole @ p`, `N: T`) and a declaration's name (`val X`, `for X in xs`, the lambda `X -> …`) stay as
+  they are. WHY: a forgotten import made `mode is ParagraphMode` true of every value, with nothing
+  said. ALTERNATIVES: a warning, which leaves a program known to be wrong running; reporting only the
+  last arm and `is`, the places the unreachable-arm error does not see, which makes the meaning of a
+  name depend on its place.
+
+- Settled on the user's delegation 2026-12-26 (branch `unknown-pattern-names`): **a capital name in a pattern that is a value or
+  a function in scope is the same error**, `n is Limit` with `val Limit = 3`, and the message says to
+  compare with `==`. WHY: a pattern has never tested for a constant by name, so it bound a new name and
+  matched everything, the same fault. ALTERNATIVES: leave it binding, silently; let a constant's name
+  test for its value, a feature of its own.
+
+- Settled on the user's delegation 2026-12-26 (branch `unknown-pattern-names`): **`e is x` where nothing reads `x`, and `e is _`,
+  are warned of as always true** (`is not`, always false), and the warning says to write `e == x` where
+  `x` is also a value in scope of the same type. It is silent where the name is read, `next() is x and
+  x > 3`. WHY: the test decides nothing, and is mostly `==` meant. ALTERNATIVES: an error, which refuses
+  a harmless program; a warning for every such test, which refuses a use that binds on purpose.
+
+- Settled on the user's delegation 2026-12-26 (branch `narrow-variance`; [contracts](/spec/contracts/#generics-collections-and-unions)):
+  **a predicate or literal type whose root is a reference varies as its root does.** A `List[Name]` over
+  `string` is a `List[Any]` and a `List[Name | Dog]`, a predicate type over a class is seen as the
+  class's parents, and functions and the program's own `+A` and `-A` types vary by it. WHY: it is a
+  subtype of its root, its values are the root's own objects, and an `Any` holds one without a box, so
+  the view changes nothing; it was refused as if it were a number. It replaces the literal types' rule
+  that one over `string` was rebuilt for a class or an `Any`. ALTERNATIVES: keeping the refusal, which
+  asks for a copy of the collection that changes no element.
+  - **One over a number, a `char`, a `bool` or an opaque type stays as it was**: seen as its bases, and
+    not as an `Any`, which holds it in a box. A `() -> Percent` is still no `() -> int`. ALTERNATIVE:
+    letting functions vary by every ranged type, whose layout allows it too.
+  - **Two such types with no base in common agree on what their roots agree on**: a predicate type over
+    `Dog` and a `Cat` on `Animal`. ALTERNATIVE: an error, with the type to be written.
+
+- Settled on the user's delegation 2026-12-26 (branch `clang-limits`): **no program that compiles, assembles or links for a build
+  has a time limit**, and no more clangs run at once than there are processors. A question a tool answers
+  at once (`--version`, `pkg-config`) keeps its minute, and git its ten. WHY: the limits were two to ten
+  minutes, and a large test program on a machine of few processors met one with every clang at work, which
+  lost the whole build; these programs read files, write one and wait for nothing, so they end by
+  themselves. ALTERNATIVES: a limit far above any real compile, named in its message, which still stops
+  healthy work on some machine and gains only that a clang gone wrong ends after hours; a limit on
+  processor time, which a machine under load does not run down, but which guesses all the same.
+
+- Settled on the user's delegation 2026-12-26 (branch `clang-limits`): **the units and C sources that compiled are kept when
+  another fails**, and none is started after a failure. WHY: the next build then compiles only what is
+  left. ALTERNATIVES: start the rest all the same, so more is kept, which delays the error.
+
+- Settled on the user's delegation 2026-12-26 (branch `guard-bindings`; [is](/spec/operators-and-control-flow/#is)): **what a
+  guard's `is` tests bind for holding is in scope in what the guard stands before**: an arm's body
+  (`match`, `match` functions, `receive`, a machine's state, lambdas written as clauses), the one body
+  of a clause it selects, a `select` arm's operation and body, and everything after it in a `for`. The
+  type equalities a refined variant's test gives go with the names. WHY: the body runs only where the
+  guard held, which is the chapter's rule for an `if`'s `then`, and without it the test is written
+  twice. ALTERNATIVES: extractors or nested matches, which cannot go on to the next arm where the inner
+  test fails.
+
+- Settled on the user's delegation 2026-12-26 (branch `guard-bindings`): **a guard may bind a name its own arm's pattern
+  binds**, and the body reads the guard's. In a `select` the guard is tested before the arm receives, so
+  there the arm's name is the later one, and is what the body reads. WHY: an `if` written in the arm's
+  body may shadow the arm's names, a loop's guard is such an `if`, and one rule serves every form; a
+  guard written so before kept compiling. ALTERNATIVES: an error, as for a name bound twice in one
+  pattern, which refuses guards that compile today and makes a `for`'s guard differ from the `if` it is.
+
+- Settled on the user's delegation 2026-12-26 (branch `guard-bindings`; [for
+  comprehensions](/spec/collections/#generators-guards-and-yield)): **from the first guard that binds a
+  name, a `for` with `yield` passes the rest of the generator's clauses to `flatMap` as one function**
+  answering an option, or the next generator's elements, so nothing is tested twice; a source that is no
+  `Iterable` and no `Option` is mapped to an option of what is left to do, filtered and mapped again.
+  Guards that bind nothing are `withFilter` as before. WHY: it needs nothing of a set's or a sorted
+  collection's elements beyond what the yielded value does, keeps the kind of the result, and runs
+  element by element. ALTERNATIVES: pairing each element with the names through `map`, as a definition
+  before a guard is, which evaluates every guard first and asks a set to hash the pairs; refusing the
+  names on a source that is only a `Filter`, which makes the rule depend on the source.
+
+- Settled on the user's delegation 2026-12-27 (branch `overload-work`; [declarations](/spec/declarations/)): **a call
+  whose argument uses a name that is not defined is reported for that name alone**, however deep the call
+  is nested in overloaded calls. WHY: no overload could take the argument, so `no overload of …` beside it
+  says nothing more, and correcting the name may leave nothing wrong. ALTERNATIVES: report both, which
+  adds an error at each level around the name and lists overloads the reader need not look at.

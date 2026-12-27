@@ -31,7 +31,8 @@ import sysl.buf.{Buf, buf}
 //   an `else`, or `selectWithin(duration, arms)` with an `after`, answering the number of the arm
 //   that ran: a channel arm's place, then the `after`, then the `else`;
 // - a match of that number whose arms are the select's bodies, so the select's value is the body's
-//   and their types are unified as a match's arms' are. A receive arm's pattern binds in its body:
+//   and their types are unified as a match's arms' are. A guarded arm's body has `GuardHeld` of the
+//   arm's binding as its guard: it sees the names the guard bound, for the guard held. A receive arm's pattern binds in its body:
 //   `Some(p)` the value received (`val p = arm.value()`), a name the received `Option` (`val o =
 //   arm.received()`); `None` and `_` bind nothing.
 //
@@ -274,8 +275,9 @@ private select_code(span: Span, at: Span, number: usize, arms: Buf[WrittenArm]) 
                 arm_object(&items, &channel_arms, arm, name, stream.span, "threads.SelectWritable", values)
             AfterArm(d) ->
                 if duration is None
-                    items.push(Expr(d.span, Binding(name, None, guarded_value(arm.guard, d), false)))
-                    duration = Some(select_ref(d.span, name))
+                    val held = if arm.guard is Some(_) then name + GuardedSuffix else name
+                    items.push(Expr(d.span, Binding(held, None, guarded_value(arm.guard, d), false)))
+                    duration = Some(select_ref(d.span, held))
                     after_guarded = arm.guard is Some(_)
             ElseArm -> otherwise = true
             MalformedArm -> ()
@@ -293,7 +295,7 @@ private select_code(span: Span, at: Span, number: usize, arms: Buf[WrittenArm]) 
     // The bodies, by the number of the arm that ran: the channel arms', then the `after`'s, then the
     // `else`'s, the last of them taking every other number.
     var bodies: Buf[Arm] = buf()
-    var after_body: Option[&Expr] = None
+    var after_body: Option[Arm] = None
     var else_body: Option[&Expr] = None
     var n = 0usize
     for i in 0..<arms.len()
@@ -301,37 +303,43 @@ private select_code(span: Span, at: Span, number: usize, arms: Buf[WrittenArm]) 
         val name = select_name(number, arm_suffix(i))
         arm.kind match
             ReceiveArm(_, wants, binding) ->
-                bodies.push(number_arm(arm.span, n, received_body(arm, name, wants, binding)))
+                bodies.push(number_arm(arm.span, n, held_guard(arm, name), received_body(arm, name, wants, binding)))
                 n += 1
             SendArm(_, _) ->
-                bodies.push(number_arm(arm.span, n, arm.body))
+                bodies.push(number_arm(arm.span, n, held_guard(arm, name), arm.body))
                 n += 1
             ReadableArm(_) ->
-                bodies.push(number_arm(arm.span, n, arm.body))
+                bodies.push(number_arm(arm.span, n, held_guard(arm, name), arm.body))
                 n += 1
             WritableArm(_) ->
-                bodies.push(number_arm(arm.span, n, arm.body))
+                bodies.push(number_arm(arm.span, n, held_guard(arm, name), arm.body))
                 n += 1
-            AfterArm(_) -> if after_body is None then after_body = Some(arm.body)
+            AfterArm(_) -> if after_body is None then after_body = Some(number_arm(arm.body.span, n, held_guard(arm, name), arm.body))
             ElseArm -> if else_body is None then else_body = Some(arm.body)
             MalformedArm -> ()
     // `after` and `else` together are reported already; the `else` runs where both are written.
     if after_body is Some(b) && !otherwise
-        bodies.push(number_arm(b.span, n, b))
+        bodies.push(Arm(Pattern(b.pattern.span, Literal(int_literal(b.pattern.span, n))), b.guard, b.body))
         n += 1
     if else_body is Some(b)
-        bodies.push(number_arm(b.span, n, b))
+        bodies.push(number_arm(b.span, n, None, b))
         n += 1
     if bodies.len() > 0
         val last = bodies[bodies.len() - 1]
-        bodies[bodies.len() - 1] = Arm(Pattern(last.pattern.span, Wildcard), None, last.body)
+        bodies[bodies.len() - 1] = Arm(Pattern(last.pattern.span, Wildcard), last.guard, last.body)
     items.push(Expr(at, Match(select_ref(at, chosen), bodies)))
     Expr(span, Block(items, false))
 
-private number_arm(at: Span, n: usize, body: &Expr) -> Arm = Arm(Pattern(at, Literal(int_literal(at, n))), None, body)
+private number_arm(at: Span, n: usize, guard: Option[&Expr], body: &Expr) -> Arm =
+    Arm(Pattern(at, Literal(int_literal(at, n))), guard, body)
 
-// The suffix of a guarded arm's `Option` of its object.
-private const GuardedSuffix: string = "$guarded"
+/** What the body of arm `name` stands after: the names its guard bound, where it has one. */
+private held_guard(arm: WrittenArm, name: string) -> Option[&Expr]
+    val g = arm.guard?
+    Some(Expr(g.span, GuardHeld(name + GuardedSuffix)))
+
+/** The suffix of a guarded arm's `Option` of its object, and of a guarded `after`'s of its duration. */
+const GuardedSuffix: string = "$guarded"
 
 // Binds arm `name`'s object, made by calling `maker` with `values`, and adds what the choice is
 // given for it. A guarded arm binds `Some` of the object where its guard is true and `None`, the

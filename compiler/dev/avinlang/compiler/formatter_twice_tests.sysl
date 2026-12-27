@@ -1,0 +1,94 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// One run of the formatter is enough: a statement written on one line is laid out at once as a run
+// over the result leaves it, at every width.
+
+private formatted(width: usize, text: string) -> string = format_text_at("probe.avin", text, width) match
+    Ok(t) -> t
+    Err(why) -> panic(s"not formatted: $why\n$text")
+
+// The text laid out in lines of up to `width` characters is `wanted`, which stays as it is.
+private laid_out_at(width: usize, text: string, wanted: string)
+    assert_eq(formatted(width, text), wanted)
+    assert_eq(formatted(width, wanted), wanted)
+
+// The text laid out twice is what one run gives, at every width from 30 to 130: each line of the
+// layouts is so tried at the width, one character over it and one under it.
+private settles(text: string)
+    for width in 30..130
+        val once = formatted(width, text)
+        val again = formatted(width, once)
+        if again != once then panic(s"at width $width a second run changes\n$once\nto\n$again")
+
+const LongTest: string = "q -> not started.contains(q + 100000) and started.contains(q) and limit > q and not started.contains(q + 1)"
+const LongPair: string = "q -> pair((\"the first number of the pair\", q), (\"the second number of the pair\", if q > 3 then 1 else 2000000))"
+
+@test("fmt: a chain's link breaks after its lambda's `->` whatever its other links do")
+fmt_links_settled_alone()
+    val body = "  queued\n" +
+        "    .filter(q ->\n" +
+        "      not started.contains(q + 100000)\n" +
+        "        and started.contains(q)\n" +
+        "        and limit > q\n" +
+        "        and not started.contains(q + 1))\n" +
+        "    .sortBy(q -> q)\n" +
+        "    .take(3)\n" +
+        "    .map(q -> pair(\n" +
+        "      (\"the first number of the pair\", q),\n" +
+        "      (\"the second number of the pair\", if q > 3 then 1 else 2000000),\n" +
+        "    ))\n"
+    laid_out_at(100, s"wanted(limit: int) -> Vector[(string, int)]\n  queued.filter($LongTest).sortBy(q -> q).take(\n    3\n  ).map(\n    $LongPair\n  )\n", "wanted(limit: int) -> Vector[(string, int)]\n" + body)
+    laid_out_at(100, s"wanted(limit: int) -> Vector[(string, int)] = queued.filter($LongTest).sortBy(q -> q).take(3).map($LongPair)\n", "wanted(limit: int) -> Vector[(string, int)] =\n" + body)
+
+@test("fmt: a chain whose first, middle or last link breaks is laid out in one run")
+fmt_chain_links_settle()
+    settles(s"f() -> int\n  queued.filter($LongTest).sortBy(q -> q).map($LongPair)\n")
+    settles(s"f() -> int\n  queued.map($LongPair).sortBy(q -> q).filter($LongTest)\n")
+    settles(s"f() -> int\n  queued.sortBy(q -> q).filter($LongTest).take(3)\n")
+    settles(s"f() -> int\n  queued.sortBy(q -> q).map($LongPair).take(3).toVector\n")
+    settles(s"f() -> int\n  queued.filter($LongTest).map($LongPair).filter($LongTest)\n")
+
+@test("fmt: a chain whose receiver breaks is laid out in one run")
+fmt_chain_receiver_settles()
+    settles(s"f() -> int\n  among(queued, started, \"the first number\", limit).filter($LongTest).map($LongPair)\n")
+    settles(s"f() -> int\n  among(queued.map($LongPair)).filter($LongTest).take(3)\n")
+
+@test("fmt: a chain in an argument, a binding, an `if`, a named argument or an arm is laid out in one run")
+fmt_chain_places_settle()
+    val chain = s"queued.filter($LongTest).take(3).map($LongPair)"
+    settles(s"f() -> int\n  g(1, $chain, 2)\n")
+    settles(s"f() -> int\n  g($chain)\n")
+    settles(s"f() -> int\n  g(first = $chain, second = 2)\n")
+    settles(s"f() -> int\n  val x = $chain\n  x\n")
+    settles(s"f() -> int\n  x = $chain\n")
+    settles(s"f() -> int\n  return $chain\n")
+    settles(s"f() -> int\n  if $chain\n    1\n  else\n    2\n")
+    settles(s"f() -> int\n  val x = if a then $chain else queued.map($LongPair)\n  x\n")
+    settles(s"f() -> int\n  for q in $chain\n    ++n\n")
+    settles(s"f() -> int\n  a match\n    1 -> $chain\n    _ -> 0\n")
+
+@test("fmt: comments between a chain's links leave each link laid out in one run")
+fmt_chain_comments_settle()
+    settles(s"f() -> int\n  queued\n    // the ones to run\n    .filter($LongTest) // not started\n    // at most three\n    .take(3)\n    .map($LongPair)\n")
+
+@test("fmt: a value broken before `++` keeps its first line's layout in a second run, as before `+`")
+fmt_value_before_step_operator()
+    for op in ["++", "+", "--", "::"]
+        laid_out_at(100, s"f() -> int\n  val queued = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, holdsAll(), gateShut(j, t), expectedCores(j))).toVector $op schedWaiters()\n  queued\n",
+            "f() -> int\n" +
+            "  val queued = jobs.values.filter(\n" +
+            "    j -> notStarted(j.state)\n" +
+            "  ).map(j -> schedJob(j, holdsAll(), gateShut(j, t), expectedCores(j))).toVector\n" +
+            s"    $op schedWaiters()\n" +
+            "  queued\n")
+        settles(s"f() -> int\n  val x = queued.filter($LongTest) $op queued.map($LongPair) $op started\n  x\n")
+        settles(s"f() -> int\n  queued.filter($LongTest) $op queued.map($LongPair) $op started\n")
+
+@test("fmt: a `++n` under a line that opens a block is the block's first statement")
+fmt_step_under_header()
+    laid_out_at(60, "f() -> int\n  for q in queued.filter(q -> started.contains(q) and limit > q)\n    ++n\n",
+        "f() -> int\n  for q in queued.filter(q -> started.contains(q)\n      and limit > q)\n    ++n\n")
+    settles("f() -> int\n  for q in queued.filter(q -> started.contains(q) and limit > q)\n    ++n\n")

@@ -71,8 +71,8 @@ a shim would add a compile step, a cache and a Sysl dependency and check nothing
 4. **Link** passes the C unit's object, the objects of the [C sources the packages
    ship](#c-sources-a-package-ships) and the libraries' link flags to clang with the program.
 
-The C unit is cached by a hash of its source, the include and link flags `pkg-config` answers, and
-`clang --version`. Nothing about a C binding needs the `sysl` command. `avin check` builds the C
+The C unit is cached by a hash of its source, the include and link flags `pkg-config` answers,
+`clang --version` and the clang's own file (its path, size and time). Nothing about a C binding needs the `sysl` command. `avin check` builds the C
 unit too, so a binding its headers refuse is refused by `check` exactly as by a build.
 
 ## C libraries
@@ -213,9 +213,9 @@ c-libraries {
   `dynamic-only` is refused at the entry. `sources` may go with `pkg-config` or `link`, for a source
   compiled against, or calling, a library that is installed.
 - **Each source compiles once.** Its object is kept in the build cache by a key over its text, its
-  flags, the target, the compiler's version and `clang --version`, and the path and text of every
-  header it includes; an edited source, an edited header it includes or a changed flag compiles it
-  again, and nothing else does. Two packages of a program shipping the same file, with the same
+  flags, the target, the compiler's version, `clang --version` and the clang's own file, and the path
+  and text of every header it includes; an edited source, an edited header it includes, a changed flag
+  or another compiler compiles it again, and nothing else does. Two packages of a program shipping the same file, with the same
   headers and flags, share one object, compiled once and linked once. The sources of a build compile
   at the same time, one clang per processor at most.
 - **A source that does not compile stops the build** with clang's own words, which name the file and
@@ -1521,15 +1521,15 @@ any `length`.
 `ByteBlock()`, makes a block of no bytes, passed to C as null. A block is a `MutByteView` that nothing
 closes, since nothing lent it; it belongs to the code that made it and moves between threads as a handle
 does, so another thread's use stops the program (`` `ByteBlock` belongs to another thread``). Only a
-block is passed to C: a view is memory C lent, never passed back. It is never in an `Option` and never
+block is passed to C: a view is memory C lent, never passed back. Either is
+[lent to a Sysl function](/spec/sysl-bindings/#bytes-lent-for-a-call) for a call. It is never in an `Option` and never
 `inout`, and the C unit checks that the pointer it is passed to points at bytes one byte wide.
 
 ### Memory C keeps and frees
 
 Many C functions take memory together with a function that frees it, and call that when they are done,
 perhaps long after the handle they were called on is gone. **A function pointer marked `frees(data)` is
-the one C frees the memory of the parameter `data` with**
-([proposed](/spec/decisions/#proposed)):
+the one C frees the memory of the parameter `data` with**:
 
 ```avin
 @c(
@@ -1740,7 +1740,7 @@ on(event: string, @threaded listener: (Properties, EventData) -> unit)
 | An array of strings, handles, `bool`, or integers narrower than `int`; an `Array[int]` or `Array[long]` to unsigned elements | A binding per element, or a buffer |
 | An array whose length no parameter carries, or one passed `inout` | Mark the length `length(data)` |
 | An indexed field accessor with no `bound:` | Name the C expression that bounds the index |
-| `keeps:` naming an array parameter, whose C copy lives for the call ([proposed](/spec/decisions/#proposed)) | A `ByteBlock`, which is never copied, or a copy [C frees](#memory-c-keeps-and-frees) where it takes a function to free it with |
+| `keeps:` naming an array parameter, whose C copy lives for the call | A `ByteBlock`, which is never copied, or a copy [C frees](#memory-c-keeps-and-frees) where it takes a function to free it with |
 | `kept:` on a class some binding makes without keeping one handle of the named class | Keep it in every binding that makes the class |
 
 ## Soundness

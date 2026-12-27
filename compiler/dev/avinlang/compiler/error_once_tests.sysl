@@ -1,0 +1,104 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// One fault is one error, and each fault is reported: an expression checked more than once (a call's
+// argument tried against each overload, a default filled in at each call, a compound assignment's
+// target read and written, a body derived for a type) says what is wrong with it once, while two faults
+// at one place, and one fault written in two places, are two errors.
+
+/** What `avin check` renders for `text`, or "" when it compiles. */
+private rendered_for(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(_) -> ""
+    Err(d) -> d
+
+const PickOne: string = "pick(f: (int) -> int) -> string = \"int\"\npick(f: (string) -> string) -> string = \"string\"\n\n"
+const TakeOne: string = "take(n: int) -> int = 1\ntake(s: string) -> int = 2\n\n"
+
+/** Holds each of `texts` to `count` errors. */
+private expect(count: usize, texts: []const string)
+    for text in texts
+        val rendered = rendered_for(text)
+        var found = 0usize
+        for line in rendered.split("\n")
+            if line.starts_with("error: ") then found += 1
+        assert(found == count, s"$found errors, not $count, for:\n$text\n$rendered")
+
+@test("a placeholder lambda with no types is one error wherever it is written, however many `_` it has")
+placeholder_error_once()
+    expect(1, [
+        "main()\n  val f = _ + _\n  println(1)\n",
+        "main() = println(_ + _)\n",
+        "f() -> int = _ + _\n\nmain() = println(f())\n",
+        "main()\n  val v: int = if true then _ + _ else 1\n  println(v)\n",
+        "main()\n  val v: int = 1 match\n    1 -> _ + _\n    _ -> 1\n  println(v)\n",
+        "twice(value: -> int) -> int = value + value\n\nmain() = println(twice(_ + _))\n",
+        "pick[T](n: int, g: (T, T) -> int) -> int = 0\n\nmain() = println(pick(g = _ + _, n = 1))\n",
+        "class Wrap(val n: int)\n  pick[T](g: (T, T) -> int) -> int = 0\n\nmain() = println(Wrap(1) pick (_ + _))\n",
+        "main() = println(Vector(1, 2).map(_ + 1).zip(_ + _).size)\n",
+        "main() = println(1 |> (_ + _))\n",
+        TakeOne + "main() = println(take(_ + _))\n"])
+
+@test("each untyped parameter a lambda names is an error, since each is given its type where it is written")
+named_parameters_each()
+    expect(2, ["pick[T](g: (T, T) -> int) -> int = 0\n\nmain() = println(pick((a, b) -> 1))\n"])
+
+@test("a fault in an argument tried against each overload is one error")
+overload_error_once()
+    expect(1, [
+        PickOne + "main() = println(pick(x -> nope))\n",
+        PickOne + "main() = println(pick((x: int) -> x.nope))\n",
+        TakeOne + "main() = println(take(nope))\n",
+        TakeOne + "main() = println(take(true))\n",
+        TakeOne + "main() = println(take(take(take(true))))\n"])
+
+@test("a fault in a named argument, or in a default several calls fill in, is one error")
+argument_error_once()
+    expect(1, [
+        "f(a: int, b: int = 2) -> int = a + b\n\nmain() = println(f(b = nope, a = 1))\n",
+        "f(a: int, b: int) -> int = a + b\n\nmain() = println(f(a = 1, a = 2, b = 3))\n",
+        "f(a: int, b: int) -> int = a + b\n\nmain() = println(f(a = 1, c = 2))\n",
+        "f(a: int, b: int = nope) -> int = a + b\n\nmain() = println(f(1) + f(2) + f(3))\n",
+        "f(a: int, b: int = \"x\") -> int = a + b\n\nmain() = println(f(1) + f(2))\n",
+        "f[T](a: T, b: int = nope) -> int = b\n\nmain() = println(f(1) + f(\"x\"))\n",
+        "class C(val a: int, val b: int = nope)\n\nmain() = println(C(1).a + C(2).a)\n",
+        "open class A\n  f(a: int = nope) -> int = a\n\nclass B: A\n\nmain() = println(B().f() + A().f())\n"])
+
+@test("a fault in a compound assignment's target or value is one error, though the target is read and written")
+compound_error_once()
+    expect(1, [
+        "main()\n  var x = 1\n  x += nope\n  println(x)\n",
+        "main()\n  nope += 1\n",
+        "main()\n  val m = Buffer(1, 2)\n  m(nope) += 1\n",
+        "main()\n  val m = Buffer(1, 2)\n  m(0) += nope\n",
+        "main()\n  val m = Buffer(1, 2)\n  m(\"x\") += 1\n",
+        "class C(var n: int)\n\nmain()\n  val c = C(1)\n  c.zip += 1\n",
+        "class C(var n: int)\n\nmake(n: int) -> C = C(n)\n\nmain()\n  make(nope).n += 1\n",
+        "main()\n  var x = 1\n  x += \"a\"\n  println(x)\n"])
+
+@test("a fault in a match's subject, pattern, guard or arm is one error")
+match_error_once()
+    expect(1, [
+        "main()\n  val s = nope match\n    1 -> 1\n    _ -> 2\n  println(s)\n",
+        "main()\n  val s = 3 match\n    \"a\" | 1 -> 1\n    _ -> 2\n  println(s)\n",
+        "main()\n  val s = 3 match\n    x if nope -> 1\n    _ -> 2\n  println(s)\n",
+        "main()\n  val s = 3 match\n    1 -> nope\n    _ -> 2\n  println(s)\n",
+        "main() = println(1 < nope < 3)\n"])
+
+@test("a fault in a generic function's body, used at two types, or in a generic call is one error")
+generic_error_once()
+    expect(1, [
+        "f[T](a: T) -> int = a.nope\n\nmain() = println(f(1) + f(\"x\"))\n",
+        "f[T]() -> int = 1\n\nmain() = println(f())\n",
+        "f[T: Ord](a: T, b: T) -> bool = a < b\n\nclass C(val n: int)\n\nmain() = println(f(C(1), C(2)))\n",
+        "f[T](a: Vector[T], b: Vector[T]) -> int = 1\n\nmain() = println(f(Vector(1), Vector(\"x\")))\n"])
+
+@test("two faults at one place are two errors, and one fault in two places is two errors")
+separate_faults_kept()
+    expect(2, [
+        "class F(val g: (int) -> int)\n\ndata D derives Ord\n  A(f: F, g: F)\n\nmain() = println(1)\n",
+        "class F(val g: (int) -> int)\n\ndata D derives Ord\n  A(f: F)\n  B(f: F)\n\nmain() = println(1)\n",
+        "main() = println(nope + nope)\n",
+        "main() = println(s\"${nope} ${1.foo}\")\n",
+        "f[T](a: T, b: Vector[T]) -> int = 1\n\nmain() = println(f(nope, Vector(nope2)))\n"])

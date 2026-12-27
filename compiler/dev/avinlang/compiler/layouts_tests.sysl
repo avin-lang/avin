@@ -1,0 +1,101 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// The unions generic types are laid out by, and which of their instances they lay out alike.
+
+private laid_program(text: string) -> TProgram
+    val tc = repository_toolchain()
+    val loaded = load_units(tc.library_dir(), single_file(source_of("probe.avin", text)), false, src -> src) match
+        Ok(l) -> l
+        Err(m) -> panic(m)
+    val result = check_program(loaded.units, loaded.root_module, false)
+    if result.has_errors() then panic(result.render())
+    result.program.unwrap()
+
+// The unions the data type or class `name` is laid out by, as its declaration writes them.
+private laid_by(p: TProgram, name: string) -> string
+    var out = ""
+    for id in 0..<p.data.len()
+        if p.data[id].name != name then continue
+        for u in p.laid.of_data(id) do out = out + type_name(u.written) + "; "
+    for id in 0..<p.classes.len()
+        if p.classes[id].name != name then continue
+        for u in p.laid.of_class(id) do out = out + type_name(u.written) + "; "
+    out
+
+private ranged(id: usize, name: string, base: &Type) -> &Type = Opaque(id, name, buf(), base)
+
+private either(a: &Type, b: &Type) -> &Type
+    var members: Buf[&Type] = buf()
+    members.push(a)
+    members.push(b)
+    union_of(members)
+
+private one(t: &Type) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    out.push(t)
+    out
+
+// Whether an instance at `x` and one at `y` of a type laid out by `T | other` lay it out alike.
+private alike_at(other: &Type, x: &Type, y: &Type) -> bool
+    val owner = data_owner(0)
+    val union = either(TypeVar(owner, 0, "T"), other)
+    var unions: Buf[LaidUnion] = buf()
+    unions.push(LaidUnion(union, union))
+    union_laid_apart(unions, owner, one(x), one(y)) is None
+
+@test("a scalar member of a union is numbered as what it is laid out as: a ranged int beside a long as an int beside a long, whatever its name")
+ranged_members_numbered()
+    for id in [0usize, 5, 900]
+        val percent = ranged(id, "Percent", Int(32))
+        assert(unions_laid_alike(either(percent, Int(64)), either(Int(32), Int(64))))
+        assert(same_type(union_scalars(either(percent, Int(64)))[0], percent))
+        assert(unions_laid_alike(either(percent, Str), either(Str, Int(32))))
+        assert(!unions_laid_alike(either(percent, Int(32)), either(Int(32), Int(64))))
+    // Two types laid out as one are told apart by their own order.
+    val a = ranged(1, "A", Int(32))
+    val b = ranged(2, "B", Int(32))
+    val c = ranged(3, "C", Int(32))
+    assert(unions_laid_alike(either(a, b), either(b, a)))
+    assert(!unions_laid_alike(either(a, b), either(b, c)))
+
+@test("a union with a type parameter is laid out alike at two references, at a ranged type and its base, and not where a member is absorbed or gained")
+layouts_at_arguments()
+    val percent = ranged(4, "Percent", Int(32))
+    val name = ranged(5, "Name", Str)
+    val dog: &Type = Class(1, "Dog", buf())
+    val cat: &Type = Class(2, "Cat", buf())
+    assert(alike_at(Int(64), percent, Int(32)))
+    assert(alike_at(Int(64), dog, cat))
+    assert(alike_at(Int(64), dog, Str))
+    assert(alike_at(Int(64), name, Str))
+    assert(alike_at(Str, dog, AnyType))
+    assert(!alike_at(Int(32), percent, Int(32)))
+    assert(!alike_at(Int(64), Str, AnyType))
+    assert(!alike_at(Int(64), Nothing, Int(32)))
+    assert(!alike_at(Int(64), Str, Int(32)))
+    // What a type parameter stands for is not known, so it is laid out only as itself.
+    val j: &Type = TypeVar(data_owner(7), 0, "J")
+    val i: &Type = TypeVar(data_owner(7), 1, "I")
+    assert(alike_at(Int(64), j, j))
+    assert(!alike_at(Int(64), j, i))
+    assert(alike_at(j, dog, cat))
+    assert(!alike_at(j, percent, Int(32)))
+    assert(!alike_at(j, Str, AnyType))
+
+@test("a type is laid out by the unions of its fields, its parents, its table's methods and the types those name, and not by a final class's own methods, a type naming itself with its arguments exchanged included")
+unions_found()
+    val p = laid_program("data Direct[+T](x: T | long)\n\ndata Through[+T](x: Vector[Direct[T]])\n\ndata Fixed[+T](x: Vector[T] | long, y: T)\n\ndata Plain[T](x: T | long)\n\ntrait Get[+T]\n    get() -> T | int\n\nclass Cell[+T](val value: T): Get[T]\n    override get() -> T | int = value\n\nclass Own[+T](val value: T)\n    orLong() -> T | long = value\n\nabstract class Table[+T]\n    next() -> T | bool\n\ndata Swap[+A, +B]\n    More(next: Swap[B, A], x: A | long)\n    End\n\nmain()\n    println(1)\n")
+    assert(laid_by(p, "Direct") == "T | long; ")
+    assert(laid_by(p, "Through") == "T | long; ")
+    assert(laid_by(p, "Fixed") == "")
+    assert(laid_by(p, "Plain") == "")
+    assert(laid_by(p, "Get") == "T | int; ")
+    assert(laid_by(p, "Cell") == "T | int; ")
+    assert(laid_by(p, "Own") == "")
+    assert(laid_by(p, "Table") == "T | bool; ")
+    assert(laid_by(p, "Swap") == "A | long; B | long; ")
+    assert(laid_by(p, "Vector") == "")

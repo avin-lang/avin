@@ -1,7 +1,7 @@
 module dev.avinlang.compiler
 
 import sh.sysl.parsing.Span
-import sysl.buf.Buf
+import sysl.buf.{Buf, buf}
 
 // The syntax tree. It records what the source says and where, and makes no decision that needs
 // name lookup: whether a bare name in a pattern is a binding or a constructor, for example, is
@@ -35,6 +35,9 @@ enum ExprKind
     BoolLit(value: bool)
     Name(name: string)
     Tuple(items: Buf[&Expr])
+    /** `(name = a, age = b)`: a tuple whose parts have names, `tuple` the `Tuple` of their values and
+     * `names` a name for each. */
+    Labeled(names: Buf[PartLabel], tuple: &Expr)
     ListLit(items: Buf[&Expr])
     SetLit(items: Buf[&Expr])
     MapLit(keys: Buf[&Expr], values: Buf[&Expr])
@@ -50,6 +53,9 @@ enum ExprKind
     GivenBinding(name: string, declared: Option[&TypeExpr], value: &Expr)
     LocalFunction(declaration: &Function)
     Lambda(params: Buf[LambdaParam], body: &Expr)
+    /** `[T: Ord] -> (x: T) -> x`: a lambda that is still generic, `lambda` a `Lambda` or a
+     * `MatchFunction`. */
+    GenericLambda(type_params: Buf[TypeParam], lambda: &Expr)
     /** `=` and its compound forms; `yields` marks the `:=` family, which yields the stored value.
      * `op_span` is the assignment operator's, where a failing compound operation is reported. */
     Assign(target: &Expr, op: Option[BinaryOp], value: &Expr, yields: bool, op_span: Span)
@@ -79,6 +85,10 @@ enum ExprKind
     /** `defer body`: `body` runs when control leaves the block the `defer` is a statement of. */
     Defer(body: &Expr)
     Match(subject: &Expr, arms: Buf[Arm])
+    /** The guard of a `select`'s arm where the arm's body stands: it was tested by the `if` whose value
+     * the hidden binding `name` holds, and it held, so the body sees the names it bound. It stands
+     * only as an arm's guard. */
+    GuardHeld(name: string)
     /** `match` with nothing before it: a function of one value, which its arms match. */
     MatchFunction(arms: Buf[Arm])
     Unary(op: UnaryOp, operand: &Expr)
@@ -131,6 +141,17 @@ enum ExprKind
      * is: a `Result[ty, string]`. The compiler writes it where a derived `build` reads a field of such
      * a type, which names the type even where no name in scope does. */
     Admit(value: &Expr, ty: &TypeExpr)
+    /** `value`, which makes a data value or an object, with the invariants of its type not checked. The compiler
+     * writes it where a derived `build` makes a value, whose invariants it then asks after
+     * (`BrokenInvariant`), since a failure there is an answer rather than a trap. */
+    Unproven(value: &Expr)
+    /** What the invariants of `value` would trap with, a `string`, or "" where they all hold: the
+     * ones of variant `variant` of the data type at `data` (the checker's index), which `value` was
+     * made by from `fields`, or with no `variant` the ones written for the whole type. */
+    BrokenInvariant(data: usize, variant: Option[usize], value: &Expr, fields: Buf[&Expr])
+    /** The same of the object `value`, held to the clauses of the class or trait `holder` (the checker's
+     * index), which its class is or has. */
+    BrokenObject(holder: usize, value: &Expr)
     /** A piece of discrete ranged type `alias`'s attributes (the checker's index of the alias), in
      * the body of the `Discrete` impl the compiler writes for it: `"at"`, the value at position
      * `value`, an `int`; `"ordinal"`, the position of `value`, of the type; `"root"`, `value` as its
@@ -198,6 +219,18 @@ is_contextual_argument(a: Argument) -> bool = a.name match
     Some(n) -> n == contextual_argument()
     None -> false
 
+/** The name written before a tuple's part, `name = value` or `name: T`, and where. */
+struct PartLabel
+    name: string
+    at: Span
+
+/** The names `labels` give a tuple's parts. */
+label_names(labels: Buf[PartLabel]) -> Buf[string]
+    var out: Buf[string] = buf()
+    for l in labels
+        out.push(l.name)
+    out
+
 /** One change of a `with`: the path of field names, `pos.x`, with each name's span, and the new
  * value of the field the path ends at. */
 struct FieldChange
@@ -244,10 +277,18 @@ enum TypeExprKind
     /** A possibly qualified name with type arguments: `int`, `List[T]`, `avin.io.File`. */
     Named(path: string, args: Buf[&TypeExpr])
     Tuple(items: Buf[&TypeExpr])
+    /** `(name: A, age: B)`: the type of a tuple whose parts have names, `tuple` the `Tuple` of their
+     * types and `names` a name for each. */
+    Labeled(names: Buf[PartLabel], tuple: &TypeExpr)
     /** `(A) -> B`, or `@sendable (A) -> B` where `sendable` is set. */
     Function(params: Buf[FunctionTypeParam], result: &TypeExpr, sendable: bool)
+    /** `[T: Ord] -> (T) -> T`: the type of a function value that is still generic, `function` a
+     * `Function`. */
+    Generic(type_params: Buf[TypeParam], function: &TypeExpr)
     /** `A | B`: a union of the members, in the order written. */
     Union(members: Buf[&TypeExpr])
+    /** `"GET"`, `3`, `-1`, `'x'`, `true`: the type whose one value is the literal. */
+    LiteralType(value: &Expr)
     /** `_` written as a type argument, `Result[_, E]`: the argument left open by a constructor
      * argument. */
     Hole
@@ -274,8 +315,8 @@ enum PatternKind
     /** A variant or an extractor by name, with the patterns written in parentheses after it;
      * `parens` is whether there were parentheses, so `T.V` and `T.V()` stay apart. */
     Constructor(path: string, args: Buf[&Pattern], parens: bool)
-    /** `name = pattern` among a constructor's patterns: the field `name`, wherever it is declared.
-     * The pattern's span starts at the name. */
+    /** `name = pattern` among a constructor's patterns or a tuple's: the field or part `name`,
+     * wherever it is declared. The pattern's span starts at the name. */
     Field(name: string, pattern: &Pattern)
     Tuple(items: Buf[&Pattern])
     /** `head :: tail`: a non-empty list, its first element matching `head` and the rest `tail`. */
@@ -383,8 +424,8 @@ struct Function
      * declaration with no body, in the order written. */
     contract: Buf[ContractClause]
 
-/** One clause of a function's contract: `require condition` or `ensure condition`, with the message
- * after a comma that is built only when the clause fails. `text` is the condition as written, its
+/** One clause of a function's contract: `require condition` or `ensure condition`, or of a type's,
+ * `invariant condition` (for which `guarantee` is false, as for `require`), with the message after a comma that is built only when the clause fails. `text` is the condition as written, its
  * runs of white space made one space, which a failure without a message reports. */
 struct ContractClause
     span: Span
@@ -415,6 +456,8 @@ struct Variant
     annotations: Buf[Annotation]
     type_params: Buf[TypeParam]
     result: Option[&TypeExpr]
+    /** The `invariant` clauses under it, which read its fields and `self`. */
+    invariants: Buf[ContractClause] = buf()
 
 struct DataDecl
     annotations: Buf[Annotation]
@@ -423,6 +466,8 @@ struct DataDecl
     type_params: Buf[TypeParam]
     variants: Buf[Variant]
     derives: Buf[&TypeExpr]
+    /** The `invariant` clauses written among its variants, which hold of every one and read `self`. */
+    invariants: Buf[ContractClause] = buf()
 
 /** A class parameter, which is also a field. A plain parameter is a private, immutable field; `val`
  * makes it public, `var` public and mutable, and `private var` mutable but private. */
@@ -511,6 +556,8 @@ struct ClassDecl
     /** `class Name private (params)`: only the declaring module calls the constructor, to make an
      * instance or as a subclass's superclass. */
     private_constructor: bool
+    /** The `invariant` clauses among its members, which read `self` and its members. */
+    invariants: Buf[ContractClause] = buf()
 
 /** `impl Type` adds methods to a type; `impl Trait for Type` also makes the type conform to the
  * trait. `type_params` are the impl's own, written `impl[T] Show for Box[T]`, and its body is

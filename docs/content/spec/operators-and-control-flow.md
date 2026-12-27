@@ -947,7 +947,8 @@ sits between the head and `=`, and several stack on indented `|` lines under one
 part of an expression, and there a `|` after a pattern already means another alternative
 (`1 | 2 ->`), so its guard takes the word.
 
-A guard (`n if n > 0 ->`) is evaluated at most once per arm. Literals, ranges, comparison patterns
+A guard (`n if n > 0 ->`) is evaluated at most once per arm, and what its [`is`](#is) tests bind is in
+scope in the arm's body. Literals, ranges, comparison patterns
 and `n + k` count toward exhaustiveness by the values they leave out, so arms that together reach
 every integer need no catch-all:
 
@@ -1091,16 +1092,50 @@ data Phase
 
 code(p: Phase) -> int = p match
   Open -> 1
-  Live -> 2 // binds a new name, matching every Phase
-  Closing -> 3 // error: this arm is never reached: the arm `Live` on line 7 already matches
-  // every value it would; `Live` binds a new name there, since no variant
-  // `Live` is in scope
+  other -> 2 // binds a new name, matching every Phase
+  Closing -> 3 // error: this arm is never reached: the arm `other` on line 7 already
+  // matches every value it would
 ```
 
-A bare name that is neither a variant nor a [type](#type-names-in-patterns) in scope binds, so a
-variant's name misspelled or not imported matches everything; the message says so when the covering
-arm's name starts with a capital letter, and offers a variant in scope spelled nearly the same
-(`Glod` there gives "did you mean `Gold`?").
+### Names that bind
+
+**A bare name in a pattern binds when it starts with a small letter.** One that starts with a capital
+names a variant or a [type](#type-names-in-patterns), and is an error where none of that name is in
+scope, so a variant's name misspelled or not imported never matches everything. It is an error
+wherever a pattern stands, whole or inside another: an arm, a clause, `is`, a binding that takes a
+value apart, a `for`, a lambda's parameters.
+
+```avin
+data Metal
+  Gold
+  Silver
+
+isGold(m: Metal) -> bool = m is Glod
+  // error: no variant or type `Glod` is in scope for this pattern to test for;
+  // a name a pattern binds starts with a small letter
+  // note: did you mean `Gold`?
+```
+
+Where the matched value's own type has a variant of that name, the message gives the two ways to reach
+it: `` `Round` is not in scope here, but `Shape` has a variant of that name: write `Shape.Round`, or
+import the variant, `import shapes.Round` ``. For a class the value may be, the note gives its import.
+A constant is not tested for by its name either, and the message says to compare with it: `n is Limit`
+is written `n == Limit`, and as an arm `x if x == Limit`.
+
+The rule is for a name that is a pattern by itself. A declaration's name is no pattern, so
+`val PageSize = 10`, `for X in xs` and the lambda `X -> X + 1` stand, and so does a name written with
+what it binds, `Whole @ Some(_)` or `N: int`.
+
+A test whose whole pattern is a name, `e is x`, is always true, and `e is not x` always false. That is
+useful where the name is read, as in `next() is x and x > 3`; where nothing reads it, the test gets a
+warning, as `e is _` does. If the name is also that of a value in scope, the warning says to compare
+with `==`:
+
+```avin
+same(a: int, b: int) -> bool = a is b
+  // warning: this test is always true: `b` is a new name, which matches every value,
+  // and nothing reads it; to compare with the value `b` in scope, write `a == b`
+```
 
 ### Fields named in a pattern
 
@@ -1265,13 +1300,34 @@ total(xs: List[int]) -> int
 - A condition binds its operands' names where it holds, for `and`, or where it fails, for `or`.
   Neither side of `a is P(v) or b is Q(v)` holds wherever the whole does, so the `then` branch sees
   no `v`.
+- A guard binds them in what it stands before, which runs only where the guard held: the body of an
+  arm of a `match`, of an actor's `receive` or of a machine's state; the body of a
+  [clause](/spec/declarations/#clauses), or the one body of its block that the guard selects; the
+  operation and the body of a [`select`](/spec/threads/#select)'s arm; and after a guard of a
+  [`for`](/spec/collections/#generators-guards-and-yield), its later guards, generators and value
+  definitions, its body and its yielded value.
 - After an `if` whose one branch never finishes (a `return`, `break`, `continue` or trap), the rest of
   the block sees the names bound for the other branch, as `w` and `h` above.
 
-Nowhere else: not in the other branch, not after an `if` both of whose branches finish, not in the
+```avin
+size(n: Node) -> int = n match
+  Text(s) if parsed(s) is Some(x) -> x
+  _ -> 0
+
+lookup(key: string) -> int
+lookup(key) | table.get(key) is Some(n) = n
+lookup(_) = 0
+
+val found = for w in words if table.get(w) is Some(n) yield (w, n)
+```
+
+Nowhere else: not in the other branch, not in a later arm or clause, not after an `if` both of whose branches finish, not in the
 test of `do … while`, and not after an `is` used as a value (`val big = o is Some(n) and n > 100`).
 Using a name outside its scope is an error that says so. A condition binds a name once; its names
-may shadow the enclosing block's, as an arm's may, except those the block keeps after an `if`.
+may shadow the enclosing block's, as an arm's may, except those the block keeps after an `if`. A
+guard's may shadow those its own arm's or clause's patterns bind, and those of a `for`'s generator,
+from the test on: in `Some(x) if half(x) is Some(x) -> x` the guard reads the arm's `x`, and the body
+the guard's.
 
 ## return and end markers
 

@@ -200,7 +200,8 @@ their parameter types differ. A call chooses among them by its arguments:
 - When more than one candidate remains, the most specific wins: the one whose every parameter type
   conforms to the corresponding parameter type of each other. A call with no candidate, or with no
   single most specific one, is an error that lists the overloads, except that an integer literal
-  breaks a tie in favour of its own type (below).
+  breaks a tie in favour of its own type (below). A call whose argument uses a name that is not
+  defined is reported for that name alone, since no overload could take the argument.
 - Overloads must differ in their parameter types; differing only in result type or parameter names
   is an error. Where a default argument makes two overloads accept the same call, the one the call
   fills without a default is chosen; where both need one, the call is ambiguous (below).
@@ -401,6 +402,8 @@ A clause may be guarded:
 - `f(patterns)` followed by an indented block of `| condition = body` lines tries each guard in
   order; `| _ = body` always holds and ends the block.
 - When the patterns match but every guard fails, the next clause is tried.
+- What a guard's [`is` tests](/spec/operators-and-control-flow/#is) bind is in scope in the body that
+  guard selects: `f(s) | parsed(s) is Some(n) = n`.
 - A `match` arm writes its guard `if` instead, since a `|` after a pattern there is another
   alternative; [the `match` section](/spec/operators-and-control-flow/#match) says why the two differ.
 - A `|` that starts a line continues the expression above it, so a second guard written on its own
@@ -662,6 +665,12 @@ function, module-level value or object of the module may have it, and a type's c
 not have a name another type's variant has. From another module a shared name is reached as any
 variant is, `fonts.Normal` or by `import fonts.Normal`, and decided the same way; a private type's
 variant is not seen there, so where only one of the types is public its variant needs no deciding.
+
+A data type or a type alias may also have the name of another type's variant: a name written as a
+type is the type, and one written as a value or a pattern is the variant. `import shapes.Stop`
+brings in both, and an export of the name presents both. A name may be imported where at least one
+declaration of it is public, and reaches only the public ones; a use that needs a private one is
+told that it is private to its module. The order they are declared in never matters.
 
 The same expected type also reaches past a nearer declaration to the core library's variants, which
 a module's own variant or an imported one of the same name hides (`None`, `Some`, `Ok`, `Err`,
@@ -977,8 +986,9 @@ val f = () -> c.head
 - **With `def`, the result type may be left to inference**: `def perimeter = 2.0 * (w + h)`. Without
   `def`, a name followed by `=` is an assignment.
 - It is not a field: `c.head = 3` is an error, and a class cannot declare a field and a method of
-  one name. `super.head` reads the superclass's implementation of one, where `super.describe` names
-  no function value of a method with a parameter list.
+  one name. `super.head` reads the superclass's or the trait's
+  [implementation](#calling-what-an-override-replaces) of one, where `super.describe` names no
+  function value of a method with a parameter list.
 
 #### Functions with no parameter list
 
@@ -1078,11 +1088,74 @@ class Square(label: string, side: int): Rect(label, side, side)
   not abstract implements every abstract method it inherits. An abstract class cannot be
   instantiated, but its constructor runs as part of each subclass's.
 - **A call reaches the override of the object's own class**, whatever the receiver's static type,
-  when that type is an `open` or `abstract` class. `super.name(args)` calls the superclass's
-  implementation directly; it cannot name an abstract method.
+  when that type is an `open` or `abstract` class. `super.name(args)` calls the implementation an
+  override [replaces](#calling-what-an-override-replaces) directly.
 - **A subclass instance conforms to its superclasses.** It passes wherever a superclass is expected,
   and the branches of an `if` or `match` that yield different subclasses join to their nearest
   common superclass. `===` compares an instance of a class with one of its sub- or superclasses.
+
+#### Calling what an override replaces
+
+```avin run
+trait Mode
+  name -> string
+  finish(count: int) -> string = s"$name finished after $count"
+
+trait Timed
+  finish(count: int) -> string = s"${count * 2} seconds"
+
+class FormulaMode: Mode
+  override name -> string = "formula"
+  override finish(count: int) -> string = super.finish(count) + ", and closed"
+
+class TimedMode: Mode, Timed
+  override name -> string = "timed"
+  override finish(count: int) -> string =
+    super[Mode].finish(count) + " in " + super[Timed].finish(count)
+
+main()
+  println(FormulaMode().finish(3))
+  println(TimedMode().finish(3))
+```
+
+```text output
+formula finished after 3, and closed
+timed finished after 3 in 6 seconds
+```
+
+- **`super.name(args)` calls the implementation the type would have without one of its own**: the
+  superclass's, which may be a default the superclass inherits, or the default body of a
+  [trait](#trait). A method declared without a parameter list is read as `super.name`. Any method of
+  the type may call it, an override or not, as may a lambda or a local function in one.
+- **The call is direct**: it runs that implementation whatever the object's class overrides. The
+  calls the implementation itself makes on `self` reach the object's own overrides, as always. It
+  takes the method's defaults, named and repeated arguments, contextual parameters and type arguments
+  as any call does, and checks the implementation's own [contract](/spec/contracts/#inheritance).
+- **Where the type inherits several implementations, `super.name` is an error naming them**, and
+  `super[Base].name(args)` calls the one of the superclass or trait `Base`, whichever that is. The
+  order they are written in after `:` decides nothing. `Base` is written as a type is, bare or
+  through its module, `super[shapes.Base]`, without type arguments, which the declaration gives. It
+  is the superclass or a trait the type conforms to; one that has the method from a trait it
+  requires may be named for it. Overloads inherited from several places are chosen among by the
+  arguments, and only a clash of one parameter list needs a name.
+- **What another parent overrides is not inherited, so `super` does not reach it.** Where
+  `trait Framed: Shape` overrides `Shape`'s `describe`, a class conforming to `Framed` has `Framed`'s,
+  and `super[Shape].describe()` in it is an error saying so.
+- **In a trait, `super` calls the default its override replaces**, of a trait it requires. Which one
+  is fixed by the trait's declaration, and is the same in every type conforming to the trait.
+- **In an impl's method, `super` calls the default the method takes the place of**: `toString` in an
+  `impl Display for Price` may be `"<" + super.toString + ">"`. This holds of an impl for a class, a
+  `data` type and a built-in type, at some type arguments or all. The default is that of the impl's
+  own trait, or of one it requires: another trait's method of the name is
+  [another method](#which-method-a-call-finds), which `super` does not mean, and which
+  `super[Tell].describe()` calls by its trait's name. In a class's own body, `super` means the
+  traits of the class's header and its superclass's in the same way. Where those have no method of the
+  name, `super` finds the one the type has from a trait whose impl the file sees; several are an error
+  naming them. An impl that adds methods to another module's type or to a trait replaces nothing, and
+  one of a trait for a [trait type](#impl) writes every method itself, so `super` is an error in both.
+- `super` cannot name an abstract method, a private method the code may not see, or a trait's `val`,
+  and is no value of its own. A [static member](#static-members) has no `self`, so it has
+  no `super` either, and neither has an actor or a machine, which names no parents.
 
 ### Exporting members
 
@@ -1178,7 +1251,8 @@ as a bound.
   and its calls on `Self` values go through their method tables.
 
 When a class inherits two implementations of one member, from its superclass or from traits, it must
-override that member. There is no trait linearization.
+override that member. There is no trait linearization: the override calls the one it wants by name,
+[`super[Named].label()`](#calling-what-an-override-replaces).
 
 ```avin
 trait Named
@@ -1208,14 +1282,18 @@ val n: Named = t
   whether the trait's method is abstract or has a default body, and takes its parameter types and
   its result or a type conforming to it. A method the class inherits from its superclass implements
   a trait's method of the same name without being repeated.
-- A trait's default body is inherited like a superclass's method. A class that is not abstract
+- A trait's default body is inherited like a superclass's method, and an override of it calls it with
+  [`super`](#calling-what-an-override-replaces). A class that is not abstract
   implements every abstract method of its traits; an abstract class may leave them to a subclass.
 - A trait's body declares methods and fields, all public, and no statements: it has no constructor.
   A trait cannot be instantiated.
 - **A trait may override a method of a trait it requires**, marked `override` and with a body:
-  `trait Square: Shape` with `override describe() -> string = …`. In every class and data type
-  conforming to the trait, its body replaces the required trait's default, or gives an abstract
-  method one, so a call through either trait's type reaches it. Like a class's override, it takes
+  `trait Square: Shape` with `override describe() -> string = …`. In every type conforming to the
+  trait, a built-in type included, its body replaces the required trait's default, or gives an
+  abstract method one, so a call through either trait's type reaches it. Where several required
+  traits have the method, the one override replaces it in each, and is checked against each: a type
+  conforming to `trait Merged: Loud, Polite` with `override hello() -> string = …` has that `hello`
+  alone, and `super[Loud].hello()` in it names one of the defaults. Like a class's override, it takes
   the defaults of the method it overrides. Declaring a required trait's method
   again without `override` is an error. Two traits overriding one default differently are two
   implementations, which a class conforming to both overrides.
@@ -1564,19 +1642,14 @@ main()
   ```
 - **The methods of `impl Trait for Type` implement the trait's methods**, so they are not marked
   `override`, and each must be a method of the trait or of a trait it requires. A default body the
-  impl leaves alone stays, and every abstract method must be implemented. One method of a name and
-  parameter types implements every trait method of that name and parameter types the type conforms
-  to, as a class's does; a `data`
-  type's method implementing a trait's method is declared in an impl of that trait. An impl of a
-  trait with no body states a conformance the type's methods already satisfy.
-- **A method an impl of one trait declares never replaces another trait's default body**, unless its
-  trait requires that one. Where `Tell` gives `describe` a default and `impl Describe for int`
-  declares a `describe`, `impl Tell for int` is an error, whether it leaves `describe` out or writes
-  it: a type has one method of a name and parameter types. A method the type itself declares does
-  replace the default. The same holds of a default a class inherits: where `Base` takes `Tell`'s
-  `describe` and `Sub` extends `Base`, `impl Describe for Sub` declaring a `describe` is an error, and
-  a `Sub` that is to describe itself declares `override describe` in its body. An impl for every
-  integer width keeps its methods apart from one width's, so there the trait's default serves.
+  impl leaves alone stays, and every abstract method must be implemented, by the impl itself or by one
+  of a trait requiring this one.
+- **Each trait has its own method on a type.** Impls of two traits may give a type methods of one name
+  and the same parameter types, and so may an impl and the type itself: `impl Describe for int` and
+  `impl Tell for int` each declare a `describe`, and a value of type `Tell`, a `T: Tell` and
+  `Tell.describe(1)` get `Tell`'s. Neither replaces the other's default body, one a class inherits
+  included. A class whose header names both traits implements both with one method.
+  [Which method a call finds](#which-method-a-call-finds) says which `1.describe` is.
 - **A `data` value of a type that conforms to a trait is a value of the trait's type.** Its calls
   through the trait dispatch as a class instance's do, a variant without fields included; a call on
   the data type itself is direct.
@@ -1587,7 +1660,9 @@ main()
   conform: beside `impl Show for Box[int]` alone, a `Box[string]` is no `Show`. Several may stand
   side by side, `impl Show for Box[int]` and `impl Show for Box[string]`, as long as no instance
   matches two: an impl for `Box[int]` beside `impl[T] Show for Box[T]` is an error, and beside
-  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`.
+  `impl[T: Show] Show for Box[T]` it is one unless `int` is no `Show`. Such an impl gives those
+  instances the traits its trait requires too: their methods come from it, from another impl that holds
+  of the instance, or from their defaults, and one left without a body is an error.
   [Generics](/spec/generics/#bounds) has the whole rule, and the traits it leaves out.
   An impl of a [constructor trait](/spec/generics/#implementing-a-constructor-trait) names them too,
   and gives the trait the ones it leaves open (`impl[T, E] Monad[T] for Result[T, E]`), or leaves
@@ -1751,9 +1826,9 @@ main() = println("hey".shout()) // hey!
 - **An extension's methods are seen by its own module and by every file that imports the module**:
   whole (`import a.b`, `import a.b as c`), or any declaration of it (`import a.b.X`,
   `import a.b.{X, y}`), directly or through a module that exports a declaration of it
-  ([modules](#visibility-and-modules)). Nothing else is needed, and a file that imports neither does not see them:
-  a call there is an error naming the module that adds the method and saying the file does not
-  import it. The core library's impls are seen everywhere. Importing is per file, as for names.
+  ([modules](#visibility-and-modules)). Nothing else is needed, and a file that imports neither does
+  not see them: a call there is an error naming the module that adds the method and the import to
+  write. The core library's impls are seen everywhere. Importing is per file, as for names.
 - **An extension adds methods, never meaning.** Its methods are not the type's: they reach no private
   field or method of a type of another module, are in no method table, are not inherited as the
   type's and are not overridden; a call is compiled for the receiver's static type, as the methods
@@ -1772,6 +1847,64 @@ main() = println("hey".shout()) // hey!
 - **Infix calls, method values and calls through a bound see extensions as dotted calls do.** In
   `middle[S: Seq[int]](xs: S) -> int = xs.median()`, `median` is found where `middle` is written,
   so `middle`'s own file must see the extension; each instance calls it at its type arguments.
+
+### Which method a call finds
+
+Two modules that do not know of each other may each give a type a `describe`, through a trait of its
+own or an extension. What a call `x.describe` finds depends on the type and on what the file imports:
+
+```avin
+module tags
+
+trait Tag
+  describe -> string
+
+impl Tag for int
+  describe -> string = s"#$self"
+```
+
+```avin
+import tags.Tag
+
+trait Tell
+  describe -> string
+
+impl Tell for string
+  describe -> string = s"it says $self"
+
+main()
+  println(1.describe)         // #1
+  println("a".describe)       // it says a
+  println(Tag.describe(1))    // #1, whatever else gives `int` a `describe`
+```
+
+- **The type's own method is found first**: one its declaration has, a class's inherited one, or one
+  an `impl` without a trait adds in the type's module.
+- **Then those of the traits it implements and of extensions, where the file sees the module they are
+  written in**, as an [extension](#extensions) is seen: it is the file's own, the file imports it, whole
+  or a declaration of it, or it is the core library. An impl in the type's own module is seen wherever
+  the type is. The methods of another module's private trait are never found.
+- **Methods of other parameter types are overloads**, chosen between by the arguments wherever each
+  comes from.
+- **Of two traits' methods with the same parameter types**, the one whose trait the file can name,
+  because it declares or imports it, is called. Where that leaves two, the call is an error naming both
+  traits. An extension of the file's own module comes before the method of a trait the file cannot name.
+- **`Trait.method(x)` calls the trait's own**, the value first and the other arguments after it:
+  `Tag.describe(1)`, `Near.near(a, b)`. It needs no import but the trait's name, it reaches a method
+  that the type's own hides, and without arguments it is a function value, `xs.map(Tag.describe)`. A
+  member of that name in the trait's companion object is found before it.
+- **A type's static members are found the same way**, `Item.make(3)`: the type's own first, then those
+  of the traits whose impls the file sees. Where two traits each give one, a function bounded by the
+  trait calls that trait's, as `T.make(3)`.
+- **A trait's method called through the trait needs no import**: on a value of type `Tag`, or of a type
+  parameter bounded by it. What the language calls by itself, `Display` in a string, `Iterable` in a
+  `for`, `Eq`, `Ord` and the operators' traits, is the core library's trait's, whatever else the type
+  has of the name.
+- **A call that finds nothing for want of an import says which to write**:
+
+  ```text
+  error: `describe` is added to `int` by module `tags`, which this file does not import; add `import tags`
+  ```
 
 ## object
 
@@ -2214,7 +2347,9 @@ main() = println(s"${circleArea(Circle(2))}")
   alone: a declaration of the file's module or another import under the same name is an error at the
   import, and a local, parameter or member of the enclosing class named like the module hides it.
   Importing `a.b` makes only `a.b` reachable, not its submodules; each module named in code is
-  imported.
+  imported. That holds for a type as for a value, wherever a type or a pattern stands: with only
+  `import a.b.Point`, or with `a.b` imported as `c`, neither `b.Point` nor `a.b.Point` is a name of
+  the file, and a file of `a.b` itself writes `Point`. The error says which import or name to write.
 - **`self` in an import's braces is the module itself**: `import a.b.{self, X}` binds the module as
   `b` and its `X`, as `import a.b` and `import a.b.{X}` do together, and `import a.b.{self as c, X}`
   binds the module as `c`. It stands anywhere in the list, and every rule of the two imports holds.
@@ -2223,7 +2358,8 @@ main() = println(s"${circleArea(Circle(2))}")
   names a module nowhere else: `import a.b.self` is an error, and so is `self` in an `export`, since a
   module is not a declaration.
 - **Importing a module, or any declaration of it, also brings in the methods its
-  [extensions](#extensions) add**, so `"hey".shout()` works in every file that imports `words`.
+  [extensions](#extensions) and its traits' impls add**, so `"hey".shout()` works in every file that
+  imports `words` ([which method a call finds](#which-method-a-call-finds)).
 - **A module may export declarations of other modules**, presenting one surface over modules it
   keeps internal:
 
@@ -2478,7 +2614,7 @@ not empty. After it come, each at most once:
 | written | means |
 |---|---|
 | `@test(should_trap)` | the test **passes** by trapping, and fails by returning |
-| `@test(should_trap: "index out of range")` | …and what the run printed contains the text |
+| `@test(should_trap: "index out of range")` | …and the trap's own report contains the text |
 | `@test(timeout: 30)` | the test may run for 30 seconds, in place of the run's limit of 60; `0` is no limit |
 | `@test(ignore: "why")` | the test is compiled and checked, and **not run**; the reason is required |
 
@@ -2494,6 +2630,13 @@ An ignored test is reported with
 its reason, `skip  name  ignored: why`, starts no process, runs none of its module's hooks and fails
 nothing; the summary counts it, `3 passed, 1 failed, 1 ignored`.
 
+The text of `should_trap` is looked for in the report of the trap that stopped the test: its reason
+and its places, however the report was broken into lines, and the threads a
+[deadlock](/spec/threads/#diagnostics) lists. What the test printed itself is not part of it, on
+standard error either, so a test that prints the text and traps for another reason fails, reading
+`trapped without printing "index out of range": division by zero`. Neither is the report of a trap
+that did not stop the test, such as one that failed only an [actor](/spec/actors/).
+
 Only the description names a test. The text `should_trap` carries is what the trap must print, and
 the text `ignore` carries is a reason: neither is a name, whatever else the annotation holds. So
 every test, passing, failing or ignored, is listed by its description when it has one and by its
@@ -2505,7 +2648,7 @@ function's name when it has none, and a filter looks in those and never in that 
 | `@test(should_trap: "index out of range")` | `pastTheEnd` |
 | `@test(should_trap)`, `@test(timeout: 5)`, `@test(ignore: "why")` | `pastTheEnd` |
 
-`avin test <program> <filter>` runs only the tests the filter selects. A filter selects a test when
+`avin test <program> <filter>...` runs only the tests its filters select. A filter selects a test when
 the filter's text is found in any of three places:
 
 | where | for `readsAWord` above, were it in `tests/words.avin` |
@@ -2529,16 +2672,28 @@ avin: no test matches `readsaword`
 ```
 
 A filter that selects only ignored tests selected them, and the run reports them and passes. With no
-filter, a program that has no tests reports `running 0 tests` and passes. `avin test` takes one
-filter; a second is refused with the usage, and an empty one (`""`) is no filter. A filter spelled as
-a source file's name, ending in `.avin` or `.lavin`, that selects nothing was most likely a path to a
-file that is not there, and the message says so: ``avin: no test matches `tests/word.avin`, and there
-is no file `tests/word.avin` ``.
+filter, a program that has no tests reports `running 0 tests` and passes. An empty filter (`""`) is no
+filter. A filter spelled as a source file's name, ending in `.avin` or `.lavin`, that selects nothing
+was most likely a path to a file that is not there, and the message says so:
+``avin: no test matches `tests/word.avin`, and there is no file `tests/word.avin` ``.
+
+With several filters, a test runs when any of them selects it, once however many do, and one
+executable is built for them all. The tests run and are reported in the program's order, whatever the
+order of the filters. Each filter must select a test: when one of several selects none, no test runs,
+each such filter is named on a line of its own on standard error, and the exit status is 1.
+
+The first argument that names an existing file or directory is the program, wherever it stands, and
+every other argument is a filter, one that names a path too. The tests of several files are run by
+naming the program and then the files, by their paths from the program's directory:
+
+```sh
+avin test . tests/words.avin tests/numbers.avin
+```
 
 `avin test <path>` names a program as every command does, and a path inside a package is that
 package. So a source file of the package, or a directory holding some, narrows the run to the tests
 declared in it: the package is built whole, its `tests` directory one program with the rest, and only
-those tests run, the filter, when there is one, choosing among them. The first line names it:
+those tests run, the filters, when there are any, choosing among them. The first line names it:
 
 | run | first line |
 |---|---|
@@ -2719,9 +2874,10 @@ passed by name, a method value), and it traps at that read rather than read what
 
   Up to and including the initializer of its last field, a body uses `self` only to read a field
   already set and to assign a field. Calling a method is an error however it is spelled — a bare
-  name, `self.describe()`, `super.describe()` — and so are passing, storing or returning `self` and
-  making a lambda, a by-name argument or a local function that uses a field or `self`, or a method
-  value of `self` (`describe` named without a call), since each can read a field before it is set.
+  name, `self.describe()`, `super.describe()`, a trait's default included — and so are passing,
+  storing or returning `self` and making a lambda, a by-name argument or a local function that uses
+  a field or `self`, or a method value of `self` (`describe` named without a call), since each can
+  read a field before it is set.
   An object's body follows the same rule.
 
   *Why it is sound:* the body is straight-line code that sets the fields in the order written, so

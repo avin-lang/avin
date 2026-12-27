@@ -48,8 +48,10 @@ struct Toolchain
     prebuilt_runtime(self, key: string) -> string = self.root + "/lib/" + self.target + "/" + runtime_archive_name(self.target, key)
     /** Where runtime archives built from the runtime's sources are kept, by target and key. */
     runtime_cache(self) -> string = self.cache + "/runtime"
-    /** The runtime archive built from the sources whose key is `key`, in `runtime_cache`. */
-    runtime_archive(self, key: string) -> string = self.runtime_cache() + "/" + runtime_archive_name(self.target, key)
+    /** The runtime archive the tools whose key is `tools` (`tools_key`) built from the sources whose key
+     * is `key`, in `runtime_cache`: the name a release ships such an archive under, with the tools'
+     * key after the sources', `libavinrt-<target>-<key>-<tools>.a`. */
+    runtime_archive(self, key: string, tools: string) -> string = self.runtime_cache() + "/" + runtime_archive_name(self.target, key + "-" + tools)
     /** The path of the cache entry `key` with extension `ext` in `dir` (one of the cache's kinds'
      * directories), named after the toolchain's target: `<dir>/<target>-<key><ext>`. The target is in
      * the name, which `avin cache info` reads, and the entries' keys carry it too. */
@@ -178,6 +180,9 @@ struct TestEntry
     teardown: string
     setup_all: string
     teardown_all: string
+    /** Whether the executable holds the test: one built for some of the program's tests names them all
+     * and holds only those. */
+    built: bool = true
 
 /** A source file of a program, with the module its place under the program's root directory gives
  * it. A program of one file has no root directory: its `module_name` is `None`, and its header, if it has
@@ -277,18 +282,21 @@ compile_files(tc: Toolchain, files: Buf[ProgramFile]) -> Compilation = compile_p
 /** Compiles a program as `compile_files` does, its bindings reaching the Sysl packages `sysl` as well
  * as Sysl's standard library and its C bindings the C libraries `c`; with `testing`, into a program
  * that runs one of its tests in each process rather than `main`, which it then need not have, and
- * whose traps name a file as the report of its tests does, from `root`, the program's root. */
+ * whose traps name a file as the report of its tests does, from `root`, the program's root. With
+ * `wanted`, that program holds only the tests it answers true of, and what they reach
+ * (`lower_program_cached`); the whole program is checked all the same, so it reports what it would with
+ * every test. */
 //
 // With the instance cache open (`open_incremental`), the build reads and writes it; in its `verify`
 // mode the program is then built again without it, and the two texts must be the same. A program built
 // with a profile numbers its functions across the whole program, so it neither reads nor writes it.
-compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled) -> Compilation
+compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Compilation
     if profile != NotProfiled then return compile_with(tc, files, testing, sysl, c, false, debug, resources, root, profile)
     val mode = incremental_now()
-    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root)
-    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root)
+    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root, wanted = wanted)
+    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root, wanted = wanted)
     if cached.diagnostics != "" then return cached
-    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root)
+    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root, wanted = wanted)
     if clean.diagnostics != "" then return clean
     val differs = first_difference(cached.llvm.unwrap_or(""), clean.llvm.unwrap_or(""))
     if differs != "" then return Compilation(differs, None, None, buf(), buf())
@@ -300,8 +308,8 @@ compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf
 // Each phase lets go of what no later phase reads, so its memory is free for the next: the parsed
 // units once the shims are built, and once the text is written, the MIR but for what the cache
 // stores of it, and the cache's text entries.
-private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string, profile: int = NotProfiled) -> Compilation
-    var lowered = lower_units(tc, files, testing, c, caching, debug, resources, root, profile) match
+private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string, profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Compilation
+    var lowered = lower_units(tc, files, testing, c, caching, debug, resources, root, profile, wanted) match
         Ok(l) -> l
         Err(diagnostics) -> return Compilation(diagnostics, None, None, buf(), buf())
     var archive: Option[string] = None
@@ -591,6 +599,7 @@ load_units(library: string, files: Buf[ProgramFile], whole_library: bool, held: 
         units[k].report = report
     for k in 0..<units.len()
         units[k].foreign = k < library_units || files[k - library_units].dependency
+        if k >= library_units then units[k].fences = files[k - library_units].fences
     Ok(LoadedUnits(units, library_units, root_module, broken))
 
 // Whether any of `fences` refuses an import of `path`.
@@ -798,7 +807,7 @@ private modules_under(modules: Map[string, bool], prefix: string) -> string
 // The library's modules a compilation reads are the prelude and those imported, and every module in
 // it is the core library's, `avin` or under it; the program's own modules may not be. A program's
 // C unit is built between checking and lowering, which converts at the widths it measured.
-private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled) -> Result[Lowered, string]
+private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], caching: bool, debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Result[Lowered, string]
     val front = check_units(tc, files, testing)?
     var program = front.program
     val loaded = front.loaded
@@ -807,6 +816,15 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
         val f = program.symbols[t.symbol]
         val src = program.sources[f.unit]
         tests.push(TestEntry(t.name, f.name, src.name, src.locate(f.decl.name_span.start).line, t.module_name, t.should_trap, t.ignore, t.timeout, hook_name(program, t.setup), hook_name(program, t.teardown), hook_name(program, t.setup_all), hook_name(program, t.teardown_all)))
+    // Every test wanted is the whole program, as with no `wanted`.
+    var picked: Buf[bool] = buf()
+    if wanted is Some(want)
+        var count = 0usize
+        for i in 0..<tests.len()
+            tests[i].built = want(tests[i])
+            picked.push(tests[i].built)
+            if tests[i].built then count += 1
+        if count == tests.len() then picked = buf()
     var began = phase_start()
     val c_unit = ensure_c_unit_of(tc, c_parts(program, files, loaded.library), c, program.sources)?
     // The C sources the program's packages ship, linked before the libraries' flags, which may need
@@ -825,19 +843,22 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
     if embedded.object is Some(o) then c_link.push(o)
     for flag in c_unit.link
         c_link.push(flag)
-    var store = if caching then read_instance_store(incremental_directory()) else instance_store_at("")
+    // A build keeps only the entries it used, so one of some of the tests has a directory of its own and
+    // leaves the whole program's as they are.
+    val kept_in = incremental_directory() + (if picked.len() > 0 then SomeTests else "")
+    var store = if caching then read_instance_store(kept_in) else instance_store_at("")
     if caching then began = phase_done("cache", began, s"files=${store.files} damaged=${store.damaged} lowered=${store.lowered.len()} texts=${store.texts.len()}")
     var shown: Buf[string] = buf()
     if testing && root != ""
         for src in program.sources
             shown.push(shown_file(src.name, root))
-    var mir = lower_program_cached(program, store.lowered, caching, debug, shown, profile)
+    var mir = lower_program_cached(program, store.lowered, caching, debug, shown, profile, picked)
     // Lowering is the last reader of the cache's lowered entries.
     store.lowered = map()
     var reused = 0usize
     for r in mir.reused
         if r then reused += 1
-    began = phase_done("lower", began, s"functions=${mir.functions.len()} strings=${mir.strings.len()} descriptors=${mir.descriptors.len()} tests=${tests.len()} reused=$reused")
+    began = phase_done("lower", began, s"functions=${mir.functions.len()} strings=${mir.strings.len()} descriptors=${mir.descriptors.len()} tests=${mir.tests.len()} reused=$reused")
     val counted = instance_keys(program, mir)
     mir.keys = counted.keys
     _ = phase_done("keys", began, s"instances=${counted.keys.len()} bodies=${counted.bodies} distinct=${counted.distinct}")
@@ -887,7 +908,7 @@ struct MachineReport
     render(self) -> string
         var out = ""
         for u in self.units
-            if u.report.has_errors() then out = out + u.report.render(u.src)
+            if u.report.has_errors() then out = out + rendered_report(u.report, u.src)
         out + self.text
 end MachineReport
 
@@ -983,32 +1004,36 @@ valid_module_name(name: string) -> bool
 
 /** The runtime library archive for the runtime's sources as they are: the one a release ships beside
  * them, or else one built from the runtime's Sysl package into the toolchain's cache. Both are named
- * by a key over the sources, so an edited runtime is never linked from an archive of other sources. A
+ * by a key over the sources, so an edited runtime is never linked from an archive of other sources. One
+ * in the cache is named by the Sysl and the clang that built it too, so it is taken only while the
+ * same ones would build it; one shipped is taken whatever Sysl there is, and where there is none. A
  * build is written under a temporary name and published by rename, so builds running at the same time
  * never see a partial archive. */
 ensure_runtime(tc: Toolchain) -> Result[string, string]
     val key = runtime_key(tc)
     val shipped = tc.prebuilt_runtime(key)
     if exists(shipped) then return Ok(shipped)
-    val archive = tc.runtime_archive(key)
+    val archive = tc.runtime_archive(key, tools_key(tc))
     // Found, it is touched, so a sweep of the cache sees it in use.
     if touch_entry(archive) then return Ok(archive)
+    // Sysl compiles with clang, so one that is missing is named here rather than in Sysl's words.
+    if clang_stamp(tc.clang) == "" && build_stamp(tc.sysl, get("PATH").unwrap_or("")) != "" then return Err(missing_tool(tc.clang, "not found"))
     make_dir_all(tc.runtime_cache()).map_err(e -> s"${tc.runtime_cache()}: ${e.to_string()}")?
     val pending = pending_name(archive)
     defer _ = remove_file(pending)
     defer _ = remove_file(pending + ".h")
-    val result = capture(tc.sysl, ["build-c", tc.runtime_dir(), "-o", pending], stderr = true, timeout = 300000).map_err(e -> missing_tool(tc.sysl, e.to_string()))?
+    val result = capture(tc.sysl, ["build-c", tc.runtime_dir(), "-o", pending], stderr = true).map_err(e -> missing_tool(tc.sysl, e.to_string()))?
     if !result.status.ok()
         return Err("runtime build failed: " + result.status.to_string() + "\n" + result.err.unwrap_or("") + result.text)
     publish_file(pending, archive).map_err(e -> e.to_string())?
     Ok(archive)
 
-/** The key a runtime archive is named by: the compiler's version, the target and the runtime's
- * sources. */
+/** The key a release's runtime archive is named by: the compiler's version, the target and the
+ * runtime's sources. */
 runtime_key(tc: Toolchain) -> string = content_key("avin " + Version + "\n" + tc.target + "\n" + runtime_fingerprint(tc))
 
-/** The file name of the runtime archive for `target` built from the sources whose key is `key`, in
- * the cache and in a release: `libavinrt-<target>-<key>.a`. */
+/** The file name of the runtime archive for `target` whose key is `key`: `libavinrt-<target>-<key>.a`.
+ * A release's key is `runtime_key`, and one in the cache has the key of the tools that built it after it. */
 runtime_archive_name(target: string, key: string) -> string = "libavinrt-" + target + "-" + key + ".a"
 
 /** Links LLVM IR with the runtime into an executable at `output`: with `shims`, the runtime with a
@@ -1074,7 +1099,7 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
     for a in ["-lm", "-o", pending]
         args.push(a)
     began = phase_start()
-    val result = capture(tc.clang, args.view(), stderr = true, timeout = 120000).map_err(e -> missing_tool(tc.clang, e.to_string()))?
+    val result = capture(tc.clang, args.view(), stderr = true).map_err(e -> missing_tool(tc.clang, e.to_string()))?
     if !result.status.ok()
         for p in cached
             if !exists(p) then return Err(VanishedEntry + p)
@@ -1086,7 +1111,7 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
     // finds it.
     if debug && os() == MacOS
         began = phase_start()
-        val gathered = capture(DsymUtil, [output, "-o", output + ".dSYM"], stderr = true, timeout = 120000).map_err(e -> s"cannot run `$DsymUtil` (${e.to_string()}); it comes with Xcode's command-line tools, which `xcode-select --install` installs")?
+        val gathered = capture(DsymUtil, [output, "-o", output + ".dSYM"], stderr = true).map_err(e -> s"cannot run `$DsymUtil` (${e.to_string()}); it comes with Xcode's command-line tools, which `xcode-select --install` installs")?
         if !gathered.status.ok()
             return Err("dsymutil failed: " + gathered.status.to_string() + "\n" + gathered.err.unwrap_or("") + gathered.text)
         _ = phase_done("dsym", began)

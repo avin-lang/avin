@@ -38,13 +38,31 @@ a parameter, the other operand, the other branches of an `if` or elements of a c
 Where a `real` is expected, an integer literal is that real (`x * 2`), provided it is exact: its
 magnitude is at most 2^53.
 
+**Writing a number.** An integer literal is decimal, or in the base its prefix names, wherever an
+integer literal may stand, a pattern included:
+
+| Written | Base |
+|---|---|
+| `42`, `1_000_000` | decimal; a leading zero changes nothing, so `010` is ten |
+| `0xff`, `0xFFFF_0000` | hexadecimal |
+| `0o755` | octal |
+| `0b1010`, `0b1111_0000` | binary |
+
+The prefix's letter and the hexadecimal digits may be in either case. A literal in any base is the
+number it writes, not a pattern of bits: `0xffff_ffff` is 4294967295 and does not fit an `int`. A
+decimal literal has a fraction, an exponent or both (`1.5`, `1e3`, `2.5E-3`), is always in base ten,
+and is a `real` unless the context makes it [another type](#decimals-meet-a-type-that-takes-them). A
+point has a digit on each side, so one half is `0.5`. In any number an `_` may stand between two
+digits, and nowhere else. A sign is no part of the literal: `-5` is the operator `-` and `5`.
+
 Conversions: widening sign-extends; narrowing traps when the value does not fit the narrower width
-(`i8(300)` traps, `i8(127)` is `127`), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
+(with `n` as `300`, `i8(n)` traps), and `i8.wrap(300)` is the explicit wrapping form, which keeps the low
 bits (`44`); real-to-integer
 truncates toward zero and traps on NaN, on an infinity and on a value whose truncation the width does
-not hold (`int(2147483647.9)` is `2147483647`, `int(2147483648.0)` and `i8(-129.0)` trap), and a real
+not hold (`int(2147483647.9)` is `2147483647`), and a real
 has no `wrap` form; `char(n)` traps on a value that
-is not a Unicode scalar. Conversions are written as a call of the target type, and these exist: between
+is not a Unicode scalar. **A conversion of a literal that could only trap is a compile error**, as a
+literal out of its type's range is: `i8(300)`, `byte(-1)`, `int(2147483648.0)`, `char(0xd800)`. Conversions are written as a call of the target type, and these exist: between
 any two integer types; integers and `real` in both directions; an integer or `byte` to `byte` and
 `char`; `byte` and `char` to any integer type; `byte` to `real`. A conversion to the same type is
 allowed and does nothing. Named without a call where a function is expected, a conversion is the
@@ -302,7 +320,7 @@ true
 - **Mixing.** An integer of any width and a `BigInt` meet a `BigDecimal` under the five operators,
   the comparisons and `==`, on either side and in chains, and in a compound assignment to a
   `BigDecimal`; a decimal literal beside one is one too (`price + 0.01`, `0 < price < 20.0`). A `real`
-  meets one nowhere. A decimal literal is no pattern for a `BigDecimal`; compare with `==`.
+  meets one nowhere, nor does a `Rational` ([number types together](#number-types-together)). A decimal literal is no pattern for a `BigDecimal`; compare with `==`.
 - **Parts and conversions.** `unscaled`, `scale`, `precision` (the unscaled value's digits, 1 for
   zero), `sign`, `isZero` and `abs`. `toBigInt`, `toLong` and `toInt` take the whole part, toward
   zero; `toLong` and `toInt` trap with `value out of range for long` (or `int`) where it does not fit,
@@ -341,7 +359,7 @@ trait FromDecimal: FromInteger
   `BigDecimal.parse(text, maxExponent = n)` reads a larger one.
 - **A `BigInt` operand beside one is converted to it**, as `T.fromBigInt(n)`, under the operators,
   the comparisons and `==`, on either side, as an integer operand is for `FromInteger`. A type that
-  takes integers alone takes no `BigInt`.
+  takes integers alone takes no `BigInt`, except that a [`Rational`](#rational) does.
 - **A `real` value is never converted**, and a decimal literal is no pattern for such a type.
 
 ## Rational
@@ -376,6 +394,10 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
   denominator traps with `division by zero`, as a zero divisor does for an integer. A `Rational`
   takes integers by [`FromInteger`](#integers-meet-a-type-that-takes-them): `val r: Rational = 5`,
   `r * 2`, `3 - r` and `r == 0` work, chains included.
+- **A `BigInt` beside one is converted to it**, as `Rational(n)`, on either side and with nothing lost:
+  under the operators, the comparisons and `==`, in chains, and in a compound assignment to a
+  `Rational`. A `real` or a `BigDecimal` beside one is an error naming the conversion, and it takes no
+  decimal literal: `r * 0.5` says to write `Rational("0.5")`.
 - **Arithmetic is exact.** `+`, `-`, `*`, `/` and unary `-` answer the exact fraction and never round;
   only a zero divisor traps. `rem` is the remainder of a division rounded towards zero, taking the
   dividend's sign, and `mod` that of one rounded down, taking the divisor's, as on the integer types. Ordering compares by cross-multiplication.
@@ -407,6 +429,46 @@ println(Rational(1, 3).toReal)          // 0.3333333333333333
 - **To a `real`.** `toReal` is the nearest `real` to the exact value, a tie going to the even one,
   however large the parts are, and an infinity of the value's sign beyond the greatest finite `real`.
   A value too small for a normal `real` is rounded twice and may be one unit in the last place off.
+
+## Number types together
+
+Two operands of different number types meet under `+`, `-`, `*`, `/`, `rem`, `mod`, the comparisons and
+`==` where one type holds every value of the other exactly and is one of the library's, whichever side
+each is on. Every other pair is an error that names the conversion to write, on the operand it belongs
+to:
+
+| | `int`, `long` | `real` | `BigInt` | `BigDecimal` | `Rational` |
+|---|---|---|---|---|---|
+| `int`, `long` | `long(n)` | `real(n)` | a `BigInt` | a `BigDecimal` | a `Rational` |
+| `real` | `real(n)` | a `real` | `b.toReal` | `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)` | `q.toReal` |
+| `BigInt` | a `BigInt` | `b.toReal` | a `BigInt` | a `BigDecimal` | a `Rational` |
+| `BigDecimal` | a `BigDecimal` | `BigDecimal.fromRealShortest(x)` or `BigDecimal.fromRealExact(x)` | a `BigDecimal` | a `BigDecimal` | `Rational(d.toString)` |
+| `Rational` | a `Rational` | `q.toReal` | a `Rational` | `Rational(d.toString)` | a `Rational` |
+
+A `BigDecimal` becomes a `Rational` and not the other way round, since every decimal is a fraction and
+a fraction such as `1/3` is no decimal. A compound assignment's target keeps its type, so there the
+error names the conversion of the value: `total += d.toReal` for a `real` target.
+
+```avin run
+import avin.math.Rational
+
+main()
+  val b: BigInt = 4
+  val q = Rational(1, 3)
+  val d: BigDecimal = 0.25
+  val x = 1.5
+  println(b * q, q - b) // 4/3, -11/3
+  println(q < b, b == Rational(8, 2)) // true, true
+  println(q + Rational(d.toString)) // 7/12
+  println(x * b.toReal, x < q.toReal) // 6, false
+```
+
+```text output
+4/3, -11/3
+true, true
+7/12
+6, false
+```
 
 ## Complex
 
@@ -657,14 +719,15 @@ letter
 ## real and char
 
 `real` arithmetic follows IEEE 754, including NaN and signed zero; comparisons with NaN are false
-except `!=`, while `compare`, which the sorts and the sorted collections go by, puts NaN
-[after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
+except `!=`, while `compare`, which the sorts, the sorted collections and the operators of generic code
+go by, puts NaN [after every other real](/spec/equality-and-memory/#equality). `x.isNaN`, `x.isInfinite` (either infinity) and `x.isFinite` (neither) classify a
 value, and each value is exactly one of NaN, infinite or finite. `x.toInt` and `x.toLong` are
 `int(x)` and `long(x)`, truncating toward zero and trapping on NaN, an infinity and a value beyond
 the bounds; `x.toIntOption` and `x.toLongOption` answer `Some` of the same number, or `None` where
-those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, logarithms,
-trigonometry and the other elementary functions are in the module
-[`avin.math`](/spec/system-library/#avinmath): `math.sqrt(x)`.
+those trap, for numbers from outside the program. `x.toReal` is `x`. There is no implicit fused multiply-add. The square root, the logarithm,
+trigonometry and [the like](/spec/system-library/#the-methods-of-a-real) are methods, `x.sqrt` and
+`x.abs`, which need no import. The module [`avin.math`](/spec/system-library/#avinmath) has them as
+functions, `math.sqrt(x)`, with others that are functions alone, such as `floor` and `round`.
 
 `x.toBits` is the IEEE 754 binary64 encoding of `x` as a `long`, sign bit highest, and
 `real.fromBits(bits)` the number of an encoding: `1.0.toBits` is `0x3FF0000000000000`, `(-0.0).toBits`
@@ -876,7 +939,7 @@ The same text can be more than one sequence of characters: `é` is one character
 `e` and the combining acute accent U+0301, and `==` compares characters, so the two are not equal.
 `s.normalize(form)` puts a string in one of the four Unicode normalization forms (UAX #15), the
 values of `NormalizationForm`, and `s.isNormalized(form)` says whether it is in that form already,
-by the Unicode Character Database 17.0.0, the one `char`'s methods answer from:
+by the Unicode Character Database 18.0.0, the one `char`'s methods answer from:
 
 | Form | Meaning |
 |---|---|
@@ -935,7 +998,7 @@ after an emoji makes it 2 (`❤️`, the keycap `1️⃣`), a skin tone makes an
 indicators are one flag of 2, and a pictograph a zero-width joiner joins adds nothing. A control
 character is a cluster of its own, but for a carriage return and the line feed after it, which are
 one. `truncateWidth` never cuts a cluster. The table is the Unicode Character Database's, version
-17.0.0.
+18.0.0.
 
 ```avin
 "hello".displayWidth          // 5
@@ -955,7 +1018,7 @@ A character a reader sees may be several `char`s: an `e` and a combining accent,
 skin tone, a family of pictographs joined by zero-width joiners, a flag of two regional indicators.
 `graphemes` gives each such unit, an **extended grapheme cluster** as Unicode's text segmentation
 (UAX #29) defines it, as a string of its own, and `graphemeCount` counts them. The rules are the
-ones a regular expression's `\X` matches by, from the same Unicode Character Database 17.0.0
+ones a regular expression's `\X` matches by, from the same Unicode Character Database 18.0.0
 tables: a cluster also holds the jamo of one Hangul syllable, the spacing marks and conjunct
 consonants of the Indic scripts, and a carriage return with the line feed after it. Joined, the
 clusters are the string again.
@@ -993,6 +1056,9 @@ with its parts the other way round: `(1, "one").swap` is `("one", 1)`. A program
 tuples with an [impl](/spec/declarations/#impl) naming a tuple type built from its parameters,
 `impl[A, B] (A, B)` or `impl[A] (A, A)`, and a module implements a trait of its own for every tuple
 of an arity, `impl[A: Enc, B: Enc] Enc for (A, B)` ([Bounds](generics.md#bounds)).
+
+A tuple has two parts or more. Parentheses around one value, type or pattern are that value, type or
+pattern, and a comma after it, `(x,)`, is an error saying to leave it out.
 
 Where a value fills the rest of a line, a tuple needs no parentheses: after `=` in a function, clause
 or binding, after `return`, after `->` in a `match` arm, and as a line of a block, including its
@@ -1080,6 +1146,66 @@ main()
   two parameters `f.tupled` is the function of the pair, and the error says so:
   ``expected `((int, int)) -> _`, found `(int, int) -> int`; `f.tupled` takes the pair``. For
   more, write the lambda, `(a, b, c) -> f(a, b, c)`.
+
+### Named tuples
+
+A tuple's parts may have names: `(name: string, age: int)` is the type, `(name = "Ada", age = 36)`
+the value, and `p.name` reads a part. It is a record with no declaration, for returning several
+values and for rows.
+
+```avin run
+extent(xs: Vector[int]) -> (low: int, high: int) = (low = xs.min, high = xs.max)
+
+main()
+  val e = extent([3, 1, 2])
+  println(e.high - e.low)
+  println(e.0) // a part is still read by its position
+  val low, high = e // and the tuple taken apart by position
+  println(s"$low to $high")
+```
+
+```text output
+2
+1
+1 to 3
+```
+
+- Every part has a name or none has, each name is written once, and `_` is none. A named tuple has
+  two parts or more, as any tuple has. The names in a function type's parameter list are no part of
+  it: `(a: int) -> int` is an error saying to write the types alone.
+- **The names and their order are part of the type.** `(name: string, age: int)`,
+  `(age: int, name: string)` and `(first: string, age: int)` are three types, and none is another.
+- **A named tuple is a tuple of its parts' types**, with nothing to convert: it goes wherever
+  `(string, int)` is expected, a `Vector` of them where a `Vector[(string, int)]` is, and what takes
+  a tuple takes it, a lambda of two parameters or a trait's impl for pairs among them. The names are
+  then forgotten.
+- **A tuple gets names only where it is written.** `("Ada", 36)` written where
+  `(name: string, age: int)` is expected is one. A tuple already made is not, since nothing says its
+  parts are those: the error shows the conversion, `(name = t.0, age = t.1)`. Names written in
+  another order than the type expected has are an error naming both, never a rearrangement.
+- Names may be given a rule of their own: `type Range = (low: int, high: int) where self.low <=
+  self.high` is a [predicate type](/spec/contracts/#ranged-and-predicate-types), and an
+  [invariant](/spec/contracts/#invariants) or a `require` reads parts as `at.low`. The trap names
+  each part it read, with its value.
+- Two branches, or two elements of a collection, whose names differ agree on the tuple without them.
+- A part's name comes before a method of the same name, as a field's does, so `(swap = 1, x = 2).swap`
+  is `1`. A part that is a function is called as `p.f(x)`.
+- **A pattern names the parts it wants**, in any order and as many as it needs:
+  `(age = a) if a > 17`, `(name = "Ada", age = _)`. A pattern without names, `(n, a)`, takes every
+  part by position. A name the tuple has no part of is an error listing those it has.
+- `p with { age = 37 }` is a copy with that part changed.
+- **The names are the compiler's alone; the value is the tuple.** `==`, the hash, the order,
+  `Display` and `Debug` are the tuple's, so `(name = "Ada", age = 36)` displays as `(Ada, 36)`. Held
+  as an `Any` it is a `(string, int)`, so a type pattern with names is an error where the value's
+  static type does not already say them, and names tell no two things apart: two overloads may not
+  differ in names alone, nor two members of a union, nor two impls of one trait, and an `impl` is for
+  a type written without them. An override's parameters have the names of the method it overrides, and
+  its result may add names to that method's.
+- A type argument keeps its names while a program is checked, `Vector[(name: string, age: int)]`
+  has elements with `name`, and a generic function is compiled once for the tuple, whatever its
+  names. The shape of a `data` type or a class [describes](/spec/derivation/#shapes) a field's
+  declared type with its names, for a codec to write; `typeOf`, which describes a compiled instance,
+  has none.
 
 ### Patterns as lambda parameters
 

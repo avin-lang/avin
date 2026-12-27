@@ -178,12 +178,26 @@ session_value_blocks()
     // Without an empty line, the input ends where the script does.
     assert_eq(transcript("val q =\n  val base = 21\n  base * 2\n"), "q: int = 42\n")
 
-@test("a local function's header with parameters opens a block; a call, and a header of no parameters, do not")
+@test("a local function's header with parameters or a result type opens a block; a call, and a bare header of no parameters, do not")
 function_headers_open_blocks()
     assert(heads_function("addTo(k: int)"))
     assert(heads_function("pair[T](a: T, b: T)"))
     assert(heads_function("log(m: string, level: int = 0)"))
     assert(!heads_function("greet()"))
+    // A result type makes a header of one with no parameters, which `greet()` alone is not.
+    assert(heads_function("greet() -> string"))
+    assert(heads_function("pairs() -> Vector[(int, string)]"))
+    assert(heads_function("none[T]() -> Option[T]"))
+    assert(!heads_function("greet() -> string = \"hi\""))
+    assert(!heads_function("val g = () -> 3"))
+    assert(!heads_function("() -> 3"))
+    assert(!heads_function("x -> x"))
+    assert(waits(["greet() -> string"]))
+    assert(waits(["greet() -> string", "  \"hi\""]))
+    assert(!waits(["greet() -> string", "  \"hi\"", ""]))
+    assert(!waits(["greet() -> string = \"hi\""]))
+    assert(!waits(["() -> 3"]))
+    assert_eq(transcript("f() -> int\n  val a = 40\n  a + 2\n\nf()\n"), "f() -> int\nres0: int = 42\n")
     assert(!heads_function("id(\"g\")"))
     assert(!heads_function("f(1)"))
     assert(!heads_function("f(x)"))
@@ -217,8 +231,8 @@ private transcript_in(dir: string, script: string) -> string
     _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
     said
 
-// A session started in a directory of its own, holding no program.
-private transcript(script: string) -> string
+/** A session started in a directory of its own, holding no program. */
+transcript(script: string) -> string
     val dir = make_temp_dir("avin-repl-test").unwrap()
     val said = transcript_in(dir, script)
     _ = remove_dir_all(dir)
@@ -434,10 +448,10 @@ session_echoes_two_column_indent()
     val said = transcript("data Size\n    Small\n    Large\n\ndata Shape\n  Circle(r: real)\n  Rect(w: real, h: real)\n\nclass Box(val v: int)\n  twice() -> int = v * 2\n\ntrait Named\n  name() -> string\n\nobject Registry\n  val count = 1\n\n")
     assert_eq(said, "data Size\n  Small\n  Large\ndata Shape\n  Circle(r: real)\n  Rect(w: real, h: real)\nclass Box(val v: int)\ntrait Named\nobject Registry\n")
 
-@test("an echoed class value with no `Debug` of its own shows its constructor's `val` and `var` fields, nested classes alike, functions as `<function>` and a cycle cut as `…`")
+@test("an echoed class value with no `Debug` of its own is written as a derived `Debug` would write it, nested classes alike, functions as `<function>`, a parameter it cannot read as `_` and a cycle cut as `…`")
 session_echoes_class_debug_form()
     val said = transcript("class Light(var on: bool = false)\n\nval hall = Light()\nhall.on = true\nhall\nclass Lamp(val f: (int) -> int, val l: Light, plain: int, private val hidden: int, val label: string)\n\nLamp(x -> x, Light(), 1, 2, \"hi\")\nclass Cell(var peer: Any)\n\nval c = Cell(1)\nc.peer = c\nc\nclass Empty()\n\nEmpty()\nopen class Base(val a: int)\n\nclass Child(val b: int): Base(1)\n\nval x: Base = Child(2)\n")
-    assert_eq(said, "class Light(var on: bool = false)\nhall: Light = Light(on = false)\nres0: Light = Light(on = true)\nclass Lamp(val f: (int) -> int, val l: Light, plain: int, hidden: int, val label: string)\nres1: Lamp = Lamp(f = <function>, l = Light(on = false), label = \"hi\")\nclass Cell(var peer: Any)\nc: Cell = Cell(peer = 1)\nres2: Cell = Cell(peer = …)\nclass Empty\nres3: Empty = Empty\nopen class Base(val a: int)\nclass Child(val b: int): Base(…)\nx: Base = Child(b = 2)\n")
+    assert_eq(said, "class Light(var on: bool = false)\nhall: Light = Light(false)\nres0: Light = Light(true)\nclass Lamp(val f: (int) -> int, val l: Light, plain: int, hidden: int, val label: string)\nres1: Lamp = Lamp(<function>, Light(false), _, _, \"hi\")\nclass Cell(var peer: Any)\nc: Cell = Cell(1)\nres2: Cell = Cell(…)\nclass Empty\nres3: Empty = Empty\nopen class Base(val a: int)\nclass Child(val b: int): Base(…)\nx: Base = Child(2)\n")
     // A trait among the session's types adds no arm, and a class with its own `Debug` keeps it.
     val more = transcript("trait Named\n  name() -> string\n\nclass Tag(val t: string)\n\nimpl Debug for Tag\n  debug(out: Writer, spec: FormatSpec) = out.write(\"#\" + t)\n\nTag(\"x\")\n1\n")
     assert(more.ends_with("res0: Tag = #x\nres1: int = 1\n"), more)
@@ -445,19 +459,33 @@ session_echoes_class_debug_form()
 @test("an echoed instance of a generic class shows its fields, at each instance, with bounds and variance, inside another class, and cut at a cycle")
 session_echoes_generic_class_debug_form()
     val said = transcript("class Cell[+T: Ord](val v: T)\n\nCell(1)\nval s = Cell(\"a\")\nclass Rack(val left: Cell[int], var n: int)\n\nRack(Cell(4), 2)\nclass Ring[T](val item: T, var next: Any)\n\nval r = Ring('x', 0)\nr.next = r\nr\nopen class Top[T](val t: T)\n\nclass Under(val u: int): Top[int](u)\n\nval t: Top[int] = Under(3)\n[Cell(1)]\n")
-    assert(said.contains("res0: Cell[int] = Cell(v = 1)\ns: Cell[string] = Cell(v = \"a\")\n"), said)
-    assert(said.contains("res1: Rack = Rack(left = Cell(v = 4), n = 2)\n"), said)
-    assert(said.contains("r: Ring[char] = Ring(item = 'x', next = 0)\nres2: Ring[char] = Ring(item = 'x', next = …)\n"), said)
+    assert(said.contains("res0: Cell[int] = Cell(1)\ns: Cell[string] = Cell(\"a\")\n"), said)
+    assert(said.contains("res1: Rack = Rack(Cell(4), 2)\n"), said)
+    assert(said.contains("r: Ring[char] = Ring('x', 0)\nres2: Ring[char] = Ring('x', …)\n"), said)
     // A subclass's instance seen at its generic superclass is written as what it is.
-    assert(said.contains("t: Top[int] = Under(u = 3)\n"), said)
+    assert(said.contains("t: Top[int] = Under(3)\n"), said)
     assert(said.ends_with("res3: Vector[Cell[int]] = [Cell[int]]\n"), said)
+
+@test("a class echoed with no `Debug` of its own reads as it does once it derives `Debug`, and a parameter the session cannot read keeps its place as `_`")
+session_echoes_class_as_derived()
+    val body = "(val s: string, var c: char, val p: Option[int], val t: (int, string))"
+    val made = "(\"a\\n\", 'x', Some(3), (1, \"b\"))"
+    val plain = transcript(s"class Own$body\n\nOwn$made\n")
+    val derived = transcript(s"class Own$body derives Debug\n\nOwn$made\n")
+    assert(plain.ends_with("res0: Own = Own(\"a\\n\", 'x', Some(3), (1, \"b\"))\n"), plain)
+    assert(derived.ends_with("res0: Own = Own(\"a\\n\", 'x', Some(3), (1, \"b\"))\n"), derived)
+    // First, between and last, in a generic class too.
+    val held = transcript("class A(n: int, val v: int)\n\nA(1, 2)\nclass B[T](val v: T, w: T)\n\nB(1, 2)\nclass C(private val a: int, private var b: int)\n\nC(1, 2)\n")
+    assert(held.contains("res0: A = A(_, 2)\n"), held)
+    assert(held.contains("res1: B[int] = B(1, _)\n"), held)
+    assert(held.ends_with("res2: C = C\n"), held)
 
 @test("the echo of class values stands beside any declaration: a name a later class or data type takes, a data type named `List`, a private class, a `Debug` derived or inherited")
 session_echoes_class_beside_declarations()
     val said = transcript("class Light(var on: bool)\n\nval old = Light(true)\ndata Light(watts: int)\n\nLight(60)\nold\ndata List[T]\n  Cons(head: T, tail: List[T])\n  End\n\nCons(1, End)\nclass Bulb(val list: List[int])\n\nBulb(Cons(2, End))\n")
-    assert(said.contains("old: Light = Light(on = true)\n"), said)
-    assert(said.contains("res0: Light = Light(60)\nres1: Light = Light(on = true)\n"), said)
-    assert(said.ends_with("res2: List[int] = Cons(1, End)\nclass Bulb(val list: List[int])\nres3: Bulb = Bulb(list = Cons(2, End))\n"), said)
+    assert(said.contains("old: Light = Light(true)\n"), said)
+    assert(said.contains("res0: Light = Light(60)\nres1: Light = Light(true)\n"), said)
+    assert(said.ends_with("res2: List[int] = Cons(1, End)\nclass Bulb(val list: List[int])\nres3: Bulb = Bulb(Cons(2, End))\n"), said)
     val more = transcript("private class Hidden(val x: int)\n\nclass Own(val x: int) derives Debug\n\nOwn(1)\nopen class Base(val a: int)\n\nimpl Debug for Base\n  debug(out: Writer, spec: FormatSpec) = out.write(\"base\")\n\nclass Child(val b: int): Base(1)\n\nChild(2)\nclass Purse(coins: int)\n\nPurse(3)\n")
     assert(more.contains("res0: Own = Own(1)\n"), more)
     assert(more.contains("res1: Child = base\n"), more)
@@ -513,6 +541,40 @@ session_import_self()
 session_root_module_inputs()
     val said = transcript("module foo\n1\nexport avin.Option\nexport avin.{Option, Some as S}\nval export = 40\nexport + 2\n")
     assert_eq(said, "an input has no module header: the session is the root module\nres0: int = 1\nan input exports nothing: the session is the root module, which no other module imports\nan input exports nothing: the session is the root module, which no other module imports\nexport: int = 40\nres1: int = 42\n")
+
+@test("types with invariants are entered at the prompt, a value or an object that breaks one traps naming its input, and the session goes on; a derived decoder answers it")
+session_invariants()
+    val said = transcript("import avin.toml\nimport avin.toml.TomlDecoder\ndata Span(lo: int, hi: int)\n  invariant lo <= hi\n\nSpan(3, 2)\nSpan(1, 2)\nclass Tank(var level: int) derives TomlDecoder\n  invariant level >= 0, \"below empty\"\n  take(n: int) = level -= n\n\nval t = Tank(2)\nt.take(3)\nt.level\nTank(-1)\ntoml.decode[Tank](\"level = -1\").isErr\n")
+    val text = one_spaced(said)
+    assert(text.contains("avin: trap: invariant of Span failed: `lo <= hi`; `lo` was 3, `hi` was 2"), said)
+    assert(text.contains("made at <input>:1:1"), said)
+    assert(text.contains("Span = Span(1, 2)"), said)
+    assert(text.contains("avin: trap: invariant of Tank failed: below empty"), said)
+    assert(text.contains("after Tank.take at <input>:1:"), said)
+    assert(text.contains("int = 2"), said)
+    assert(text.contains("bool = true"), said)
+
+@test("actors and machines with invariants are entered at the prompt, one that breaks its own is reported, and the session goes on")
+session_actor_invariants()
+    // One function tells the actor and waits for its end, so its report comes while that input runs.
+    val said = transcript("import avin.actors.{Stop, spawn}\nmachine Dial receives int\n  var at = 0\n  invariant at < 10, \"past ten\"\n  state On\n    n ->\n      at += n\n      stay\n\nval d = Dial()\nd.handle(4)\nd.handle(7)\nd.at\nactor Counter receives int\n  var count = 0\n  invariant count >= 0\n  receive\n    n -> count += n\n\nbroken(n: int)\n  val a = spawn(Counter(), onFailure = Stop)\n  a.tell(n)\n  println(a.ended().await())\n\nbroken(-2)\n1 + 1\n")
+    val text = one_spaced(said)
+    assert(text.contains("avin: trap: invariant of Dial failed: past ten"), said)
+    assert(text.contains("after Dial.handle at <input>:1:"), said)
+    assert(text.contains("int = 4"), said)
+    assert(text.contains("invariant of Counter failed: `count >= 0`; `count` was -2"), said)
+    assert(text.contains("after a message of type `int`"), said)
+    assert(text.contains("Failed(invariant of Counter failed"), said)
+    assert(text.contains("int = 2"), said)
+
+@test("a machine is entered at the prompt with its state type and its states, which later inputs name")
+session_machine()
+    val said = transcript("machine Lamp receives int\n  var turns = 0\n  state Dark\n    n -> Lit(n)\n  state Lit(level: int)\n    _ -> Dark\n\nval l = Lamp()\nl.handle(4)\nval s: Lamp.State = l.state()\ns is Lit(4)\nLit(3)\nclass Holder(val of: Lamp)\n\nHolder(l).of.handle(1)\n")
+    val text = one_spaced(said)
+    assert(!text.contains("error"), said)
+    assert(text.contains("Lamp.State = Lit(4)"), said)
+    assert(text.contains("bool = true"), said)
+    assert(text.contains("Lamp.State = Dark"), said)
 
 @test("an input that traps or ends the program is not kept, and the session goes on")
 session_traps()
@@ -777,7 +839,7 @@ private passed(pieces: []const string) -> (string, bool, bool)
     for p in pieces
         o.held = o.held + p
         o.pass(out, false)
-    o.finish(out)
+    o.finish(out, false)
     (said, o.started, o.ended)
 
 @test("only what the program writes between its two marks is passed on, however the marks are split across reads")
@@ -792,7 +854,7 @@ output_between_marks()
     assert_eq(c, "trap: oh\n")
     assert(!e3)
     val (d, s4, _) = passed(["boom\n"])
-    assert_eq(d, "an earlier input failed when the session ran again:\nboom\n")
+    assert_eq(d, "")
     assert(!s4)
     val (e, _, _) = passed([ReplStart + "é世" + ReplEnd])
     assert_eq(e, "é世")
@@ -1092,6 +1154,87 @@ editor_draws()
     assert_eq(cjk.render(80), "\r\u{1b}[Javin> 世界\r\u{1b}[10C")
 
 // ---- completion ----
+
+@test("a session finds a trait's method by the rule a file does, and what its error says to write answers")
+trait_methods_in_a_session()
+    val traits = "trait Tell\n  describe -> string\n  long -> string = s\"told $describe\"\n\nimpl Tell for int\n  describe -> string = \"tell\"\n\ntrait Say\n  describe -> string\n\n"
+    val one = piped_session(traits + "1.describe\n1.long\n", false)
+    assert(one.contains("res0: string = \"tell\"\nres1: string = \"told tell\"\n--\nstatus 0\n"), one)
+    val two = traits + "impl Say for int\n  describe -> string = \"say\"\n\n"
+    val said = one_spaced(piped_session(two + "1.describe\n", false))
+    assert(said.contains("`describe` is ambiguous on `int`"), said)
+    assert(said.contains("name the trait meant, as in `Tell.describe(x)`"), said)
+    val named = piped_session(two + "val x = 1\nTell.describe(x)\nSay.describe(x)\n1.long\n", false)
+    assert(named.contains("x: int = 1\nres0: string = \"tell\"\nres1: string = \"say\"\nres2: string = \"told tell\"\n--\nstatus 0\n"), named)
+    // The type's own comes first, and a default body reaches an impl for one instance.
+    val boxed = piped_session("data Box[T](item: T)\n\ntrait Tell\n  describe -> string = \"by default\"\n\nimpl Tell for Box[int]\n\nBox(1).describe\n", false)
+    assert(boxed.contains("res0: string = \"by default\"\n--\nstatus 0\n"), boxed)
+
+@test("a named tuple is shown with its parts' names in its type, kept by the inputs after it, in a function, a pattern, a copy and `:type`")
+named_tuples_in_a_session()
+    assert_eq(transcript("(name = \"Ada\", age = 36)\nval p = (name = \"Bo\", age = 7)\np.age + 1\n:type p\np with { age = 8 }\ntype Row = (name: string, age: int)\nolder(r: Row) -> Row = r with { age = r.age + 1 }\nolder\nolder(p)\n[p, older(p)]\nval (name = n) = p\nvar q = (low = 1, high = 2)\nq = (low = 3, high = 4)\nq.low\np.nam\n(name = 1)\n"),
+        "res0: (name: string, age: int) = (\"Ada\", 36)\n" +
+        "p: (name: string, age: int) = (\"Bo\", 7)\n" +
+        "res1: int = 8\n" +
+        "(name: string, age: int)\n" +
+        "res2: (name: string, age: int) = (\"Bo\", 8)\n" +
+        "type Row = (name: string, age: int)\n" +
+        "older(r: (name: string, age: int)) -> (name: string, age: int)\n" +
+        "res3: ((name: string, age: int)) -> (name: string, age: int) = <function>\n" +
+        "res4: (name: string, age: int) = (\"Bo\", 8)\n" +
+        "res5: Vector[(name: string, age: int)] = [(\"Bo\", 7), (\"Bo\", 8)]\n" +
+        "n: string = \"Bo\"\n" +
+        "q: (low: int, high: int) = (1, 2)\n" +
+        "res6: int = 3\n" +
+        "error: `(name: string, age: int)` has no field `nam`\n --> <input>:1:3\n  |\n1 | p.nam\n  |   ^^^\n  |\n  = note: did you mean `name`?\n\n" +
+        "error: `name` is not defined\n --> <input>:1:2\n  |\n1 | (name = 1)\n  |  ^^^^\n\n")
+
+@test("a named tuple with a rule of its own, in a class with an invariant, in a union, as a key and in an option is echoed with its names, and a trap shows its parts")
+named_tuples_held_to_rules_in_a_session()
+    assert_eq(transcript("type Range = (low: int, high: int) where self.low <= self.high\nval r: Range = (1, 4)\nr.high\nr with { low = 9 }\nval bad: Range = (4, 1)\nclass Window(var at: (low: int, high: int))\n  invariant at.low <= at.high\n\nval w = Window((1, 2))\nw\nw.at = (5, 3)\nval x: (name: string, age: int) | long = (\"Ada\", 36)\n{(low = 1, high = 2): \"a\"}\nSome((a = 1, b = \"x\"))\n"),
+        "type Range = (low: int, high: int) where self.low <= self.high\n" +
+        "r: Range = (1, 4)\n" +
+        "res0: int = 4\n" +
+        "res1: (low: int, high: int) = (9, 4)\n" +
+        "avin: trap: the value is not a Range (self.low <= self.high)\n  at <input>:1:18\n" +
+        "class Window(var at: (low: int, high: int))\n  invariant at.low <= at.high\n" +
+        "w: Window = Window((1, 2))\n" +
+        "res2: Window = Window((1, 2))\n" +
+        "avin: trap: invariant of Window failed: `at.low <= at.high`; `at.low` was 5,\n            `at.high` was 3\n  at an earlier input\n  after assigning Window.at at <input>:1:1\n" +
+        "x: (name: string, age: int) | long = (\"Ada\", 36)\n" +
+        "res3: Map[(low: int, high: int), string] = {(1, 2): \"a\"}\n" +
+        "res4: Option[(a: int, b: string)] = Some((1, \"x\"))\n")
+
+@test("a named tuple is echoed with its names out of a generic function value, with a part of a literal type, and in a description")
+named_tuples_in_other_types_in_a_session()
+    assert_eq(transcript("val f = [T] -> (x: T) -> (item = x, n = 1)\nf(\"a\")\nf(2).item\ntype Entry = (kind: \"a\" | \"b\", n: int)\nval e: Entry = (\"a\", 1)\ne.kind\ne with { kind = \"c\" }\ntypeOf[Entry]().partNames\n"),
+        "f: [T] -> (T) -> (item: T, n: int) = <function>\n" +
+        "res0: (item: string, n: int) = (\"a\", 1)\n" +
+        "res1: int = 2\n" +
+        "type Entry = (kind: \"a\" | \"b\", n: int)\n" +
+        "e: (kind: \"a\" | \"b\", n: int) = (\"a\", 1)\n" +
+        "res2: \"a\" | \"b\" = \"a\"\n" +
+        "error: `\"c\"` is not `\"a\" | \"b\"`\n --> <input>:1:17\n  |\n1 | e with { kind = \"c\" }\n  |                 ^^^\n\n" +
+        "res3: Option[Vector[string]] = None\n")
+
+@test("Tab completes the parts of a named tuple after a dot, one in another too, and in a pattern")
+completion_of_named_parts()
+    val dir = make_temp_dir("avin-repl-complete").unwrap()
+    val tc = repository_toolchain()
+    var s = repl_session(tc, dir).unwrap()
+    var said = ""
+    val out: &Fn(string) -> unit = t -> said = said + t
+    _ = repl_line(&s, "val p = (name = \"Ada\", at = (left = 1, top = 2))", out)
+    val name = repl_complete(&s, "p.na", 4)
+    assert_eq(name.start, 2)
+    assert(name.labels.len() >= 1 && name.labels[0] == "name", said)
+    assert(has_name(repl_complete(&s, "p.", 2).labels, "at"))
+    assert(has_name(repl_complete(&s, "1 + p.at.le", 11).labels, "left"))
+    assert(!has_name(repl_complete(&s, "p.le", 4).labels, "left"))
+    assert(has_name(repl_complete(&s, "p is (na", 8).labels, "name"))
+    _ = remove_dir_all(s.scratch)
+    _ = remove_dir_all(build_cache(tc.builds, s.file))
+    _ = remove_dir_all(parent(parent(s.file).unwrap()).unwrap())
 
 @test("Tab completes the names in scope, a receiver's members after a dot, a module after import, and inside a declaration what it may reach")
 completion_in_a_session()

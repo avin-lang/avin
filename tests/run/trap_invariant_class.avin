@@ -1,0 +1,109 @@
+// stderr: actor numbers vary
+// An object that breaks an invariant of its class traps where it was left so: at the end of its
+// construction, after the call or after the assignment from outside. The trap names the type that
+// declares the clause, the clause and the values it compared. Every failure here is an actor's, so the
+// program goes on, and a check that failed leaves the next one its own.
+import avin.actors.{Stop, spawn}
+
+class Account(val owner: string, private var balance: long, var limit: long)
+  invariant balance >= -limit, s"$owner is over the limit"
+  invariant limit <= 1000
+
+  withdraw(amount: long) -> long
+    require amount > 0
+    ensure balance == old(balance) - amount
+    balance -= amount
+    balance
+
+  // Way out early.
+  drain(all: bool)
+    balance = -limit - 1
+    if all then return
+    balance = 0
+
+  // Part-way through an update when `other` calls back.
+  through(other: Caller)
+    limit = -limit
+    other.poke()
+    limit = -limit
+
+  peek() -> long = balance
+
+class Caller()
+  var target: Option[Account] = None
+
+  poke()
+    if target is Some(a) then println(a.peek())
+
+trait Sized
+  def size -> int
+  invariant size >= 0
+
+open class Shape(var side: int): Sized
+  override def size -> int = side
+
+  shrink(n: int)
+    side -= n
+
+class Square(n: int, var depth: int): Shape(n)
+  invariant depth < side, "too deep"
+
+  // The invariant's own calls are not checked, so it may call public methods of the object.
+  invariant fits(depth)
+
+  fits(d: int) -> bool = d >= 0
+
+class Pair[T: Ord](var low: T, var high: T)
+  invariant low <= high
+
+  set(a: T, b: T)
+    low = a
+    high = b
+
+shrinkAny(s: Shape) = s.shrink(5)
+
+setAny[T: Ord](p: Pair[T], a: T, b: T) = p.set(a, b)
+
+account() -> Account = Account("ada", 10, 20)
+
+actor Runner receives int
+  receive
+    1 -> println(Account("bob", -5, 4))
+    2 -> println(Account("bob", 5, 4000))
+    3 -> println(account().withdraw(31))
+    4 -> account().limit = -11
+    5 -> account().limit += 2000
+    6 ->
+      account().drain(false)
+      println("drained")
+      account().drain(true)
+    7 ->
+      val a = account()
+      val c = Caller()
+      c.target = Some(a)
+      a.through(c)
+      println("unreached")
+    8 -> println(Shape(-1))
+    9 -> println(Square(3, 3))
+    10 -> shrinkAny(Square(9, 6))
+    11 -> shrinkAny(Shape(4))
+    12 -> Square(9, 6).depth = -1
+    13 -> println(Pair("b", "a"))
+    14 -> setAny(Pair(1, 2), 4, 3)
+    15 -> println([3, 2].map(x -> Pair(x, 2)).length)
+    16 ->
+      val make = (n: int) -> Square(n, 3)
+      println(make(2))
+    17 ->
+      val p = Pair(1, 5)
+      (p.low, p.high) = (7, 9)
+      println(p.low)
+      (p.low, p.high) = (9, 7)
+      println("unreached")
+    _ -> ()
+
+main()
+  for i in 1..17
+    val r = spawn(Runner(), onFailure = Stop)
+    r.tell(i)
+    println(s"$i ${r.ended().await()}")

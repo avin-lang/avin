@@ -41,13 +41,17 @@ everywhere. Givens do not take part in that:
 - **A contextual parameter's type names no type parameter**, of its function or of an enclosing
   class, trait or impl: `using codec: Codec[T]` is an error. Its type is fixed where the function is
   declared, so every call resolves it the same way at every instance. What a type parameter needs
-  of its argument is a bound.
+  of its argument is a bound, and a value whose type depends on one is an ordinary parameter.
 - **A given has no type parameters.** A given is a value, and no value in Avin is generic.
 - **A given's type is a type of the program's own kind**: a class, an object's type, a trait used as
   a type, a `data` type or an [opaque type](/spec/declarations/#opaque-types), with closed type
   arguments (`Pool[Connection]`). A built-in type, a
   tuple, a function type and a union are refused: a given `int` would be given wherever any `int`
-  is asked for. A trait that mentions `Self` or has static members is a bound and not a type, so it
+  is asked for. So are the standard library's types that hold plain values, which say no more of what
+  they are for: a collection, mutable or not (`Vector[int]`, `Map[string, int]`, `Buffer[string]`,
+  `Seq[int]`), a range, an `Option`, an `Either`, a `Result`, and a `BigInt`, `BigDecimal`, `Rational`,
+  `Complex` or `Quaternion`. A type of its own says it: `data Limits(values: Vector[int])`. The
+  library's other types, a `Writer` or a `Logger`, are givens as the program's are. A trait that mentions `Self` or has static members is a bound and not a type, so it
   is no given's type either.
 
 An ordering other than a type's natural one is an argument of the one call it belongs to
@@ -256,6 +260,21 @@ saveAll(db: Db, rows: Vector[Row])
   at each call of `f`, not where `f` is made. The value's contextual parameters are then held to the
   expected ones as any parameters are, and their defaults are not used: a call of the value has no
   defaults to fall back on.
+- **Overloads that take blocks** are chosen by what the block's body needs of its section, by its
+  result, and by the types a lambda writes: beside `pick(body: (using A) -> int)` and
+  `pick(body: (using B) -> int)`, a block that calls a function `using x: B` reaches the second, and so
+  does `(using x: B) -> x.n`. An overload that takes an argument as it is written is chosen before one
+  that would make it a block's body: with `value(n: int)` and `value(body: (using A) -> int)`,
+  `value(3)` and `value(3 + 4)` call the first, and `value(a())`, where `a` needs an `A` no given is
+  for, the second. A lambda's `using` reaches the overload whose parameter is contextual,
+  and a parameter written without it one whose parameter is positional. A block each overload takes
+  alike makes the call ambiguous.
+- **A value of the type is not thrown away.** `rule` written for `rule()` in a block makes nothing run,
+  and so does a call that answers a block where a block of no value is expected
+  (`server(host, presets())`), so a contextual function value dropped where
+  [a `Result` may not be](/spec/errors/#a-result-is-not-dropped) is an error, where any other function
+  [is warned of](/spec/errors/#a-function-thrown-away-is-warned-of). `_ = rule` drops one on purpose, and
+  `defer rule` is warned of.
 - **Modes are part of the type.** `(using Tx) -> R` and `(Tx) -> R` are different types, as `(-> T)`
   and `(T)` are: a value of one is never one of the other, so a function taking a `Tx` by position
   is passed where a contextual one is expected as a lambda, `using tx -> f(tx)`. A contextual
@@ -294,7 +313,7 @@ actor is made and held to the rules of any actor parameter.
 Each error is at the place a reader would change, and says what to write:
 
 - *no given*: "`insert` needs a `Transaction` for `tx`, and no given of that type is in scope:
-  declare one (`given tx = …`), take one as `using`, import one, or pass `tx = …`". Where a module
+  declare one (`given tx = …`), take one as `using tx: Transaction`, import one, or pass `tx = …`". Where a module
   the file imports whole declares one, it adds: "`app.db` declares the given `current`, which this
   file does not import: `import app.db.{current}`". Otherwise it names up to three givens in scope of
   a near type, a supertype of the one needed or one sharing a superclass or a trait of the program's
@@ -316,8 +335,9 @@ Each error is at the place a reader would change, and says what to write:
   position is shown how it is passed: "expected `(Log) -> unit`, but `note` takes `log` after
   `using`; pass `log -> note(log = log)`".
 - *positional*: "`tx` is a contextual parameter of `insert`, passed by name: `tx = …`".
-- *a type parameter*: "`codec: Codec[T]` names the type parameter `T`; a contextual parameter's
-  type is fixed where its function is declared, and what `T` needs is a bound: `[T: Codec]`".
+- *a type parameter*: "`codec: Codec[T]` names the type parameter `T`, and a contextual
+  parameter's type is fixed where its function is declared; take `codec` as an ordinary parameter,
+  before the `using`".
 - *a built-in type*: "a given is of a class, object, trait or data type: `int` would be given
   wherever an `int` is asked for; give it a type of its own (`data Retries(count: int)`)".
 - *no given for a function value*: "this `(using Tx) -> int` needs a `Tx` for its `using` section,
@@ -327,6 +347,8 @@ Each error is at the place a reader would change, and says what to write:
   `(using Tx) -> int`: write it after `using`, as in `using tx ->`, or leave it out, and the body finds
   the `Tx` as a given". A placeholder's `_` has no name to write there, so it is told "name it after
   `using`, as in `using tx ->`".
+- *a block thrown away*: "a `(using Page) -> unit` is discarded here, and never runs; call it with
+  `()`, or write `_ = …` to drop it on purpose".
 - *`using` at a declared function*: "`using` before an argument passes the contextual parameters of a
   function value; `insert` passes each of its `using` section by name: `tx = …`".
 

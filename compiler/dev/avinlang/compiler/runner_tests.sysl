@@ -442,7 +442,7 @@ tests_run_their_own_program()
     val edited = "@test\nonly()\n    println(\"edited\")\n    assert(false)\n"
     val report: &Fn(Built) -> string = b ->
         var said = ""
-        _ = run_tests(b, dir, "", false, s -> said = said + s + "\n", _ -> (), times = false)
+        _ = run_tests(b, dir, buf(), false, s -> said = said + s + "\n", _ -> (), times = false)
         said
     var first = cached_build(tc, source, single_file(source_of(source, old)), true, "-O0", buf(), buf()).unwrap()
     var second = cached_build(tc, source, single_file(source_of(source, edited)), true, "-O0", buf(), buf()).unwrap()
@@ -939,20 +939,88 @@ test_filter_matching_nothing()
     assert_eq(skipped.noted, "")
     assert(skipped.said.starts_with("running 1 test\n"), skipped.said)
 
-@test("avin test takes one filter: a second is refused with the usage, and an empty one selects every test")
-test_one_filter()
+@test("avin test with several filters runs every test any of them selects, each once and in the program's order, wherever the filters stand")
+test_several_filters()
     val dir = make_temp_dir("avin-test").unwrap()
     defer _ = remove_dir_all(dir)
     val root = dir + "/tree"
     write_filter_tree(root)
-    // Two filters are not "either" or "both": the command is refused before anything is built.
-    refused_usage(dir, ["avin", "test", root, "plain", "outline"])
-    refused_usage(dir, ["avin", "test", root, "plain", "nowhere"])
-    // An empty filter is no filter, so it cannot fail to match.
-    val empty = session(dir, ["avin", "test", root, ""])
-    assert_eq(empty.status, 0, empty.said)
-    assert_eq(empty.noted, "")
-    assert(empty.said.starts_with("running 4 tests\n"), empty.said)
+    val two = "running 2 of 4 tests\n\nnames/shape.avin\n  ok    measures a square\n\nother.avin\n  ok    plain\n\n2 passed, 0 failed\n"
+    for level in ["-O0", "-O2"]
+        for asked in [["plain", "squareArea"], ["squareArea", "plain"]]
+            val run = session(dir, ["avin", "test", root, asked[0], asked[1], "--no-times", level])
+            assert_eq(run.said, two)
+            assert_eq(run.noted, "")
+            assert_eq(run.status, 0)
+    // Before the program, among the options, and one of them given twice.
+    assert_eq(session(dir, ["avin", "test", "plain", root, "--no-times", "squareArea", "-O0", "plain"]).said, two)
+    // With no program named, the current directory's tests.
+    assert_eq(session_in(root, dir, ["avin", "test", "plain", "squareArea", "--no-times", "-O0"]).said, two)
+    // A test two filters select runs once: `square` and `shape.avin` both find the first.
+    val shared = session(dir, ["avin", "test", root, "square", "shape.avin", "draws", "--no-times", "-O0"])
+    assert_eq(shared.said, "running 3 of 4 tests\n\nnames/shape.avin\n  ok    measures a square\n  ok    shapeOfNothing\n\nother.avin\n  ok    draws a shape\n\n3 passed, 0 failed\n")
+    // Filters that select every test between them are a run of them all.
+    val all = session(dir, ["avin", "test", root, "names/", "other.avin", "--no-times", "-O0"])
+    assert(all.said.starts_with("running 4 tests\n"), all.said)
+    assert_eq(all.status, 0)
+
+@test("a filter found nowhere beside others that select tests is named on standard error, and no test runs")
+test_several_filters_one_mistaken()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    write_filter_tree(root)
+    matched_nothing(session(dir, ["avin", "test", root, "plain", "nowhere"]), "nowhere")
+    matched_nothing(session(dir, ["avin", "test", root, "nowhere", "plain", "outline"]), "nowhere")
+    matched_nothing(session(dir, ["avin", "test", root, "plain", "gone.avin"]), "gone.avin")
+    // Given twice it is named once, and each of several is named, in the order given.
+    matched_nothing(session(dir, ["avin", "test", root, "nowhere", "plain", "nowhere"]), "nowhere")
+    val both = session(dir, ["avin", "test", root, "nowhere", "plain", "Plain"])
+    assert_eq(both.status, 1)
+    assert_eq(both.said, "")
+    assert_eq(both.noted, "avin: no test matches `nowhere`\navin: no test matches `Plain`\n")
+
+@test("an empty filter is no filter: alone it selects every test, and beside others it adds nothing")
+test_empty_filter()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    write_filter_tree(root)
+    for blanks in [[root, ""], ["", root]]
+        val empty = session(dir, ["avin", "test", blanks[0], blanks[1]])
+        assert_eq(empty.status, 0, empty.said)
+        assert_eq(empty.noted, "")
+        assert(empty.said.starts_with("running 4 tests\n"), empty.said)
+    assert(session(dir, ["avin", "test", root, "", ""]).said.starts_with("running 4 tests\n"))
+    assert(session(dir, ["avin", "test", root, "", "plain"]).said.starts_with("running 1 of 4 tests\n"))
+    assert(session(dir, ["avin", "test", root, "plain", ""]).said.starts_with("running 1 of 4 tests\n"))
+    matched_nothing(session(dir, ["avin", "test", root, "", "nowhere"]), "nowhere")
+
+@test("only the first argument that names a path is the program: files named after a package's directory are filters, each running its tests")
+test_filters_that_name_paths()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = write_scoped_package(dir)
+    val files = session_at(root, dir, ["avin", "test", ".", "tests/other.avin", "tests/plain/deep.avin", "--no-times", "-O0"])
+    assert_eq(files.noted, "")
+    assert(files.said.starts_with("running 3 of 6 tests\n"), files.said)
+    assert_eq(lines_starting(files.said, "  ok    "), 3)
+    // A word before the program is a filter, and so is every path after it.
+    val mixed = session_at(root, dir, ["avin", "test", "oneOther", ".", "tests/plain", "--no-times", "-O0"])
+    assert(mixed.said.starts_with("running 2 of 6 tests\n"), mixed.said)
+    // The first path is what the run is narrowed to, so another file finds no test in it.
+    val narrowed = session_at(root, dir, ["avin", "test", "tests/other.avin", "tests/plain/deep.avin"])
+    assert_eq(narrowed.status, 1)
+    assert_eq(narrowed.said, "")
+    assert_eq(narrowed.noted, "avin: no test in tests/other.avin matches `tests/plain/deep.avin`\n")
+    // Several filters choose among the tests of the file named, and each must find one there.
+    val within = session_at(root, dir, ["avin", "test", "tests/other.avin", "one", "two", "--no-times", "-O0"])
+    assert(within.said.starts_with("running 2 of 6 tests in tests/other.avin\n"), within.said)
+    assert_eq(within.status, 0)
+    val outside = session_at(root, dir, ["avin", "test", "tests/other.avin", "one", "deepTest"])
+    assert_eq(outside.status, 1)
+    assert_eq(outside.said, "")
+    assert_eq(outside.noted, "avin: no test in tests/other.avin matches `deepTest`\n")
 
 @test("a filter given to a program with no tests matches nothing and exits 1; with no filter the same program runs none and passes")
 test_filter_without_tests()
@@ -1188,6 +1256,32 @@ trap_report_read_back()
     val (overflow, rest) = trap_said(plain, 0)
     assert_eq(overflow, "stack overflow")
     assert_eq(rest, 1)
+    // Which function ran out of stack, where the report says.
+    var named: Buf[string] = buf()
+    named.push("avin: trap: stack overflow")
+    named.push("  in descend")
+    named.push("  in the program's own words")
+    val (function, next) = trap_said(named, 0)
+    assert_eq(function, "stack overflow\nin descend")
+    assert_eq(next, 2)
+    // Only that trap's report has such a line, and only as its first.
+    var other: Buf[string] = buf()
+    other.push("avin: trap: integer overflow")
+    other.push("  at a.avin:1:2")
+    other.push("  in descend")
+    val (overflowed, last) = trap_said(other, 0)
+    assert_eq(overflowed, "integer overflow\nat a.avin:1:2")
+    assert_eq(last, 2)
+    // The contract clause a trap was in.
+    var clause: Buf[string] = buf()
+    clause.push("avin: trap: division by zero")
+    clause.push("  at a.avin:2:11")
+    clause.push("  checking `require n div k > 0`")
+    clause.push("  called at a.avin:9:3")
+    clause.push("  checking things")
+    val (checking, beyond) = trap_said(clause, 0)
+    assert_eq(checking, "division by zero\nat a.avin:2:11\nchecking `require n div k > 0`\ncalled at a.avin:9:3")
+    assert_eq(beyond, 4)
     // An empty reason.
     var empty: Buf[string] = buf()
     empty.push("avin: trap:")
@@ -1195,6 +1289,61 @@ trap_report_read_back()
     val (nothing, end) = trap_said(empty, 0)
     assert_eq(nothing, "at a.avin:1:2")
     assert_eq(end, 2)
+
+private lines_of(text: string) -> Buf[string]
+    var lines: Buf[string] = buf()
+    for line in text.lines() do lines.push(line)
+    lines
+
+// The report of the trap that ended a process whose standard error is `text`, or "none".
+private ended_with(text: string) -> string
+    val lines = lines_of(text)
+    if ending_report(lines) is Some(at) then report_text(lines, at) else "none"
+
+@test("the report of the trap that ended a process is told from what the program printed and from the traps that did not end it")
+ending_reports()
+    assert_eq(ended_with(""), "none")
+    assert_eq(ended_with("index out of range\n"), "none")
+    assert_eq(ended_with("said\navin: trap: one,\n            two\n\n            three\n  at a.avin:1:2\n  called at a.avin:3:4\nhook\n"), "avin: trap: one,\n            two\n            three\n  at a.avin:1:2\n  called at a.avin:3:4")
+    // Output indented less than a reason is the program's, and so is an empty line.
+    assert_eq(ended_with("avin: trap: one\n  at a.avin:1:2\n\n  indented\n"), "avin: trap: one\n  at a.avin:1:2")
+    assert_eq(ended_with("avin: trap:\n  at a.avin:1:2\n"), "avin: trap:\n  at a.avin:1:2")
+    // A line the program printed in a report's likeness comes before the report.
+    assert_eq(ended_with("avin: trap: printed\navin: trap: real\n"), "avin: trap: real")
+    assert_eq(ended_with("avin: trap in A#1: contained\navin: trap: real\navin: trap in an exit hook: late\n"), "avin: trap: real")
+    assert_eq(ended_with("avin: trap in A#1: first\navin: trap in B#2: last\n  at a.avin:1:2\navin: trap in an exit hook: late\n"), "avin: trap in B#2: last\n  at a.avin:1:2")
+    assert_eq(ended_with("avin: trap in an exit hook: late\n  at a.avin:1:2\n"), "avin: trap in an exit hook: late\n  at a.avin:1:2")
+    assert_eq(ended_with("avin: out of memory: the heap limit is 9 bytes\n"), "avin: out of memory: the heap limit is 9 bytes")
+    assert_eq(ended_with("avin: trap: deadlock: all threads are waiting\n  main: waiting for a lock\n    at a.avin:1:2\nhook\n"), "avin: trap: deadlock: all threads are waiting\n  main: waiting for a lock\n    at a.avin:1:2")
+
+@test("should_trap looks for its text in the report of the trap that stopped the test, and not in what the test printed")
+should_trap_reads_the_report()
+    val dir = make_temp_dir("avin-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    val root = dir + "/tree"
+    make_dir_all(root).unwrap()
+    var text = "import avin.actors.{Stop, spawn}\nimport avin.process\nimport avin.threads.Channel\n\n"
+    text = text + "actor Leaf() receives int\n  receive\n    n -> println(Vector(1, 2, 3)(n))\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedOut()\n  println(\"wanted\")\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedErr()\n  eprintln(\"wanted\")\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedLikeAReport()\n  eprintln(\"avin: trap: wanted\")\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nprintedByAHook()\n  process.onExit(() -> eprintln(\"wanted\"))\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"index out of range\")\nactorStopped()\n  val leaf = spawn(Leaf(), onFailure = Stop)\n  leaf.tell(9)\n  leaf.ended().await()\n  fail(\"other\")\n\n"
+    text = text + "@test(should_trap: \"wanted\")\nboth()\n  println(\"wanted\")\n  fail(\"the wanted one\")\n\n"
+    text = text + "@test(should_trap: \"index out of range\")\nactorEscalated()\n  val leaf = spawn(Leaf())\n  leaf.tell(9)\n  leaf.ended().await()\n\n"
+    text = text + "@test(should_trap: \"trap in Leaf#1\")\nactorNamed()\n  val leaf = spawn(Leaf())\n  leaf.tell(9)\n  leaf.ended().await()\n\n"
+    text = text + "@test(should_trap: \"receive from a channel\")\ndeadlocked()\n  println(Channel[int]().receive())\n\n"
+    text = text + "@test(should_trap: \"stack overflow\")\noverflows()\n  println(deep(1))\n\ndeep(n: int) -> int = 1 + deep(n + 1) rem 7\n"
+    write_text(root + "/hall.avin", text).unwrap()
+    for level in ["-O0", "-O2"]
+        val run = session(dir, ["avin", "test", root, level, "--no-times"])
+        assert_eq(run.noted, "")
+        for name in ["printedOut", "printedErr", "printedLikeAReport", "printedByAHook"]
+            assert(run.said.contains(s"  FAIL  $name\n        trapped without printing \"wanted\": other\n"), run.said)
+        assert(run.said.contains("  FAIL  actorStopped\n        trapped without printing \"index out of range\": other\n"), run.said)
+        for name in ["both", "actorEscalated", "actorNamed", "deadlocked", "overflows"]
+            assert(run.said.contains(s"  ok    $name\n"), run.said)
+        assert(run.said.contains("\n5 passed, 5 failed"), run.said)
 
 @test("a failure's line exactly 76 columns wide is kept whole; one a column wider breaks at its last space")
 wrap_detail_at_the_width()
@@ -1497,8 +1646,9 @@ usage_of_run_and_test()
     defer _ = remove_dir_all(dir)
     refused_usage(dir,["avin", "run", "x.avin", "-o", "y"])
     refused_usage(dir,["avin", "run", "x.avin", "extra"])
-    refused_usage(dir,["avin", "test", "x.avin", "a", "b"])
     refused_usage(dir,["avin", "test", "x.avin", "--", "a"])
+    refused_usage(dir,["avin", "test", "x.avin", "a", "b", "--", "c"])
+    refused_usage(dir,["avin", "test", "x.avin", "a", "--nowhere", "b"])
     refused_usage(dir,["avin", "test", "x.avin", "-O3"])
     refused_usage(dir,["avin", "check", "x.avin", "-O2"])
     refused_usage(dir,["avin", "emit-llvm", "x.avin", "-o", "x.ll", "-O0"])

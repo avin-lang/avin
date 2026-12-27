@@ -298,6 +298,32 @@ lsp_diagnostics_across_files()
     assert_eq(lsp_one(&server, lsp_change(geo_uri, "module geo\n\narea(w: int, h: int) -> int = w * h\n")), lsp_publish_of(geo_uri, ""))
     remove_dir_all(dir).unwrap_or(())
 
+@test("lsp: a variant removed from another module is an error at each pattern naming it, cleared when it is back")
+lsp_removed_variant()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    make_dir_all(dir + "/geo").unwrap()
+    val both = "module geo\n\ndata Shape\n  Round\n  Square\n"
+    write_text(dir + "/geo/shapes.avin", both).unwrap()
+    write_text(dir + "/main.avin", "").unwrap()
+    val main_uri = lsp_file_uri(dir + "/main.avin")
+    val geo_uri = lsp_file_uri(dir + "/geo/shapes.avin")
+    val using = "import geo.{Shape, Round}\n\nboth(s: Shape, o: Option[Shape]) -> bool = s is Shape.Round or o is Some(Round)\n\nmain() = println(both(Round, None))\n"
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(main_uri, using)), lsp_publish_of(main_uri, ""))
+    // The file with no import of the variant: the error is at the name, with the import that brings it.
+    val bare = "import geo.Shape\n\nround(o: Option[Shape]) -> bool = o is Some(Round)\n\nmain() = println(round(None))\n"
+    val meant = "`Round` is not in scope here, but `Shape` has a variant of that name: write `Shape.Round`, or import the variant, `import geo.Round`"
+    assert_eq(lsp_one(&server, lsp_change(main_uri, bare)), lsp_publish_of(main_uri, lsp_error_of(2, 44, 2, 49, meant)))
+    // One the module no longer declares, in the editor's copy of its file, is in no scope.
+    val gone = "no variant or type `Round` is in scope for this pattern to test for; a name a pattern binds starts with a small letter"
+    lsp_answer(&server, lsp_open(geo_uri, "module geo\n\ndata Shape\n  Square\n"))
+    val out = lsp_every(&server, lsp_change(main_uri, bare + "\n"))
+    assert(out.contains(lsp_error_of(2, 44, 2, 49, gone)), out)
+    lsp_answer(&server, lsp_change(geo_uri, both))
+    val back = lsp_every(&server, lsp_change(main_uri, bare))
+    assert(back.contains(lsp_error_of(2, 44, 2, 49, meant)), back)
+    remove_dir_all(dir).unwrap_or(())
+
 @test("lsp: a file of a library package has no `main` to need, and a directory without a manifest does")
 lsp_library_package()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -623,6 +649,45 @@ lsp_hover_contract()
         lsp_hover_of(4, "repeat(s: string, times: int) -> string\n  require times >= 0", "", 14, 19, 14, 25))
     assert_eq(lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 14, 36))),
         lsp_hover_of(5, "plain(n: int) -> int", "", 14, 35, 14, 40))
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: hover over a variant where it makes a value, a class and a trait shows its `invariant` clauses under its header, each with its message; a class derived a decoder of is itself where it is made")
+lsp_hover_invariant()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/t.avin")
+    var server = lsp_ready()
+    val text = "import avin.toml.TomlDecoder\ndata Span(lo: int, hi: int)\n  invariant lo <= hi, s\"$lo is past $hi\"\n  invariant hi\n    < 9\ndata Shape\n  Circle(r: real)\n    invariant r > 0.0\n  Dot\ntrait Sized\n  def size -> int\n  invariant size >= 0\nclass Box(val n: int) derives TomlDecoder\n  invariant n > 0\nmain()\n  println(Span(1, 2), Circle(1.0), Box(3).n)\n"
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 15, 12))),
+        lsp_hover_of(2, "Span.Span(lo: int, hi: int)\n  invariant lo <= hi, s\"$lo is past $hi\"\n  invariant hi < 9", "", 15, 10, 15, 14))
+    val circle = lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 15, 24)))
+    assert(circle.contains("Circle(r: real)") && circle.contains("invariant r > 0.0"), circle)
+    // The definition of a variant whose value is checked as it is made is still the variant.
+    val defined = lsp_one(&server, lsp_request(6, "textDocument/definition", lsp_test_at(uri, 15, 12)))
+    assert(defined.contains("\"line\":1,"), defined)
+    assert_eq(lsp_one(&server, lsp_request(7, "textDocument/hover", lsp_test_at(uri, 5, 7))),
+        lsp_hover_of(7, "data Shape\n  Circle(r: real)\n    invariant r > 0.0\n  Dot", "", 5, 5, 5, 10))
+    val sized = lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 9, 7)))
+    assert(sized.contains("trait Sized") && sized.contains("invariant size >= 0"), sized)
+    val box = lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 15, 36)))
+    assert(box.contains("class Box(val n: int)") && box.contains("invariant n > 0"), box)
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: hover over an actor and a machine shows their `invariant` clauses, and a name in a clause is the member it reads")
+lsp_hover_actor_invariant()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/t.avin")
+    var server = lsp_ready()
+    val text = "actor Counter(start: int) receives int\n  var count = start\n  invariant count >= 0, \"below\"\n  receive\n    n -> count += n\nmachine Door receives int\n  var opened = 0\n  invariant opened >= 0\n  state Shut\n    _ -> stay\nmain()\n  println(Counter(1).name, Door().opened)\n"
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    val actor = lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 11, 12)))
+    assert(actor.contains("Counter(start: int)") && actor.contains("invariant count >= 0, \\\"below\\\""), actor)
+    val door = lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 11, 28)))
+    assert(door.contains("class Door") && door.contains("invariant opened >= 0"), door)
+    val read = lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 2, 14)))
+    assert(read.contains("var count: int"), read)
+    val defined = lsp_one(&server, lsp_request(5, "textDocument/definition", lsp_test_at(uri, 7, 14)))
+    assert(defined.contains("\"line\":6,"), defined)
     remove_dir_all(dir).unwrap_or(())
 
 @test("lsp: hover in an ascription shows the value's own type, the ascribed type's declaration, and the local it makes")
@@ -1419,6 +1484,48 @@ private lsp_field_offers(arm: string, character: int) -> string
         shown = shown + (if shown == "" then "" else "; ") + (if it.detail == "" then it.label else it.detail)
     shown
 
+@test("lsp: completion, hover and definition go by the traits whose modules a file imports, and through a trait's own name")
+lsp_trait_methods_seen()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/a").unwrap()
+    make_dir_all(dir + "/b").unwrap()
+    write_text(dir + "/a/a.avin", "module a\n\ntrait Tell\n  // Tells it.\n  describe -> string\n  near(other: Self) -> bool = true\n  static telling -> int = 1\n\nimpl Tell for int\n  describe -> string = \"a\"\n").unwrap()
+    write_text(dir + "/b/b.avin", "module b\n\ntrait Say\n  describe -> string\n  speak -> string = describe\n  static saying -> int = 2\n\nimpl Say for int\n  describe -> string = \"b\"\n\nprivate trait Hidden\n  hush -> string = \"h\"\n\nimpl Hidden for int\n").unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val other = "import b.Say as Said\n\nother() -> string = 1.speak\n"
+    write_text(dir + "/other.avin", other).unwrap()
+    val head = "import a.Tell\n\nmain()\n  println(1.describe)\n  println(Tell.describe(1))\n"
+    write_text(dir + "/main.avin", head).unwrap()
+    var server = lsp_server(repository_toolchain())
+    lsp_answer(&server, lsp_request(1, "initialize", "{\"capabilities\":{\"textDocument\":{\"completion\":{\"completionItem\":{\"snippetSupport\":true}}}}}"))
+    lsp_answer(&server, lsp_open(uri, head))
+    // Both calls are of the method the impl in `a` declares.
+    val home = lsp_file_uri(dir + "/a/a.avin")
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 3, 13))), lsp_location_of(2, home, 9, 2, 9, 10))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/definition", lsp_test_at(uri, 4, 17))), lsp_location_of(3, home, 9, 2, 9, 10))
+    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/definition", lsp_test_at(uri, 4, 11))), lsp_location_of(4, home, 2, 6, 2, 10))
+    for (id, line, at) in [(5, 3, 13), (6, 4, 17)]
+        val hover = lsp_one(&server, lsp_request(id, "textDocument/hover", lsp_test_at(uri, line, at)))
+        assert(hover.contains("int.describe -> string"), hover)
+        assert(hover.contains("Tells it."), hover)
+    // On a value: the methods of the trait imported, none of the other module's.
+    var version = 2
+    for (written, there, absent) in [("3.", "describe near", "speak hush"), ("int.", "telling", "saying describe"), ("Tell.", "describe near", "speak hush")]
+        val text = head + "  " + written + "\n"
+        lsp_answer(&server, lsp_change(uri, text))
+        version += 1
+        val items = lsp_offered(lsp_one(&server, lsp_request(10 + version, "textDocument/completion", lsp_test_at(uri, 5, int(2 + written.bytes.len)))))
+        for name in there.split(" ")
+            assert(lsp_offers(items, name), written + name)
+        for name in absent.split(" ")
+            assert(!lsp_offers(items, name), written + name)
+        // After the trait's name the value is the first argument.
+        if written == "Tell."
+            assert_eq(lsp_item(items, "describe").insert, "describe(${1:x})")
+            assert_eq(lsp_item(items, "near").insert, "near(${1:x}, ${2:other})")
+        if written == "3." then assert_eq(lsp_item(items, "describe").insert, "describe")
+
 @test("lsp: completion among a variant's patterns offers the fields not matched yet, by name or by position, at the types the value gives them")
 lsp_completion_field_patterns()
     assert_eq(lsp_field_offers("Shipped() -> 1", 10), "val carrier: string; val id: int; val paid: bool")
@@ -1542,6 +1649,179 @@ lsp_rename_values()
     assert_eq(lsp_rename_at(&o, 4, 11, 30, "w"), lsp_changes(4, o.uri, width))
     remove_dir_all(o.dir).unwrap_or(())
 
+// ---- the names of a tuple's parts ----
+
+// Row's type, a value, a copy, reads, a pattern, and a tuple of other names beside them.
+private lsp_row_text() -> string =
+    "// A row.\n" +
+    "type Row = (name: string, age: int)\n" +
+    "\n" +
+    "older(r: Row) -> Row = r with { age = r.age + 1 }\n" +
+    "\n" +
+    "main()\n" +
+    "  val p = (name = \"Ada\", age = 36)\n" +
+    "  val q = older(p)\n" +
+    "  println(p.name + q.name)\n" +
+    "  q match\n" +
+    "    (age = a) -> println(a)\n" +
+    "  val t = (age = 1, rank = 2)\n" +
+    "  println(t.age)\n"
+
+private lsp_text_opened(text: string) -> Kinds
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    Kinds(dir, uri, uri, server)
+
+@test("lsp: hover on the name of a tuple's part shows its type and its tuple's, in the type, a value, a read, a pattern and `with`")
+lsp_named_part_hover()
+    var o = lsp_text_opened(lsp_row_text())
+    val name = "name: string  // a part of (name: string, age: int)"
+    val age = "age: int  // a part of (name: string, age: int)"
+    lsp_hovers(&o.server, o.uri, 2, 1, 13, name, 12, 16)
+    lsp_hovers(&o.server, o.uri, 3, 1, 26, age, 26, 29)
+    lsp_hovers(&o.server, o.uri, 4, 3, 33, age, 32, 35)
+    lsp_hovers(&o.server, o.uri, 5, 3, 41, age, 40, 43)
+    lsp_hovers(&o.server, o.uri, 6, 6, 12, name, 11, 15)
+    lsp_hovers(&o.server, o.uri, 7, 8, 13, name, 12, 16)
+    lsp_hovers(&o.server, o.uri, 8, 10, 6, age, 5, 8)
+    lsp_hovers(&o.server, o.uri, 9, 12, 13, "age: int  // a part of (age: int, rank: int)", 12, 15)
+    // The value's own name shows its type with the names.
+    lsp_hovers(&o.server, o.uri, 10, 6, 6, "val p: (name: string, age: int)", 6, 7)
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: hover on a part named on a line of its own in a type shows the comment above it")
+lsp_named_part_comment()
+    var o = lsp_text_opened("type Row = (\n  // As the person writes it.\n  name: string,\n  age: int,\n)\n\nfirst(r: Row) = r.name\n\nmain() = println(first((name = \"Ada\", age = 36)))\n")
+    val shown = lsp_hover_value(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(o.uri, 6, 19))))
+    assert_eq(shown, "```avin\nname: string  // a part of (name: string, age: int)\n```\n\nAs the person writes it.")
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: the definition of a tuple's part is each type written with its tuple's names, and a value where no type is")
+lsp_named_part_definition()
+    var o = lsp_text_opened(lsp_row_text())
+    // From a read, a value, a pattern and `with`, the one type; from the type, itself.
+    val declared = s"{\"uri\":\"${o.uri}\",\"range\":${lsp_test_range(1, 26, 1, 29)}}"
+    var id = 2
+    for (line, character) in [(3, 41), (3, 33), (6, 26), (10, 6), (1, 27)]
+        assert_eq(lsp_one(&o.server, lsp_request(id, "textDocument/definition", lsp_test_at(o.uri, line, character))), lsp_reply(id, declared))
+        id += 1
+    // `(age = 1, rank = 2)` is another tuple, whose type is written nowhere.
+    assert_eq(lsp_one(&o.server, lsp_request(id, "textDocument/definition", lsp_test_at(o.uri, 12, 13))),
+        lsp_reply(id, s"{\"uri\":\"${o.uri}\",\"range\":${lsp_test_range(11, 11, 11, 14)}}"))
+    remove_dir_all(o.dir).unwrap_or(())
+    // Two types written with the same names: each of them.
+    var two = lsp_text_opened("low(b: (low: int, high: int)) = b.low\nboth() -> (low: int, high: int) = (low = 1, high = 2)\nmain() = println(low(both()))\n")
+    assert_eq(lsp_one(&two.server, lsp_request(2, "textDocument/definition", lsp_test_at(two.uri, 0, 35))),
+        lsp_reply(2, s"[${lsp_location(two.uri, 0, 8, 0, 11)},${lsp_location(two.uri, 1, 11, 1, 14)}]"))
+    remove_dir_all(two.dir).unwrap_or(())
+
+@test("lsp: references to a tuple's part are the places naming it in every tuple of the same names in the same order, and highlights are too")
+lsp_named_part_references()
+    var o = lsp_text_opened(lsp_row_text())
+    val uri = o.uri
+    val uses = s"${lsp_location(uri, 3, 32, 3, 35)},${lsp_location(uri, 3, 40, 3, 43)},${lsp_location(uri, 6, 25, 6, 28)},${lsp_location(uri, 10, 5, 10, 8)}"
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/references", lsp_references_at(uri, 10, 6, true))),
+        lsp_reply(2, s"[${lsp_location(uri, 1, 26, 1, 29)},$uses]"))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/references", lsp_references_at(uri, 1, 27, false))), lsp_reply(3, s"[$uses]"))
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/documentHighlight", lsp_test_at(uri, 12, 13))),
+        lsp_reply(4, s"[{\"range\":${lsp_test_range(11, 11, 11, 14)},\"kind\":3},{\"range\":${lsp_test_range(12, 12, 12, 15)},\"kind\":2}]"))
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: rename of a tuple's part changes the type, values, reads, patterns and `with`, and leaves tuples of other names")
+lsp_named_part_rename()
+    var o = lsp_text_opened(lsp_row_text())
+    val edits = s"${lsp_edit(1, 26, 1, 29, "years")},${lsp_edit(3, 32, 3, 35, "years")},${lsp_edit(3, 40, 3, 43, "years")},${lsp_edit(6, 25, 6, 28, "years")},${lsp_edit(10, 5, 10, 8, "years")}"
+    assert_eq(lsp_rename_at(&o, 2, 1, 27, "years"), lsp_changes(2, o.uri, edits))
+    assert_eq(lsp_rename_at(&o, 3, 10, 6, "years"), lsp_changes(3, o.uri, edits))
+    assert_eq(lsp_rename_at(&o, 4, 12, 13, "years"), lsp_changes(4, o.uri, s"${lsp_edit(11, 11, 11, 14, "years")},${lsp_edit(12, 12, 12, 15, "years")}"))
+    // Another part's name, a word that is no name, and the names of another tuple.
+    lsp_refused(lsp_rename_at(&o, 5, 1, 27, "name"), "would clash")
+    lsp_refused(lsp_rename_at(&o, 6, 1, 27, "match"), "reserved word")
+    val prepared = lsp_one(&o.server, lsp_request(7, "textDocument/prepareRename", lsp_test_at(o.uri, 8, 13)))
+    assert_eq(prepared, lsp_reply(7, s"{\"range\":${lsp_test_range(8, 12, 8, 16)},\"placeholder\":\"name\"}"))
+    remove_dir_all(o.dir).unwrap_or(())
+    // Renamed into another tuple of the program, which would make two kinds of record one.
+    var two = lsp_text_opened("f(p: (a: int, b: int)) = p.a\ng(p: (c: int, b: int)) = p.c\nmain() = println(f((1, 2)) + g((3, 4)))\n")
+    lsp_refused(lsp_rename_at(&two, 2, 0, 6, "c"), "would clash")
+    assert_eq(lsp_rename_at(&two, 3, 0, 6, "d"), lsp_changes(3, two.uri, s"${lsp_edit(0, 6, 0, 7, "d")},${lsp_edit(0, 27, 0, 28, "d")}"))
+    remove_dir_all(two.dir).unwrap_or(())
+
+@test("lsp: rename of a generic type's part reaches its instances, and one nested in another tuple only that tuple's")
+lsp_named_part_rename_nested()
+    var o = lsp_text_opened("type Tagged[A] = Vector[(tag: string, value: A)]\nfirst(xs: Tagged[int]) = xs(0).value\nmain()\n  val n = (at = (value = 1, y = 2), k = 3)\n  println(n.at.value + first([(tag = \"a\", value = 4)]))\n")
+    assert_eq(lsp_rename_at(&o, 2, 1, 33, "item"),
+        lsp_changes(2, o.uri, s"${lsp_edit(0, 38, 0, 43, "item")},${lsp_edit(1, 31, 1, 36, "item")},${lsp_edit(4, 42, 4, 47, "item")}"))
+    assert_eq(lsp_rename_at(&o, 3, 4, 17, "x"), lsp_changes(3, o.uri, s"${lsp_edit(3, 17, 3, 22, "x")},${lsp_edit(4, 15, 4, 20, "x")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: a field changed by `with` is a use of it, for hover, references and rename")
+lsp_with_field_places()
+    var o = lsp_text_opened("data P(x: int, y: int)\ndata Q(p: P)\nmain()\n  val a = Q(P(1, 2))\n  println(a with { p.x = 5 })\n")
+    lsp_hovers(&o.server, o.uri, 2, 4, 21, "val x: int", 21, 22)
+    assert_eq(lsp_rename_at(&o, 3, 0, 7, "left"), lsp_changes(3, o.uri, s"${lsp_edit(0, 7, 0, 8, "left")},${lsp_edit(4, 21, 4, 22, "left")}"))
+    assert_eq(lsp_rename_at(&o, 4, 1, 7, "at"), lsp_changes(4, o.uri, s"${lsp_edit(1, 7, 1, 8, "at")},${lsp_edit(4, 19, 4, 20, "at")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: semantic tokens show a tuple's part as a property, declared where its type is written")
+lsp_named_part_tokens()
+    var o = lsp_text_opened(lsp_row_text())
+    val tokens = lsp_decoded_tokens(lsp_one(&o.server, lsp_request(2, "textDocument/semanticTokens/full", s"{\"textDocument\":{\"uri\":\"${o.uri}\"}}")))
+    for t in ["1:12:4:property:declaration+readonly", "1:26:3:property:declaration+readonly", "3:32:3:property:readonly", "3:40:3:property:readonly",
+        "6:11:4:property:readonly", "8:12:4:property:readonly", "10:5:3:property:readonly", "11:11:3:property:declaration+readonly", "12:12:3:property:readonly"]
+        assert((" " + tokens + " ").contains(" " + t + " "), t + " in " + tokens)
+    remove_dir_all(o.dir).unwrap_or(())
+
+@test("lsp: completion after a dot offers a named tuple's parts with their types, and the tuple's methods")
+lsp_named_part_completion()
+    val text = "main()\n  val p = (name = \"Ada\", at = (x = 1, y = 2))\n  "
+    val items = lsp_complete_in("t.avin", text + "p.\n", 2, 4, false)
+    assert_eq(lsp_item(items, "name").detail, "name: string")
+    assert_eq(lsp_item(items, "name").kind, 5)
+    assert_eq(lsp_item(items, "at").detail, "at: (x: int, y: int)")
+    assert(lsp_offers(items, "swap"))
+    val inner = lsp_complete_in("t.avin", text + "println(p.at.x)\n", 2, 16, false)
+    assert_eq(lsp_item(inner, "x").detail, "x: int")
+    assert(!lsp_offers(inner, "name"))
+    // A plain tuple has no names to offer.
+    val plain = lsp_complete_in("t.avin", "main()\n  val p = (1, 2)\n  p.\n", 2, 4, false)
+    assert(lsp_offers(plain, "swap"))
+    assert(!lsp_offers(plain, "0"))
+
+// What completion offers in the arm `arm` of a `match` on a `(name: string, age: int)`.
+private lsp_part_offers(arm: string, character: int) -> string
+    var shown = ""
+    for it in lsp_complete_in("t.avin", s"f(p: (name: string, age: int)) -> int = p match\n  $arm\n  _ -> 0\n\nmain() = ()\n", 1, character, false)
+        shown = shown + (if shown == "" then "" else "; ") + (if it.detail == "" then it.label else it.detail)
+    shown
+
+@test("lsp: completion among a tuple's patterns offers the parts not named yet")
+lsp_named_part_pattern_completion()
+    assert_eq(lsp_part_offers("(na) -> 1", 5), "name: string; age: int")
+    assert_eq(lsp_part_offers("(age = a, n) -> 1", 13), "name: string")
+    assert_eq(lsp_part_offers("(ag = a) -> 1", 5), "name: string; age: int")
+    assert_eq(lsp_part_offers("(name = n, a", 14), "age: int")
+    // A pattern taking the parts by position names none.
+    assert(!lsp_part_offers("(n, a) -> 1", 7).contains("age: int"))
+
+@test("lsp: a part of a generic function type's result, and one of a literal type, are hovered, renamed and completed as any other")
+lsp_named_parts_in_other_types()
+    val text = "type Tag = [T] -> (T) -> (item: T, kind: \"a\" | \"b\")\n\nuse(f: Tag) -> int = f(1).item\n\nmain()\n  val f: Tag = [T] -> (x: T) -> (item = x, kind = \"a\")\n  println(use(f), f(\"s\").kind)\n"
+    var o = lsp_text_opened(text)
+    lsp_hovers(&o.server, o.uri, 2, 2, 27, "item: int  // a part of (item: int, kind: \"a\" | \"b\")", 26, 30)
+    lsp_hovers(&o.server, o.uri, 3, 6, 26, "kind: \"a\" | \"b\"  // a part of (item: string, kind: \"a\" | \"b\")", 25, 29)
+    assert_eq(lsp_rename_at(&o, 4, 2, 27, "value"),
+        lsp_changes(4, o.uri, s"${lsp_edit(0, 26, 0, 30, "value")},${lsp_edit(2, 26, 2, 30, "value")},${lsp_edit(5, 33, 5, 37, "value")}"))
+    remove_dir_all(o.dir).unwrap_or(())
+    val after = lsp_complete_in("t.avin", "g(f: [T] -> (T) -> (item: T, n: int)) = f(\"a\").\n\nmain() = ()\n", 0, 47, false)
+    assert_eq(lsp_item(after, "item").detail, "item: string")
+    // The values a part may have are offered for it, by position and by name, and in a copy.
+    val base = "type Entry = (kind: \"a\" | \"b\", n: int)\n\nmain()\n  val e: Entry = (\"a\", 1)\n"
+    for (line, character) in [("  val g: Entry = (, 1)\n", 18), ("  val g: Entry = (kind = , n = 1)\n", 25), ("  println(e with { kind = x })\n", 26)]
+        assert(lsp_offers(lsp_complete_in("t.avin", base + line, 4, character, false), "\"b\""), line)
+
 @test("lsp: rename reaches the places of a multiple assignment: a local, a field, and an element's sequence and index")
 lsp_rename_multiple_assignment()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -1593,6 +1873,69 @@ lsp_rename_methods()
     assert_eq(lsp_rename_at(&o, 3, 3, 5, "area"), lsp_changes(3, o.uri, edits))
     assert_eq(lsp_rename_at(&o, 4, 12, 26, "area"), lsp_changes(4, o.uri, edits))
     remove_dir_all(o.dir).unwrap_or(())
+
+// Two traits with a default of one name, a class adding to one of them, and a class choosing.
+private lsp_super_text() -> string =
+    "trait Shape\n" +
+    "  // What it is.\n" +
+    "  describe(deep: bool) -> string = \"shape\"\n" +
+    "  area() -> int\n" +
+    "trait Round\n" +
+    "  describe(deep: bool) -> string = \"round\"\n" +
+    "  corners() -> int = 0\n" +
+    "class Box: Shape\n" +
+    "  override area() -> int = 1\n" +
+    "  override describe(deep: bool) -> string = super.describe(deep)\n" +
+    "class Both: Shape, Round\n" +
+    "  override area() -> int = 1\n" +
+    "  override describe(deep: bool) -> string = super[Shape].describe(deep) + super[Round].describe(deep)\n"
+
+@test("lsp: `super` before a trait's default shows and leads to the default, `super[Name]` to the trait, and rename changes both")
+lsp_super_of_traits()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val text = lsp_super_text() + "main() = ()\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    var o = Kinds(dir, uri, uri, server)
+    assert_eq(lsp_one(&o.server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 9, 52))),
+        lsp_hover_of(2, "Shape.describe(deep: bool) -> string", "What it is.", 9, 50, 9, 58))
+    assert_eq(lsp_one(&o.server, lsp_request(3, "textDocument/definition", lsp_test_at(uri, 9, 52))),
+        lsp_location_of(3, uri, 2, 2, 2, 10))
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/definition", lsp_test_at(uri, 12, 90))),
+        lsp_location_of(4, uri, 5, 2, 5, 10))
+    assert_eq(lsp_one(&o.server, lsp_request(5, "textDocument/definition", lsp_test_at(uri, 12, 82))),
+        lsp_location_of(5, uri, 4, 6, 4, 11))
+    val shows = s"${lsp_edit(2, 2, 2, 10, "show")},${lsp_edit(5, 2, 5, 10, "show")},${lsp_edit(9, 11, 9, 19, "show")},${lsp_edit(9, 50, 9, 58, "show")},${lsp_edit(12, 11, 12, 19, "show")},${lsp_edit(12, 57, 12, 65, "show")},${lsp_edit(12, 87, 12, 95, "show")}"
+    assert_eq(lsp_rename_at(&o, 6, 9, 52, "show"), lsp_changes(6, uri, shows))
+    assert_eq(lsp_rename_at(&o, 7, 2, 4, "show"), lsp_changes(7, uri, shows))
+    val named = s"${lsp_edit(0, 6, 0, 11, "Form")},${lsp_edit(7, 11, 7, 16, "Form")},${lsp_edit(10, 12, 10, 17, "Form")},${lsp_edit(12, 50, 12, 55, "Form")}"
+    assert_eq(lsp_rename_at(&o, 8, 12, 52, "Form"), lsp_changes(8, uri, named))
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: completion after `super` offers the implementations it calls, and inside its brackets the parents it may name")
+lsp_completion_super()
+    // The one default of `Shape`; its abstract method has nothing to call.
+    val one = lsp_complete_in("t.avin", lsp_super_text().split("class Both")[0] + "  more() -> string = super.\n", 10, 27, false)
+    assert_eq(lsp_item(one, "describe").detail, "Shape.describe(deep: bool) -> string")
+    assert_eq(lsp_item(one, "describe").doc, "What it is.")
+    assert(!lsp_offers(one, "area") && !lsp_offers(one, "more"))
+    // Two defaults of one name are neither's until one is named.
+    val either = lsp_complete_in("t.avin", lsp_super_text() + "  more() -> string = super.\n", 13, 27, false)
+    assert(!lsp_offers(either, "describe") && lsp_offers(either, "corners"))
+    val chosen = lsp_complete_in("t.avin", lsp_super_text() + "  more() -> string = super[Round].\n", 13, 34, false)
+    assert_eq(lsp_item(chosen, "describe").detail, "Round.describe(deep: bool) -> string")
+    assert(lsp_offers(chosen, "corners") && !lsp_offers(chosen, "area"))
+    val parents = lsp_complete_in("t.avin", lsp_super_text() + "  more() -> string = super[\n", 13, 27, false)
+    assert(lsp_offers(parents, "Shape") && lsp_offers(parents, "Round"))
+    assert(!lsp_offers(parents, "Box") && !lsp_offers(parents, "int") && !lsp_offers(parents, "describe"))
+    // In an impl, a trait apart from the impl's has a method of its own, which its name alone reaches.
+    val impls = lsp_super_text() + "data Dot(n: int)\nimpl Shape for Dot\n  area() -> int = 1\nimpl Round for Dot\n"
+    val own = lsp_complete_in("t.avin", impls + "  describe(deep: bool) -> string = super.\n", 17, 41, false)
+    assert_eq(lsp_item(own, "describe").detail, "Round.describe(deep: bool) -> string")
+    val other = lsp_complete_in("t.avin", impls + "  describe(deep: bool) -> string = super[Shape].\n", 17, 48, false)
+    assert_eq(lsp_item(other, "describe").detail, "Shape.describe(deep: bool) -> string")
 
 @test("lsp: rename of a function in another module changes both files")
 lsp_rename_across_modules()
@@ -1949,6 +2292,51 @@ lsp_shared_variant_completion()
     assert(normals[0] == "Weight.Normal" || normals[1] == "Weight.Normal")
     remove_dir_all(dir).unwrap_or(())
 
+@test("lsp: an import of a name a type and another type's variant share means both, each use the one meant there, and completion offers what is public")
+lsp_type_and_variant_import()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    make_dir_all(dir + "/shapes").unwrap()
+    val shapes = "module shapes\n\ndata Stop(offset: int)\n\ndata Mark\n    Stop\n    Dot\n\nprivate data Go(n: int)\n\ndata Sign\n    Go\n    Wait\n"
+    write_text(dir + "/shapes/shapes.avin", shapes).unwrap()
+    val text = "import shapes.{Stop, Mark, Go}\n\nf(s: Stop) -> int = 1\n\nmain()\n    val m: Mark = Stop\n    println(m)\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val shapes_uri = lsp_file_uri(dir + "/shapes/shapes.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    val both = lsp_one(&server, lsp_request(2, "textDocument/definition", lsp_test_at(uri, 0, 16)))
+    assert(both.contains(lsp_location_in(shapes_uri, 2, 5, 2, 9)), both)
+    assert(both.contains(lsp_location_in(shapes_uri, 5, 4, 5, 8)), both)
+    val hover = lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 0, 16)))
+    assert(hover.contains("data Stop"), hover)
+    assert(hover.contains("Mark.Stop"), hover)
+    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/definition", lsp_test_at(uri, 2, 6))),
+        lsp_location_of(4, shapes_uri, 2, 5, 2, 9))
+    assert_eq(lsp_one(&server, lsp_request(5, "textDocument/definition", lsp_test_at(uri, 5, 19))),
+        lsp_location_of(5, shapes_uri, 5, 4, 5, 8))
+    // The import of `Go` means the public variant alone, not the private type.
+    assert_eq(lsp_one(&server, lsp_request(6, "textDocument/definition", lsp_test_at(uri, 0, 28))),
+        lsp_location_of(6, shapes_uri, 11, 4, 11, 6))
+    // A type is offered where a type is written, the private one never; a value takes the variants too.
+    val typed = "import shapes.{Stop, Go}\n\nf(s: St) -> int = 1\n\nmain()\n    val m = St\n"
+    lsp_answer(&server, lsp_change(uri, typed))
+    val types = lsp_offered(lsp_one(&server, lsp_request(7, "textDocument/completion", lsp_test_at(uri, 2, 7))))
+    assert(lsp_offers(types, "Stop"))
+    assert(!lsp_offers(types, "Go"))
+    var stops = 0
+    for it in types
+        if it.label == "Stop" then stops += 1
+    assert_eq(stops, 1)
+    var details: Buf[string] = buf()
+    for it in lsp_offered(lsp_one(&server, lsp_request(8, "textDocument/completion", lsp_test_at(uri, 5, 14))))
+        if it.label == "Stop" || it.label == "Go" then details.push(it.detail)
+    assert_eq(details.len(), 3)
+    var marks = 0
+    for d in details
+        if d == "Mark.Stop" || d == "Sign.Go" then marks += 1
+    assert_eq(marks, 2)
+    remove_dir_all(dir).unwrap_or(())
+
 @test("lsp: completion in a module offers a shared variant name once for each type")
 lsp_shared_variant_completion_in_module()
     val text = "data Slant\n    Normal\n    Italic\ndata Weight\n    Bold\n    Normal\n\nmain()\n    val x = No\n"
@@ -2217,7 +2605,8 @@ private lsp_modern_text() -> string =
     "    val q = Point(1, 2) with { x = 3 }\n" +
     "    val xs = [1, 2].map(_ * 2)\n" +
     "    val u: Num = 3\n" +
-    "    print(Color.values)\n"
+    "    print(Color.values)\n" +
+    "    print(p)\n"
 
 @test("lsp: hover, definition, references and the outline reach a type alias, from a use and from its declaration")
 lsp_type_alias()
@@ -2280,6 +2669,40 @@ lsp_ranged_type()
         lsp_hover_of(5, "type Small = int within 0..10 where self != 5", "Both.", 12, 5, 12, 10))
     remove_dir_all(dir).unwrap_or(())
 
+@test("lsp: hover over a literal type shows its values, on its alias, a parameter and a value")
+lsp_literal_type()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    val uri = lsp_file_uri(dir + "/t.avin")
+    val text = "// A method.\ntype Method = \"GET\" | \"POST\"\n\nsend(m: Method, n: -1 | 1) -> string = m\n\nmain()\n  val m: Method = \"GET\"\n  println(send(m, -1))\n  println(Method.values)\n"
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 6, 10))),
+        lsp_hover_of(2, "type Method = \"GET\" | \"POST\"", "A method.", 6, 9, 6, 15))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 6, 6))),
+        lsp_hover_of(3, "val m: \"GET\" | \"POST\"", "", 6, 6, 6, 7))
+    assert_eq(lsp_one(&server, lsp_request(4, "textDocument/hover", lsp_test_at(uri, 3, 16))),
+        lsp_hover_of(4, "n: -1 | 1", "", 3, 16, 3, 17))
+    assert_eq(lsp_one(&server, lsp_request(5, "textDocument/hover", lsp_test_at(uri, 8, 12))),
+        lsp_hover_of(5, "type Method = \"GET\" | \"POST\"", "A method.", 8, 10, 8, 16))
+    remove_dir_all(dir).unwrap_or(())
+
+@test("lsp: completion offers the literals a value may be where a literal type is expected, and none elsewhere")
+lsp_completion_literals()
+    val base = "type Method = \"GET\" | \"POST\"\n\nsend(m: Method, n: int | \"all\") -> string = m\n\nmain()\n  val other = 1\n"
+    val argument = lsp_complete_in("t.avin", base + "  println(send(, 1))\n", 6, 15, false)
+    assert(lsp_offers(argument, "\"GET\""))
+    assert(lsp_offers(argument, "\"POST\""))
+    assert(!lsp_offers(argument, "\"all\""))
+    assert(lsp_offers(argument, "other"))
+    assert_eq(lsp_item(argument, "\"GET\"").detail, "\"GET\": \"GET\" | \"POST\"")
+    val member = lsp_complete_in("t.avin", base + "  println(send(\"GET\", ))\n", 6, 22, false)
+    assert(lsp_offers(member, "\"all\""))
+    assert(!lsp_offers(member, "\"GET\""))
+    val typed = lsp_complete_in("t.avin", base + "  val m: Method = x\n", 6, 19, false)
+    assert(lsp_offers(typed, "\"POST\""))
+    val plain = lsp_complete_in("t.avin", base + "  val s: string = x\n", 6, 19, false)
+    assert(!lsp_offers(plain, "\"GET\""))
+
 @test("lsp: a type alias of another module is reached through its import and use, and is offered where a type is written")
 lsp_type_alias_across_modules()
     val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
@@ -2302,6 +2725,28 @@ lsp_type_alias_across_modules()
     assert_eq(lsp_item(items, "Parsed").kind, 7)
     assert(!lsp_offers(items, "size"))
     assert(!lsp_offers(items, "print"))
+
+@test("lsp: a type written through a module is reached and completed where the file imports the module whole, and is an error at the module's name where it does not")
+lsp_type_through_module()
+    val dir = lsp_normal(make_temp_dir("avin-lsp").unwrap())
+    make_dir_all(dir + "/geo").unwrap()
+    write_text(dir + "/geo/marks.avin", "module geo\n\n// A mark.\nclass Mark(val n: int)\n").unwrap()
+    val text = "import geo\n\nshow(m: geo.Mark) -> int = m.n\n\nmain() = println(1)\n"
+    write_text(dir + "/main.avin", text).unwrap()
+    val uri = lsp_file_uri(dir + "/main.avin")
+    val geo_uri = lsp_file_uri(dir + "/geo/marks.avin")
+    var server = lsp_ready()
+    assert_eq(lsp_one(&server, lsp_open(uri, text)), lsp_publish_of(uri, ""))
+    assert_eq(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 2, 13))),
+        lsp_hover_of(2, "class Mark(val n: int)", "A mark.", 2, 8, 2, 16))
+    assert_eq(lsp_one(&server, lsp_request(3, "textDocument/definition", lsp_test_at(uri, 2, 13))),
+        lsp_location_of(3, geo_uri, 3, 6, 3, 10))
+    val message = "`geo` is a module, which a path does not reach without an import: write `import geo`, then `geo.Mark`"
+    assert_eq(lsp_one(&server, lsp_change(uri, "import geo.Mark\n\nshow(m: geo.Mark) -> int = m.n\n\nmain() = println(1)\n")),
+        lsp_publish_of(uri, lsp_error_of(2, 8, 2, 11, message)))
+    remove_dir_all(dir).unwrap_or(())
+    val items = lsp_complete_in("t.avin", "import avin.collections.mutable\n\nsize(m: mutable.Se) -> int = 0\n\nmain() = ()\n", 2, 18, false)
+    assert_eq(lsp_item(items, "Set").kind, 7)
 
 @test("lsp: a type alias is a class in the semantic tokens, its declaration marked as one")
 lsp_type_alias_tokens()
@@ -2869,3 +3314,29 @@ lsp_hover_param_comment_inherited()
     assert_eq(lsp_hover_value(lsp_one(&server, lsp_request(2, "textDocument/hover", lsp_test_at(uri, 6, 9)))), "```avin\nval rank: int\n```\n\nThe card's.")
     val from = lsp_hover_value(lsp_one(&server, lsp_request(3, "textDocument/hover", lsp_test_at(uri, 10, 9))))
     assert(from.contains("By rank."), from)
+
+// ---- a name an arm's guard binds ----
+
+@test("lsp: a name an arm's guard binds is hovered, found, renamed and completed in the arm's body, and one of a `for`'s guard in the yielded value")
+lsp_guard_names()
+    val text = "size(o: Option[string]) -> int = o match\n" +
+        "  Some(s) if s.toIntOption is Some(found) -> found + 1\n" +
+        "  _ -> 0\n" +
+        "\n" +
+        "all(xs: List[string]) -> List[int] = for x in xs if x.toIntOption is Some(number) yield number\n" +
+        "\n" +
+        "main() = println(size(None), all([]))\n"
+    var o = lsp_text_opened(text)
+    lsp_hovers(&o.server, o.uri, 2, 1, 47, "val found: int", 45, 50)
+    lsp_hovers(&o.server, o.uri, 3, 4, 91, "val number: int", 88, 94)
+    assert_eq(lsp_one(&o.server, lsp_request(4, "textDocument/definition", lsp_test_at(o.uri, 1, 47))),
+        lsp_reply(4, s"{\"uri\":\"${o.uri}\",\"range\":${lsp_test_range(1, 35, 1, 40)}}"))
+    assert_eq(lsp_one(&o.server, lsp_request(5, "textDocument/definition", lsp_test_at(o.uri, 4, 91))),
+        lsp_reply(5, s"{\"uri\":\"${o.uri}\",\"range\":${lsp_test_range(4, 74, 4, 80)}}"))
+    assert_eq(lsp_rename_at(&o, 6, 1, 47, "n"),
+        lsp_changes(6, o.uri, s"${lsp_edit(1, 35, 1, 40, "n")},${lsp_edit(1, 45, 1, 50, "n")}"))
+    assert_eq(lsp_rename_at(&o, 7, 4, 76, "n"),
+        lsp_changes(7, o.uri, s"${lsp_edit(4, 74, 4, 80, "n")},${lsp_edit(4, 88, 4, 94, "n")}"))
+    val offered = lsp_one(&o.server, lsp_request(8, "textDocument/completion", lsp_test_at(o.uri, 1, 47)))
+    assert(offered.contains("\"label\":\"found\""))
+    remove_dir_all(o.dir).unwrap_or(())

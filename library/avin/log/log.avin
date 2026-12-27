@@ -28,8 +28,8 @@ import avin.collections.mutable.{Map as MutableMap, Set as MutableSet}
 import avin.fs
 import avin.io.IoError
 import avin.signal
-import avin.threads.{Atomic, Mutex, Thread, spawn}
-import avin.time.{Duration, Instant, millis, monotonic, now, seconds}
+import avin.threads.{Channel, Mutex, Thread, spawn}
+import avin.time.{Duration, Instant, monotonic, now, seconds}
 
 // How much a record matters, least first. A logger writes the records at its level and above.
 data Level derives Ord
@@ -130,22 +130,27 @@ class Sink(
 // Watches `sig` (`Hangup`, the daemon's conventional "read your settings again", unless given
 // another) on a thread of its own and `reopen`s `sink` each time it arrives, which is what a log
 // rotator asks for after it has moved the log away. Answers the `Reopener` to stop it by, or the
-// `IoError` of a signal that cannot be watched. While it runs the signal no longer ends the program.
+// `IoError` of a signal that cannot be watched. While it runs the signal no longer ends the program,
+// and is heard even where the program was started with it ignored, as `nohup` starts one. The thread
+// watches in the background (`signal.watch`), so it does not hide a deadlock of the rest.
 reopenOnSignal(sink: Sink, sig: int = signal.Hangup) -> Result[Reopener, IoError]
-  val watch = signal.watch(sig)?
-  val stopped = Atomic(false)
+  val watch = signal.watch(sig, background = true, evenIfIgnored = true)?
+  val stopped = Channel[unit]()
   val thread = spawn(() ->
-    while not stopped.load()
-      if watch.wait(millis(50)) then sink.reopen()
-    ())
+    var running = true
+    while running
+      select
+        watch.readable() -> if watch.take() then sink.reopen()
+        stopped.receive() as _ -> running = false
+    _ = watch.close())
   Ok(Reopener(stopped, thread))
 
 // A thread reopening a sink on a signal, made by `reopenOnSignal`.
-class Reopener(private val stopped: Atomic[bool], private val thread: Thread[unit]): Sendable
+class Reopener(private val stopped: Channel[unit], private val thread: Thread[unit]): Sendable
   // Stops watching, waiting for the thread to end; the signal does what it did before again once
-  // no watch of it is left. Stopping again does nothing.
+  // no other watch of it is left. Stopping again does nothing.
   stop()
-    stopped.store(true)
+    stopped.close()
     thread.join()
 
 // Standard error, each line in one write. It takes colour where standard error is a terminal, `NO_COLOR`

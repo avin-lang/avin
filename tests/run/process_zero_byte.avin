@@ -1,0 +1,100 @@
+// expect: exit 0
+// A text holding a zero byte cannot be handed to a program, which would read it only up to that byte:
+// the program's name, an argument, an environment variable's name or value, the directory and a
+// redirection's file are each refused with an `Err` naming which it was, where the byte is and
+// nothing of the text. No part of the command starts and no file is touched, wherever in a pipeline
+// or a sequence the text is, and `exec` refuses as a command does.
+import avin.fs
+import avin.io.IoError
+import avin.process
+import avin.process.Command
+
+ok[T](r: Result[T, IoError]) -> T = r match
+  Ok(v) -> v
+  Err(e) -> fail(e.message)
+
+// What each way of running `c` answers: the one message where they agree.
+refused(c: Command) -> string
+  val said = [
+    c.run().map(s -> s"$s").mapErr(e -> e.message),
+    c.output().mapErr(e -> e.message),
+    c.lines().map(l -> s"${l.toVector}").mapErr(e -> e.message),
+    c.start().map(child -> s"${child.waitFor()}").mapErr(e -> e.message),
+  ]
+  if said.exists(r -> r != said(0)) then return s"they differ: $said"
+  if s"${said(0)}" contains '\u{0}' then return "the message holds the zero byte"
+  s"${said(0)}"
+
+// What `c`, which may run, writes.
+written(c: Command) -> string = s"${c.output().mapErr(e -> e.message)}".trim
+
+main()
+  val dir = ok(fs.createTempDir("avin-zero-byte"))
+  val echo = Command("/bin/echo", "hi")
+  println("arguments and names")
+  println(refused(Command("/bin/echo\u{0}secret", "hi")))
+  println(refused(Command("\u{0}")))
+  println(refused(Command("/bin/echo", "one", "tw\u{0}secret")))
+  println(refused(Command("/bin/echo", "\u{0}")))
+  println(refused(Command("/bin/echo", "é\u{0}")))
+  println(refused(Command("/bin/echo", "end\u{0}")))
+  println(refused(Command.parse("/bin/echo a\u{0}b")))
+  println("variables")
+  println(refused(echo.withEnv("NA\u{0}ME", "secret")))
+  println(refused(echo.withEnv("NAME", "sec\u{0}ret")))
+  println(refused(echo.clearEnv.withEnv("NAME", "sec\u{0}ret")))
+  println(refused(echo.withEnvironment({"NAME": "sec\u{0}ret"})))
+  println("a variable set and then dropped is not handed over")
+  println(written(echo.withEnv("A", "\u{0}").withEnv("A", "good")))
+  println(written(echo.withEnv("A", "\u{0}").withoutEnv("A")))
+  println(written(echo.withEnv("A\u{0}", "x").clearEnv))
+  println(written(echo.withoutEnv("A\u{0}")))
+  println(refused(echo.withEnv("A", "good").withEnv("A", "\u{0}")))
+  println(refused(echo.withEnv("A", "\u{0}").withoutEnv("B")))
+  println("directories and files")
+  println(refused(echo.inDir("/\u{0}secret")))
+  println(refused(echo.toFile(s"/tmp\u{0}secret")))
+  println(refused(echo.appendTo("a\u{0}")))
+  println(refused(echo.errorsToFile("ab\u{0}")))
+  println(refused(echo.errorsAppendTo("\u{0}")))
+  println(refused(echo.fromFile("a\u{0}")))
+  println("parts")
+  val bad = Command("/bin/echo", "\u{0}")
+  // Starting this would leave a file behind.
+  val mark = Command("/usr/bin/touch", s"$dir/started")
+  println(refused(mark | bad))
+  println(refused(bad | mark))
+  println(refused(mark andThen bad))
+  println(refused(mark orElse bad))
+  println(refused(mark followedBy bad))
+  println(refused((mark andThen echo) | bad))
+  println(refused((mark | echo).inDir("\u{0}")))
+  println(refused((mark | echo).withEnv("A", "\u{0}")))
+  println(refused(mark followedBy echo.toFile("\u{0}")))
+  println(s"started: ${ok(fs.listDir(dir)).nonEmpty}")
+  // A part's own directory and variables stand in the place of the command's.
+  println(written((echo.inDir("/") | Command("/bin/cat").inDir("/")).inDir("\u{0}")))
+  println(written(echo.clearEnv.andThen(echo.clearEnv).withEnv("A", "\u{0}")))
+  println("the file of a refused command is not emptied")
+  val kept = s"$dir/kept"
+  ok(fs.writeText(kept, "kept"))
+  println(refused(bad.toFile(kept)))
+  println(fs.readText(kept))
+  println("exec")
+  val execs = [
+    process.exec("/bin/echo\u{0}", ["ran"]),
+    process.exec("/bin/echo", ["ran", "a\u{0}b"]),
+    process.exec("/bin/echo\u{0}", ["ran"], {"A": "1"}),
+    process.exec("/bin/echo", ["ran", "a\u{0}b"], {"A": "1"}),
+    process.exec("/bin/echo", ["ran"], {"A\u{0}": "secret"}),
+    process.exec("/bin/echo", ["ran"], {"A": "secret\u{0}"}),
+  ]
+  for r in execs
+    r match
+      Err(e) -> println(e.message)
+      Ok(_) -> println("ran")
+  println("text without one is handed over whole, and `withInput` hands over any text")
+  println(written(Command("/bin/echo", "é→😀", "")))
+  println(Command("/usr/bin/od", "-An", "-c").withInput("a\u{0}b").output().map(t -> t.trim))
+  println(process.env("PATH\u{0}x"))
+  ok(fs.removeDirAll(dir))

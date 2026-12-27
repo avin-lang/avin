@@ -103,6 +103,7 @@ show_expr(e: &Expr) -> string = e.kind match
             Some(t) -> ": " + show_type(t)
             None -> ""
         (if mutable then "(var " else "(val ") + name + ty + " " + show_expr(value) + ")"
+    GuardHeld(name) -> "(held " + name + ")"
     LazyBinding(name, declared, value) ->
         val ty = declared match
             Some(t) -> ": " + show_type(t)
@@ -127,6 +128,7 @@ show_expr(e: &Expr) -> string = e.kind match
             out = out + show_expr(targets[i])
         out + ") " + show_expr(value) + ")"
     LocalFunction(f) -> show_function(f)
+    GenericLambda(type_params, lambda) -> "(generic " + show_type_params(type_params) + " " + show_expr(lambda) + ")"
     Lambda(params, body) ->
         var out = "(fn ("
         for i in 0..<params.len()
@@ -212,12 +214,23 @@ show_expr(e: &Expr) -> string = e.kind match
     TypeParent(ty) -> "(type " + show_type(ty) + ")"
     Ascribe(value, ty) -> "(: " + show_expr(value) + " " + show_type(ty) + ")"
     GroupedOperand(value) -> "(operand " + show_expr(value) + ")"
+    Labeled(names, tuple) -> "(named " + names_shown(names) + " " + show_expr(tuple) + ")"
     RefusedAs(value, ty, _) -> "(as " + show_expr(value) + " " + show_type(ty) + ")"
     Checked(slot) -> s"(checked $slot)"
     FieldTypeOf(owner, variant, field) -> s"(field-type $owner $variant $field)"
     Admit(value, _) -> s"(admit ${show_expr(value)})"
+    Unproven(value) -> s"(unproven ${show_expr(value)})"
+    BrokenInvariant(_, _, value, _) -> s"(broken-invariant ${show_expr(value)})"
+    BrokenObject(_, value) -> s"(broken-object ${show_expr(value)})"
     DiscreteAttribute(_, op, _) -> s"(discrete $op)"
 end show_expr
+
+private names_shown(names: Buf[PartLabel]) -> string
+    var out = ""
+    for i in 0..<names.len()
+        if i > 0 then out = out + " "
+        out = out + names[i].name
+    out
 
 show_type(t: &TypeExpr) -> string = t.kind match
     InvalidType -> "<invalid>"
@@ -229,6 +242,14 @@ show_type(t: &TypeExpr) -> string = t.kind match
             if i > 0 then out = out + ", "
             out = out + show_type(args[i])
         out + "]"
+    Labeled(names, tuple) -> tuple.kind match
+        Tuple(items) ->
+            var out = "("
+            for i in 0..<items.len()
+                if i > 0 then out = out + ", "
+                out = out + names[i].name + ": " + show_type(items[i])
+            out + ")"
+        _ -> show_type(tuple)
     Tuple(items) ->
         var out = "("
         for i in 0..<items.len()
@@ -247,8 +268,12 @@ show_type(t: &TypeExpr) -> string = t.kind match
         for i in 0..<members.len()
             if i > 0 then out = out + " | "
             val shown = show_type(members[i])
-            out = out + (if members[i].kind is Function(_, _, _) || members[i].kind is Union(_) then s"($shown)" else shown)
+            out = out + (if members[i].kind is Function(_, _, _) || members[i].kind is Generic(_, _) || members[i].kind is Union(_) then s"($shown)" else shown)
         out
+    Generic(type_params, function) -> show_type_params(type_params) + " -> " + show_type(function)
+    LiteralType(value) -> value.kind match
+        Unary(_, operand) -> "-" + show_expr(operand)
+        _ -> show_expr(value)
     ResolvedType(slot) -> s"<resolved $slot>"
 
 show_pattern(p: &Pattern) -> string = p.kind match
@@ -390,7 +415,15 @@ private show_members(header: string, d: &ClassDecl) -> string
         out = out + (if i == 0 then " : " else ", ") + show_expr(d.parents[i])
     for i in 0..<d.derives.len()
         out = out + (if i == 0 then " derives " else ", ") + show_type(d.derives[i])
-    out + show_member_list(d.members) + ")"
+    out + show_invariants(d.invariants) + show_member_list(d.members) + ")"
+
+private show_invariants(clauses: Buf[ContractClause]) -> string
+    var out = ""
+    for c in clauses
+        out = out + " (invariant " + show_expr(c.condition)
+        if c.message is Some(m) then out = out + " " + show_expr(m)
+        out = out + ")"
+    out
 
 // Annotations written before a field, a parameter or a variant, each followed by a space.
 private show_inline_annotations(annotations: Buf[Annotation]) -> string
@@ -458,6 +491,8 @@ show_data(d: &DataDecl) -> string
         out = out + " " + show_inline_annotations(v.annotations) + v.name + show_type_params(v.type_params)
         if v.fields.len() > 0 then out = out + "(" + show_params(v.fields) + ")"
         if v.result is Some(r) then out = out + " -> " + show_type(r)
+        out = out + show_invariants(v.invariants)
+    out = out + show_invariants(d.invariants)
     for i in 0..<d.derives.len()
         out = out + (if i == 0 then " derives " else ", ") + show_type(d.derives[i])
     out + ")"

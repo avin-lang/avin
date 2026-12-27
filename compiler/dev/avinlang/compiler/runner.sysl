@@ -36,6 +36,8 @@ struct Built
     slot: Option[Slot]
     /** What holds the program's directory in the cache against a sweep (`hold_entry`). */
     entry: Option[File]
+    /** The program's directory in the cache. */
+    home: string
 
     /** Gives up the name `program` and the program's directory, once nothing more is to be started. */
     release(*self)
@@ -88,8 +90,13 @@ private path_key(full: string, target: string) -> string
  * `warn` is told the warnings of the program's own files, once: before the link by a build that
  * compiles, and from what the cache keeps with the executable by one that finds it there. With
  * `profile` other than `NotProfiled` it is the program with that profile built in, kept beside the one
- * without. */
-cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled) -> Result[Built, string]
+ * without.
+ *
+ * With `wanted`, an executable that holds the tests it answers true of is enough: the one that holds
+ * every test, where the cache has it, or else one of some of them (`SomeDir`), kept from an earlier
+ * call or built now. One built where the cache keeps one of the same inputs without a test wanted
+ * holds that one's tests too, so filters used in turn on the same sources come to need no build. */
+cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
     // Held and touched before anything in it is read, so a sweep of the cache leaves it (`cache.sysl`).
     // One that is not there yet is made, and held, once the program has compiled. A directory beside
@@ -99,23 +106,32 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     val kind = if testing then "-tests" elif profile != NotProfiled then s"-profile$profile" else ""
     // A program named `.` is named by the directory it is.
     val name = stem(canonicalize(program).unwrap_or(program)).unwrap_or("program")
-    val binary = cache + "/" + name + kind + optimization
-    val record = binary + ".key"
+    val whole = cache + "/" + name + kind + optimization
+    val part = cache + "/" + SomeDir + "/" + name + kind + optimization
     // A program's resources are part of what it is built from: each one's file, size and time.
     val plain = build_key(tc, files, testing, optimization, sysl, c)
     val built_from = if profile == NotProfiled then plain else content_key(plain + s"\nprofile $profile")
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
-    if exists(binary)
+    // The tests an executable of some of them, built from the same inputs, holds.
+    var held_already: Map[string, bool] = map()
+    for binary in [whole, part]
+        if !exists(binary) || (binary == part && wanted is None) then continue
         // Named before its stamp is read, so what is run is what the record was compared with.
-        var found = run_as_own(binary, binary)
-        if read_text(record) is Ok(text)
+        var found = run_as_own(binary, binary, cache)
+        if read_text(binary + ".key") is Ok(text)
             if read_record(text, key + executable_stamp(found.program)) is Some(kept)
-                _ = phase_done("cached", phase_start(), "built=0")
-                if kept.warnings != "" then warn(kept.warnings)
-                found.tests = kept.tests
-                found.entry = held
-                return Ok(found)
+                if holds_wanted(kept.tests, wanted)
+                    _ = phase_done("cached", phase_start(), "built=0")
+                    if kept.warnings != "" then warn(kept.warnings)
+                    found.tests = kept.tests
+                    found.entry = held
+                    return Ok(found)
+                for t in kept.tests
+                    if t.built then held_already.put(test_place(t), true)
         found.release()
+    val taken: Option[&Fn(TestEntry) -> bool] = wanted match
+        Some(want) -> Some(t -> want(t) || held_already.get(test_place(t)) is Some(_))
+        None -> None
     // A compiler the build was handed to has the compilation already (`link_handoff.sysl`).
     // It read the sources before this one did, so what it compiled is taken only for the same key.
     // It has told the warnings too, which are here to be kept.
@@ -124,18 +140,21 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
         Some(handed) ->
             told = true
             handed
-        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile)
+        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" && !told then warn(compiled.warnings)
-    make_dir_all(cache).map_err(e -> s"avin: $cache: ${e.to_string()}")?
+    val binary = if holds_wanted(compiled.tests, None) then whole else part
+    val record = binary + ".key"
+    val dir = parent(binary).unwrap_or(cache)
+    make_dir_all(dir).map_err(e -> s"avin: $dir: ${e.to_string()}")?
     if tc.builds != "" && held is None then held = hold_entry(cache, program, true)
     hand_off_link(compiled, key)
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
     defer _ = remove_file(linked)
-    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile), linked, optimization).map_err(message -> "avin: " + message)?
+    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken), linked, optimization).map_err(message -> "avin: " + message)?
     val stamp = executable_stamp(linked)
-    var made = run_as_own(linked, binary)
+    var made = run_as_own(linked, binary, cache)
     made.tests = compiled.tests
     made.built = true
     made.entry = held
@@ -143,13 +162,30 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     write_text_atomic(record, write_record(key + stamp, compiled.tests, compiled.warnings)).map_err(e -> s"avin: $record: ${e.to_string()}")?
     Ok(made)
 
+/** The directory, in a program's own, of the executable that holds some of its tests. */
+private const SomeDir: string = "some"
+
+// Whether an executable whose tests are `tests` holds every one `wanted` answers true of, or with none
+// every one there is.
+private holds_wanted(tests: Buf[TestEntry], wanted: Option[&Fn(TestEntry) -> bool]) -> bool
+    for t in tests
+        if t.built then continue
+        val missed = wanted match
+            Some(want) -> want(t)
+            None -> true
+        if missed then return false
+    true
+
+// What tells a test from the program's others.
+private test_place(t: TestEntry) -> string = s"${t.file}:${t.line}:${t.function}"
+
 /** What the names of the slots an executable is run from add to its own, before their number. */
 const RunningSuffix: string = ".running-"
 
 // The executable now at `file`, which the cache keeps or is about to keep as `binary`, given a name of
 // this process's own to be started by. It keeps the executable's own name, in a slot beside it.
-private run_as_own(file: string, binary: string) -> Built
-    val shared = Built(binary, buf(), false, binary, None, None)
+private run_as_own(file: string, binary: string, home: string) -> Built
+    val shared = Built(binary, buf(), false, binary, None, None, home)
     val slot = take_slot(binary + RunningSuffix) match
         Some(s) -> s
         None -> return shared
@@ -159,7 +195,7 @@ private run_as_own(file: string, binary: string) -> Built
     if hard_link(file, program).is_err()
         slot.release()
         return shared
-    Built(binary, buf(), false, program, Some(slot), None)
+    Built(binary, buf(), false, program, Some(slot), None, home)
 
 // What tells the executable at `file` from another build's: its size and the time it was written, which
 // renaming it keeps. Empty for no file.
@@ -168,9 +204,10 @@ private executable_stamp(file: string) -> string = metadata(file) match
     Err(_) -> ""
 
 // Everything an executable is built from: the compiler, which a version names and the compiler's own
-// executable stamps, the kind of executable and its optimization, the runtime's sources, the
-// standard library's, the Sysl packages its bindings reach, the C libraries its C bindings call, and
-// the program's.
+// executable stamps, the Sysl and the clang that build what it links, which their files stamp with
+// nothing run, the kind of executable and its optimization, the runtime's sources, the standard
+// library's, the Sysl packages its bindings reach, the C libraries its C bindings call, and the
+// program's.
 private build_key(tc: Toolchain, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary]) -> string
     var text = str_builder()
     text.push("avin " + Version + "\n")
@@ -178,6 +215,7 @@ private build_key(tc: Toolchain, files: Buf[ProgramFile], testing: bool, optimiz
     if current_exe() is Some(exe)
         text.push(exe + "\n")
         if metadata(exe) is Ok(m) then text.push(m.modified.us.to_string() + "\n")
+    text.push(tools_stamp(tc))
     text.push((if testing then "tests " else "program ") + optimization + "\n")
     text.push(runtime_fingerprint(tc))
     text.push(shim_manifest(tc.runtime_dir(), sysl) + sysl_fingerprint(sysl))
@@ -223,13 +261,14 @@ private push_files(text: *StrBuilder, files: Buf[ProgramFile])
 // warnings of its program on the second, rendered and escaped as a test's fields are, then
 // a line for each test, its fields separated by tabs, each with its backslashes, tabs and line breaks escaped: the line
 // number, file, module, `should_trap`, `ignore` and `timeout` (empty for none, and otherwise the
-// value after `=`), the module's four hooks, the function's name, and the name.
+// value after `=`), the module's four hooks, the function's name, the name, and `-` for one the
+// executable does not hold.
 private write_record(key: string, tests: Buf[TestEntry], warnings: string) -> string
     var out = str_builder()
     out.push(key + "\n")
     out.push(escaped(warnings) + "\n")
     for t in tests
-        val fields = [t.line.to_string(), t.file, t.module_name, optional(t.should_trap), optional(t.ignore), optional(seconds_of(t.timeout)),t.setup, t.teardown, t.setup_all, t.teardown_all, t.function, t.name]
+        val fields = [t.line.to_string(), t.file, t.module_name, optional(t.should_trap), optional(t.ignore), optional(seconds_of(t.timeout)),t.setup, t.teardown, t.setup_all, t.teardown_all, t.function, t.name, if t.built then "" else "-"]
         for j in 0..<fields.len
             if j > 0 then out.push("\t")
             out.push(escaped(fields[j]))
@@ -285,7 +324,7 @@ private read_record(text: string, key: string) -> Option[BuildRecord]
     var tests: Buf[TestEntry] = buf()
     for i in 2..<lines.len
         val raw = lines[i].split("\t")
-        if raw.len != 12 then return None
+        if raw.len != 13 then return None
         var f: Buf[string] = buf()
         for field in raw
             f.push(unescaped(field))
@@ -297,7 +336,7 @@ private read_record(text: string, key: string) -> Option[BuildRecord]
             timeout = parse_int(seconds) match
                 Ok(n) -> Some(int(n))
                 Err(_) -> return None
-        tests.push(TestEntry(f[11], f[10], f[1], line, f[2], read_optional(f[3]), read_optional(f[4]), timeout, f[6], f[7], f[8], f[9]))
+        tests.push(TestEntry(f[11], f[10], f[1], line, f[2], read_optional(f[3]), read_optional(f[4]), timeout, f[6], f[7], f[8], f[9], f[12] == ""))
     Some(BuildRecord(tests, unescaped(lines[1])))
 
 /** Runs `binary` with `args`, its output going where `stdout` and `stderr` say, and answers the
@@ -321,12 +360,23 @@ const TestTimeout: int = 60000
 filter_selects(filter: string, test: TestEntry, root: string) -> bool =
     filter == "" || test.name.contains(filter) || test.function.contains(filter) || shown_file(test.file, root).contains(filter)
 
-/** Whether `filter` selects any test of `built`; no filter is no mistake, whatever tests there are. */
-any_test_selected(built: Built, filter: string, root: string) -> bool
-    if filter == "" then return true
-    for t in built.tests
-        if filter_selects(filter, t, root) then return true
-    false
+/** Whether any of `filters` selects `test`; with no filter, every test is selected. */
+any_filter_selects(filters: Buf[string], test: TestEntry, root: string) -> bool
+    for filter in filters
+        if filter_selects(filter, test, root) then return true
+    filters.len() == 0
+
+/** For each of `filters`, whether it selects any of the tests of `built` that are in `within`. */
+filters_matched(built: Built, filters: Buf[string], within: string, root: string) -> Buf[bool]
+    var matched: Buf[bool] = buf()
+    for filter in filters
+        var found = false
+        for t in built.tests
+            if within_selects(within, t) && filter_selects(filter, t, root)
+                found = true
+                break
+        matched.push(found)
+    matched
 
 /** What `avin test` says, on standard error, of a filter that selects none of the program's tests.
  * A filter spelled as a source file's name was most likely meant as a path to one that is not there,
@@ -358,8 +408,8 @@ no_tests_within(shown: string) -> string = s"avin: $shown holds none of the prog
  * or directory `shown` it was named. */
 no_test_within_matches(shown: string, filter: string) -> string = s"avin: no test in $shown matches `$filter`"
 
-/** Runs the tests of `built` that `filter` selects (`filter_selects`), each once and in a process of
- * its own, so a test that traps stops only itself. The report goes through `say`: the
+/** Runs the tests of `built` that any of `filters` selects (`any_filter_selects`), each once and in a
+ * process of its own, so a test that traps stops only itself. The report goes through `say`: the
  * tests grouped by file, in the order they are declared, each `ok` or `FAIL` with its name and how
  * long it took, or `skip` with the reason an ignored test is not run; under a failure, why it failed,
  * kept within `ReportWidth` columns (`wrap_detail`), and everything it printed, each line after `> `,
@@ -369,29 +419,34 @@ no_test_within_matches(shown: string, filter: string) -> string = s"avin: no tes
  * it is one. Answers 0 when every test that ran passed and every hook succeeded, and 1 otherwise.
  *
  * A filter that selects no test is a mistake in the filter rather than a run that passed: nothing is
- * reported through `say`, `note` is told `NoTestMatches` with the filter, and the answer is 1. With
- * no filter, a program that has no tests runs none and answers 0.
+ * run or reported through `say`, `note` is told each such filter (`no_test_matches`), whatever the
+ * others select, and the answer is 1. With no filter, a program that has no tests runs none and
+ * answers 0.
  *
  * `within`, when not empty, is the absolute path of the file or directory of the program `avin test`
- * was named, and only the tests in it run (`within_selects`), the filter choosing among those; the
+ * was named, and only the tests in it run (`within_selects`), the filters choosing among those; the
  * first line names it, `running 2 of 9 tests in tests/words.avin`. A `within` that holds no test, or
- * whose tests the filter selects none of, is a mistake as a filter that selects nothing is. */
-run_tests(built: Built, root: string, filter: string, prefix: bool, say: string -> unit, note: string -> unit, within: string = "", times: bool = true) -> int
+ * whose tests a filter selects none of, is a mistake as a filter that selects nothing is. */
+run_tests(built: Built, root: string, filters: Buf[string], prefix: bool, say: string -> unit, note: string -> unit, within: string = "", times: bool = true) -> int
     var selected: Buf[usize] = buf()
     var inside = 0usize
     for i in 0..<built.tests.len()
         if !within_selects(within, built.tests[i]) then continue
         inside += 1
-        if filter_selects(filter, built.tests[i], root) then selected.push(i)
+        if any_filter_selects(filters, built.tests[i], root) then selected.push(i)
     val total = built.tests.len()
     val count = selected.len()
     val place = if within == "" then "" else shown_within(within, root)
     if within != "" && inside == 0
         note(no_tests_within(place))
         return 1
-    if filter != "" && count == 0
-        note(if within == "" then no_test_matches(filter) else no_test_within_matches(place, filter))
-        return 1
+    val matched = filters_matched(built, filters, within, root)
+    var mistaken = false
+    for i in 0..<filters.len()
+        if matched[i] then continue
+        mistaken = true
+        note(if within == "" then no_test_matches(filters[i]) else no_test_within_matches(place, filters[i]))
+    if mistaken then return 1
     val noun = if total == 1 then "test" else "tests"
     if within != "" then say(s"running $count of $total $noun in $place")
     else say(if count == total then s"running $count $noun" else s"running $count of $total $noun")
@@ -426,7 +481,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
         val slot = live_begin(s"$shown  ${t.name}", PhaseRun)
         // Each test starts the executable again, so its directory is kept in use for as long as the
         // tests run, however long that is.
-        _ = touch_entry(parent(built.path).unwrap_or("."))
+        _ = touch_entry(built.home)
         if t.setup_all != "" && set_up.get(t.module_name) is None
             val ran = run_part(built, i, "a", TestTimeout)
             set_up.put(t.module_name, if ran.status == Exited(0) then "" else ran.reason)
@@ -466,7 +521,7 @@ run_tests(built: Built, root: string, filter: string, prefix: bool, say: string 
             if t.should_trap is Some(text)
                 if ran.status is Signalled(_)
                     val shown = as_reported(text)
-                    verdict = if text == "" || ran.everything.contains(text) || spaced_once(ran.reason).contains(spaced_once(shown)) then "" else s"trapped without printing \"$shown\": ${ran.reason}"
+                    verdict = if text == "" || spaced_once(ran.trap).contains(spaced_once(shown)) then "" else s"trapped without printing \"$shown\": ${ran.reason}"
         elif t.teardown != ""
             teardown_failed = true
             if t.should_trap is Some(_) then verdict = "returned, and should have trapped"
@@ -507,14 +562,14 @@ end run_tests
 
 /** One process of a test's run: how it ended; whether the module's `@setup` and then the test had
  * returned in it; why it stopped, for one that did not exit 0; what it printed, standard output then
- * standard error without the trap's report; and everything it wrote, the trap's report included. */
+ * standard error without the trap's report; and the report of the trap that ended it, "" for none. */
 private struct Ran
     status: Status
     ready: bool
     returned: bool
     reason: string
     printed: Buf[string]
-    everything: string
+    trap: string
 
 // The variables every process of a test is started with, beside the runner's own environment.
 private var test_env: Buf[Var] = buf()
@@ -549,22 +604,21 @@ private run_part(built: Built, i: usize, part: string, limit: int) -> Ran
         printed.push(line)
     var ready = false
     var returned = false
-    var trapped = false
     var lines: Buf[string] = buf()
     for line in err.lines() do lines.push(line)
+    val ended = ending_report(lines)
     var read = 0usize
     while read < lines.len()
         val line = lines[read]
         read += 1
         if line == TestReady then ready = true
         elif line == TestReturned then returned = true
-        elif !trapped && s"$line ".starts_with(TrapPrefix)
+        elif ended == Some(read - 1) && s"$line ".starts_with(TrapPrefix)
             val (said, after) = trap_said(lines, read - 1)
             reason = said
             read = after
-            trapped = true
         else printed.push(line)
-    Ran(output.status, ready, returned, reason, printed, output.text + err)
+    Ran(output.status, ready, returned, reason, printed, if ended is Some(at) then report_text(lines, at) else "")
 
 // A failed hook's report: why it stopped, then what it printed.
 private report(ran: Ran, say: string -> unit)
@@ -662,6 +716,46 @@ private wrap_detail_line(line: string, pad: string, room: usize, lines: *Buf[str
 /** How the runtime begins its report of a trap on standard error. */
 private const TrapPrefix: string = "avin: trap: "
 
+/** How the runtime begins its report of a trap in an actor's code, before the actor's name. */
+private const ActorTrapPrefix: string = "avin: trap in "
+
+/** How the runtime begins its report of a trap in an exit hook. */
+private const HookTrapPrefix: string = "avin: trap in an exit hook: "
+
+/** The index of the line of `lines`, a process's standard error, at which the report of the trap that
+ * ended it begins, or `None` where there is none. A process reports one such trap, so of several
+ * lines that read like one the last is the runtime's and the others are what the program printed. A
+ * trap in an actor's code ends the process only where no other trap did, the actor's failure having
+ * passed every parent, and a trap in an exit hook only where the process was ending without one. */
+ending_report(lines: Buf[string]) -> Option[usize]
+    var own: Option[usize] = None
+    var actor: Option[usize] = None
+    var hook: Option[usize] = None
+    for i in 0..<lines.len()
+        val line = s"${lines[i]} "
+        if line.starts_with(TrapPrefix) || line.starts_with("avin: out of memory: ") || line.starts_with("avin: cannot start a thread: ") then own = Some(i)
+        elif line.starts_with(HookTrapPrefix) then hook = Some(i)
+        elif line.starts_with(ActorTrapPrefix) then actor = Some(i)
+    if own is Some(_) then own elif actor is Some(_) then actor else hook
+
+/** The report that begins at `lines[at]`, whole: how it begins, the reason and the places, in the
+ * lines the runtime broke it into. A deadlock's lists the threads too. */
+report_text(lines: Buf[string], at: usize) -> string
+    val first = s"${lines[at]} "
+    val pad = if first.starts_with(TrapPrefix) && !first.starts_with(TrapPrefix + "deadlock: ") then " ".repeat(TrapPrefix.len) else "  "
+    var out = str_builder()
+    out.push(lines[at])
+    var i = at + 1
+    while i < lines.len()
+        // An empty line belongs to the report only where more of it follows.
+        var next = i
+        while next < lines.len() && lines[next] == "" do next += 1
+        if next >= lines.len() || !(lines[next].starts_with(pad) || place_said(lines[next]) is Some(_)) then break
+        out.push("\n")
+        out.push(lines[next])
+        i = next + 1
+    out.finish()
+
 /** What the trap report that begins at `lines[at]` says, and the index of the first line after it:
  * the reason as the program gave it, the lines the runtime broke it into joined again, then each
  * place on a line of its own, as `at main.avin:3:5`. A line break the reason holds itself is kept:
@@ -693,13 +787,19 @@ trap_said(lines: Buf[string], at: usize) -> (string, usize)
         out.push("\n")
         out.push(place)
         i += 1
+    // A stack overflow has no place, but may say which function it was in.
+    if i == at + 1 && lines[at] == TrapPrefix + "stack overflow" && i < lines.len() && lines[i].starts_with("  in ")
+        out.push("\n")
+        out.push(lines[i][2..])
+        i += 1
     val said = out.finish()
     // With an empty reason, the first line is the place.
     (if said.starts_with("\n") then said[1..] else said, i)
 
-// The place a line of a trap's report names, `at main.avin:3:5`, or `None` for any other line.
+// The place a line of a trap's report names, `at main.avin:3:5`, or the contract clause it was in,
+// ``checking `require n > 0` ``; `None` for any other line.
 private place_said(line: string) -> Option[string]
-    for label in ["  at ", "  called at ", "  returning at "]
+    for label in ["  at ", "  checking `", "  called at ", "  returning at "]
         if line.starts_with(label) then return Some(line[2..])
     None
 

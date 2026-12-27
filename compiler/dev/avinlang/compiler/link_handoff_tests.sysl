@@ -413,13 +413,13 @@ executable_failures_are_unchanged()
         assert_eq(got.text, out)
         assert_eq(without_pending(got.err.unwrap_or("")), without_pending(err))
         assert(err.contains("/no/such/dir/hello.pending-"), err)
-        // The runtime the cache now holds lets the next builds run without `sysl`.
         assert_eq(avin(b, ["build", source, level, "-o", b.dir + "/hello" + level]).status, Exited(0))
-    // A clang that fails: its status and what it said, through the hand-off.
+    // A clang that fails on the program: its status and what it said, through the hand-off. It compiles
+    // the runtime for Sysl, which another clang's archive does not serve.
     make_dir_all(b.dir + "/fake").unwrap()
-    write_text(b.dir + "/fake/clang", "#!/bin/sh\necho 'fake clang refuses' >&2\nexit 3\n").unwrap()
-    set_permissions(b.dir + "/fake/clang", 493u32).unwrap()
     val real_path = get("PATH").unwrap_or("/usr/bin:/bin")
+    write_text(b.dir + "/fake/clang", "#!/bin/sh\ncase \"$*\" in *avin-link*) echo 'fake clang refuses' >&2; exit 3 ;; esac\nPATH='" + real_path + "' exec clang \"$@\"\n").unwrap()
+    set_permissions(b.dir + "/fake/clang", 493u32).unwrap()
     write_text(source, "main() -> int\n  println(\"hello again\")\n  0\n").unwrap()
     for level in ["-O0", "-O2"]
         val got = avin(b, ["build", source, level, "-o", b.dir + "/refused"], [Var("PATH", b.dir + "/fake:" + real_path)])
@@ -430,11 +430,15 @@ executable_failures_are_unchanged()
         assert(err.contains("avin: clang failed on codegen unit 0: exited 3\n"), err)
         assert(err.contains("fake clang refuses"), err)
         assert(!exists(b.dir + "/refused"))
-    // No clang at all: the missing tool is named, with how to install it.
+    // No clang at all: the missing tool is named, with how to install it, by the compiler handed the
+    // build. A Sysl is there, or it would be the tool that is missing.
     make_dir_all(b.dir + "/empty").unwrap()
+    write_text(b.dir + "/empty/sysl", "#!/bin/sh\nexit 1\n").unwrap()
+    set_permissions(b.dir + "/empty/sysl", 493u32).unwrap()
     for level in ["-O0", "-O2"]
         val got = avin(b, ["build", source, level, "-o", b.dir + "/absent"], [Var("PATH", b.dir + "/empty")])
-        assert_handed(b)
+        val names = logged_phases(b)
+        assert(0 <= index_of(names, "handoff") && index_of(names, "handoff") < index_of(names, "restore"))
         assert_eq(got.status, Exited(1))
         val err = got.err.unwrap_or("")
         assert(err.starts_with("avin: cannot run `clang` ("), err)
@@ -511,6 +515,17 @@ executable_tests_a_workspace()
     val one = avin(b, ["test", ws, "in c", "--no-times", "-O2"])
     assert_eq(one.status, Exited(0), one.text + one.err.unwrap_or(""))
     assert(one.text.ends_with("workspace: 1 passed, 2 without a matching test\n"), one.text)
+    // Which filters have found a test goes on through each member's link: the first member's is known
+    // when the last has been built, and only the filter no member has a test for is named.
+    for name in ["a", "c"]
+        write_text(s"$ws/$name/tests/$name.avin", s"module tests\n\n@test(\"in $name\")\ninside()\n  assert(2 > 1)\n").unwrap()
+    val several = avin(b, ["test", ws, "in a", "nowhere", "in c", "--no-times", "-O2"])
+    assert(logged_phases(b).len() > 0)
+    assert_eq(several.status, Exited(1), several.text + several.err.unwrap_or(""))
+    assert(several.text.contains("ok    in a") && several.text.contains("ok    in c"), several.text)
+    assert(several.text.ends_with("workspace: 2 passed, 1 without a matching test\n"), several.text)
+    assert_eq(several.err.unwrap_or(""), "avin: no test of any member matches `nowhere`\n")
+    assert_eq(handoffs_left(b), 0)
 
 @test("avin repl piped: a failed input is reported on standard error, the session goes on with the lines after it, and the status is 1")
 repl_piped_input_recovers_from_errors()

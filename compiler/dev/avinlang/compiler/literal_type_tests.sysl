@@ -1,0 +1,120 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+
+// Literal types in the tools: the formatter, the documentation and builds from the cache. The editor's
+// are among the server's own tests.
+
+private formats_as(given: string, wanted: string)
+    for text in [given, wanted]
+        val got = format_reflowed_at(source_of("probe.avin", text + "\n"), 100) match
+            Ok(t) -> t
+            Err(why) -> panic(s"not formatted: $why\n$text")
+        assert_eq(got, wanted + "\n")
+
+@test("fmt: a literal type is a type wherever one is written, a negative one keeping its sign against its digits")
+fmt_literal_types()
+    formats_as("type Method=\"GET\"|\"POST\"", "type Method = \"GET\" | \"POST\"")
+    formats_as("type Level = - 1|0| -7", "type Level = -1 | 0 | -7")
+    formats_as("type Low = -1", "type Low = -1")
+    formats_as("type Vowel = 'a'|'e'", "type Vowel = 'a' | 'e'")
+    formats_as("f(a: -1|1,b:true|\"none\") -> -1|0 = 0","f(a: -1 | 1, b: true | \"none\") -> -1 | 0 = 0")
+    formats_as("val xs:Vector[-1|1]=[1]", "val xs: Vector[-1 | 1] = [1]")
+    formats_as("val p:(-1,\"a\"|\"b\")=(-1,\"a\")", "val p: (-1, \"a\" | \"b\") = (-1, \"a\")")
+    formats_as("f(x: int | -1) -> int = x match\n  n:(-1|1) -> n\n  _ -> 0", "f(x: int | -1) -> int = x match\n  n: (-1 | 1) -> n\n  _ -> 0")
+
+@test("fmt: a union of literals past the width is left as a union of types is, and formats to itself")
+fmt_long_literal_types()
+    // Each name is as wide as its literal, so the two unions are laid out alike.
+    val names = ["Accepting", "Authorization", "ContentLength", "ContentType", "UserAgents"]
+    for frame in ["type Header = $", "data Request(name: $, value: string)", "send(name: $, value: string) -> int = 0"]
+        var literals = ""
+        var types = ""
+        for name in names
+            literals = literals + (if literals == "" then "" else " | ") + "\"" + name[2..<name.bytes.len] + "\""
+            types = types + (if types == "" then "" else " | ") + name
+        val once = literal_reflowed(frame.replace_all("$", literals) + "\n")
+        assert_eq(literal_reflowed(once), once)
+        var expected = literal_reflowed(frame.replace_all("$", types) + "\n")
+        for name in names
+            expected = expected.replace_all(name, "\"" + name[2..<name.bytes.len] + "\"")
+        assert_eq(once, expected)
+
+private literal_reflowed(text: string) -> string = format_reflowed_at(source_of("probe.avin", text), 60) match
+    Ok(t) -> t
+    Err(why) -> panic(s"$why\n$text")
+
+private literal_doc_run(args: []const string) -> (int, string)
+    var noted = ""
+    val code = run_cli(args, Some(repository_toolchain()), s -> noted = noted + s, s -> noted = noted + s)
+    (code, noted)
+
+@test("doc: a literal type is shown as written, in an alias's header and a function's signature")
+doc_literal_types()
+    val dir = make_temp_dir("avin-literal-doc").unwrap()
+    defer _ = remove_dir_all(dir)
+    make_dir_all(dir + "/p/web").unwrap()
+    write_text(dir + "/p/web/web.avin", "module web\n\n// A request's method.\ntype Method = \"GET\" | \"POST\"\n\n// A step.\ntype Step = -1 | 1\n\n// Sends.\nsend(method: Method, mode: 'r' | 'w', all: true) -> 200 | 404 = 200\n").unwrap()
+    write_text(dir + "/p/main.avin", "import web.send\n\nmain() = println(send(\"GET\", 'r', true))\n").unwrap()
+    val (code, noted) = literal_doc_run(["avin", "doc", dir + "/p", "-o", dir + "/out", "--std-url", "https://avin.example/std"])
+    assert_eq(code, 0, noted)
+    val page = read_text(dir + "/out/web.html").unwrap_or("")
+    assert(page.contains("&quot;GET&quot;"), page)
+    assert(page.contains("&quot;POST&quot;"))
+    assert(page.contains("'r'") || page.contains("&#39;r&#39;"), page)
+    for shown in ["404", "true"]
+        assert(page.contains(shown), shown)
+
+private literal_files(dir: string, method: string, main: string) -> Buf[ProgramFile]
+    var files: Buf[ProgramFile] = buf()
+    files.push(ProgramFile(source_of(dir + "/web/web.avin", s"module web\n\ntype Method = $method\n\nfirst() -> Method = \"GET\"\n\nparsed(s: string) -> Option[Method] = Method.from(s)\n\nuntouched(n: int) -> int = n * 3\n"), Some("web"), false, buf(), ""))
+    files.push(ProgramFile(source_of(dir + "/main.avin", main), None, false, buf(), ""))
+    files
+
+private literal_cached(files: Buf[ProgramFile], cache: string) -> CachedLowering = cached_lowering(repository_toolchain(), files, cache) match
+    Ok(c) -> c
+    Err(d) -> panic(d)
+
+private literal_clean(files: Buf[ProgramFile]) -> string
+    val compiled = compile_files(repository_toolchain(), files)
+    assert_eq(compiled.diagnostics, "")
+    compiled.llvm.unwrap()
+
+@test("a literal type's set changed in one module gives its users a clean build's text, and keeps what does not name it")
+literal_set_edit_recompiles_users()
+    val main = "import web.{Method, first, parsed, untouched}\n\nshown(x: Any) -> string = x match\n  m: Method -> s\"method $m\"\n  _ -> \"other\"\n\nmain()\n  println(first())\n  println(parsed(\"PUT\"))\n  println(Method.values)\n  println(shown(\"PUT\"))\n  println(untouched(2))\n"
+    val dir = make_temp_dir("avin-literal-cache").unwrap()
+    defer _ = remove_dir_all(dir)
+    val cache = dir + "/cache"
+    var text = ""
+    for set in ["\"GET\" | \"POST\"", "\"GET\" | \"POST\" | \"PUT\"", "\"POST\" | \"GET\"", "\"GET\""]
+        val files = literal_files(dir, set, main)
+        val built = literal_cached(files, cache)
+        assert_eq(built.llvm, literal_clean(files), set)
+        assert(built.llvm != text, set)
+        text = built.llvm
+        val p = built.program
+        for i in 0..<p.functions.len()
+            if p.functions[i].symbol == "web.untouched" && set != "\"GET\" | \"POST\"" then assert(p.reused[i], set)
+    // The set built last, built again, is taken from the cache whole.
+    val again = literal_cached(literal_files(dir, "\"GET\"", main), cache)
+    assert_eq(again.llvm, text)
+    for i in 0..<again.program.functions.len()
+        if again.program.stored[i] != "" then assert(again.program.reused[i], again.program.functions[i].symbol)
+
+@test("a set changed so that a user no longer covers it, or gives a value it left out, is an error in the cached build")
+literal_set_edit_refuses_users()
+    val main = "import web.{Method, first}\n\nsafe(m: Method) -> bool = m match\n  \"GET\" -> true\n  \"POST\" -> false\n\nmain()\n  println(safe(first()))\n  println(safe(\"POST\"))\n"
+    val dir = make_temp_dir("avin-literal-cache").unwrap()
+    defer _ = remove_dir_all(dir)
+    val cache = dir + "/cache"
+    literal_cached(literal_files(dir, "\"GET\" | \"POST\"", main), cache)
+    cached_lowering(repository_toolchain(), literal_files(dir, "\"GET\" | \"POST\" | \"PUT\"", main), cache) match
+        Ok(_) -> panic("the uncovered match was compiled")
+        Err(d) -> assert(d.contains("missing `\"PUT\"`"), d)
+    cached_lowering(repository_toolchain(), literal_files(dir, "\"GET\"", main), cache) match
+        Ok(_) -> panic("the value left out was compiled")
+        Err(d) -> assert(d.contains("`\"POST\"` is not `\"GET\"`"), d)

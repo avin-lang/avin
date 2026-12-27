@@ -261,20 +261,22 @@ stage_prefix() {
     cp $vsix $stage/share/avin/editors/ || return 1
 
     # The runtime's archive, built by the staged compiler from the staged runtime into a cache of its
-    # own: the one archive that build makes is the one an installed compiler looks for.
+    # own: the one archive that build makes is the one an installed compiler looks for, by the name it
+    # has in the cache without the key of the Sysl that built it.
     mkdir -p $out/prime || return 1
     print -r -- 'main() = println("primed")' > $out/prime/prime.avin
     (cd $out/prime && env -u AVIN_ROOT AVIN_CACHE=$cache $stage/bin/avin build prime.avin -o prime) || return 1
     [[ $($out/prime/prime) == primed ]] || { print "the priming program did not run"; return 1 }
     local built=($cache/runtime/libavinrt-*.a(N))
     (( ${#built} == 1 )) || { print "expected one runtime archive in $cache/runtime, found ${#built}"; return 1 }
-    # The archive's name is libavinrt-<target>-<key>.a (the key is hex, so the last hyphen ends the
-    # target), and a prefix keeps it in the directory of its target.
-    local archive=${built[1]:t}
+    # The archive's name is libavinrt-<target>-<key>-<tools>.a (the keys are hex, so the last two
+    # hyphens end the target and the key), and a prefix keeps it as libavinrt-<target>-<key>.a in the
+    # directory of its target.
+    local archive=${${built[1]:t}%-*}.a
     local machine=${${archive#libavinrt-}%-*}
-    [[ -n $machine && $archive == libavinrt-$machine-*.a ]] || { print "the archive $archive names no target"; return 1 }
+    [[ -n $machine && $archive == libavinrt-$machine-*.a && $machine == *-* ]] || { print "the archive ${built[1]:t} names no target"; return 1 }
     mkdir -p $stage/share/avin/lib/$machine || return 1
-    cp $built[1] $stage/share/avin/lib/$machine/ || return 1
+    cp $built[1] $stage/share/avin/lib/$machine/$archive || return 1
     ls -laR $stage/share/avin/lib
 }
 
