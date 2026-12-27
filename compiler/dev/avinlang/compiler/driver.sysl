@@ -48,8 +48,10 @@ struct Toolchain
     prebuilt_runtime(self, key: string) -> string = self.root + "/lib/" + self.target + "/" + runtime_archive_name(self.target, key)
     /** Where runtime archives built from the runtime's sources are kept, by target and key. */
     runtime_cache(self) -> string = self.cache + "/runtime"
-    /** The runtime archive built from the sources whose key is `key`, in `runtime_cache`. */
-    runtime_archive(self, key: string) -> string = self.runtime_cache() + "/" + runtime_archive_name(self.target, key)
+    /** The runtime archive the tools whose key is `tools` (`tools_key`) built from the sources whose key
+     * is `key`, in `runtime_cache`: the name a release ships such an archive under, with the tools'
+     * key after the sources', `libavinrt-<target>-<key>-<tools>.a`. */
+    runtime_archive(self, key: string, tools: string) -> string = self.runtime_cache() + "/" + runtime_archive_name(self.target, key + "-" + tools)
     /** The path of the cache entry `key` with extension `ext` in `dir` (one of the cache's kinds'
      * directories), named after the toolchain's target: `<dir>/<target>-<key><ext>`. The target is in
      * the name, which `avin cache info` reads, and the entries' keys carry it too. */
@@ -984,16 +986,20 @@ valid_module_name(name: string) -> bool
 
 /** The runtime library archive for the runtime's sources as they are: the one a release ships beside
  * them, or else one built from the runtime's Sysl package into the toolchain's cache. Both are named
- * by a key over the sources, so an edited runtime is never linked from an archive of other sources. A
+ * by a key over the sources, so an edited runtime is never linked from an archive of other sources. One
+ * in the cache is named by the Sysl and the clang that built it too, so it is taken only while the
+ * same ones would build it; one shipped is taken whatever Sysl there is, and where there is none. A
  * build is written under a temporary name and published by rename, so builds running at the same time
  * never see a partial archive. */
 ensure_runtime(tc: Toolchain) -> Result[string, string]
     val key = runtime_key(tc)
     val shipped = tc.prebuilt_runtime(key)
     if exists(shipped) then return Ok(shipped)
-    val archive = tc.runtime_archive(key)
+    val archive = tc.runtime_archive(key, tools_key(tc))
     // Found, it is touched, so a sweep of the cache sees it in use.
     if touch_entry(archive) then return Ok(archive)
+    // Sysl compiles with clang, so one that is missing is named here rather than in Sysl's words.
+    if clang_stamp(tc.clang) == "" && build_stamp(tc.sysl, get("PATH").unwrap_or("")) != "" then return Err(missing_tool(tc.clang, "not found"))
     make_dir_all(tc.runtime_cache()).map_err(e -> s"${tc.runtime_cache()}: ${e.to_string()}")?
     val pending = pending_name(archive)
     defer _ = remove_file(pending)
@@ -1004,12 +1010,12 @@ ensure_runtime(tc: Toolchain) -> Result[string, string]
     publish_file(pending, archive).map_err(e -> e.to_string())?
     Ok(archive)
 
-/** The key a runtime archive is named by: the compiler's version, the target and the runtime's
- * sources. */
+/** The key a release's runtime archive is named by: the compiler's version, the target and the
+ * runtime's sources. */
 runtime_key(tc: Toolchain) -> string = content_key("avin " + Version + "\n" + tc.target + "\n" + runtime_fingerprint(tc))
 
-/** The file name of the runtime archive for `target` built from the sources whose key is `key`, in
- * the cache and in a release: `libavinrt-<target>-<key>.a`. */
+/** The file name of the runtime archive for `target` whose key is `key`: `libavinrt-<target>-<key>.a`.
+ * A release's key is `runtime_key`, and one in the cache has the key of the tools that built it after it. */
 runtime_archive_name(target: string, key: string) -> string = "libavinrt-" + target + "-" + key + ".a"
 
 /** Links LLVM IR with the runtime into an executable at `output`: with `shims`, the runtime with a

@@ -154,7 +154,7 @@ of it. The object registers its table with the runtime before `main`; a program 
 links no such object and pays nothing.
 
 - **The object is kept in the build cache by its content**: a key over each resource's name and the
-  hash of its bytes, the machine, the compiler's version and `clang --version`. A build whose
+  hash of its bytes, the machine, the compiler's version, `clang --version` and the clang's own file. A build whose
   resources are unchanged finds the object and assembles nothing, whatever else changed; an edited,
   added or removed file changes the key and is assembled anew, which takes clang milliseconds per
   megabyte. Two programs embedding the same files share one object. A file edited while the object

@@ -71,8 +71,8 @@ a shim would add a compile step, a cache and a Sysl dependency and check nothing
 4. **Link** passes the C unit's object, the objects of the [C sources the packages
    ship](#c-sources-a-package-ships) and the libraries' link flags to clang with the program.
 
-The C unit is cached by a hash of its source, the include and link flags `pkg-config` answers, and
-`clang --version`. Nothing about a C binding needs the `sysl` command. `avin check` builds the C
+The C unit is cached by a hash of its source, the include and link flags `pkg-config` answers,
+`clang --version` and the clang's own file (its path, size and time). Nothing about a C binding needs the `sysl` command. `avin check` builds the C
 unit too, so a binding its headers refuse is refused by `check` exactly as by a build.
 
 ## C libraries
@@ -213,9 +213,9 @@ c-libraries {
   `dynamic-only` is refused at the entry. `sources` may go with `pkg-config` or `link`, for a source
   compiled against, or calling, a library that is installed.
 - **Each source compiles once.** Its object is kept in the build cache by a key over its text, its
-  flags, the target, the compiler's version and `clang --version`, and the path and text of every
-  header it includes; an edited source, an edited header it includes or a changed flag compiles it
-  again, and nothing else does. Two packages of a program shipping the same file, with the same
+  flags, the target, the compiler's version, `clang --version` and the clang's own file, and the path
+  and text of every header it includes; an edited source, an edited header it includes, a changed flag
+  or another compiler compiles it again, and nothing else does. Two packages of a program shipping the same file, with the same
   headers and flags, share one object, compiled once and linked once. The sources of a build compile
   at the same time, one clang per processor at most.
 - **A source that does not compile stops the build** with clang's own words, which name the file and
