@@ -20965,16 +20965,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `mutable.Map`); setting the default on the receiver (a method named `with…` that changes it).
 - Proposed (2026-12-26, branch `find-program`; [finding a
   program](/spec/system-library/#finding-a-program)): **`process.findProgram(name) -> Option[string]`
-  answers the file `Command(name)` runs**, by the C library's own search: the entries of `PATH` in
-  order, an empty one the current directory, the C library's default list where `PATH` is not set, and
-  a directory or a file that may not be run passed over. The answer is the path as found, neither made
+  answers the file `Command(name)` and `exec(name, args)` run**, by the one search
+  `sysl.process.find_program` and every start of Sysl's share: the entries of `PATH` in order, an
+  empty one the current directory, the system's default list (`confstr(_CS_PATH)`) where `PATH` is not
+  set, and a directory or a file that may not be run passed over. The first file that may be run is
+  the one started, no later one tried where it fails to; a start of a name that only passed-over
+  things have is `PermissionDenied`, and of one nothing has `NotFound`. A relative entry is read from
+  the directory the command runs in. The answer is the path as found, neither made
   absolute nor followed through links. WHY: a program that asks and then starts must get the same file,
   and a program reached through a link may act on the name it was run by. ALTERNATIVES: a
   `Result[string, IoError]` telling "not there" from "may not be run" (the start's own error says it);
   an absolute path (what a start in another directory would then run differs from what it does with
-  the name); a parameter for another `PATH` (nothing has needed one); a family with every match on the
-  `PATH`. On Windows the search is settled with the start, which does not exist yet
-  ([Windows](/compiler/windows/), `windows-process`).
+  the name); parameters for another `PATH` and directory, which Sysl's function takes (nothing has
+  needed them, and they can be added with defaults); a search of Avin's own beside the start's (the
+  two could come to differ); a family with every match on the `PATH`. On Windows the search is
+  settled with the start, which does not exist yet ([Windows](/compiler/windows/),
+  `windows-process`).
 - Proposed (branch `ch9-library`): **every companion has `from(xs)`**, `Map`, `Set` and the sorted
   and ordered traits included, which build their default kinds, and `Array` and `Deque`.
   `LazyList.from` stays the endless count, `toLazyList()` converting. Every collection also has

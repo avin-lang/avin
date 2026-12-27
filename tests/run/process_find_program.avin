@@ -5,10 +5,13 @@
 // are the same file or the case prints what differs. Covered: the order of the entries; a directory
 // and a file that may not be run passed over; entries that are missing, relative, empty, ended by
 // `/`, or a file; names holding a `/`; symbolic links, whose own path is answered; a `PATH` that is
-// empty or not set; and names that nothing could be called.
+// empty or not set; and names that nothing could be called. Where nothing is found, the kind of the
+// start's error is shown: `PermissionDenied` where something of that name was passed over. A file that
+// is found and then fails to start is not passed over for a later one. `process.exec` makes the same
+// search, and a command's relative entries are read from the directory it runs in.
 import avin.fs
 import avin.process
-import avin.process.Command
+import avin.process.{Command, CommandError}
 
 @sysl("sysl.fs.IoError")
 private data SyslIoError
@@ -34,13 +37,17 @@ script(file: string, mode: int = 0o755)
   fs.writeText(file, "#!/bin/sh\necho \"$0\"\n", createParents = true).get
   fs.setPermissions(file, mode).get
 
+kind(e: CommandError) -> string = e match
+  CommandError.Io(error) -> s"${error.kind}"
+  CommandError.Failed(status, _) -> s"$status"
+
 // Whether starting `name` agrees with the answer `found`.
 agrees(name: string, found: Option[string]) -> string = (Command(name).output(), found) match
   (Ok(text), Some(file)) ->
     if fs.isSameFile(text.trim, file).getOrElse(false) then "as run" else s"but ran ${text.trim}"
   (Ok(text), None) -> s"but ran ${text.trim}"
-  (Err(e), Some(_)) -> s"but ${e.message}"
-  (Err(_), None) -> "as run"
+  (Err(e), Some(_)) -> s"but ${kind(e)}"
+  (Err(e), None) -> s"as run, ${kind(e)}"
 
 // What a copy of this program does: looks `name` up, runs it, and prints both.
 look(name: string)
@@ -56,10 +63,31 @@ system()
       Ok(_) -> true
       Err(e) -> not (e.message.startsWith("cannot run"))
     if started != process.findProgram(name).isDefined then println(s"$name: started $started")
+  // The default directories are the system's own list, which on macOS holds the administrator's.
+  if process.os() == process.Os.MacOS and process.findProgram("sysctl") != Some("/usr/sbin/sysctl")
+    println(s"sysctl: ${process.findProgram("sysctl")}")
+
+// What a copy started beside `second/tool` and `away/near/tool2` does: runs programs in `away`, whose
+// `PATH` holds a relative directory.
+away()
+  def from(entry: string, name: string) =
+    Command(name).inDir("away").withEnv("PATH", entry).output() match
+      Ok(text) -> println(s"$name in away: ${text.trim}")
+      Err(e) -> println(s"$name in away: ${kind(e)}")
+  from("near", "tool2")
+  from("second", "tool")
 
 main()
   if process.args().length == 2 and process.args()(0) == "look"
     look(process.args()(1))
+    return
+  if process.args().length == 2 and process.args()(0) == "become"
+    process.exec(process.args()(1), []) match
+      Err(e) -> println(e.kind)
+      Ok(_) -> ()
+    return
+  if process.args() == ["away"]
+    away()
     return
   if process.args() == ["system"]
     system()
@@ -75,6 +103,9 @@ main()
   script(s"$dir/two words/tool")
   script(s"$dir/outils été/tool")
   script(s"$dir/second/日本")
+  script(s"$dir/away/near/tool2")
+  fs.writeText(s"$dir/broken/tool", "#!/no/such/interpreter\n", createParents = true).get
+  fs.setPermissions(s"$dir/broken/tool", 0o755).get
   fs.createDirAll(s"$dir/folder/tool").get
   fs.createDirAll(s"$dir/links").get
   fs.createDirAll(s"$dir/dangling").get
@@ -104,6 +135,8 @@ main()
   on("a directory alone", s"$dir/folder")
   on("may not be run", s"$dir/plain:$dir/second")
   on("may not be run alone", s"$dir/plain")
+  on("may not be run, then nowhere", s"$dir/plain:$dir/missing")
+  on("a file that fails to start", s"$dir/broken:$dir/second")
   on("a missing entry", s"$dir/missing:$dir/second")
   on("an entry that is a file", s"$dir/here:$dir/second")
   on("an entry ended by a slash", s"$dir/second/")
@@ -144,6 +177,17 @@ main()
   lookUp("no PATH", "here", None)
   lookUp("a path with no PATH", "./here", None)
   println(Command(me, "system").inDir(dir).withoutEnv("PATH").output().get.trim)
+  // Becoming a program finds the same file.
+  def becomes(label: string, entries: string, name: string = "tool") =
+    println(s"$label: ${Command(me, "become", name).inDir(dir).withEnv("PATH", entries).output().get.trim.replace(dir, "DIR")}")
+  becomes("exec, the first entry wins", s"$dir/first:$dir/second")
+  becomes("exec, passed over", s"$dir/folder:$dir/plain:$dir/dangling:$dir/second")
+  becomes("exec, may not be run alone", s"$dir/plain")
+  becomes("exec, a directory alone", s"$dir/folder")
+  becomes("exec, nowhere", s"$dir/first", "nosuch")
+  becomes("exec, a file that fails to start", s"$dir/broken:$dir/second")
+  becomes("exec, an empty entry", s"$dir/first:", "here")
+  println(Command(me, "away").inDir(dir).output().get.trim)
   // A zero byte is in no file's name.
   println(process.findProgram("a\u0000b"))
   println(process.findProgram("/bin/sh\u0000b"))

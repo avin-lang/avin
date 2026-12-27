@@ -215,21 +215,29 @@ Some(/bin/sh)
 None
 ```
 
-**It looks where the start looks.** A name with a `/` in it is a path already: it is the answer as it
-stands, or `None` where it is not a program. Any other name is looked for in each directory of `PATH`
-in turn, an empty entry being the current directory; where `PATH` is not set, in the system's default
-directories, and where it is set to nothing, in the current directory alone. A directory called that,
-a link to nothing and a file the program may not run are passed over.
+**It is the search a start makes.** A [command](#commands) and [`exec`](#becoming-another-program)
+look for their program by the same one, so the answer is the file they run. A name with a `/` in it
+is a path already: it is the answer as it stands, or `None` where it is not a program. Any other name
+is looked for in each directory of `PATH` in turn, an empty entry being the current directory; where
+`PATH` is not set, in the system's default directories, and where it is set to nothing, in the
+current directory alone. A directory called that, a link to nothing and a file the program may not
+run are passed over.
+
+**The first file the program may run is the one started.** Where it then fails to start, as a script
+whose interpreter is missing does, that is the start's error, and no later directory is tried. Where
+nothing may be run, `findProgram` is `None` and the start's error says which it was:
+`PermissionDenied` if a directory or a file that may not be run has the name, `NotFound` if nothing
+has it.
 
 **The answer is the path found.** It is relative where the name or the entry of `PATH` is, always
 holds a `/`, and names a symbolic link rather than the file the link leads to. A path that is not
 UTF-8 is `None`.
 
-**Where a start can still differ.** The file is not opened, so a script whose interpreter is missing
-is found, though a start passes it over or fails. A command given a `PATH` of its own is looked for on
-that one, which `findProgram` does not see, and a relative answer or entry is read from the
-[command's directory](#commands) where it has one. And the files may change in between: a program
-that is found may still fail to start, so the start's own error is handled all the same.
+**Where a start can still differ.** A command given a `PATH` of its own is looked for on that one,
+which `findProgram` does not see, and a relative answer or entry is read from the
+[command's directory](#commands) where it has one, not from the program's. The file is not opened,
+and may change in between: a program that is found may still fail to start, so the start's own error
+is handled all the same.
 
 ### Becoming another program
 
@@ -253,8 +261,8 @@ resume(jobs: Vector[long])
 parent and the same working directory, running `program` from its beginning; there is nothing left
 to return to, so its `Ok` side is `Nothing`, and `?` passes the failure on. A program that is not
 there is `Err(NotFound)`, one that may not be run (a directory among them) `Err(PermissionDenied)`,
-and the program then carries on exactly as it was: everything that can fail is checked before
-anything is given up.
+as is a bare name that only such things have on the `PATH`, and the program then carries on exactly
+as it was: everything that can fail is checked before anything is given up.
 
 **What goes and what stays.** What the program has written to standard output is flushed first.
 Then nothing of it is left: its other threads vanish wherever they were, its
@@ -263,9 +271,10 @@ again what it does by default. Its standard streams stay; every other descriptor
 closes across the `exec`, as across a [command's](#commands) start. Its children stay its children.
 
 **Where the program is looked for.** A name with a `/` is a path; a bare name is looked for on the
-`PATH`. `exec(program, args)` gives the new program this program's environment;
-`exec(program, args, environment)` gives it exactly `environment`, nothing inherited, and looks for
-a bare name on the `PATH` that holds, or the system's default search path where it holds none.
+`PATH`, as [`findProgram`](#finding-a-program) looks for it. `exec(program, args)` gives the new
+program this program's environment; `exec(program, args, environment)` gives it exactly
+`environment`, nothing inherited, and looks for a bare name on the `PATH` that holds, or the system's
+default search path where it holds none.
 `process.environment().updated("NAME", "value")` adds to this program's own. A program's name, an
 argument, or a variable's name or value holding a zero byte is an `Err`, by the rule
 [commands](#commands) have.
@@ -326,7 +335,7 @@ main() -> int
 
 | Making | Meaning |
 | --- | --- |
-| `Command(program: string, args: string*)` | One program and its arguments, each passed as it is: no shell reads them. A program without a `/` is looked for on `PATH`. |
+| `Command(program: string, args: string*)` | One program and its arguments, each passed as it is: no shell reads them. A program without a `/` is [looked for](#finding-a-program) on the `PATH` the command runs with, a relative directory on it read from the directory the command runs in. |
 | `Command.parse(line: string)` | The line split at runs of white space, the first word the program; no quoting and no shell. A line with no word traps. |
 | `c.inDir(dir: string)` | The same command, run in `dir`. |
 | `c.withEnv(name: string, value: string)` | The same command, with the variable set for it; the rest of the program's environment is passed on. |
@@ -548,7 +557,8 @@ out`. `Failed`'s `command` is the programs alone; one built with an empty `comma
 
 `isSuccess` is `true` of `Exited(0)` alone. A program that is not there fails to start: `run`
 answers an `IoError` of kind `NotFound`, `cannot run nosuch: no such file or directory`, and `output`
-the same error in `Io`.
+the same error in `Io`. One that is there and may not be run is of kind `PermissionDenied`, a bare
+name that only directories and such files have on the `PATH` included.
 
 **A string runs as a command.** Importing `avin.process` adds `run()` and `output()` to `string`, as
 an [extension](/spec/declarations/#extensions): `"ls -l".run()` is `Command.parse("ls -l").run()`.
