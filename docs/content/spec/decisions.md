@@ -22825,3 +22825,9 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   element by element. ALTERNATIVES: pairing each element with the names through `map`, as a definition
   before a guard is, which evaluates every guard first and asks a set to hash the pairs; refusing the
   names on a source that is only a `Filter`, which makes the rule depend on the source.
+
+- Settled on the user's delegation 2026-12-27 (branch `overload-work`; [declarations](/spec/declarations/)): **a call
+  whose argument uses a name that is not defined is reported for that name alone**, however deep the call
+  is nested in overloaded calls. WHY: no overload could take the argument, so `no overload of …` beside it
+  says nothing more, and correcting the name may leave nothing wrong. ALTERNATIVES: report both, which
+  adds an error at each level around the name and lists overloads the reader need not look at.
