@@ -2647,7 +2647,7 @@ function's name when it has none, and a filter looks in those and never in that 
 | `@test(should_trap: "index out of range")` | `pastTheEnd` |
 | `@test(should_trap)`, `@test(timeout: 5)`, `@test(ignore: "why")` | `pastTheEnd` |
 
-`avin test <program> <filter>` runs only the tests the filter selects. A filter selects a test when
+`avin test <program> <filter>...` runs only the tests its filters select. A filter selects a test when
 the filter's text is found in any of three places:
 
 | where | for `readsAWord` above, were it in `tests/words.avin` |
@@ -2671,16 +2671,28 @@ avin: no test matches `readsaword`
 ```
 
 A filter that selects only ignored tests selected them, and the run reports them and passes. With no
-filter, a program that has no tests reports `running 0 tests` and passes. `avin test` takes one
-filter; a second is refused with the usage, and an empty one (`""`) is no filter. A filter spelled as
-a source file's name, ending in `.avin` or `.lavin`, that selects nothing was most likely a path to a
-file that is not there, and the message says so: ``avin: no test matches `tests/word.avin`, and there
-is no file `tests/word.avin` ``.
+filter, a program that has no tests reports `running 0 tests` and passes. An empty filter (`""`) is no
+filter. A filter spelled as a source file's name, ending in `.avin` or `.lavin`, that selects nothing
+was most likely a path to a file that is not there, and the message says so:
+``avin: no test matches `tests/word.avin`, and there is no file `tests/word.avin` ``.
+
+With several filters, a test runs when any of them selects it, once however many do, and one
+executable is built for them all. The tests run and are reported in the program's order, whatever the
+order of the filters. Each filter must select a test: when one of several selects none, no test runs,
+each such filter is named on a line of its own on standard error, and the exit status is 1.
+
+The first argument that names an existing file or directory is the program, wherever it stands, and
+every other argument is a filter, one that names a path too. The tests of several files are run by
+naming the program and then the files, by their paths from the program's directory:
+
+```sh
+avin test . tests/words.avin tests/numbers.avin
+```
 
 `avin test <path>` names a program as every command does, and a path inside a package is that
 package. So a source file of the package, or a directory holding some, narrows the run to the tests
 declared in it: the package is built whole, its `tests` directory one program with the rest, and only
-those tests run, the filter, when there is one, choosing among them. The first line names it:
+those tests run, the filters, when there are any, choosing among them. The first line names it:
 
 | run | first line |
 |---|---|

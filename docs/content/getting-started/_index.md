@@ -193,16 +193,22 @@ test — passed, failed, trapped or timed out — and with `avin test` itself, h
 ```sh
 ./compiler/avin test my-program
 ./compiler/avin test my-program "low bound"
+./compiler/avin test my-program "low bound" "high bound" clamp
 ```
 
-With no program named, `avin test` tests the current directory. Its first argument is the program
-when it names an existing file or directory, and the filter otherwise: `avin test "low bound"` filters
-the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
+With no program named, `avin test` tests the current directory. The first argument that names an
+existing file or directory is the program, and every other argument is a filter: `avin test "low bound"`
+filters the current directory's tests, and `avin test . low` filters when a path called `low` also exists.
 A filter runs the tests that have its text, in the same case, anywhere in their description, in the
 name of their function, or in their file's path as the report shows it; one found in a file's path
 runs every test of that file ([tests](/spec/declarations/#tests)). A filter found in no test is a
 mistyped filter rather than a run that passed: `avin test` writes ``avin: no test matches `low bund` ``
 to standard error and exits with 1.
+
+Several filters run every test that any of them selects, each test once, from one executable, so after
+an edit they cost one build where the same filters in turn cost one each. A filter found in no test is
+named, and none of the tests the others select are run. The tests of several files are run by
+their paths, after the program: `avin test . tests/clamp_tests.avin tests/range_tests.avin`.
 
 A run of some of the tests, by a filter or by a file or directory, compiles only what those tests
 reach, so after an edit it is ready sooner than a run of them all. The whole program is still checked,
