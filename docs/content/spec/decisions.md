@@ -5527,7 +5527,7 @@ spec did not settle, each settled on the user's delegation 2026-11-06. Review wi
   longer add "expected int, found (<error>) -> <error>" or "the branches agree on no type". Why: the
   second message only repeats the first in worse words. Alternative weighed: keeping the function of
   errors, which is what a written lambda's unknown parameter still gives.
-- Proposed (branch `error-once`): **a placeholder lambda whose types nothing gives is one error, at its
+- Settled on the user's delegation 2026-12-26 (branch `error-once`): **a placeholder lambda whose types nothing gives is one error, at its
   first `_` with no type**, however many `_` it has, and the lambda it shows written out has a parameter
   for each, with the type of any that is known: `(x: int, y: int) -> body` for `_ + _`. A second `_`
   held to a bound of its own is still told of it, and a lambda's named parameters are an error each. Why:
