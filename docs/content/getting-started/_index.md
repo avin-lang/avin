@@ -559,7 +559,8 @@ none; `--width` overrides both. A width is a whole number above zero, and any ot
 A sequence or set literal of short numbers, characters, strings, booleans or names is
 instead filled, as many items to a line as fit, so a table stays a table, and so are a call's
 arguments when they are all such literals, as in `Vector(0, 1, 2, …)`. A line `/// text` of a
-[doc comment](/spec/declarations/#doc-comments) is written `// text`. Comments and blank lines stay where they are, at most one blank line in a row, except
+[doc comment](/spec/declarations/#doc-comments) is written `// text`. A comment above a
+statement is written at the statement's indentation, and one that ends a body at the body's. Comments and blank lines stay where they are, at most one blank line in a row, except
 that a function's signature and its clauses stay together with no blank line among them. In a
 literate file only the program is formatted, inside its four-column margin. A file that does not
 parse is left alone and its errors are reported. The [decisions](/spec/decisions/) list the style

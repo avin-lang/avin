@@ -172,6 +172,22 @@ function yielding errors of `F`:
   `load[F: From[IoError] & From[ParseError]](path: string) -> Result[Doc, F]`, both errors convert,
   and each instance calls its type argument's `from`.
 
+**The type expected of `expr?` is expected of the value in `expr`**, so a literal, a lambda or a type
+argument inside takes its type from there, as it does where `expr` is written with its own type. With
+`keep[T](value: T) -> Result[T, string]` and `type Method = "GET" | "POST"`:
+
+```avin
+val method: Method = keep("GET")?
+val sizes: Vector[long] = keep([1, 2])?
+val width: (string) -> int = keep(s -> s.charCount)?
+```
+
+`expr` is checked by itself first, and against the expected type only where that fails or gives a
+value of another type. So a `Dog` read by `?` where an `Animal` is expected is still made as a
+`Dog`, and then used as an `Animal`. The error type is left out, since `?` may convert an error on its
+way out. Only an `expr` whose errors have no way out of the enclosing function is checked against
+that function's error type: `ensure(n > 0, "low")?` in a function whose errors are `"low" | "high"`.
+
 An `Option` `?` cannot exit a function returning `Result`, and the enclosing function's result type
 must be able to carry the failure. `main` may answer with `Result[unit, E]` or `Result[int, E]`,
 so a whole program can use `?`: an `Err` reaching the end of `main` is written to standard error as
