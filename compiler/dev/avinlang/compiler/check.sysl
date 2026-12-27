@@ -519,6 +519,9 @@ struct BodyState
     /** The locals that are givens, `given name = value` in a block, each with its declaration: a
      * call fills a contextual parameter from those of them in scope. */
     givens: Buf[GivenLocal]
+    /** What the operands of the body's `?`s were found to be, by `span_key`, each in every scene it was
+     * checked in (`propagated_operand`). */
+    operands: Map[string, Buf[OperandVisit]] = map()
 
 fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
 
@@ -1192,6 +1195,8 @@ struct Checker
     kept_bindings: Buf[(usize, &Type)] = buf()
     /** The checks bodies already checked deferred to `late_sendables`, which no undone trial drops. */
     kept_sendables: Buf[LateSendable] = buf()
+    /** How many expressions have been checked, one checked again counted again. */
+    forms_checked: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -1334,6 +1339,9 @@ struct Checked
     /** What may be written where the check was asked to complete, and what kind of place that is
      * (`completion.sysl`). */
     completions: Completions
+    /** How many expressions the check went through, one it went through again counted again: what the
+     * work of a check is measured by. */
+    forms_checked: usize
 
     has_errors(self) -> bool
         for u in self.units
@@ -2118,7 +2126,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var failed = false
     for u in c.units
         if u.report.has_errors() then failed = true
-    if failed then return Checked(c.units, None, references, overrides, completions)
+    if failed then return Checked(c.units, None, references, overrides, completions, c.forms_checked)
     var functions: Buf[TFunction] = buf()
     for i in 0..<c.symbols.len()
         functions.push(TFunction(i, c.bodies[i], c.locals[i], c.contracts.get(i).unwrap_or(no_contract())))
@@ -2140,7 +2148,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for s in c.sites
         sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
     forget_part_names(&c)
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions, c.forms_checked)
 
 /** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
  * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
@@ -22902,6 +22910,7 @@ private boxes_to(c: *Checker, t: &Type, want: &Type) -> bool
     is_trait_type(c, w) && (is_builtin_or_opaque(x) || is_tuple(x)) && conforms_to_bound(c, x, w)
 
 private check_form(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -> &TExpr
+    c.forms_checked += 1
     if completing_expr(c, e) then return TExpr(e.span, ErrorType, UnitConst)
     val reported = c.reported_count
     if used then keep_function(c, e)
@@ -32891,6 +32900,104 @@ private suits(c: *Checker, got: &Type, want: &Type) -> bool
     if saved.len() > 0 then reset_vars(c, saved)
     ok
 
+/** How the operand of a `?` turned out to check, among the ways `propagated_operand` tries. */
+enum OperandWay
+    /** By itself. */
+    Alone
+    /** As the `Option` or the `Result` of what is expected of the success value; also one that checks
+     * no way, which is reported so. */
+    Hinted
+    /** By itself, its success value of no use where it is expected. */
+    Unfit
+
+/** What checking the operand of a `?` in one scene found: the way it checks and, where it was taken
+ * as one with the errors of the enclosing function (`with_way_out`), that it was, with the success
+ * type it was given in that, `None` for one left open. `failed` is the type of an operand that is in
+ * error, where nothing of that type is unknown. */
+struct OperandOutcome
+    way: OperandWay
+    exits: bool
+    success: Option[&Type]
+    failed: Option[&Type]
+    /** Whether the first check made of it served, so finding this again costs no more than it did. */
+    at_once: bool
+
+/** All that can change from one check of an expression to the next within the check of one body: the
+ * names in scope and the types of those names, of what is expected and of what a jump may leave with,
+ * and the state that decides what a function's name or a lambda may be. Unknowns are numbered in the
+ * order the types name them, so two scenes that differ only in which variables stand for them are
+ * equal. */
+struct Scene
+    names: Buf[string]
+    types: Buf[&Type]
+    whole_names: bool
+    orphan_lambda: bool
+    trying_reference: bool
+
+struct OperandVisit
+    scene: Scene
+    outcome: OperandOutcome
+
+/** The owner of the type variables that stand for the unknowns of a `Scene`, below every other. */
+private scene_owner() -> usize = 1usize << 43
+
+private operand_scene(c: *Checker, wanted: &Type) -> Scene
+    var names: Buf[string] = buf()
+    var written: Buf[&Type] = buf()
+    written.push(wanted)
+    written.push(c.symbols[c.current].result.unwrap_or(ErrorType))
+    for label in c.body.loops
+        written.push(c.body.loop_expected[label].unwrap_or(ErrorType))
+    for i in c.body.visible
+        names.push(c.body.locals[i].name)
+        written.push(c.body.locals[i].ty)
+    for q in c.body.equalities
+        for i in c.body.visible
+            if i == q.marker then written.push(q.ty)
+    var unknowns: Buf[usize] = buf()
+    for t in written
+        collect_unknowns(zonk(c, t), &unknowns)
+    for k in 0..<unknowns.len()
+        c.vars[unknowns[k]] = Some(TypeVar(scene_owner(), k, "_"))
+    var types: Buf[&Type] = buf()
+    for t in written
+        types.push(zonk(c, t))
+    for v in unknowns
+        c.vars[v] = None
+    Scene(names, types, c.whole_names, c.orphan_lambda, c.trying_reference > 0)
+
+private same_scene(a: Scene, b: Scene) -> bool
+    if a.names.len() != b.names.len() || a.types.len() != b.types.len() then return false
+    if a.whole_names != b.whole_names || a.orphan_lambda != b.orphan_lambda || a.trying_reference != b.trying_reference then return false
+    for i in 0..<a.names.len()
+        if a.names[i] != b.names[i] then return false
+    for i in 0..<a.types.len()
+        if !same_type(a.types[i], b.types[i]) then return false
+    true
+
+/** What the operand `value` was found to be in the scene it is about to be checked in, if it was
+ * checked in that scene before. */
+private operand_outcome(c: *Checker, value: &Expr, wanted: &Type) -> Option[OperandOutcome]
+    val visits = c.body.operands.get(span_key(unit_of(c), value.span)) match
+        Some(vs) -> vs
+        None -> return None
+    val scene = operand_scene(c, wanted)
+    for v in visits
+        if same_scene(v.scene, scene) then return Some(v.outcome)
+    None
+
+/** Records what the operand `value` was found to be, in the scene it had with the inference variables
+ * as `before` has them. */
+private record_operand(c: *Checker, value: &Expr, wanted: &Type, before: Buf[Option[&Type]], outcome: OperandOutcome)
+    val after = save_vars(c)
+    reset_vars(c, before)
+    val scene = operand_scene(c, wanted)
+    reset_vars(c, after)
+    val key = span_key(unit_of(c), value.span)
+    var visits = c.body.operands.get(key).unwrap_or(buf())
+    visits.push(OperandVisit(scene, outcome))
+    c.body.operands.put(key, visits)
+
 /** The operand of a `?` whose success value is expected to be an `expected`.
  *
  * It is checked by itself first, and stays as that finds it wherever its success value is of use as an
@@ -32899,69 +33006,125 @@ private suits(c: *Checker, got: &Type, want: &Type) -> bool
  * `expected` that the enclosing function yields: a literal, a lambda or a type argument inside it then
  * takes its type from there, as it does where the operand is written with its type and no `?`. The
  * error type is left open in that, since `?` may convert an error on its way out; only an operand
- * whose error would have no way out is checked against the error type of the enclosing function. */
+ * whose error would have no way out is checked against the error type of the enclosing function.
+ *
+ * Each of those checks repeats the ones of every `?` inside the operand, so what was found is kept for
+ * the scene it was found in, and an operand met again in that scene is checked once, the way it is
+ * known to check, or not at all where it is known to be in error and nothing is being reported.
+ * Without that the checks would multiply at each level of nesting. */
 private propagated_operand(c: *Checker, value: &Expr, expected: Option[&Type]) -> &TExpr
-    val declared = c.symbols[c.current].result match
+    val declared: &Type = c.symbols[c.current].result match
         Some(r) -> zonk(c, r)
-        None -> return check_expr(c, value, None)
-    val (d, name, exits) = *declared match
-        Data(id, name, xs) if core_data(c, "Option") == Some(id) || core_data(c, "Result") == Some(id) -> (id, name, xs)
-        _ -> return check_expr(c, value, None)
-    val wanted = expected match
-        Some(w) -> zonk(c, w)
         None -> Unit
-    // Nothing is known of the success value, or whatever it is serves.
-    if *wanted is Unit || *wanted is Var(_) || *wanted is AnyType || *wanted is ErrorType
-        val start = check_mark(c)
-        return with_way_out(c, value, check_expr(c, value, None), d, name, exits, None, start)
-    val start = check_mark(c)
+    // What the enclosing function yields, where a `?` can leave it.
+    val left: Option[(usize, string, Buf[&Type])] = *declared match
+        Data(id, name, xs) if core_data(c, "Option") == Some(id) || core_data(c, "Result") == Some(id) -> Some((id, name, xs))
+        _ -> None
+    // `Unit` where nothing is known of the success value, or whatever it is serves.
+    var wanted: &Type = Unit
+    if left is Some(_)
+        if expected is Some(w)
+            val known = zonk(c, w)
+            if !(*known is Var(_) || *known is AnyType || *known is ErrorType) then wanted = known
+    if operand_outcome(c, value, wanted) is Some(known) then return known_operand(c, value, wanted, left, known)
     val before = save_vars(c)
+    val muted_notes = c.muted_notes
+    val (typed, found) = left match
+        Some((d, name, exits)) -> tried_operand(c, value, wanted, d, name, exits, before)
+        None -> (check_expr(c, value, None), OperandOutcome(Alone, false, None, None, true))
+    val in_error = c.muted_notes > muted_notes
+    if in_error || !found.at_once
+        var outcome = found
+        if in_error
+            val ty = zonk(c, typed.ty)
+            if !has_unknowns(ty) then outcome.failed = Some(ty)
+        record_operand(c, value, wanted, before, outcome)
+    typed
+
+/** The operand `value` of a `?`, checked the way `known` says it checks in this scene. */
+private known_operand(c: *Checker, value: &Expr, wanted: &Type, left: Option[(usize, string, Buf[&Type])], known: OperandOutcome) -> &TExpr
+    if c.muted > 0
+        if known.failed is Some(t)
+            count_reported(c)
+            return TExpr(value.span, t, UnitConst)
+    val (d, name, exits) = left match
+        Some(l) -> l
+        None -> return check_expr(c, value, None)
+    if known.exits
+        var hinted: Buf[&Type] = buf()
+        hinted.push(known.success.unwrap_or(fresh_var(c)))
+        hinted.push(zonk(c, exits[1]))
+        return check_expr(c, value, Some(Data(d, name, hinted)))
+    val alone = known.way match
+        Alone -> true
+        Hinted -> false
+        Unfit -> misfit_stays(c, wanted)
+    check_expr(c, value, if alone then None else Some(operand_hint(c, wanted, d, name, exits)))
+
+/** Whether an operand whose success value does not suit `wanted` stays as it checks by itself: a value
+ * no literal type takes is said to be so where it is written. */
+private misfit_stays(c: *Checker, wanted: &Type) -> bool = literal_values(c, wanted) is None || c.muted > 0
+
+/** The type the operand of a `?` is expected to be where its success value is to be a `wanted`, in a
+ * function whose result type is the type `name`, `d`, of `exits`. */
+private operand_hint(c: *Checker, wanted: &Type, d: usize, name: string, exits: Buf[&Type]) -> &Type
+    var hinted: Buf[&Type] = buf()
+    hinted.push(wanted)
+    if exits.len() > 1 then hinted.push(fresh_var(c))
+    Data(d, name, hinted)
+
+/** The operand of a `?` met for the first time in its scene, and the way it was found to check, in a
+ * function whose result type is the type `name`, `d`, of `exits`; the inference variables are as
+ * `before` has them. */
+private tried_operand(c: *Checker, value: &Expr, wanted: &Type, d: usize, name: string, exits: Buf[&Type], before: Buf[Option[&Type]]) -> (&TExpr, OperandOutcome)
+    val start = check_mark(c)
+    if *wanted is Unit then return with_way_out(c, value, check_expr(c, value, None), Alone, d, name, exits, None, start)
     val alone = muted_check(c, value, None)
     if alone is Some(t)
         val success = data_arguments(c, t.ty, d) match
             Some(xs) -> xs[0]
-            None -> return t
-        if suits(c, success, wanted) then return with_way_out(c, value, t, d, name, exits, Some(wanted), start)
+            None -> return (t, OperandOutcome(Alone, false, None, None, true))
+        if suits(c, success, wanted) then return with_way_out(c, value, t, Alone, d, name, exits, Some(wanted), start)
     val middle = check_mark(c)
     val after = save_vars(c)
     if alone is Some(_) then reset_vars(c, before)
-    var hinted: Buf[&Type] = buf()
-    hinted.push(wanted)
-    if exits.len() > 1 then hinted.push(fresh_var(c))
-    val hint: &Type = Data(d, name, hinted)
+    val hint = operand_hint(c, wanted, d, name, exits)
     if muted_check(c, value, Some(hint)) is Some(t)
         val serves = data_arguments(c, t.ty, d) match
             Some(xs) -> alone is None || suits(c, xs[0], wanted)
             None -> alone is None
         if serves
             drop_check(c, start, middle)
-            return with_way_out(c, value, t, d, name, exits, Some(wanted), start)
+            return with_way_out(c, value, t, Hinted, d, name, exits, Some(wanted), start)
     drop_check(c, middle, check_mark(c))
+    val way: OperandWay = if alone is Some(_) then Unfit else Hinted
     alone match
-        // A value no literal type takes is said to be so where it is written.
-        Some(t) if literal_values(c, wanted) is None || c.muted > 0 ->
+        Some(t) if misfit_stays(c, wanted) ->
             reset_vars(c, after)
-            t
+            (t, OperandOutcome(way, false, None, None, false))
         _ ->
             drop_check(c, start, middle)
-            check_expr(c, value, Some(hint))
+            (check_expr(c, value, Some(hint)), OperandOutcome(way, false, None, None, false))
 
-/** The operand `typed` of a `?`, checked since `start`, or, where its errors do not convert to those of
- * the enclosing function, whose result type is the type `name`, `d`, of `exits`, the operand checked as
- * one with that function's errors, if it is one: `ensure(n > 0, "low")?` where the errors are the
- * literal type `"low" | "high"`. */
-private with_way_out(c: *Checker, value: &Expr, typed: &TExpr, d: usize, name: string, exits: Buf[&Type], wanted: Option[&Type], start: CheckMark) -> &TExpr
-    if exits.len() < 2 then return typed
+/** The operand `typed` of a `?`, checked `way` since `start`, or, where its errors do not convert to
+ * those of the enclosing function, whose result type is the type `name`, `d`, of `exits`, the operand
+ * checked as one with that function's errors, if it is one: `ensure(n > 0, "low")?` where the errors
+ * are the literal type `"low" | "high"`. With it, what was found. */
+private with_way_out(c: *Checker, value: &Expr, typed: &TExpr, way: OperandWay, d: usize, name: string, exits: Buf[&Type], wanted: Option[&Type], start: CheckMark) -> (&TExpr, OperandOutcome)
+    val at_once = way is Alone
+    val kept = (typed, OperandOutcome(way, false, None, None, at_once))
+    if exits.len() < 2 then return kept
     val passed = zonk(c, exits[1])
-    if has_unknowns(passed) || holds_error(passed) then return typed
+    if has_unknowns(passed) || holds_error(passed) then return kept
     val found = data_arguments(c, typed.ty, d) match
         Some(xs) -> xs
-        None -> return typed
+        None -> return kept
     val error = zonk(c, found[1])
-    if has_unknowns(error) || holds_error(error) || leaves_as(c, error, passed) then return typed
-    val success = wanted match
-        Some(w) -> w
-        None -> if has_unknowns(zonk(c, found[0])) then fresh_var(c) else zonk(c, found[0])
+    if has_unknowns(error) || holds_error(error) || leaves_as(c, error, passed) then return kept
+    val known = wanted match
+        Some(w) -> Some(w)
+        None -> if has_unknowns(zonk(c, found[0])) then None else Some(zonk(c, found[0]))
+    val success = known.unwrap_or(fresh_var(c))
     val middle = check_mark(c)
     val before = save_vars(c)
     var hinted: Buf[&Type] = buf()
@@ -32971,10 +33134,10 @@ private with_way_out(c: *Checker, value: &Expr, typed: &TExpr, d: usize, name: s
         if data_arguments(c, t.ty, d) is Some(xs)
             if suits(c, xs[0], success) && leaves_as(c, zonk(c, xs[1]), passed)
                 drop_check(c, start, middle)
-                return t
+                return (t, OperandOutcome(way, true, known, None, false))
     reset_vars(c, before)
     drop_check(c, middle, check_mark(c))
-    typed
+    (typed, OperandOutcome(way, false, None, None, false))
 
 /** Whether `?` passes an error of `error` on, or could but for a choice it reports, from a function
  * whose errors are `passed`. */
