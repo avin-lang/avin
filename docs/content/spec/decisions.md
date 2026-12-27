@@ -22613,7 +22613,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   consonant stands before the linker. WHY: the tables, `char`'s methods and `string.normalize` are
   of one version. ALTERNATIVES: staying at 17.0.0.
 
-- Proposed 2026-12-26 (branch `try-expected-type`; [the `?` operator](/spec/errors/#the--operator)):
+- Settled on the user's delegation 2026-12-26 (branch `try-expected-type`; [the `?` operator](/spec/errors/#the--operator)):
   **`?` expects of its operand's success value what is expected of it, after the operand has been
   checked by itself.** The operand is checked against the expected type only where it does not check
   alone, or its value is of no use as the type expected; the error type is left open, and the
