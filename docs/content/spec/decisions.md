@@ -7158,7 +7158,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Alternatives: the difference in lowering's state before and after each instance (state is keyed by
   the checker's indices, which an edit moves); a module's whole lowered program (a change anywhere
   in the module loses all of it).
-- Proposed 2026-12-27 (branch `lowered-cache-reach`): **The functions lowering makes, closure entries
+- Settled on the user's delegation 2026-12-27 (built on branch `lowered-cache-reach`): **The functions lowering makes, closure entries
   and bindings go on having no lowered entry** ([the instance cache](/compiler/#incremental-builds)).
   Measured on a program of 81,283 instances: the 36,266 with none are the equality, hash, display and
   debug functions of type records (31,000), the structural equality and hash, the bindings and the
