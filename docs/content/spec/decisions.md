@@ -20975,7 +20975,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   any other, so it goes wherever one is wanted, and `counts(k) += 1` counts from it. ALTERNATIVES: a
   wrapper class sharing the receiver's entries (another type, taken by no function over
   `mutable.Map`); setting the default on the receiver (a method named `with…` that changes it).
-- Proposed (2026-12-26, branch `find-program`; [finding a
+- Settled on the user's delegation 2026-12-28 (branch `find-program`; [finding a
   program](/spec/system-library/#finding-a-program)): **`process.findProgram(name) -> Option[string]`
   answers the file `Command(name)` and `exec(name, args)` run**, by the one search
   `sysl.process.find_program` and every start of Sysl's share: the entries of `PATH` in order, an
