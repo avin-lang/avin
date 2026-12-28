@@ -1,0 +1,42 @@
+// expect: exit 0
+// env: AVIN_GC_STRESS=1
+// stderr: actor numbers vary
+// A trap in the middle of an actor's loop, with references in the locals of every function on the
+// way: the stores made before it are seen by code outside, and the actors go on with whole values
+// while the frames that trapped are gone.
+import avin.actors.{ActorRef, Restart, spawn}
+import avin.threads.{Channel, Promise}
+import avin.time
+
+data Msg
+  Fill(n: int, at: int)
+  Ask(done: Promise[string])
+
+deep(n: int, words: Array[string], d: int) -> int
+  val held = s"h$n"
+  if n == 0 then return words.length / d
+  val r = deep(n - 1, words, d)
+  held.byteLength + r
+
+actor Filler(log: Channel[string]) receives Msg
+  val words = Array.fill(3, "-")
+
+  receive
+    Fill(n, at) ->
+      for i in 0..<words.length
+        words(i) = s"w$n$i"
+        log.send(words(i))
+        if i == at then words(0) = deep(4, words, 0).toString
+    Ask(done) -> done.complete(words.mkString(","))
+
+main()
+  val log = Channel[string](100)
+  val a = spawn(Filler(log), onFailure = Restart(10, time.hours(1)))
+  a.tell(Fill(1, 1))
+  a.tell(Fill(2, 9))
+  val p = Promise[string]()
+  a.tell(Ask(p))
+  println(p.future.await())
+  var out = ""
+  for _ in 0..<5 do out = out + log.receive().get + " "
+  println(out)

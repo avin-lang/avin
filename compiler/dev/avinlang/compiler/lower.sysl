@@ -390,6 +390,17 @@ private struct Lowering
      * that does of two types with numbers, by the pair of them (`pair_key`). */
     narrows: bool = false
     always_known: Map[usize, bool] = map()
+    /** A number for each method at each position a call goes through, by its key in `slot_receivers`. */
+    slot_numbers: Map[string, usize] = map()
+    /** How far `slot_used` has looked for a type with a number among a slot's receivers, by the slot's
+     * number and the type's (`pair_key`): how many of them the type is not, or `SlotReached`. */
+    slots_searched: Map[usize, usize] = map()
+    /** What `view_through` answers of a type with a number and a class or trait, by the pair of them. */
+    views: Map[usize, HeadView] = map()
+    /** What `settled` answers of the arguments of each class or trait type with a number. */
+    settled_args: Map[usize, bool] = map()
+    /** How many times `always_is_known` was asked. */
+    asked: usize = 0
 
 /** One pack of a variant with hidden type parameters at one instance of its type: the instance, the
  * hidden types, the layout of its fields at them, and its descriptor's index in `layout_made`'s
@@ -720,7 +731,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         l.own_keys.push(own_key(&l.keyer, keyed[l.own_keys.len()]))
         l.stored.push("")
         l.reused.push(false)
-    val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer))
+    val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer), l.asked)
     var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows, l.record_invariants)
     mir
 
@@ -1477,15 +1488,39 @@ private any_names_type_parameter(items: Buf[&Type]) -> bool
         if names_type_parameter(item) then return true
     false
 
+/** What `slots_searched` holds of a type that is one of a slot's receivers. */
+private const SlotReached: usize = 0xffffffff
+
 /** Whether a call through `position` of a method table reaches the method `name` on an object of type
  * `t`: one of that method whose receiver's static type `t` has. Different traits' methods may share
  * a position in different types' tables, so the name tells them apart. */
 private slot_used(l: *Lowering, position: usize, name: string, t: KnownType) -> bool
-    val receivers = l.slot_receivers.get(s"$position $name") match
+    val slot = s"$position $name"
+    val receivers = l.slot_receivers.get(slot) match
         Some(rs) -> rs
         None -> return false
-    for receiver in receivers
-        if always_is_known(l, t, receiver) then return true
+    val id = t.id match
+        Some(id) -> id
+        None ->
+            for receiver in receivers
+                if always_is_known(l, t, receiver) then return true
+            return false
+    // A slot only gains receivers, at the end, and whether a type is one of them never changes, so a
+    // table made again asks only about those recorded since.
+    val number = l.slot_numbers.get(slot) match
+        Some(n) -> n
+        None ->
+            val n = l.slot_numbers.len()
+            l.slot_numbers.put(slot, n)
+            n
+    val key = pair_key(number, id)
+    val from = l.slots_searched.get(key).unwrap_or(0)
+    if from == SlotReached then return true
+    for i in from..<receivers.len()
+        if always_is_known(l, t, receivers[i])
+            l.slots_searched.put(key, SlotReached)
+            return true
+    if receivers.len() > from then l.slots_searched.put(key, receivers.len())
     false
 
 /** Records a call through `position` of a method table, of the method `name`, on a receiver of static
@@ -3574,8 +3609,76 @@ value_always_is(f: Conformances, from: &Type, to: &Type) -> bool
     if !held_as_reference(f.narrowing, from) then return false
     same_type(view_as(f, from, to), to)
 
+/** How a value of one type is seen as an instance of a class or trait. */
+private enum HeadView
+    /** As this instance, which has every type that is an instance of the class or trait that a value of
+     * the type itself has, and no other. */
+    Through(view: KnownType)
+    /** As none: it has no type that is an instance of the class or trait. */
+    Never
+    /** The question is to be asked of the type itself. */
+    Itself
+
+/** How a value of type `t` is seen as an instance of the class or trait `head`, remembered.
+ * `value_always_is` of a class or data type sees it as one instance of `head` and compares the
+ * arguments, so it answers of that instance as it does of `t`. It is asked of `t` itself where `t` is an
+ * instance of `head`, where the instance is seen as another, and where either names a ranged or predicate
+ * type, which `narrow_always_is` looks into. */
+private view_through(l: *Lowering, t: KnownType, head: usize) -> HeadView
+    val id = t.id match
+        Some(id) -> id
+        None -> return Itself
+    val key = pair_key(id, head)
+    if l.views.get(key) is Some(known) then return known
+    val view = view_worked(l, t, head)
+    l.views.put(key, view)
+    view
+
+private view_worked(l: *Lowering, t: KnownType, head: usize) -> HeadView
+    *t.ty match
+        Class(k, _, _) -> if k == head then return Itself
+        Data(_, _, _) -> ()
+        _ -> return Itself
+    if l.narrows && names_narrow(l, t.ty) then return Itself
+    val f = lowering_conformances(l)
+    val up = viewed_ancestor(f, t.ty, head) match
+        Some(up) -> up
+        None -> return Never
+    if l.narrows && names_narrow(l, up) then return Itself
+    val again = viewed_ancestor(f, up, head) match
+        Some(again) -> again
+        None -> return Itself
+    if !same_type(again, up) then return Itself
+    val view = known_type(l, up)
+    if view.id is None then Itself else Through(view)
+
+/** Whether `t`, a class or trait type with a number, has only `settled` arguments, remembered. */
+private has_settled_args(l: *Lowering, t: KnownType) -> bool
+    val id = t.id match
+        Some(id) -> id
+        None -> return false
+    if l.settled_args.get(id) is Some(known) then return known
+    val answer = *t.ty match
+        Class(_, _, args) -> all_settled(l.program.classes, args)
+        _ -> false
+    l.settled_args.put(id, answer)
+    answer
+
+/** Whether one class or trait type is another of the same class or trait, of the numbers of two whose
+ * arguments are all settled. */
+private same_number(a: KnownType, b: KnownType) -> bool = a.id.unwrap() == b.id.unwrap()
+
 /** `always_is` of two types with their numbers, remembered. */
 private always_is_known(l: *Lowering, from: KnownType, to: KnownType) -> bool
+    l.asked += 1
+    if *to.ty is Class(head, _, _) && !(l.narrows && takes_narrow(l, to.ty))
+        view_through(l, from, head) match
+            Never -> return false
+            Through(view) -> return if has_settled_args(l, view) && has_settled_args(l, to) then same_number(view, to) else always_is_kept(l, view, to)
+            Itself -> ()
+    always_is_kept(l, from, to)
+
+private always_is_kept(l: *Lowering, from: KnownType, to: KnownType) -> bool
     if !l.narrows then return l.memo.always_is(lowering_conformances(l), from, to)
     var key: Option[usize] = None
     if from.id is Some(a)
@@ -4182,7 +4285,7 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
             holding[p].push(d)
     var answered: Map[usize, usize] = map()
     var answers: Buf[DispatchAnswer] = buf()
-    var held_groups: Map[usize, Buf[HeldMethod]] = map()
+    var held_groups: Map[usize, HeldGroup] = map()
     for call in l.dispatches
         val head = *call.receiver match
             Class(k, _, _) -> k
@@ -4206,18 +4309,46 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
             Some(found) -> found
             None ->
                 var made: Buf[HeldMethod] = buf()
+                var views: Buf[KnownType] = buf()
+                var settled_views: Buf[bool] = buf()
+                var view_index: Map[usize, usize] = map()
                 val holders: Buf[usize] = if call.position < holding.len() then holding[call.position] else buf()
                 for d in holders
                     val g = l.descriptors[d].methods[call.position].unwrap()
                     val t = types[d].ty
                     if *t is Class(_, _, _) || *t is Data(_, _, _)
-                        if l.memo.ancestor(f, types[d], head) is Some(_) then made.push(HeldMethod(d, g, true))
-                    else made.push(HeldMethod(d, g, false))
-                held_groups.put(group_key, made)
-                made
-        for held in group
+                        if l.memo.ancestor(f, types[d], head) is None then continue
+                        var at: Option[usize] = None
+                        if view_through(l, types[d], head) is Through(view)
+                            val id = view.id.unwrap()
+                            if view_index.get(id) is None
+                                view_index.put(id, views.len())
+                                views.push(view)
+                                settled_views.push(has_settled_args(l, view))
+                            at = view_index.get(id)
+                        made.push(HeldMethod(d, g, true, at))
+                    else made.push(HeldMethod(d, g, false, None))
+                val group = HeldGroup(made, views, settled_views)
+                held_groups.put(group_key, group)
+                group
+        // What is found of each of the group's views, asked once one is met: 0 not yet asked, 1 it is
+        // the receiver's type, 2 it is not.
+        var viewed: Buf[u8] = buf()
+        for _ in group.views do viewed.push(0u8)
+        val by_view = !(l.narrows && takes_narrow(l, receiver.ty))
+        val settled = has_settled_args(l, receiver)
+        for held in group.methods
             val g = held.function
-            if held.placed && !always_is_known(l, types[held.descriptor], receiver) then continue
+            if held.placed
+                var reaches = false
+                if by_view && held.view is Some(at)
+                    if viewed[at] == 0u8
+                        val view = group.views[at]
+                        val is = if settled && group.settled[at] then same_number(view, receiver) else always_is_known(l, view, receiver)
+                        viewed[at] = if is then 1u8 else 2u8
+                    reaches = viewed[at] == 1u8
+                else reaches = always_is_known(l, types[held.descriptor], receiver)
+                if !reaches then continue
             single match
                 Some(s) -> if s != g then many = true
                 None -> single = Some(g)
@@ -4241,11 +4372,22 @@ private struct NamedDescriptor
 private descriptor_before(a: NamedDescriptor, b: NamedDescriptor) -> bool = a.name < b.name
 
 /** A descriptor holding `function` at a position: of a type conforming to a call's class or trait,
- * where `placed`, or a boxed value's, which cannot be placed. */
+ * where `placed`, or a boxed value's, which cannot be placed. `view` is the place among its group's
+ * views of the instance its type is seen as (`view_through`), where it has one. */
 private struct HeldMethod
     descriptor: usize
     function: usize
     placed: bool
+    view: Option[usize]
+
+/** The descriptors holding a method at one position whose types conform to one class or trait, and the
+ * instances of it those types are seen as, each once: many types are one `Seq[int]`, and which
+ * receivers' types they have is decided by that alone. `settled` says which views have only settled
+ * arguments. */
+private struct HeldGroup
+    methods: Buf[HeldMethod]
+    views: Buf[KnownType]
+    settled: Buf[bool]
 
 /** What `dispatch_sites` found of the calls at one position on a receiver of type `receiver`. */
 private struct DispatchAnswer
@@ -8451,11 +8593,6 @@ private trap_unless_owner(l: *Lowering, a: Operand, at: Span)
     l.insts.push(Load(mine, OwnerWord))
     trap_if(l, compare(l, CmpNe, held, Value(mine)), ArrayForeign, at)
 
-// Marks the block being lowered as one the program rarely reaches, by a call to a runtime function
-// declared cold that does nothing: the optimizer lays such a block out of the hot path and weighs
-// the branch to it as almost never taken, as it does a trap's.
-private mark_cold(l: *Lowering) = l.insts.push(Call(None, Runtime("avin_rt_array_slow", l.signatures.plain(buf(), None)), buf()))
-
 // The length a moved array's length word `word` holds, in its bits 32 to 62, as an `int`.
 private moved_length(l: *Lowering, word: Operand) -> Operand
     val high = binary(l, MInt(64), OpLShr, word, ConstInt(64, 32))
@@ -8478,7 +8615,7 @@ private element_in_bounds(l: *Lowering, a: Operand, index: Operand, at: Span)
     val slow = new_block(l)
     val next = new_block(l)
     finish_into(l, Branch(outside, slow, next), slow)
-    mark_cold(l)
+    l.insts.push(Rare)
     trap_if(l, compare(l, CmpGe, word, ConstInt(64, 0)), "index out of range", at)
     trap_unless_owner(l, a, at)
     trap_if(l, compare(l, CmpUge, index, moved_length(l, word)), "index out of range", at)
@@ -8496,7 +8633,7 @@ private checked_length(l: *Lowering, a: Operand, at: Span) -> Operand
     val slow = new_block(l)
     val next = new_block(l)
     finish_into(l, Branch(moved, slow, next), slow)
-    mark_cold(l)
+    l.insts.push(Rare)
     trap_unless_owner(l, a, at)
     store(l, slot, Some(moved_length(l, word)))
     finish_into(l, Jump(next), next)
@@ -11015,8 +11152,9 @@ private any_rendering(l: *Lowering, name: string, entry: usize) -> MirFunction
 // implementation of the trait that declares `name`; where that implementation asks of a type argument
 // what it lacks, by the implementation at `Any` in its place, which renders each element by its own
 // type; where it is a data type that a field left without the trait, as its variant with each field
-// rendered by the field's own type; and otherwise as the type's name, or `<function>` for a function,
-// a partial function among them, or `Iterator[int]` for an iterator of the standard library's.
+// rendered by the field's own type; and otherwise as the type's name, or `<function>` for a function
+// value, a partial function a `match` makes among them, or `Iterator[int]` for an iterator of the
+// standard library's.
 private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
     val params = rendering_params(l, name)
     var operands: Buf[Operand] = buf()
@@ -11035,9 +11173,12 @@ private record_rendering(l: *Lowering, t: &Type, name: string) -> MirFunction
             call_instance(l, index, args, None)
         None if withdrawn_rendering(l, t, name) -> render_fields(l, t, name, operands)
         None ->
-            var function = *t is Function(_, _, _) || function_ancestor(l.program.classes, l.program.data, t) is Some(_)
-            if *t is Class(k, _, _)
-                if l.program.classes[k].made_for is Some(_) then function = true
+            // A program's class that is a function, as every `Map` is, is a class first, shown by its name.
+            // The core library's are what a `match` or a method made as a function value.
+            val function = *t match
+                Class(k, _, _) -> l.program.classes[k].made_for is Some(_) || l.program.classes[k].module_name == CoreModule && function_ancestor(l.program.classes, l.program.data, t) is Some(_)
+                Function(_, _, _) -> true
+                _ -> false
             val shown = if function then "<function>" else type_name(in_key_order(l.program, library_iterator(l, t).unwrap_or(t)))
             var args: Buf[Operand] = buf()
             args.push(string_constant(l, shown))
@@ -12093,6 +12234,7 @@ private write_inst(l: *Lowering, w: *EntryWriter, inst: Inst) -> bool
             w.word("kp")
             return write_operands(l, w, values)
         Publish -> w.word("pu")
+        Rare -> w.word("ra")
         Locate(at, _, _) ->
             // Kept counted from the start of the declaration the instance belongs to, as a trap
             // site is, so the place is found again where the declaration is now.
@@ -12179,6 +12321,7 @@ private read_inst(l: *Lowering, r: *EntryReader) -> Option[Inst]
             callee = Some(CFunction(symbol, params, result))
         return Some(Call(dest, callee?, read_operands(l, r)?))
     if tag == "pu" then return Some(Publish)
+    if tag == "ra" then return Some(Rare)
     if tag == "kp" then return Some(Keep(read_operands(l, r)?))
     if tag == "lo"
         val inside = r.flag()

@@ -1296,7 +1296,8 @@ constant, and holds NaN, the infinities and minus zero as C defines them.
   `Ok`. An out value is a scalar, a string, a handle (owned, unless the binding says `borrowed`) or a
   mirror. `out` and `inout` are written before the parameter's type, which is a pointer to what is
   answered, never to `const`. A C result that is not `void` is left out where the binding answers the
-  out values alone. Each is a slot in the call's frame, zero or null until C writes it; an `inout` one
+  out values alone: over a C function that answers an `int` status and has one `int` out value,
+  `-> int` is the out value, and `-> (int, int)` or `-> Result[int, int]` keeps the status. Each is a slot in the call's frame, zero or null until C writes it; an `inout` one
   holds the converted argument first, a string as a copy C may move the pointer into, and a handle is
   never passed `inout` ([proposed](/spec/decisions/#proposed)). A handle answered through an out
   pointer keeps what the call `keeps:` where the C result is no handle.

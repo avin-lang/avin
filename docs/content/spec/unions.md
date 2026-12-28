@@ -220,7 +220,10 @@ The same holds for collection literals, generic calls and lambdas: `[1, "two"]` 
 Inference does **carry** a union it is given. A value already of a union type gives it as any type
 is given: `val u2 = u` is an `int | string`, `Some(u)` an `Option[int | string]`, and `id(u)` takes
 `T = int | string`. Where a union and one of its members meet, they join to the union, as a class
-and its superclass join to the superclass: `if c then u else 3` is an `int | string`.
+and its superclass join to the superclass: `if c then u else 3` is an `int | string`. So do two
+arguments of one type parameter and the elements of a collection literal, whichever is written
+first: with `book(n)` a `Result[int, Used | Gone]`, `assertEq(book(3), Err(Used(3)))` compares two
+of those, and `[Err(Used(3)), book(3)]` holds two.
 
 A type parameter that is a member of a union in a parameter's type takes what the argument leaves
 over once the other members are taken out:

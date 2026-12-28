@@ -42,7 +42,8 @@ main()
   `val`, `var`, `while` and `yield`. Each either follows a complete operand on its line (`x is T`,
   `a mod b`, `Base(x) derives Eq`), or begins an operand (`not done`), or
   begins a statement, a binding or a member where a line could also be an expression, or is a
-  value. `end` and `self` have rules of their own.
+  value. `self` has rules of its own, and `end` is an ordinary name, except where it starts a line
+  with a name after it: there it closes a form (`end if`, `end f`).
 - **`as` names something differently, and converts nothing**: it renames in an
   [import](#visibility-and-modules) or an export (`import a.b.{c as d}`), and introduces the pattern of a
   [`select`](/spec/threads/#select) arm (`ch.receive() as Some(v) -> …`). After any other value it is an
@@ -200,7 +201,8 @@ their parameter types differ. A call chooses among them by its arguments:
 - When more than one candidate remains, the most specific wins: the one whose every parameter type
   conforms to the corresponding parameter type of each other. A call with no candidate, or with no
   single most specific one, is an error that lists the overloads, except that an integer literal
-  breaks a tie in favour of its own type (below).
+  breaks a tie in favour of its own type (below). A call whose argument uses a name that is not
+  defined is reported for that name alone, since no overload could take the argument.
 - Overloads must differ in their parameter types; differing only in result type or parameter names
   is an error. Where a default argument makes two overloads accept the same call, the one the call
   fills without a default is chosen; where both need one, the call is ambiguous (below).
