@@ -42,7 +42,8 @@ main()
   `val`, `var`, `while` and `yield`. Each either follows a complete operand on its line (`x is T`,
   `a mod b`, `Base(x) derives Eq`), or begins an operand (`not done`), or
   begins a statement, a binding or a member where a line could also be an expression, or is a
-  value. `end` and `self` have rules of their own.
+  value. `self` has rules of its own, and `end` is an ordinary name, except where it starts a line
+  with a name after it: there it closes a form (`end if`, `end f`).
 - **`as` names something differently, and converts nothing**: it renames in an
   [import](#visibility-and-modules) or an export (`import a.b.{c as d}`), and introduces the pattern of a
   [`select`](/spec/threads/#select) arm (`ch.receive() as Some(v) -> …`). After any other value it is an
