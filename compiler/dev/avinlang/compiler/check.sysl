@@ -30011,7 +30011,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
                 if operand_conversion(c, op, l, r, compound_spelling(spelling)) is Some((operand, hint))
                     c.note(unit_of(c), operand, s"$what; $hint")
                 else
-                    c.note(unit_of(c), at, what + real_beside_decimal(c, l, r))
+                    c.note(unit_of(c), at, what + real_decimal_hint(c, op, l, r))
                 return TExpr(at, ErrorType, UnitConst)
             if !operator_conforms(c, at, spelling, zonk(c, l.ty), om.trait_name) then return TExpr(at, ErrorType, UnitConst)
             return TExpr(at, zonk(c, l.ty), Arith(op, l, r, op_at))
@@ -30035,7 +30035,7 @@ private operate(c: *Checker, at: Span, op_at: Span, op: BinaryOp, spelling: stri
         if operand_conversion(c, op, l, r, compound_spelling(spelling)) is Some((operand, hint))
             c.note(unit_of(c), operand, s"$what; $hint")
         else
-            c.note(unit_of(c), at, what + real_beside_decimal(c, l, r) + union_operand_hint(c, l.ty, r.ty) + char_operand_hint(c, l.ty, r.ty))
+            c.note(unit_of(c), at, what + real_decimal_hint(c, op, l, r) + union_operand_hint(c, l.ty, r.ty) + char_operand_hint(c, l.ty, r.ty))
         return TExpr(at, ErrorType, UnitConst)
     val bitwise = op is BitAnd || op is BitOr || op is BitXor || shift_operator(op)
     val arithmetic = op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder || op is Modulo
@@ -30266,19 +30266,32 @@ private width_conversion(c: *Checker, l: &TExpr, r: &TExpr, fixed: bool) -> Opti
 private operand_conversion(c: *Checker, op: BinaryOp, l: &TExpr, r: &TExpr, fixed: bool) -> Option[(Span, string)]
     if width_conversion(c, l, r, fixed) is Some(found) then return Some(found)
     if op is Add || op is Subtract || op is Multiply || op is Divide || op is Remainder || op is Modulo then return number_conversion(c, l, r, fixed)
+    // `div` is defined on neither `real` nor `BigDecimal`, so no conversion to one gives it.
+    if op is FloorDivide && !(fractional_number(c, l) || fractional_number(c, r)) then return number_conversion(c, l, r, fixed)
     None
+
+// Whether `e` is a `real` or a `BigDecimal`, which `div` is not defined on.
+private fractional_number(c: *Checker, e: &TExpr) -> bool = *zonk(c, e.ty) is Real || big_decimal_type(c, zonk(c, e.ty))
+
+// `real_beside_decimal` for the operands of `op`: a `real` and a `BigDecimal` have no `div` once they are
+// one type either.
+private real_decimal_hint(c: *Checker, op: BinaryOp, l: &TExpr, r: &TExpr) -> string
+    if op is FloorDivide && fractional_number(c, l) && fractional_number(c, r) then return "; `div` is defined on neither, whose division is `/`"
+    real_beside_decimal(c, l, r)
 
 /** The conversion that joins a `real` with a `BigInt` or a `Rational`, or a `Rational` with a
  * `BigDecimal`, as `width_conversion` answers. A `BigInt` or a `Rational` becomes a `real`, and a
- * `BigDecimal` a `Rational`, which holds it exactly. Where `fixed`, the right operand becomes the left
- * one's type whatever it loses, which the hint says. A `real` beside a `BigDecimal` whose type may
- * change is `real_beside_decimal`'s. */
+ * `BigDecimal` a `Rational`, which holds it exactly. A `byte` beside any of the three becomes an `int`,
+ * which each takes. Where `fixed`, the right operand becomes the left one's type whatever it loses,
+ * which the hint says. A `real` beside a `BigDecimal` whose type may change is `real_beside_decimal`'s. */
 private number_conversion(c: *Checker, l: &TExpr, r: &TExpr, fixed: bool) -> Option[(Span, string)]
     val x = zonk(c, l.ty)
     val y = zonk(c, r.ty)
     if *x is Real && (big_int_type(c, y) || rational_type(c, y) || fixed && big_decimal_type(c, y)) then return Some((r.span, to_real_hint(c, r)))
     if rational_type(c, x) && big_decimal_type(c, y) then return Some((r.span, to_rational_hint(c, r)))
+    if *y is Byte && big_number(c, x) then return Some((r.span, conversion_hint(c, r, Int(32))))
     if !fixed
+        if *x is Byte && big_number(c, y) then return Some((l.span, conversion_hint(c, l, Int(32))))
         if *y is Real && (big_int_type(c, x) || rational_type(c, x)) then return Some((l.span, to_real_hint(c, l)))
         if big_decimal_type(c, x) && rational_type(c, y) then return Some((l.span, to_rational_hint(c, l)))
         return None
@@ -30286,6 +30299,14 @@ private number_conversion(c: *Checker, l: &TExpr, r: &TExpr, fixed: bool) -> Opt
         val text = operand_text(c, r.span, "x")
         if big_int_type(c, x) then return Some((r.span, s"write `BigDecimal.fromRealExact($text).toBigInt` (its whole part, toward zero)"))
         if rational_type(c, x) then return Some((r.span, s"write `Rational(BigDecimal.fromRealShortest($text).toString)` (its shortest decimal) or `Rational(BigDecimal.fromRealExact($text).toString)` (its exact binary value)"))
+    val whole = receiver_text(c, r.span, "x")
+    if *x is Int(width) && (width == 32 || width == 64)
+        val method = if width == 32 then "toInt" else "toLong"
+        if big_int_type(c, y) then return Some((r.span, s"write `$whole.$method` (which stops the program where it does not fit)"))
+        if big_decimal_type(c, y) then return Some((r.span, s"write `$whole.$method` (its whole part, toward zero, which stops the program where it does not fit)"))
+        if rational_type(c, y) then return Some((r.span, s"write `$whole.truncate.$method` (its whole part, toward zero, which stops the program where it does not fit)"))
+    if big_int_type(c, x) && big_decimal_type(c, y) then return Some((r.span, s"write `$whole.toBigInt` (its whole part, toward zero)"))
+    if big_int_type(c, x) && rational_type(c, y) then return Some((r.span, s"write `$whole.truncate` (its whole part, toward zero)"))
     if big_decimal_type(c, x) && rational_type(c, y)
         // The operand is written twice, so only one with no call in it is filled in.
         val text = operand_text(c, r.span, "")
@@ -30294,6 +30315,9 @@ private number_conversion(c: *Checker, l: &TExpr, r: &TExpr, fixed: bool) -> Opt
         val named = if plain then "" else ", with `q` the `Rational`"
         return Some((r.span, s"write `BigDecimal($q.numerator) / $q.denominator`$named (its quotient to 34 significant digits)"))
     None
+
+// Whether `t` is a `BigInt`, a `BigDecimal` or a `Rational`.
+private big_number(c: *Checker, t: &Type) -> bool = big_int_type(c, t) || big_decimal_type(c, t) || rational_type(c, t)
 
 // How to write `operand`, a number of the library, as a `real`.
 private to_real_hint(c: *Checker, operand: &TExpr) -> string
