@@ -38,7 +38,7 @@
 #      hello program, which must link the shipped runtime rather than build one; run a program that
 #      reaches a Sysl binding, which builds its shims into the cache; `avin new` a package and
 #      `avin test` it; and `avin lsp` answering `initialize`
-#   7. write the formula with this version and sha256 into `<out>/avin.rb`, and print what is left
+#   7. write the formula with this version, sha256 and least Sysl into `<out>/avin.rb`, and print what is left
 #
 # **Memory.** A build of the compiler takes gigabytes. `AVIN_RELEASE_SLOT=<script>` names a wrapper
 # every build is run through, as `zsh <script> <dir> <command...>`, so a release waits its turn rather
@@ -413,9 +413,14 @@ template=$repo/packaging/homebrew/avin.rb
 text=$(< $template)
 text=${text/'version "0.0.0"'/"version \"$version\""}
 text=${text/'sha256 "SHA256"'/"sha256 \"$sha\""}
+# The least Sysl is the one the runtime's package names.
+least_sysl=$(sed -nE 's/.*[ ,{]sysl = "([0-9.]+)".*/\1/p' $repo/runtime/sysl.hocon)
+[[ $least_sysl == <->.<->.<-> ]] || die "runtime/sysl.hocon names no least Sysl"
+text=${text/'MINIMUM_SYSL = "SYSL"'/"MINIMUM_SYSL = \"$least_sysl\""}
 print -r -- $text > $formula
-grep -qF "version \"$version\"" $formula && grep -qF "sha256 \"$sha\"" $formula ||
-    die "the formula template at $template has no 'version \"0.0.0\"' or no 'sha256 \"SHA256\"' to fill in"
+grep -qF "version \"$version\"" $formula && grep -qF "sha256 \"$sha\"" $formula &&
+    grep -qF "MINIMUM_SYSL = \"$least_sysl\"" $formula ||
+    die "the formula template at $template lacks 'version \"0.0.0\"', 'sha256 \"SHA256\"' or 'MINIMUM_SYSL = \"SYSL\"' to fill in"
 
 say ""
 say "== done: $tarball"

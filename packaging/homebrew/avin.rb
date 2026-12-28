@@ -2,7 +2,7 @@ class Avin < Formula
   desc "Natively compiled, garbage-collected application language"
   homepage "https://github.com/avin-lang/avin"
   # `scripts/release.sh <version>` writes this file into its output directory with the version and
-  # the tarball's sha256 filled in; that copy is the one that goes into the tap.
+  # the tarball's sha256 and the least Sysl filled in; that copy is the one that goes into the tap.
   version "0.0.0"
   license "ISC"
 
@@ -41,10 +41,11 @@ class Avin < Formula
   # members of a process group and the children of a process from Sysl 0.9.10. Sysl 0.20 made
   # `to_string` need `Display`, `print` print no newline, and `Cli` `Options`, and Sysl 0.21 tells a
   # pointer that is only read, `*const T`, from one that writes: `as_ptr` answers the first and
-  # `as_mut_ptr` the second. The least version is the oldest Avin is tested with, and the one the
+  # `as_mut_ptr` the second. `process.findProgram` is `sysl.process.find_program`, from Sysl 0.25.
+  # The least version is the oldest Avin is tested with, and the one the
   # runtime's package names; the collector it links is gc 0.6.1.
   # A dependency cannot name a least version, so it is checked here.
-  MINIMUM_SYSL = "0.24.2".freeze
+  MINIMUM_SYSL = "SYSL".freeze
 
   def install
     sysl = Formula["sysl-lang/tap/sysl"]
