@@ -22837,3 +22837,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   is nested in overloaded calls. WHY: no overload could take the argument, so `no overload of …` beside it
   says nothing more, and correcting the name may leave nothing wrong. ALTERNATIVES: report both, which
   adds an error at each level around the name and lists overloads the reader need not look at.
+- Settled by the user 2026-12-28 ([`avin.random`](/spec/system-library/#avinrandom)): **`Random` has `copy()`, an
+  independent generator at the same point**, the normal value kept for the next `nextGaussian` included.
+  WHY: a program that tries something and undoes it has to put its generator back, and counting draws to
+  repeat them fails, since a draw may take several steps. ALTERNATIVES: `snapshot` and `restore`, two
+  names and a type for what a copy does; a public state, which fixes the algorithm in the interface.

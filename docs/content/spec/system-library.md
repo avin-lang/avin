@@ -2381,6 +2381,7 @@ and in every release; `Random()` is seeded by the platform, differently each tim
 | `chooseWeighted(weights: Seq[real]) -> int` | An index, with probability proportional to its weight; a zero weight is never chosen. An empty sequence, a negative, NaN or infinite weight, and weights whose sum is zero or overflows trap. |
 | `chooseWeighted[T](pairs: Seq[(T, real)]) -> T` | The first of a pair, chosen by the second as above. |
 | `setSeed(seed: long)` | Starts the generator again as `Random(seed)` would. |
+| `copy() -> Random` | An independent generator at the same point: both give the same numbers from here on. |
 
 **Repeated draws from one distribution use `Weighted`.** `Weighted(pairs)` keeps the running totals
 of the weights, built once with the same checks, and `sample(rng)` draws an item by binary search, in
