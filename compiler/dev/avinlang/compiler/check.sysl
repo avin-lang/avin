@@ -28373,16 +28373,19 @@ private literal_parts(c: *Checker, exprs: Buf[&Expr], want: &Type, what: string)
             None -> Some(t.ty)
             Some(so_far) -> join(c, so_far, t.ty) match
                 Some(j) -> Some(j)
-                None ->
-                    no_common_type(c, exprs, checked, k, so_far, t.ty, s"the $what of a map literal need a common type")
-                    Some(ErrorType)
+                None -> union_join(c, so_far, t.ty) match
+                    Some(j) -> Some(j)
+                    None ->
+                        no_common_type(c, exprs, checked, k, so_far, t.ty, s"the $what of a map literal need a common type")
+                        Some(ErrorType)
     for t in checked
         typed.push(t.unwrap())
     if agreed is Some(t) then unify(c, want, t)
     // A part of a narrower reference type is the agreed type as it is.
     val agreed_type = zonk(c, want)
     var out: Buf[&TExpr] = buf()
-    for t in typed
+    for part in typed
+        val t = as_union(c, part, agreed_type)
         val same = same_type(zonk(c, t.ty), agreed_type) || *t.ty is Nothing || *t.ty is ErrorType
         out.push(if same then t else TExpr(t.span, agreed_type, t.kind))
     out
@@ -28442,9 +28445,11 @@ private agreed_elements(c: *Checker, items: Buf[&Expr], element: &Type, default_
             None -> Some(t.ty)
             Some(so_far) -> join(c, so_far, t.ty) match
                 Some(j) -> Some(j)
-                None ->
-                    no_common_type(c, items, checked, k, so_far, t.ty, "the elements of a collection literal need a common type")
-                    Some(ErrorType)
+                None -> union_join(c, so_far, t.ty) match
+                    Some(j) -> Some(j)
+                    None ->
+                        no_common_type(c, items, checked, k, so_far, t.ty, "the elements of a collection literal need a common type")
+                        Some(ErrorType)
     var typed: Buf[&TExpr] = buf()
     for t in checked
         typed.push(t.unwrap())
@@ -28463,8 +28468,14 @@ private agreed_elements(c: *Checker, items: Buf[&Expr], element: &Type, default_
             // `(?, Animal)`.
             if !fits(c, t, element) then unify(c, element, ErrorType)
         else unify(c, element, t)
+        for i in 0..<typed.len()
+            typed[i] = as_union(c, typed[i], t)
     elif failed then unify(c, element, ErrorType)
     typed
+
+/** `part` as the type `agreed` that it and the values beside it agree on, where that is a union: one of
+ * its members is made the union, as a branch beside a union is. */
+private as_union(c: *Checker, part: &TExpr, agreed: &Type) -> &TExpr = if *zonk(c, agreed) is Union(_) then inject(c, part, agreed) else part
 
 /** Whether a value of type `t` fits the partly known type `known`, its open parts taking anything:
  * checked against a fresh copy, so `known` keeps its open parts. */
@@ -31272,6 +31283,7 @@ private joined(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
         if narrow_join(c, current, other) is Some(t) then return Some(t)
         if !held_as_reference(c.narrowing, current) || !held_as_reference(c.narrowing, other) then return None
         return joined(c, narrow_root(c, current), narrow_root(c, other))
+    if seen_as_union(c, current, zonk(c, b)) is Some(t) then return Some(t)
     if *current is Data(_, _, _) then return join_args(c, current, zonk(c, b))
     // Tuples whose parts' names differ agree on the tuple without them.
     if *plain(current) is Tuple(xs)
@@ -31297,6 +31309,15 @@ private joined(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
             None -> climbing = false
     val traits = shared_traits(c, start, zonk(c, b))
     if traits.len() == 1 then Some(traits[0]) else None
+
+/** The one of `a` and `b` that is a union the other is seen as with no conversion, one of its members or
+ * a union of some of them: the two agree on it, as a class and its superclass agree on the superclass.
+ * No union is formed that neither is. */
+private seen_as_union(c: *Checker, a: &Type, b: &Type) -> Option[&Type]
+    if has_unknowns(a) || has_unknowns(b) then return None
+    if *a is Union(_) && conforms(upcast(c, b, a), a) then return Some(a)
+    if *b is Union(_) && conforms(upcast(c, a, b), b) then return Some(b)
+    None
 
 /** The nearest type on both `a`'s and `b`'s chains of ranged and predicate bases, each chain starting
  * at the type itself: `Teen` and `int` agree on `int`, `Teen` and `Percent` on `Percent`, two ranged
