@@ -2094,7 +2094,8 @@ private fmt_flat_chain(f: *Fmt, branches: Buf[FmtBranch]) -> Buf[FmtBranch]
             chain.push(inner[i])
 
 /** The statement `a` to `b` at `indent`: in block form where it is a one-line form too wide for the
- * line, and broken by `fmt_render` otherwise. Whether it may end a line at a `->` is settled for it
+ * line, a binding with its value on the lines under it where `fmt_render_body_below` would put it there,
+ * and broken by `fmt_render` otherwise. Whether it may end a line at a `->` is settled for it
  * alone, as `fmt_render_continued` does. */
 private fmt_render_statement(f: Fmt, a: usize, b: usize, indent: usize, out: *Buf[string])
     if indent + fmt_width(fmt_flat(f, a, b)) > f.width
@@ -2102,6 +2103,10 @@ private fmt_render_statement(f: Fmt, a: usize, b: usize, indent: usize, out: *Bu
         if branches.len() > 0
             fmt_render_block_form(f, branches, indent, out)
             return
+        // A binding's value goes on the line under it as it does where the source gave the binding a
+        // line of its own.
+        val value = if f.toks[a].text == "return" then 0usize else fmt_value_in(f, a, b)
+        if value > 0 && value < b && !fmt_opens_inside(f, value, b) && fmt_render_below(f, a, value, b, indent, value, false, out) then return
     var g = f
     g.opens = true
     var laid: Buf[string] = buf()
@@ -2230,6 +2235,10 @@ private fmt_in_match_block(f: Fmt, l: usize) -> bool
         if ln.level < level then return ln.end > 0 && f.toks[ln.end - 1].text == "match"
     false
 
+// Whether the body `s` to `b` is a collection literal or a tuple, which breaks inside its brackets.
+private fmt_opens_inside(f: Fmt, s: usize, b: usize) -> bool =
+    is_opener(f.toks[s].text) && fmt_operator_cuts(f, s, b, false).len() == 0
+
 /** The head line `l` with its body on the lines under it, a block level in, where the line is too wide
  * and that keeps every list whole: the line up to the body (through its `=` or `->`) fits and holds
  * no list the source broke one item per line, and the body fits on a line of its own, or is a one-line
@@ -2240,16 +2249,17 @@ private fmt_render_body_below(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     val s = fmt_body_start(f, l, clause)
     // A body that is a collection literal or a tuple breaks inside its brackets, the opening one
     // after the `=`: its items are data, not a call's arguments. One followed by an operator is an operand.
-    if s == 0 || is_opener(f.toks[s].text) && fmt_operator_cuts(f, s, ln.end, false).len() == 0 then return false
-    val a = ln.first
-    val b = ln.end
-    val indent = ln.indent
+    if s == 0 || fmt_opens_inside(f, s, ln.end) then return false
+    fmt_render_below(f, ln.first, s, ln.end, ln.indent, fmt_value_start(f, l), fmt_in_match_block(f, l), out)
+
+/** The statement `a` to `b` at `indent` with its body, which starts at `s`, on the lines under it, as
+ * `fmt_render_body_below` says. `value_from` is where its value starts when it may go on in
+ * continuation lines, or 0, and `arm` says it is an arm of a `match` block. */
+private fmt_render_below(f: Fmt, a: usize, s: usize, b: usize, indent: usize, value_from: usize, arm: bool, out: *Buf[string]) -> bool
     if indent + fmt_width(fmt_flat(f, a, b)) <= f.width then return false
     // An arm's pattern is one line wherever it fits one (see `fmt_render_arm`), a list in it joined.
-    val arm = fmt_in_match_block(f, l)
     val head = fmt_flat(f, a, s)
     if indent + fmt_width(head) > f.width || !arm && fmt_broken_list(f, a, s) is Some(_) then return false
-    val value_from = fmt_value_start(f, l)
     val forms = fmt_one_line_branches(f, s, b).len() > 0
     if value_from > 0 && !forms
         var broken: Buf[string] = buf()
