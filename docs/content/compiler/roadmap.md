@@ -843,7 +843,8 @@ on its own, in this order:
    function declaring the value, a call of which makes another. Both report through
    `report_lazy_chain`, worded as the module-level check. `check_sure_lazy_cycles` follows only the
    code every evaluation runs, and so into the lambdas an initializer calls itself and, for a
-   `static lazy val`, the methods it calls (`tests/reject/lazy_called_lambda_cycles.avin`;
+   `static lazy val`, the methods it calls (`tests/reject/lazy_called_lambda_cycles*.avin`,
+   `static_lazy_val_cycle_reached.avin`;
    `tests/run/lazy_not_its_own.avin` holds what must stay accepted). Threads waiting for one another
    through lazy values trap (`tests/run/lazy_threads_circle_trap.avin`, `lazy_begin` in
    `sync.sysl`). Tests:
