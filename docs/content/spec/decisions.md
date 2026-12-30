@@ -7917,7 +7917,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   converts, and such a call read the one layout as the other. *Alternatives*: refusing the value
   itself too (a number at the head of a `List[Any]` is what `::` is for); rebuilding the collection (an
   allocation and a copy nothing in the source shows).
-- Proposed 2026-12-30 (branch `union-inside`; [making a union value](/spec/unions/#making-a-union-value)): **a
+- Settled on the user's delegation 2026-12-30 (built on branch `union-inside`; [making a union value](/spec/unions/#making-a-union-value)): **a
   value being made takes a union with a scalar member inside its type from wherever the expected type
   says it.** The expected type decides a call's type arguments where the call yields a subtype of it
   (`Iterable[int | string]` from `ints.map(x -> x)`); an argument of an overloaded call, checked by itself to
@@ -7927,7 +7927,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   a union, so no program means anything else. *Why*: no value exists yet, so there is no copy to
   hide. *Alternatives*: a supertype deciding every type argument (an `Iterable[Any]` would make a
   `Vector[Any]` where a `Vector[string]` is made, which a type pattern can tell).
-- Proposed 2026-12-30 (branch `union-inside`): **a value already made stays refused where a type holding a union
+- Settled on the user's delegation 2026-12-30 (built on branch `union-inside`): **a value already made stays refused where a type holding a union
   with a scalar member is expected**, a tuple, an `Option` or a `Result` as much as a collection, and the
   error gives the expression that builds it again. *Why*: a tuple and a data value have no identity, so
   converting one would be sound, but it allocates where nothing in the source shows it, and `fits` would
