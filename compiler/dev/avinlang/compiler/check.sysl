@@ -521,6 +521,9 @@ struct BodyState
     givens: Buf[GivenLocal]
     /** What was found of the body's expressions checked on trial, by `span_key` (`Remembered`). */
     remembered: Map[string, Buf[Remembered]] = map()
+    /** Whether each call refused by itself checks with the expected type deciding its type arguments through
+     * a supertype (`apply_expecting`), by the scenes it was checked in, under its `span_key`. */
+    decided_calls: Map[string, Buf[DecidedCall]] = map()
 
 fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
 
@@ -33880,6 +33883,13 @@ struct Scene
     unknowns: usize
     state: SceneState
 
+/** A call of a function of type parameters `owner`, refused by itself in `scene`, and whether it checks
+ * there with the expected type deciding (`expected_decides`). */
+struct DecidedCall
+    owner: usize
+    scene: Scene
+    checks: bool
+
 struct SceneState
     expects: bool
     whole_names: bool
@@ -39657,7 +39667,14 @@ private apply_expecting(c: *Checker, at: Span, name_span: Span, s: Signature, wr
         Some(w) -> zonk(c, w)
         None -> return apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
     if !converted_inside(c, want) then return apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    // One met before in this scene is checked the one way, so nested calls do not multiply the checking.
     val unit = unit_of(c)
+    val key = span_key(unit, at)
+    val met = c.body.decided_calls.get(key)
+    if met is Some(calls)
+        val scene = call_scene(c, at, name_span, s, written_args, want)
+        for d in calls
+            if d.owner == s.owner && same_scene(d.scene, scene) then return if d.checks then apply_deciding(c, at, name_span, s, written_args, explicit, expected, written_checked) else apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
     val shown = c.units[unit].report.len()
     val reported = c.reported_count
     val muted_notes = c.muted_notes
@@ -39680,11 +39697,12 @@ private apply_expecting(c: *Checker, at: Span, name_span: Span, s: Signature, wr
     val passes = c.muted_notes == before && c.reported_count == seen && suits(c, second.result, want)
     c.muted = c.muted - 1
     c.muted_notes = before
-    if !passes
-        reset_vars(c, settled)
-        drop_check(c, middle, check_mark(c))
-        return first
-    reset_vars(c, saved)
+    reset_vars(c, if passes then saved else settled)
+    if !passes then drop_check(c, middle, check_mark(c))
+    var calls = c.body.decided_calls.get(key).unwrap_or(buf())
+    calls.push(DecidedCall(s.owner, call_scene(c, at, name_span, s, written_args, want), passes))
+    c.body.decided_calls.put(key, calls)
+    if !passes then return first
     drop_check(c, start, check_mark(c))
     c.muted_notes = muted_notes
     c.reported_count = reported
@@ -39696,6 +39714,16 @@ private apply_expecting(c: *Checker, at: Span, name_span: Span, s: Signature, wr
         kept += 1
     c.units[unit].report.items.truncate(kept)
     apply_deciding(c, at, name_span, s, written_args, explicit, expected, written_checked)
+
+/** The scene a call of `s` with `args` is checked in where `want` is expected of it: that of its arguments,
+ * with what its receiver, or the call it is part of, decided of its type arguments. */
+private call_scene(c: *Checker, at: Span, name_span: Span, s: Signature, args: Buf[Argument], want: &Type) -> Scene
+    var given: Buf[&Type] = buf()
+    given.push(want)
+    for t in s.known
+        given.push(t)
+    if s.receiver is Some(r) then given.push(r.ty)
+    scene_of(c, Expr(at, Call(Expr(name_span, Name(s.name)), args)), Some(Tuple(given)))
 
 /** `apply_once` with the expected type deciding through a supertype too (`expected_decides`). */
 private apply_deciding(c: *Checker, at: Span, name_span: Span, s: Signature, written_args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], written_checked: Buf[Option[&TExpr]]) -> AppliedCall
@@ -42241,9 +42269,9 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             return taken
         val before = save_vars(c)
         var held = *value.ty is Nothing || constrain(c, p, value.ty, open, true)
-        if !held && mentions_open(p, &undecided) && converted_inside(c, p)
+        if !held && mentions_open(p, &undecided) && converted_inside(c, p) && !holds_tagged_union(c, p)
             // Refused as it is, it is made again for what the arguments before it decided:
-            // `joined(anys, ints.map(x -> x))`.
+            // `joined(anys, ints.map(x -> x))`. A union so decided is expected of it from the start.
             var none: Buf[usize] = buf()
             reset_vars(c, before)
             unreported_argument(c, arg, p, &none) match
