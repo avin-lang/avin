@@ -1,0 +1,109 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// What a declaration costs to check does not depend on how much else the program declares: undoing a
+// trial goes through what the trial itself settled, and a derived impl finds its methods without
+// going through every other. The work is counted, not timed, as in `question_work_tests.sysl`.
+
+private checked_text(text: string) -> Checked
+    val tc = repository_toolchain()
+    val loaded = load_units(tc.library_dir(), single_file(source_of("test.avin", text)), false, src -> src) match
+        Ok(l) -> l
+        Err(m) -> panic(m)
+    check_program(loaded.units, loaded.root_module, false)
+
+private checked_well(text: string) -> Checked
+    val result = checked_text(text)
+    assert(!result.has_errors(), text + result.render())
+    result
+
+private const Tried: string = "pick(xs: Vector[int]) -> int = 1\n\npick(xs: Vector[string]) -> int = 2\n\ntake(x: Option[int]) -> int = 1\n\ntake(x: int) -> int = 2\n\nsame[T](x: T) -> T = x\n\nstep[T](x: T) -> Result[T, string] = Ok(x)\n\n"
+
+/** A program of `count` functions, each of the body `body`. */
+private repeated(count: usize, body: string) -> string
+    var out = str_builder()
+    out.push(Tried)
+    for i in 0..<count
+        out.push(s"go$i() -> $body\n\n")
+    out.push("main() = println(1)\n")
+    out.finish()
+
+/** Holds what each function of `body` undoes to a few variables, in a program of 10 and of 40. */
+private assert_undoes_its_own(body: string)
+    val none = checked_well(repeated(0, body)).writes_undone
+    val ten = checked_well(repeated(10, body)).writes_undone - none
+    val forty = checked_well(repeated(40, body)).writes_undone - none
+    assert(ten > 0, s"$body: nothing is tried")
+    assert(ten <= 10 * 200, s"$body: 10 functions undo $ten")
+    assert(forty <= ten * 4 + 40, s"$body: 10 functions undo $ten, 40 undo $forty")
+
+@test("undoing an overloaded call's trials goes through what they settled, not every variable of the program")
+overload_trials()
+    assert_undoes_its_own("int\n  var best = None\n  take(best)")
+    assert_undoes_its_own("int\n  var best = None\n  pick([take(best)])")
+
+@test("undoing the ways a `?`'s operand is tried goes through what they settled, not every variable of the program")
+question_trials()
+    assert_undoes_its_own("Result[long, string] = Ok(step(1)?)")
+    assert_undoes_its_own("Result[Option[long], string] = Ok(step(Some(1))?)")
+
+@test("a body first reached from a trial keeps its types once the trial is undone")
+bodies_reached_from_trials()
+    val _ = checked_well(Tried + "main()\n  println(pick([later(1).length]))\n  println(later(2).length + deeper(3).length)\n\nlater(n: int) = if n > 0 then [same(n)] else deeper(n)\n\ndeeper(n: int) = if pick([same(n)]) > 0 then [n] else []\n")
+
+@test("a function's lambdas and local functions name its own locals, where bodies are checked inside others")
+lambdas_in_bodies()
+    val text = Tried + "main()\n  val a = 1\n  val f = (x: int) -> x + a + later(x)\n  val b = 2\n  inner(y: int) -> int = y + b\n  println(f(1) + inner(2))\n\nlater(n: int) =\n  val c = 3\n  val g = (x: int) -> x + c\n  g(n)\n"
+    val program = checked_well(text).program.unwrap()
+    var lambdas = 0
+    for i in 0..<program.symbols.len()
+        val s = program.symbols[i]
+        if s.module_name == "" && s.root is Some(r)
+            lambdas += 1
+            assert(program.functions[i].locals.len() > 0, s.name)
+            assert_eq(program.functions[i].locals.len(), program.functions[r].locals.len(), s.name)
+    assert_eq(lambdas, 3)
+
+private const Describing: string = "trait Describe\n  describe() -> string\n\nimpl Describe for int\n  describe() -> string = s\"$self\"\n\nderive Describe for T\n  describe() -> string = T.walk(self, Describer(\"\")).text\n\ndata Describer(text: string)\n\nimpl ShapeVisitor for Describer\n  variant(v: VariantShape) -> Describer = Describer(v.name)\n\nimpl Describer\n  field[F: Describe](f: FieldShape, value: F) -> Describer = Describer(text + value.describe())\n\n"
+
+private describing(count: usize) -> string
+    var out = str_builder()
+    out.push(Describing)
+    for i in 0..<count
+        out.push(s"data D$i(n: int) derives Describe\n\nclass C$i(val n: int) derives Describe\n\n")
+    out.push("main() = println(1)\n")
+    out.finish()
+
+@test("a derived impl's methods are found without going through every method of the program")
+derived_methods()
+    val none = checked_well(describing(0)).functions_searched
+    val ten = checked_well(describing(10)).functions_searched - none
+    val forty = checked_well(describing(40)).functions_searched - none
+    assert(ten >= 20, s"10 data types and 10 classes search $ten")
+    assert(ten <= 20 * 50, s"10 data types and 10 classes search $ten")
+    assert(forty <= ten * 4 + 40, s"10 data types and 10 classes search $ten, 40 and 40 search $forty")
+
+@test("a function's lambdas are found without going through every function of the program")
+lambdas_of_functions()
+    val body = "int =\n  val f = (x: int) -> x + 1\n  f(1)"
+    val none = checked_well(repeated(0, body)).functions_searched
+    val ten = checked_well(repeated(10, body)).functions_searched - none
+    val forty = checked_well(repeated(40, body)).functions_searched - none
+    assert(ten >= 20, s"10 functions search $ten")
+    assert(ten <= 10 * 10, s"10 functions search $ten")
+    assert(forty <= ten * 4 + 40, s"10 functions search $ten, 40 search $forty")
+
+@test("a derivation refused is reported once, for data types and classes among others that derive the same")
+refused_derivations()
+    val result = checked_text(Describing + "data Good(n: int) derives Describe\n\nclass Fine(val n: int) derives Describe\n\ndata Bad(r: real) derives Describe\n\nclass Worse(val r: real) derives Describe\n\nmain() = println(1)\n")
+    var said: Buf[string] = buf()
+    for u in result.units
+        for k in 0..<u.report.len()
+            said.push(u.report.at(k).message)
+    assert_eq(said.len(), 2, result.render())
+    assert(said[0].contains("`Bad` cannot derive `Describe`"), said[0])
+    assert(said[1].contains("`Worse` cannot derive `Describe`"), said[1])

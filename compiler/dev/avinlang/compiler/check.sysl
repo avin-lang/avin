@@ -789,6 +789,24 @@ struct Unknown
     /** Whether a class body stopped part way left it, so undoing a trial it was reached from keeps it. */
     kept: bool = false
 
+/** The inference variables as they were at one moment (`save_vars`): how many there were, and how many
+ * `Checker.var_writes` there were then. The writes since say what each of them was, so taking one costs
+ * the same however many variables the program has. */
+struct SavedVars
+    count: usize
+    writes: usize
+
+/** What inference variable `id` was before it was given a type. */
+struct VarWrite
+    id: usize
+    was: Option[&Type]
+
+/** What the variables given a type since a `SavedVars` were given, and how many variables there were
+ * (`vars_since`): what goes back to a later moment once the earlier one has been gone back to. */
+struct LaterVars
+    count: usize
+    given: Buf[(usize, &Type)]
+
 /** What is set aside while a body is checked in the middle of another (`step_aside`). */
 struct SteppedAside
     in_trial: bool
@@ -797,7 +815,8 @@ struct SteppedAside
     whole_names: bool
     orphan_lambda: bool
     asked_call: Option[AskedCall]
-    vars: Buf[Option[&Type]]
+    /** The inference variables, where the body is reached from a trial. */
+    vars: Option[SavedVars]
     sendables: usize
     unknowns: usize
 
@@ -1198,6 +1217,20 @@ struct Checker
     forms_checked: usize = 0
     /** How many names were found not to be defined, by how deep in trials (`muted`) each was. */
     undefined_names: Buf[usize] = buf()
+    /** What each variable that some `SavedVars` counts was before each type it was given, in order: what
+     * undoing a trial goes back through. */
+    var_writes: Buf[VarWrite] = buf()
+    /** No `SavedVars` that can still be gone back to counts more variables than this, so giving a type
+     * to one made later needs no `VarWrite`. */
+    saved_vars: usize = 0
+    /** The local functions and lambdas of each top-level function, in order, among the first
+     * `roots_known` symbols (`local_functions_of`). */
+    rooted: Map[usize, Buf[usize]] = map()
+    roots_known: usize = 0
+    /** How many `VarWrite`s undoing trials has gone through. */
+    writes_undone: usize = 0
+    /** How many functions `register_derived_symbols` and `local_functions_of` went through. */
+    functions_searched: usize = 0
 
     note(*self, unit: usize, at: Span, message: string) = self.note_with(unit, at, message, self.chain_note)
 
@@ -1343,6 +1376,11 @@ struct Checked
     /** How many expressions the check went through, one it went through again counted again: what the
      * work of a check is measured by. */
     forms_checked: usize
+    /** How many types given to inference variables were gone through to undo trials. */
+    writes_undone: usize
+    /** How many functions were gone through to find the methods of the derived impls and the local
+     * functions of each function. */
+    functions_searched: usize
 
     has_errors(self) -> bool
         for u in self.units
@@ -2044,6 +2082,9 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         val init = c.classes[k].initializer
         if c.symbols[init].owner_class is Some(owner) && owner == k then check_function(&c, init)
     for id in 0..<c.symbols.len()
+        // No trial is under way between two functions, so nothing goes back to what one wrote.
+        c.var_writes.clear()
+        c.saved_vars = 0
         check_function(&c, id)
     declare_literal_entries(&c)
     for id in 0..<c.classes.len()
@@ -2139,7 +2180,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var failed = false
     for u in c.units
         if u.report.has_errors() then failed = true
-    if failed then return Checked(c.units, None, references, overrides, completions, c.forms_checked)
+    if failed then return Checked(c.units, None, references, overrides, completions, c.forms_checked, c.writes_undone, c.functions_searched)
     var functions: Buf[TFunction] = buf()
     for i in 0..<c.symbols.len()
         functions.push(TFunction(i, c.bodies[i], c.locals[i], c.contracts.get(i).unwrap_or(no_contract())))
@@ -2161,7 +2202,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for s in c.sites
         sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
     forget_part_names(&c)
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions, c.forms_checked)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions, c.forms_checked, c.writes_undone, c.functions_searched)
 
 /** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
  * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
@@ -2800,24 +2841,50 @@ private strict(t: &Type) -> &Type = *t match
     Function(ps, r, true) -> Function(ps, r, false)
     _ -> t
 
-private save_vars(c: *Checker) -> Buf[Option[&Type]]
-    var saved: Buf[Option[&Type]] = buf()
-    for v in c.vars
-        saved.push(v)
-    saved
+/** Gives inference variable `v` the type `t`. Every type a variable is given while expressions are being
+ * checked is given here, so a trial can be undone. */
+private set_var(c: *Checker, v: usize, t: &Type)
+    if v < c.saved_vars then c.var_writes.push(VarWrite(v, c.vars[v]))
+    c.vars[v] = Some(t)
 
-private restore_vars(c: *Checker, saved: Buf[Option[&Type]])
-    c.vars.truncate(if c.kept_vars > saved.len() then c.kept_vars else saved.len())
-    for i in 0..<saved.len()
-        c.vars[i] = saved[i]
+/** The inference variables as they are now, for `restore_vars` or `reset_vars` to go back to. Going back
+ * to one ends the use of every one saved after it. */
+private save_vars(c: *Checker) -> SavedVars
+    c.saved_vars = c.vars.len()
+    SavedVars(c.vars.len(), c.var_writes.len())
+
+/** Takes back every write from the one numbered `writes` on, the last first, for the first `count`
+ * variables; those made later keep what they have. */
+private undo_writes(c: *Checker, writes: usize, count: usize)
+    var i = c.var_writes.len()
+    c.writes_undone += i - writes
+    while i > writes
+        i -= 1
+        val write = c.var_writes[i]
+        if write.id < count then c.vars[write.id] = write.was
+    c.var_writes.truncate(writes)
+
+/** Gives those of the first `count` variables that a body reached from a trial settled their types
+ * again, once the trial is undone. */
+private keep_bindings(c: *Checker, count: usize)
     for (v, t) in c.kept_bindings
-        if v < saved.len() then c.vars[v] = Some(t)
+        if v < count
+            val there = c.vars[v] match
+                Some(now) -> now === t
+                None -> false
+            if !there then set_var(c, v, t)
+
+private restore_vars(c: *Checker, saved: SavedVars)
+    undo_writes(c, saved.writes, saved.count)
+    c.vars.truncate(if c.kept_vars > saved.count then c.kept_vars else saved.count)
+    c.saved_vars = saved.count
+    keep_bindings(c, saved.count)
     // An unknown recorded for a variable made since the save goes with the variable, as a collection
     // literal checked on trial records its element's. Each was recorded after the save, so after any
     // mark taken before it, and the unknowns before such a mark keep their places.
     var kept = 0usize
     for i in 0..<c.unknowns.len()
-        if c.unknowns[i].var_id < saved.len() || c.unknowns[i].kept
+        if c.unknowns[i].var_id < saved.count || c.unknowns[i].kept
             if kept != i then c.unknowns[kept] = c.unknowns[i]
             kept += 1
     c.unknowns.truncate(kept)
@@ -2831,7 +2898,7 @@ private step_aside(c: *Checker) -> SteppedAside
     val outer = c.in_trial
     c.in_trial = outer || c.muted > 0
     if !c.in_trial then c.kept_bindings = buf()
-    val vars: Buf[Option[&Type]] = if c.in_trial then save_vars(c) else buf()
+    val vars: Option[SavedVars] = if c.in_trial then Some(save_vars(c)) else None
     val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, vars, c.late_sendables.len(), c.unknowns.len())
     c.muted = 0
     c.trying_reference = 0
@@ -2841,9 +2908,13 @@ private step_aside(c: *Checker) -> SteppedAside
     aside
 
 private step_back(c: *Checker, aside: SteppedAside)
-    for i in 0..<aside.vars.len()
-        if aside.vars[i] is None
-            if c.vars[i] is Some(t) then c.kept_bindings.push((i, t))
+    // A variable goes from unsolved to solved once between the two, since every trial in between that
+    // solved it is undone, so one that was unsolved is met here once.
+    if aside.vars is Some(saved)
+        for i in saved.writes..<c.var_writes.len()
+            val write = c.var_writes[i]
+            if write.id < saved.count && write.was is None
+                if c.vars[write.id] is Some(t) then c.kept_bindings.push((write.id, t))
     c.kept_vars = c.vars.len()
     for i in aside.unknowns..<c.unknowns.len()
         c.unknowns[i].kept = true
@@ -6686,27 +6757,44 @@ private derived_of_impl(c: *Checker, i: usize) -> Option[usize]
 // template and every impl made from it share the template's declarations; the deriving type tells
 // them apart.
 private register_derived_symbols(c: *Checker)
+    var templates: Buf[bool] = buf()
+    for _ in c.units
+        templates.push(false)
+    for x in 0..<c.derived.len()
+        templates[c.derived[x].template_unit] = true
+    // The methods of the files the templates are in, by where each is declared and the type it is of.
+    var declared: Map[string, Buf[usize]] = map()
+    for id in 0..<c.symbols.len()
+        val unit = c.symbols[id].unit
+        if !templates[unit] then continue
+        val start = c.symbols[id].decl.name_span.start
+        if c.symbols[id].receiver is Some(r)
+            if *r is Data(d, _, _) then add_to_group(&declared, derived_method_key(unit, start, "data", d), id)
+        if c.symbols[id].owner_class is Some(k) then add_to_group(&declared, derived_method_key(unit, start, "class", k), id)
     for x in 0..<c.derived.len()
         val dv = c.derived[x]
+        val (kind, target) = *dv.target match
+            Data(d, _, _) -> ("data", d)
+            Class(k, _, _) -> ("class", k)
+            _ -> continue
         val decl = c.impls[dv.impl_index].decl
         for m in decl.members
             val f = m match
                 MethodMember(f, _, _, _) -> f
                 _ -> continue
-            for id in 0..<c.symbols.len()
-                val s = c.symbols[id]
-                if s.unit != dv.template_unit || s.decl.name_span.start != f.name_span.start || s.decl.name_span.end != f.name_span.end || s.decl.name != f.name then continue
-                val mine = *dv.target match
-                    Data(d, _, _) -> s.receiver match
-                        Some(r) -> *r match
-                            Data(e, _, _) -> e == d
-                            _ -> false
-                        None -> false
-                    Class(k, _, _) -> s.owner_class match
-                        Some(o) -> o == k
-                        None -> false
-                    _ -> false
-                if mine then c.derived_symbols.put(s"$id", x)
+            if declared.get(derived_method_key(dv.template_unit, f.name_span.start, kind, target)) is Some(ids)
+                for id in ids
+                    c.functions_searched += 1
+                    if c.symbols[id].decl.name_span.end == f.name_span.end && c.symbols[id].decl.name == f.name then c.derived_symbols.put(s"$id", x)
+
+/** What tells the method declared at `start` of file `unit` for the type numbered `id` of its `kind`,
+ * data types or classes, from every other method. */
+private derived_method_key(unit: usize, start: usize, kind: string, id: usize) -> string = s"$unit:$start:$kind:$id"
+
+private add_to_group(groups: *Map[string, Buf[usize]], key: string, id: usize)
+    groups.get(key) match
+        Some(ids) -> ids.push(id)
+        None -> groups.put(key, buf1u(id))
 
 /** The module an impl's methods belong to: for an impl made from a template, the deriving type's,
  * so that two modules' types of one name keep their derived methods apart; otherwise the impl's. */
@@ -15834,7 +15922,7 @@ private constructor_mismatch(c: *Checker, wanted: &Type, found: &Type) -> Option
             applied.push(zonk(c, x))
     // The constructor is reported here, so it and the arguments it is applied to are settled as
     // failed, and not reported again as unknowns nothing decided.
-    c.vars[v] = Some(ErrorType)
+    set_var(c, v, ErrorType)
     for x in applied
         poison(c, x)
     val tp = info.tp
@@ -21783,10 +21871,15 @@ private super_initialization(c: *Checker, receiver: &TExpr, sup: &Type, parent: 
     applied.wrap(parent.span, Call(s.initializer, call_args, applied.type_args))
 
 private local_functions_of(c: *Checker, root: usize) -> Buf[usize]
-    var out: Buf[usize] = buf()
-    for i in 0..<c.symbols.len()
-        if c.symbols[i].root == Some(root) then out.push(i)
-    out
+    // A symbol keeps the root it is declared with, so each is put with its root's others once.
+    for i in c.roots_known..<c.symbols.len()
+        if c.symbols[i].root is Some(r)
+            c.rooted.get(r) match
+                Some(ids) -> ids.push(i)
+                None -> c.rooted.put(r, buf1u(i))
+    c.functions_searched += c.symbols.len() - c.roots_known
+    c.roots_known = c.symbols.len()
+    c.rooted.get(root).unwrap_or(buf())
 
 // Gives each local function of the top-level function just checked the locals and parameters it
 // captures: those it uses itself, and those used by the local functions it calls that it does not
@@ -22307,7 +22400,7 @@ private check_ignored(c: *Checker, e: &Expr) -> &TExpr
     // names, is still that value's own to settle or to report.
     for i in mark..<c.unknowns.len()
         if *zonk(c, Var(c.unknowns[i].var_id)) is Var(v)
-            if v >= first_var then c.vars[v] = Some(ErrorType)
+            if v >= first_var then set_var(c, v, ErrorType)
     t
 
 /** Reports that a type cannot be inferred, unless the expression is one whose surrounding form
@@ -24384,7 +24477,7 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
         if *t is Var(v)
             if v >= first
                 if !failed then cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `$name` used as a value; write it, as in `$name[${sample_written_args(c, type_params, known.len(), type_args)}]`")
-                c.vars[v] = Some(ErrorType)
+                set_var(c, v, ErrorType)
                 failed = true
         solved.push(zonk(c, t))
     if failed then return TExpr(at, ErrorType, UnitConst)
@@ -26873,7 +26966,7 @@ private lazy_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[
     // An initializer that never finishes gives a value of no type of its own.
     if *zonk(c, ty) is Var(v)
         if *zonk(c, typed.ty) is Function(_, r, _)
-            if *zonk(c, r) is Nothing then c.vars[v] = Some(Nothing)
+            if *zonk(c, r) is Nothing then set_var(c, v, Nothing)
     // Like a field's, the type is the initializer's, settled where it is declared.
     if declared is None && has_unknowns(zonk(c, ty))
         c.note(unit, e.span, s"cannot infer the type of `$name`; declare it, as in `lazy val $name: int = 0`")
@@ -33003,11 +33096,26 @@ private without_between[T](items: Buf[T], from: usize, to: usize) -> Buf[T]
     out
 
 /** The inference variables of `saved` as they were, with every one made since kept. */
-private reset_vars(c: *Checker, saved: Buf[Option[&Type]])
-    for i in 0..<saved.len()
-        c.vars[i] = saved[i]
-    for (v, t) in c.kept_bindings
-        if v < saved.len() then c.vars[v] = Some(t)
+private reset_vars(c: *Checker, saved: SavedVars)
+    undo_writes(c, saved.writes, saved.count)
+    keep_bindings(c, saved.count)
+
+/** What the variables have been given since `saved`, for `advance_vars`. */
+private vars_since(c: *Checker, saved: SavedVars) -> LaterVars
+    var given: Buf[(usize, &Type)] = buf()
+    for i in saved.writes..<c.var_writes.len()
+        val v = c.var_writes[i].id
+        if c.vars[v] is Some(t) then given.push((v, t))
+    c.saved_vars = c.vars.len()
+    LaterVars(c.vars.len(), given)
+
+/** The inference variables as they were when `later` was taken of those since `saved`, with every one
+ * made since kept, whatever has been undone or given since. */
+private advance_vars(c: *Checker, saved: SavedVars, later: LaterVars)
+    undo_writes(c, saved.writes, later.count)
+    for (v, t) in later.given
+        set_var(c, v, t)
+    keep_bindings(c, later.count)
 
 /** Whether a value of type `got` may be used where `want` is expected, converted as `check_value`
  * converts one. Nothing it asks settles an unknown. */
@@ -33018,10 +33126,10 @@ private suits(c: *Checker, got: &Type, want: &Type) -> bool
     if *w is Union(members)
         for m in members
             if suits(c, g, m) then return true
-    val saved: Buf[Option[&Type]] = if has_unknowns(g) || has_unknowns(w) then save_vars(c) else buf()
+    val saved: Option[SavedVars] = if has_unknowns(g) || has_unknowns(w) then Some(save_vars(c)) else None
     val plain_wanted = !is_sendable_function(w)
     val ok = fits(c, if plain_wanted then strict(g) else g, w) || boxes_to(c, g, w) || converts_none(c, g, w) || widens_results(c, g, w)
-    if saved.len() > 0 then reset_vars(c, saved)
+    if saved is Some(s) then reset_vars(c, s)
     ok
 
 /** How the operand of a `?` turned out to check, among the ways `propagated_operand` tries. */
@@ -33373,11 +33481,11 @@ private operand_outcome(c: *Checker, value: &Expr, wanted: &Type) -> Option[Oper
 
 /** Records what the operand `value` was found to be, in the scene it had with the inference variables
  * as `before` has them. */
-private record_operand(c: *Checker, value: &Expr, wanted: &Type, before: Buf[Option[&Type]], outcome: OperandOutcome)
-    val after = save_vars(c)
+private record_operand(c: *Checker, value: &Expr, wanted: &Type, before: SavedVars, outcome: OperandOutcome)
+    val after = vars_since(c, before)
     reset_vars(c, before)
     val scene = scene_of(c, value, Some(wanted))
-    reset_vars(c, after)
+    advance_vars(c, before, after)
     remember(c, value, scene, Finding(operand = Some(outcome)))
 
 /** The operand of a `?` whose success value is expected to be an `expected`.
@@ -33458,7 +33566,7 @@ private operand_hint(c: *Checker, wanted: &Type, d: usize, name: string, exits: 
 /** The operand of a `?` met for the first time in its scene, and the way it was found to check, in a
  * function whose result type is the type `name`, `d`, of `exits`; the inference variables are as
  * `before` has them. */
-private tried_operand(c: *Checker, value: &Expr, wanted: &Type, d: usize, name: string, exits: Buf[&Type], before: Buf[Option[&Type]]) -> (&TExpr, OperandOutcome)
+private tried_operand(c: *Checker, value: &Expr, wanted: &Type, d: usize, name: string, exits: Buf[&Type], before: SavedVars) -> (&TExpr, OperandOutcome)
     val start = check_mark(c)
     if *wanted is Unit then return with_way_out(c, value, check_expr(c, value, None), Alone, d, name, exits, None, start)
     val alone = muted_check(c, value, None)
@@ -33468,7 +33576,7 @@ private tried_operand(c: *Checker, value: &Expr, wanted: &Type, d: usize, name: 
             None -> return (t, OperandOutcome(Alone, false, None, None, true))
         if suits(c, success, wanted) then return with_way_out(c, value, t, Alone, d, name, exits, Some(wanted), start)
     val middle = check_mark(c)
-    val after = save_vars(c)
+    val after = vars_since(c, before)
     if alone is Some(_) then reset_vars(c, before)
     val hint = operand_hint(c, wanted, d, name, exits)
     if muted_check(c, value, Some(hint)) is Some(t)
@@ -33482,7 +33590,7 @@ private tried_operand(c: *Checker, value: &Expr, wanted: &Type, d: usize, name: 
     val way: OperandWay = if alone is Some(_) then Unfit else Hinted
     alone match
         Some(t) if misfit_stays(c, wanted) ->
-            reset_vars(c, after)
+            advance_vars(c, before, after)
             (t, OperandOutcome(way, false, None, None, false))
         _ ->
             drop_check(c, start, middle)
@@ -38859,13 +38967,13 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
         // A constructor has no least one, so a constructor parameter is settled here or reported.
         val constructor = type_params[i].holes.len() > 0
         if mine && never && !constructor && *t is Var(v)
-            c.vars[v] = Some(Nothing)
+            set_var(c, v, Nothing)
             solved.push(Nothing)
         // An argument already reported, or one the call lacks, may be the one that would have decided
         // it, so what the call gives is the error type, and no use of it is reported on top.
         // So may a parameter or a result whose own declaration was refused.
         elif mine && (refused || !binding.fits || holds_error(s.result) || any_holds_error(s.params)) && *t is Var(v)
-            c.vars[v] = Some(ErrorType)
+            set_var(c, v, ErrorType)
             solved.push(ErrorType)
         elif mine && *t is Var(v)
             val message = cannot_infer_message(c, unit, at, name_span, name, called, explicit, unsettled, takes_constructor_there, spelled)
@@ -38880,7 +38988,7 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
             else
                 if !inference_told then cannot_infer(c, unit, name_span, message)
                 inference_told = true
-                c.vars[v] = Some(ErrorType)
+                set_var(c, v, ErrorType)
                 solved.push(ErrorType)
         else solved.push(t)
     // The type arguments written or inferred conform to their parameters' bounds; those the receiver
@@ -40172,7 +40280,7 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
         if *t is Var(v)
             if v >= first
                 cannot_infer(c, unit, at, s"cannot infer `${type_params[i].name}` for `${target.name}` used as a value; write it, as in `${target.name}[${sample_written_args(c, type_params, enclosing_type_args(target).len(), type_args)}]`")
-                c.vars[v] = Some(ErrorType)
+                set_var(c, v, ErrorType)
         solved.push(zonk(c, t))
     // The type arguments, written or taken from the expected type, are held to their bounds as a
     // call's are.
@@ -40997,7 +41105,7 @@ private conclude_empty_literal(c: *Checker, i: usize, before: &Type, first_unkno
         if u.covariant then continue
         if *zonk(c, Var(u.var_id)) is Var(v)
             if !refused then c.note(u.unit, u.at, u.message)
-            c.vars[v] = Some(ErrorType)
+            set_var(c, v, ErrorType)
             unsettled = true
     if unsettled then settle(c, i, ErrorType)
 
@@ -42334,9 +42442,9 @@ private settle_var(c: *Checker, i: usize, t: &Type)
         if outside_fresh(c, i, zonk(c, t)) is Some((k, fresh))
             val site = c.sites[k]
             c.note(site.unit, site.span, s"a type declared outside this arm cannot be settled to ${type_article_quoted(zonk(c, t))}: ${escaped_reason(c, k, fresh)}")
-            c.vars[i] = Some(ErrorType)
+            set_var(c, i, ErrorType)
             return
-    c.vars[i] = Some(t)
+    set_var(c, i, t)
 
 // The fresh type in `t` of a refining pattern that variable `i` was made before, and the pattern.
 private outside_fresh(c: *Checker, i: usize, t: &Type) -> Option[(usize, &Type)] = *t match
@@ -45168,7 +45276,7 @@ private settle_unknowns(c: *Checker, mark: usize)
     // settled whichever call recorded it first.
     for i in mark..<c.unknowns.len()
         val u = c.unknowns[i]
-        if u.covariant && *zonk(c, Var(u.var_id)) is Var(v) then c.vars[v] = Some(Nothing)
+        if u.covariant && *zonk(c, Var(u.var_id)) is Var(v) then set_var(c, v, Nothing)
     // A call's unknowns share one message naming them all, said once.
     var told: Buf[usize] = buf()
     for i in mark..<c.unknowns.len()
@@ -45180,7 +45288,7 @@ private settle_unknowns(c: *Checker, mark: usize)
                 if t.unit == u.unit && t.at.start == u.at.start && t.message == u.message then again = true
             if !again then c.note(u.unit, u.at, u.message)
             told.push(i)
-            c.vars[v] = Some(ErrorType)
+            set_var(c, v, ErrorType)
     c.unknowns.truncate(mark)
 
 /** Where the unknown `v` occurs in `t`: 0 nowhere, 1 only where a value is read out (the whole
@@ -45222,7 +45330,7 @@ private occurrence_args(c: *Checker, params: Buf[TypeParam], args: Buf[&Type], v
 /** Settles every unknown in `t` as the error type. */
 private poison(c: *Checker, t: &Type)
     *zonk(c, t) match
-        Var(i) -> c.vars[i] = Some(ErrorType)
+        Var(i) -> set_var(c, i, ErrorType)
         Tuple(items) ->
             for item in items
                 poison(c, item)
@@ -45288,12 +45396,12 @@ private decide_constructor(c: *Checker, head: &Type, arity: usize, actual: &Type
         val made = constructor_of(c, given, arity) match
             Some(t) -> t
             None -> return false
-        c.vars[v] = Some(made)
+        set_var(c, v, made)
         return true
     val made = bound_constructor(c, given, traits, arity).made match
         Some(t) -> t
         None -> return false
-    c.vars[v] = Some(widened_constructor(c, made, open))
+    set_var(c, v, widened_constructor(c, made, open))
     true
 
 /** `t` with the chain of variables it is solved as followed to its end, but nothing inside the type
@@ -45329,7 +45437,7 @@ private widened_constructor(c: *Checker, made: &Type, open: *Buf[usize]) -> &Typ
             val w = fresh_var(c)
             if *w is Var(id)
                 open.push(id)
-                c.vars[id] = Some(x)
+                set_var(c, id, x)
             items.push(w)
             changed = true
         else items.push(x)
