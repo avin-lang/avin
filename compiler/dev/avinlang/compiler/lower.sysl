@@ -4555,10 +4555,59 @@ private struct DispatchAnswer
 // A direct call of `function`, the receiver first for a method. A static member's receiver is a
 // type, which is not passed.
 private direct_call(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr], type_args: Buf[&Type]) -> Option[Operand]
+    if l.program.symbols[function].intrinsic is Some("walk_members")
+        walk_members(l, args[0], type_args[0])
+        return None
     var kept: Buf[Operand] = buf()
     val result = direct_call_keeping(l, e, function, args, type_args, &kept)
     keep_after(l, kept)
     result
+
+// The walk of the members of the type `walked` is in the instance being lowered: `step`, which stores
+// what the visitor's `member` answers, lowered once for each member of a union, at that member, in
+// `ordered_members`' order. A type that is no union has none.
+private walk_members(l: *Lowering, step: &TExpr, walked: &Type)
+    if *written_concrete(l, walked) is Union(members)
+        for m in ordered_members(l, members)
+            _ = lower_expr(l, step_at(l, step, m))
+
+/** `step` with its call of a visitor's `member` made at the type `member`. The call may be inside the
+ * block that checks the visitor's invariants after it. */
+private step_at(l: *Lowering, step: &TExpr, member: &Type) -> &TExpr = step.kind match
+    Store(x, value, yields) -> TExpr(step.span, step.ty, Store(x, step_at(l, value, member), yields))
+    Let(x, value) -> TExpr(step.span, step.ty, Let(x, step_at(l, value, member)))
+    Block(items) ->
+        var out: Buf[&TExpr] = buf()
+        for i in items
+            out.push(step_at(l, i, member))
+        TExpr(step.span, step.ty, Block(out))
+    Call(f, args, types) -> TExpr(step.span, step.ty, Call(f, args, ending_in(types, member)))
+    Dispatch(f, slot, args, types) -> TExpr(step.span, step.ty, Dispatch(f, slot, args, ending_in(types, member)))
+    BoundCall(f, slot, args, types) -> TExpr(step.span, step.ty, BoundCall(f, slot, args, ending_in(types, member)))
+    _ -> step
+
+/** `types` with the last of them replaced by `last`: a method's own type parameter follows its
+ * type's. */
+private ending_in(types: Buf[&Type], last: &Type) -> Buf[&Type]
+    var out: Buf[&Type] = buf()
+    for i in 0..<types.len() - 1
+        out.push(types[i])
+    out.push(last)
+    out
+
+/** A union's members in the order `walkMembers` calls in: that of their keys. It is the same however
+ * the union is written and whatever else the program holds, as an instance's key in the cache is. */
+private ordered_members(l: *Lowering, members: Buf[&Type]) -> Buf[&Type]
+    var keys: Buf[string] = buf()
+    var out: Buf[&Type] = buf()
+    for m in members
+        val k = stable_type_key(l.program, m)
+        var at = keys.len()
+        while at > 0 && k < keys[at - 1]
+            at -= 1
+        keys.insert(at, k)
+        out.insert(at, m)
+    out
 
 private direct_call_keeping(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr], type_args: Buf[&Type], kept: *Buf[Operand]) -> Option[Operand]
     val callee = l.program.symbols[function]

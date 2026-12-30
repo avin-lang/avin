@@ -22800,6 +22800,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     `ensure` and `invariant`, the comparison a sort or a tree is given, a type's own `equals`, `hash`,
     `compare` and `display`, and a collection being gone through by `foreach` or a `for`.
 
+- Settled on the user's delegation 2026-12-30 (built on branch `union-members`; [walking the member types](/spec/unions/#what-a-union-value-can-do)):
+  **`walkMembers[A](visitor)`, a function of the core library, calls the visitor's `member[M: Bound]()`
+  once for each member type of the union `A`, compiled at that type, and not at all where `A` is no
+  union.** WHY: a static member called on a union runs the trait's default, which had no way to a
+  member's own statics, so a schema of `int | string` could say nothing of either. It is a function, as
+  `typeOf[A]()` is, since any code may name a union and `Shaped` is a template's alone; its visitor is
+  passed and answered as `walkShape`'s is. The hook has no trait to implement, since there is nothing to
+  call but the hook. A type that is no union has no members, and a call at the type itself would make a
+  default that walks `Self` call itself for ever. ALTERNATIVES: a call at the type itself; a static
+  member's default run once for each member, which changes what a default means and needs a rule to
+  combine the answers; a trait for the visitor, a second name that says nothing. **Review with the user:**
+  it is a new public name of the core library, needed for the JSON schema of a union.
+
+- Settled on the user's delegation 2026-12-30 (built on branch `union-members`; [walking the member types](/spec/unions/#what-a-union-value-can-do)):
+  **`walkMembers` calls in one order, that of the members' qualified names.** WHY: an instance is
+  compiled once for a union however it is written, so the order written in one place cannot be its
+  order, and what a walk makes stays the same whatever the rest of the program names. ALTERNATIVES: the
+  order `typeOf[A]().arguments` lists, which is that of the spelling the program reaches first.
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is
