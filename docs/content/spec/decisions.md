@@ -22819,14 +22819,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   order, and what a walk makes stays the same whatever the rest of the program names. ALTERNATIVES: the
   order of the spelling the program reaches first.
 
-- Proposed (built on branch `union-one-type`; [which instance](/spec/derivation/#which-instance-typeof)):
+- Settled on the user's delegation 2026-12-30 (built on branch `union-one-type`; [which instance](/spec/derivation/#which-instance-typeof)):
   **`typeOf` and a field's shape list a union's members in the order `walkMembers` calls in, that of
   their qualified names.** WHY: a union is one type whatever order it is written in, so an instance
   compiled for it, which the cache keeps, can hold one description; with the order of the spelling met
   first, a program whose union was turned about answered one order from a warm cache and another from a
   clean build. Member order is no part of what a schema depends on, while the values of one literal
-  type are, so those stay in the order written, which is in the instance's key. ALTERNATIVES: the
-  order written in the instance's key (two instances of one type, and two descriptions of it that are
+  type are, so those stay in the order written, which is in the instance's key. Review with the user:
+  a `D[Percent]` is a `D[int]` for `data D[+T](x: T | int)`, since `Percent | int` is `int`.
+  ALTERNATIVES: the order written in the instance's key (two instances of one type, and two descriptions of it that are
   not equal); the values of a literal type sorted too (a schema's `enum` would lose the author's
   order).
 
