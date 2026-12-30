@@ -2118,6 +2118,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     check_tailrec(&c)
     var reach = reach_graph(&c)
     check_module_state_in_threads(&c, &reach)
+    check_lent_reads(&c, &reach)
     check_lazy_cycles(&c, &reach)
     check_lazy_field_cycles(&c)
     check_local_lazy_cycles(&c)
@@ -13829,6 +13830,646 @@ texpr_children(e: &TExpr) -> Buf[&TExpr]
 private push_all(out: *Buf[&TExpr], items: Buf[&TExpr])
     for x in items
         out.push(x)
+
+// A read-write lock lends its value to a `read` body while other threads read it, so a body that
+// changes the value, or anything reached from it, is refused. What counts is what the body certainly
+// does to the value: each expression is followed for where its value comes from, through the locals, the
+// functions called and the closures handed to them, and a change is reported only where all the value
+// changed can be is a part of what was lent. A body that may change it by a way not followed (a stored
+// function, a method any of several types may have, an element read back out of a new collection) is
+// accepted: other bodies of the same shape change nothing.
+//
+// A value of a sendable type is never a part of what is lent, since no use of one is a race: a number, an
+// immutable collection, an `Atomic`, a `Mutex`. Nor is a new object, whatever it holds.
+
+/** Where a value comes from: the parameters of the function the code is in that it is, or is a part of,
+ * one bit each, `LentBit` standing for what a lock lent. `other` where it may be anything else. With
+ * `walked` it is an element of what iterating one of them gives, which is a part of it only where the
+ * type holds its elements. No bit and no `other` is a value with no part that can change. */
+private struct Origin
+    bits: u64
+    other: bool
+    walked: bool
+
+private const LentBit: u64 = 1u64 << 63
+private const LentParams: usize = 62
+
+private no_origin() -> Origin = Origin(0u64, false, false)
+private other_origin() -> Origin = Origin(0u64, true, false)
+private param_origin(i: usize) -> Origin = if i < LentParams then Origin(1u64 << u64(i), false, false) else other_origin()
+
+private joined_origin(a: Origin, b: Origin) -> Origin =
+    if a.other || b.other then other_origin() else Origin(a.bits | b.bits, false, a.walked || b.walked)
+
+private same_origin(a: Origin, b: Origin) -> bool = a.bits == b.bits && a.other == b.other && a.walked == b.walked
+
+/** An argument the function calls its own parameter `param` with, at position `arg`. */
+private struct LentCall
+    param: usize
+    arg: usize
+    from: Origin
+
+/** What calling a function does with its arguments: where its result comes from, what it changes, what
+ * it calls its function parameters with, and, one bit each, those that go where they are not followed. */
+private struct LentSummary
+    result: Origin
+    changes: Buf[Origin]
+    calls: Buf[LentCall]
+    loose: u64
+
+/** The functions the bodies lent to reach, each with its summary, its local functions, and the functions
+ * calling it, which are followed again when its summary changes. */
+private struct LentGraph
+    reach: *ReachGraph
+    iterator: Option[usize]
+    iterable: Option[usize]
+    sendable: usize
+    sendables: Map[string, bool]
+    index: Map[usize, usize]
+    functions: Buf[usize]
+    summaries: Buf[LentSummary]
+    callers: Buf[Buf[usize]]
+    waiting: Buf[bool]
+    pending: Buf[usize]
+    inner: Map[usize, Buf[usize]]
+
+/** One pass over a function and its local functions. `locals` holds where each local's value comes from
+ * and `held` the function a `val` holds; `results`, what each local function gives back. */
+private struct LentPass
+    graph: *LentGraph
+    node: usize
+    root: usize
+    current: usize
+    locals: Buf[Origin]
+    held: Buf[Option[usize]]
+    /** What the locals no program names hold, by which an error names a value kept in one. */
+    kept: Map[usize, &TExpr]
+    results: Map[usize, Origin]
+    summary: LentSummary
+    grew: bool
+    report: bool
+
+/** The most implementations a call through a method table is followed to. */
+private const LentTargets: usize = 16
+
+private check_lent_reads(c: *Checker, reach: *ReachGraph)
+    val sendable = c.core.trait_named("Sendable") match
+        Some(k) -> k
+        None -> return
+    var readers: Buf[usize] = buf()
+    for id in 0..<reach.raw.len()
+        if reach.raw[id] is Some(u)
+            var lends = false
+            for site in u.sites
+                if lends_to_read(c, site.function) then lends = true
+            val root = c.symbols[id].root.unwrap_or(id)
+            if lends && !contains_index(readers, root) then readers.push(root)
+    if readers.len() == 0 then return
+    var g = LentGraph(reach, c.core.trait_named("Iterator"), c.core.trait_named("Iterable"), sendable, map(), map(), buf(), buf(), buf(), buf(), buf(), map())
+    if g.iterator is None then g.iterator = core_class(c, "Iterator")
+    if g.iterable is None then g.iterable = core_class(c, "Iterable")
+    for id in 0..<c.symbols.len()
+        if c.symbols[id].root is Some(root)
+            var own = g.inner.get(root).unwrap_or(buf())
+            own.push(id)
+            g.inner.put(root, own)
+    for root in readers
+        _ = lent_node(&g, root)
+    var next = 0usize
+    while next < g.pending.len()
+        val n = g.pending[next]
+        next += 1
+        g.waiting[n] = false
+        val made = lent_pass(c, &g, n, false)
+        val before = g.summaries[n]
+        if same_summary(before, made) then continue
+        g.summaries[n] = made
+        for caller in g.callers[n]
+            wait_lent(&g, caller)
+    for root in readers
+        _ = lent_pass(c, &g, lent_node(&g, root), true)
+
+/** Whether `f` is the method that lends its lock's value to a body that may only read it. */
+private lends_to_read(c: *Checker, f: usize) -> bool =
+    c.symbols[f].name == "RwLock.read" && c.symbols[f].module_name == "avin.threads"
+
+private lent_node(g: *LentGraph, f: usize) -> usize
+    if g.index.get(f) is Some(n) then return n
+    val n = g.functions.len()
+    g.index.put(f, n)
+    g.functions.push(f)
+    g.summaries.push(LentSummary(no_origin(), buf(), buf(), 0u64))
+    g.callers.push(buf())
+    g.waiting.push(false)
+    wait_lent(g, n)
+    n
+
+private wait_lent(g: *LentGraph, n: usize)
+    if g.waiting[n] then return
+    g.waiting[n] = true
+    g.pending.push(n)
+
+private same_summary(a: LentSummary, b: LentSummary) -> bool
+    if !same_origin(a.result, b.result) || a.loose != b.loose || a.changes.len() != b.changes.len() || a.calls.len() != b.calls.len() then return false
+    for i in 0..<a.changes.len()
+        if !same_origin(a.changes[i], b.changes[i]) then return false
+    for i in 0..<a.calls.len()
+        val x = a.calls[i]
+        val y = b.calls[i]
+        if x.param != y.param || x.arg != y.arg || !same_origin(x.from, y.from) then return false
+    true
+
+// Follows the function of node `n` and its local functions until nothing more is learnt of its locals;
+// with `report`, once more, reporting each change of what a lock lent.
+private lent_pass(c: *Checker, g: *LentGraph, n: usize, report: bool) -> LentSummary
+    val root = g.functions[n]
+    var p = LentPass(g, n, root, root, buf(), buf(), map(), map(), LentSummary(no_origin(), buf(), buf(), 0u64), false, false)
+    for _ in c.locals[root]
+        p.locals.push(no_origin())
+        p.held.push(None)
+    lent_bodies(c, &p)
+    while p.grew
+        lent_bodies(c, &p)
+    if report
+        p.report = true
+        lent_bodies(c, &p)
+    p.summary.result = exported_origin(p.results.get(root).unwrap_or(no_origin()))
+    p.summary
+
+private lent_bodies(c: *Checker, p: *LentPass)
+    p.grew = false
+    // The changes are those of the last round, when where each value comes from is known in full.
+    p.summary.changes = buf()
+    lent_body(c, p, p.root)
+    for f in p.graph.inner.get(p.root).unwrap_or(buf())
+        lent_body(c, p, f)
+
+private lent_body(c: *Checker, p: *LentPass, f: usize)
+    if f >= c.bodies.len() then return
+    if c.bodies[f] is Some(body)
+        p.current = f
+        val given = lent_flow(c, p, body)
+        lent_result(p, given)
+
+private lent_result(p: *LentPass, from: Origin)
+    val before = p.results.get(p.current).unwrap_or(no_origin())
+    val after = joined_origin(before, from)
+    if !same_origin(before, after)
+        p.results.put(p.current, after)
+        p.grew = true
+
+private lent_local(p: *LentPass, x: usize, from: Origin)
+    if x >= p.locals.len() then return
+    val after = joined_origin(p.locals[x], from)
+    if !same_origin(p.locals[x], after)
+        p.locals[x] = after
+        p.grew = true
+
+/** `from` as code calling the function sees it: what a lock inside it lent is no argument's. */
+private exported_origin(from: Origin) -> Origin = if (from.bits & LentBit) != 0u64 then other_origin() else from
+
+private lent_sendable(c: *Checker, g: *LentGraph, t: &Type) -> bool
+    val ty = zonk(c, t)
+    val key = type_key(ty)
+    if g.sendables.get(key) is Some(known) then return known
+    val can = !(sendability(conformances(c), ty, g.sendable) is CannotSend(_))
+    // A type parameter's bounds are those of the declaration naming it, so its answer is not kept.
+    if !names_type_parameter(ty) then g.sendables.put(key, can)
+    can
+
+private is_iterator_type(c: *Checker, g: *LentGraph, t: &Type) -> bool = g.iterator match
+    Some(k) -> ancestor_type(c.classes, c.data, zonk(c, t), k) is Some(_)
+    None -> false
+
+/** Whether iterating a value of type `t` gives the elements it holds: a collection of the standard
+ * library. `None` where the type says nothing, a trait or a type parameter. */
+private holds_elements(c: *Checker, g: *LentGraph, t: &Type) -> Option[bool]
+    val ty = zonk(c, t)
+    val module_name = *ty match
+        Class(k, _, _) ->
+            if is_trait(c, k) then return None
+            c.classes[k].module_name
+        Data(d, _, _) -> c.data[d].module_name
+        TypeVar(_, _, _) -> return None
+        _ -> return Some(false)
+    val conforms = g.iterable match
+        Some(k) -> ancestor_type(c.classes, c.data, ty, k) is Some(_)
+        None -> false
+    Some(conforms && (module_name == CoreModule || module_name == CoreModule + ".collections.mutable"))
+
+/** An element of what a value from `from`, of type `t`, gives when it is iterated. */
+private walked_origin(c: *Checker, g: *LentGraph, from: Origin, t: &Type) -> Origin
+    if from.bits == 0u64 then return from
+    if is_iterator_type(c, g, t) then return from
+    holds_elements(c, g, t) match
+        Some(true) -> from
+        Some(false) -> other_origin()
+        None -> Origin(from.bits, from.other, true)
+
+/** Where a value a function says comes from `from` does, at a call giving it `given`, of `types`. */
+private origin_at(c: *Checker, g: *LentGraph, from: Origin, given: Buf[Origin], types: Buf[&Type]) -> Origin
+    if from.other then return other_origin()
+    var out = no_origin()
+    for i in 0..<given.len()
+        if i >= LentParams || (from.bits & (1u64 << u64(i))) == 0u64 then continue
+        out = joined_origin(out, if from.walked then walked_origin(c, g, given[i], types[i]) else given[i])
+    out
+
+/** Where the value of `e` comes from, following everything it evaluates. */
+private lent_flow(c: *Checker, p: *LentPass, e: &TExpr) -> Origin
+    val from = lent_flow_of(c, p, e)
+    if (from.other || from.bits != 0u64) && lent_sendable(c, p.graph, e.ty) then no_origin() else from
+
+private lent_flow_of(c: *Checker, p: *LentPass, e: &TExpr) -> Origin
+    e.kind match
+        Param(i) ->
+            if holds_function(zonk(c, e.ty)) then lent_loose(p, i)
+            param_origin(i)
+        Local(x) ->
+            if x >= p.locals.len() then return other_origin()
+            if p.held[x] is Some(f) then lent_unfollowed(c, p, f)
+            p.locals[x]
+        Field(value, _) -> lent_part(c, p, value)
+        LazyField(object, _, _, _) -> lent_part(c, p, object)
+        Construct(_, args, _) ->
+            var out = no_origin()
+            for a in args
+                out = joined_origin(out, lent_flow(c, p, a))
+            out
+        FunctionValue(f, _) ->
+            lent_unfollowed(c, p, f)
+            other_origin()
+        Call(f, args, _) -> lent_called(c, p, e, f, args)
+        Dispatch(f, slot, args, _) -> lent_dispatched(c, p, e, f, slot, args)
+        BoundCall(f, _, args, _) ->
+            if lent_iteration(c, p, f, args) is Some(from) then return from
+            lent_children(c, p, e)
+            other_origin()
+        CallValue(callee, args) -> lent_value_called(c, p, e, callee, args)
+        StoreField(object, index, value, _) ->
+            val into = lent_flow(c, p, object)
+            val from = lent_flow(c, p, value)
+            // An iterator over a value is itself new, and a flag the standard library sets is the same
+            // whichever thread sets it.
+            val flag = value.kind is BoolConst(_) && in_standard_library(c.symbols[p.root].module_name)
+            if !flag && !is_iterator_type(c, p.graph, object.ty)
+                if lent_reports(p, into) then lent_refuse(c, p, e.span, s"this changes ${lent_field(c, p, object, index)}")
+                lent_change(p, into)
+            from
+        Block(items) ->
+            var last = no_origin()
+            for x in items
+                last = lent_flow(c, p, x)
+            last
+        Let(x, value) ->
+            if x < p.held.len() && c.locals[p.root][x].name == "" then p.kept.put(x, value)
+            val f = if x < p.held.len() && !c.locals[p.root][x].mutable then lent_function(p, value) else None
+            if f is Some(_)
+                p.held[x] = f
+                lent_receiver(c, p, value)
+                return no_origin()
+            lent_local(p, x, lent_flow(c, p, value))
+            no_origin()
+        Store(x, value, _) ->
+            val from = lent_flow(c, p, value)
+            lent_local(p, x, from)
+            from
+        MultiStore(locals, value) ->
+            val from = lent_flow(c, p, value)
+            for l in locals
+                if l is Some(x) then lent_local(p, x, from)
+            no_origin()
+        LetPattern(pattern, value) ->
+            lent_bind(c, p, pattern, lent_flow(c, p, value))
+            no_origin()
+        Box(value) -> lent_flow(c, p, value)
+        NoneAs(_) -> no_origin()
+        Reveal(value) -> lent_flow(c, p, value)
+        If(condition, yes, no) ->
+            _ = lent_flow(c, p, condition)
+            var out = lent_flow(c, p, yes)
+            if no is Some(x) then out = joined_origin(out, lent_flow(c, p, x))
+            out
+        Match(subject, arms) ->
+            val from = lent_flow(c, p, subject)
+            var out = no_origin()
+            for arm in arms
+                lent_bind(c, p, arm.pattern, from)
+                if arm.guard is Some(guard) then _ = lent_flow(c, p, guard)
+                out = joined_origin(out, lent_flow(c, p, arm.body))
+            out
+        Is(value, pattern, _) ->
+            lent_bind(c, p, pattern, lent_flow(c, p, value))
+            no_origin()
+        Clauses(subjects, clauses) ->
+            var from: Buf[Origin] = buf()
+            for s in subjects
+                from.push(lent_flow(c, p, s))
+            var out = no_origin()
+            for clause in clauses
+                for i in 0..<clause.patterns.len()
+                    if i < from.len() then lent_bind(c, p, clause.patterns[i], from[i])
+                for b in clause.bodies
+                    if b.guard is Some(guard) then _ = lent_flow(c, p, guard)
+                    out = joined_origin(out, lent_flow(c, p, b.body))
+            out
+        Return(value) ->
+            if value is Some(x) then lent_result(p, lent_flow(c, p, x))
+            no_origin()
+        _ ->
+            lent_children(c, p, e)
+            other_origin()
+
+private lent_children(c: *Checker, p: *LentPass, e: &TExpr)
+    for x in texpr_children(e)
+        _ = lent_flow(c, p, x)
+
+// A part of the value of `object`: of what the object is a part of, and of no argument's where the object
+// is of a type that shares it safely, as the value inside a lock is.
+private lent_part(c: *Checker, p: *LentPass, object: &TExpr) -> Origin
+    val from = lent_flow(c, p, object)
+    if is_iterator_type(c, p.graph, object.ty) || lent_sendable(c, p.graph, object.ty) then other_origin() else from
+
+private lent_bind(c: *Checker, p: *LentPass, pattern: &TPattern, from: Origin)
+    pattern.kind match
+        PView(x, view, inner) ->
+            lent_local(p, x, from)
+            lent_bind(c, p, inner, lent_flow(c, p, view))
+        PSequence(x, test, elements, items, _) ->
+            lent_local(p, x, from)
+            _ = lent_flow(c, p, test)
+            for i in 0..<items.len()
+                lent_bind(c, p, items[i], if i < elements.len() then lent_flow(c, p, elements[i]) else other_origin())
+        PNamed(x, inner) ->
+            lent_local(p, x, from)
+            lent_bind(c, p, inner, from)
+        PVariant(_, fields, _) ->
+            for f in fields
+                lent_bind(c, p, f, from)
+        PUnion(parts) ->
+            for part in parts
+                lent_bind(c, p, part, from)
+        PAdmits(inner, test) ->
+            lent_bind(c, p, inner, from)
+            _ = lent_flow(c, p, test)
+        _ ->
+            var bound: Buf[usize] = buf()
+            pattern_binds(pattern, &bound)
+            for x in bound
+                lent_local(p, x, from)
+
+/** The function `e` is a value of, where it is written there or held in a `val`. */
+private lent_function(p: *LentPass, e: &TExpr) -> Option[usize] = e.kind match
+    FunctionValue(f, _) -> Some(f)
+    Local(x) -> if x < p.held.len() then p.held[x] else None
+    Block(items) -> if items.len() == 0 then None else lent_function(p, items[items.len() - 1])
+    _ -> None
+
+// Follows what `e`, a function value, evaluates where it is made: a method value's receiver.
+private lent_receiver(c: *Checker, p: *LentPass, e: &TExpr)
+    if e.kind is Block(items)
+        for i in 0..<items.len() - 1
+            _ = lent_flow(c, p, items[i])
+
+// Function `f` goes where its calls are not followed, so it may be given anything.
+private lent_unfollowed(c: *Checker, p: *LentPass, f: usize)
+    if c.symbols[f].root is Some(_)
+        for x in c.symbols[f].param_locals
+            lent_local(p, x, other_origin())
+
+private lent_loose(p: *LentPass, i: usize)
+    if i < LentParams then p.summary.loose = p.summary.loose | (1u64 << u64(i))
+
+private lent_change(p: *LentPass, from: Origin)
+    if from.other || from.bits == 0u64 || (from.bits & LentBit) != 0u64 then return
+    for known in p.summary.changes
+        if same_origin(known, from) then return
+    p.summary.changes.push(from)
+
+/** Whether a change of a value from `from` is to be reported: all it can be is what a lock lent. */
+private lent_reports(p: *LentPass, from: Origin) -> bool =
+    p.report && !from.other && !from.walked && from.bits == LentBit
+
+private lent_refuse(c: *Checker, p: *LentPass, at: Span, what: string)
+    c.note(c.symbols[p.current].unit, at, s"a body passed to `RwLock.read` may not change the value, which other threads may be reading, but $what; make the change in `write`")
+
+/** How an error names what is changed: the path the code wrote, or that it is a part of the value. */
+private lent_named(c: *Checker, p: *LentPass, e: &TExpr) -> string
+    val written = lent_written(c, p, e)
+    if written == "" then "a part of the value" else s"`$written`"
+
+private lent_field(c: *Checker, p: *LentPass, object: &TExpr, index: usize) -> string
+    val name = *zonk(c, object.ty) match
+        Class(k, _, _) -> if index < c.classes[k].fields.len() then c.classes[k].fields[index].name else ""
+        _ -> ""
+    val written = lent_written(c, p, object)
+    if name == "" then "a part of the value" elif written == "" then s"the `$name` of a part of the value" else s"`$written.$name`"
+
+private lent_written(c: *Checker, p: *LentPass, e: &TExpr) -> string = e.kind match
+    Local(x) ->
+        val name = if x < c.locals[p.root].len() then c.locals[p.root][x].name else ""
+        if name != "" then return if name.contains(" ") || name.contains("$") then "" else name
+        p.kept.get(x) match
+            Some(value) -> lent_written(c, p, value)
+            None -> ""
+    Field(value, index) ->
+        val written = lent_written(c, p, value)
+        *zonk(c, value.ty) match
+            Class(k, _, _) -> if written != "" && index < c.classes[k].fields.len() then s"$written.${c.classes[k].fields[index].name}" else ""
+            _ -> ""
+    _ -> ""
+
+// The language's own calls that walk a value: its iterator is over what the value is, and the iterator's
+// next element is one of the value's.
+private lent_iteration(c: *Checker, p: *LentPass, f: usize, args: Buf[&TExpr]) -> Option[Origin]
+    if args.len() != 1 then return None
+    val name = c.symbols[f].decl.name
+    if name == "iterator" && !is_iterator_type(c, p.graph, args[0].ty)
+        return Some(walked_origin(c, p.graph, lent_flow(c, p, args[0]), args[0].ty))
+    if name == "next" && is_iterator_type(c, p.graph, args[0].ty) then return Some(lent_flow(c, p, args[0]))
+    None
+
+// What a collection of the standard library gives for an index or a key, `b(i)` or `m(k)`, is an element
+// it holds. That a map may have a default, given for a key it does not hold, is not counted.
+private lent_element(c: *Checker, p: *LentPass, f: usize, args: Buf[&TExpr]) -> Option[Origin]
+    if args.len() != 2 || c.symbols[f].decl.name != "apply" then return None
+    if !(holds_elements(c, p.graph, args[0].ty) is Some(true)) then return None
+    val from = lent_flow(c, p, args[0])
+    _ = lent_flow(c, p, args[1])
+    Some(from)
+
+private lent_called(c: *Checker, p: *LentPass, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Origin
+    if lent_iteration(c, p, f, args) is Some(from) then return from
+    if lent_element(c, p, f, args) is Some(from) then return from
+    val symbol = c.symbols[f]
+    // A local function's parameters are locals of the code around it, and its body is followed with it.
+    if symbol.root is Some(_)
+        for i in 0..<args.len()
+            val from = lent_flow(c, p, args[i])
+            if i < symbol.param_locals.len() then lent_local(p, symbol.param_locals[i], from)
+        return p.results.get(f).unwrap_or(no_origin())
+    if lends_to_read(c, f) && args.len() == 2
+        _ = lent_flow(c, p, args[0])
+        if lent_function(p, args[1]) is Some(body)
+            lent_receiver(c, p, args[1])
+            lent_given(c, p, args[1], body, 0, Origin(LentBit, false, false))
+        else _ = lent_flow(c, p, args[1])
+        return other_origin()
+    var targets: Buf[usize] = buf()
+    targets.push(f)
+    lent_into(c, p, e, f, args, targets)
+
+private lent_dispatched(c: *Checker, p: *LentPass, e: &TExpr, f: usize, slot: usize, args: Buf[&TExpr]) -> Origin
+    if lent_iteration(c, p, f, args) is Some(from) then return from
+    if lent_element(c, p, f, args) is Some(from) then return from
+    // An element of a sequence whose type is not known, by its index.
+    if c.symbols[f].decl.name == "apply" && args.len() == 2 && in_standard_library(c.symbols[f].module_name)
+        _ = lent_flow(c, p, args[1])
+        return walked_origin(c, p.graph, lent_flow(c, p, args[0]), args[0].ty)
+    var nodes: Buf[usize] = buf()
+    dispatch_targets(c, p.graph.reach, &nodes, f, slot, Some(zonk(c, args[0].ty)))
+    var targets: Buf[usize] = buf()
+    for n in nodes
+        val target = p.graph.reach.nodes[n].function
+        if !contains_index(targets, target) then targets.push(target)
+    if targets.len() == 0 || targets.len() > LentTargets
+        lent_children(c, p, e)
+        return other_origin()
+    lent_into(c, p, e, f, args, targets)
+
+// A call `e` of `f` that reaches one of `targets`: a change every one of them makes is made, and where the result
+// comes from is where any of theirs does.
+private lent_into(c: *Checker, p: *LentPass, e: &TExpr, f: usize, args: Buf[&TExpr], targets: Buf[usize]) -> Origin
+    var given: Buf[Origin] = buf()
+    var types: Buf[&Type] = buf()
+    var functions: Buf[Option[usize]] = buf()
+    var follow = false
+    for a in args
+        types.push(a.ty)
+        val passed = lent_function(p, a)
+        functions.push(passed)
+        if passed is Some(_)
+            lent_receiver(c, p, a)
+            given.push(other_origin())
+            follow = true
+        elif a.kind is Param(i) && holds_function(zonk(c, a.ty))
+            given.push(param_origin(i))
+            follow = true
+        else
+            val from = lent_flow(c, p, a)
+            given.push(from)
+            // One whose origin is not known yet, in a local set further on, is followed too.
+            if from.bits != 0u64 || (!from.other && !lent_sendable(c, p.graph, a.ty)) then follow = true
+    // A call given no part of a parameter changes none and gives none back.
+    if !follow then return other_origin()
+    var out = no_origin()
+    var agreed: Buf[Origin] = buf()
+    for t in 0..<targets.len()
+        val summary = lent_summary(c, p, targets[t])
+        out = joined_origin(out, origin_at(c, p.graph, summary.result, given, types))
+        val changed = lent_changes(c, p, summary, given, types)
+        if t == 0 then agreed = changed
+        else
+            var both: Buf[Origin] = buf()
+            for x in agreed
+                for y in changed
+                    if same_origin(x, y) then both.push(x)
+            agreed = both
+        for i in 0..<args.len()
+            val loose = i >= LentParams || (summary.loose & (1u64 << u64(i))) != 0u64
+            if functions[i] is Some(passed)
+                if loose then lent_unfollowed(c, p, passed)
+                for call in summary.calls
+                    if call.param == i then lent_given(c, p, args[i], passed, call.arg, origin_at(c, p.graph, call.from, given, types))
+            elif args[i].kind is Param(own) && holds_function(zonk(c, args[i].ty))
+                if loose then lent_loose(p, own)
+                for call in summary.calls
+                    if call.param == i then lent_calls(p, own, call.arg, origin_at(c, p.graph, call.from, given, types))
+    for from in agreed
+        if lent_reports(p, from)
+            var what = "a part of the value"
+            for i in 0..<args.len()
+                if given[i].bits == LentBit && !given[i].other
+                    what = lent_named(c, p, args[i])
+                    break
+            lent_refuse(c, p, e.span, s"`${c.symbols[f].name}` changes $what")
+        lent_change(p, from)
+    // An iterator a mutable collection makes over its own arrays gives what they hold.
+    if c.symbols[f].constructor && c.symbols[f].module_name == CoreModule + ".collections.mutable" && is_iterator_type(c, p.graph, e.ty)
+        out = no_origin()
+        for from in given
+            out = joined_origin(out, from)
+    out
+
+/** What `summary` says a call given `given` changes, a part of a parameter or of what is lent. */
+private lent_changes(c: *Checker, p: *LentPass, summary: LentSummary, given: Buf[Origin], types: Buf[&Type]) -> Buf[Origin]
+    var out: Buf[Origin] = buf()
+    for change in summary.changes
+        var own = false
+        for i in 0..<types.len()
+            // An iterator over a value is new, and stepping it changes only the iterator.
+            if i < LentParams && (change.bits & (1u64 << u64(i))) != 0u64 && is_iterator_type(c, p.graph, types[i]) then own = true
+        if own then continue
+        val from = origin_at(c, p.graph, change, given, types)
+        if from.other || from.bits == 0u64 then continue
+        var known = false
+        for x in out
+            if same_origin(x, from) then known = true
+        if !known then out.push(from)
+    out
+
+// The summary of `f`, which the function being followed calls: a function the compiler carries out has
+// its own, and one carried out elsewhere is taken to change nothing and to give back something new.
+private lent_summary(c: *Checker, p: *LentPass, f: usize) -> LentSummary
+    if f < c.bodies.len() && c.bodies[f] is Some(_)
+        val n = lent_node(p.graph, f)
+        if !contains_index(p.graph.callers[n], p.node) then p.graph.callers[n].push(p.node)
+        return p.graph.summaries[n]
+    var out = LentSummary(other_origin(), buf(), buf(), ~0u64)
+    if c.symbols[f].intrinsic is Some(name)
+        if name == "array_apply" || name == "array_written" || name == "array_freeze" then out.result = param_origin(0)
+        elif name == "array_update" || name == "array_clear" || name == "array_spread" then out.changes.push(param_origin(0))
+        elif name == "array_copy" then out.changes.push(param_origin(2))
+    out
+
+// Function `f`, passed as `e`, is called with a value from `from` as its argument `arg`.
+private lent_given(c: *Checker, p: *LentPass, e: &TExpr, f: usize, arg: usize, from: Origin)
+    val symbol = c.symbols[f]
+    if symbol.root is Some(_)
+        if arg < symbol.param_locals.len() then lent_local(p, symbol.param_locals[arg], from)
+        return
+    if from.other || from.bits == 0u64 then return
+    var given: Buf[Origin] = buf()
+    for i in 0..<symbol.params.len()
+        given.push(if i == arg then from else other_origin())
+    for change in lent_changes(c, p, lent_summary(c, p, f), given, symbol.params)
+        if lent_reports(p, change) then lent_refuse(c, p, e.span, s"`${symbol.name}` changes what it is given")
+        lent_change(p, change)
+
+// The function being followed calls its own parameter `param` with a value from `from`.
+private lent_calls(p: *LentPass, param: usize, arg: usize, from: Origin)
+    val given = exported_origin(from)
+    for i in 0..<p.summary.calls.len()
+        val known = p.summary.calls[i]
+        if known.param == param && known.arg == arg
+            p.summary.calls[i] = LentCall(param, arg, joined_origin(known.from, given))
+            return
+    p.summary.calls.push(LentCall(param, arg, given))
+
+private lent_value_called(c: *Checker, p: *LentPass, e: &TExpr, callee: &TExpr, args: Buf[&TExpr]) -> Origin
+    if callee.kind is Param(i)
+        for k in 0..<args.len()
+            lent_calls(p, i, k, lent_flow(c, p, args[k]))
+        return other_origin()
+    if lent_function(p, callee) is Some(f)
+        lent_receiver(c, p, callee)
+        if c.symbols[f].root is Some(_)
+            for k in 0..<args.len()
+                lent_given(c, p, callee, f, k, lent_flow(c, p, args[k]))
+            return p.results.get(f).unwrap_or(no_origin())
+        return lent_called(c, p, e, f, args)
+    lent_children(c, p, e)
+    other_origin()
 
 // What is passed for a `@sendable` parameter may run on another thread, and every thread shares the
 // program's module-level state. So the code it runs, directly or through every function it reaches,

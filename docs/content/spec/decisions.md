@@ -9555,9 +9555,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   Why: writers do not starve under overlapping readers, and readers do not starve under back-to-back
   writers, with no tuning. Alternatives weighed: pure writer preference (readers starve while
   writers keep coming); reader preference (writers starve); a strict FIFO of both (serialises
-  readers that could share). Review with the user: a read body is trusted only to read; nothing
-  stops it changing a mutable value other readers share, which races with them (a race is not
-  undefined behaviour in Avin, but the type system does not rule it out here as it does elsewhere).
+  readers that could share). What a read body may change is the `read-writes` entry below.
   A read-only view of a value would close it and is a language feature, not a library one.
 - Settled on the user's delegation 2026-11-15 (built on branch `sync-kit`): **A `Barrier`'s action runs under its lock, and a party
   cancelled while waiting withdraws.** The last arrival runs the action holding the barrier's lock,
@@ -22733,6 +22731,31 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **A lookup or insertion in a map whose table was changed by two threads may loop for ever.** It is
     no fault of memory, and the loop polls, so other threads and the collector go on. WHY: bounding
     each probe costs every lookup. ALTERNATIVES: counting the slots probed. Review with the user.
+
+- **Proposed** (branch `read-writes`; [what a read body may change](/spec/threads/#what-a-read-body-may-change)): **a
+  body passed to `RwLock.read` that changes the value is a compile error at the change; one whose
+  changes cannot be known is accepted.** The compiler follows where each value in the body comes from,
+  through locals, patterns, calls and the closures passed to them, and refuses a change where all the
+  value changed can be is the lock's value or a part of it. WHY: a write among readers loses changes and
+  can never be meant, the usual ones (an append, an assigned field, a change in a loop over the elements)
+  are plain in the code, and the same analysis tells them from a new object filled in the body.
+  - **It refuses only what is certain.** A value that may be new, whichever way a condition goes, is
+    not refused. A change on a path the body may not take is refused, as is one of `m(k)` where the map
+    has a default for a key it does not hold: the code says to change the value. WHY: a correct body
+    refused leaves its writer nothing to do but take the lock alone. ALTERNATIVES: refusing whatever
+    may change it, which refuses every stored function and most calls through a trait.
+  - **A body it cannot decide runs beside the other readers, as any body does.** A stored function, a
+    method that only some of the types a value may have change it by, `Any`. Where such a body does
+    change the value it is a race, which harms no memory. ALTERNATIVES: running it alone, by which
+    readers that wait for each other inside their bodies wait for ever, a hang in a correct program;
+    a trap at such a body, which stops correct programs; watching for a write as it runs, a cost on
+    every store of every program; a warning, which correct code could not silence. Review with the user.
+  - **What a method of the standard library sets to `true` or `false` in its own object is no change**,
+    since every reader sets the same: a map notes so that an iterator is in it. ALTERNATIVES: a mark on
+    each such method, more to keep right; an atomic flag, an object more in every map.
+  - **Only `RwLock.read` is held to it.** The same rule would fit the conditions of `require`,
+    `ensure` and `invariant`, the comparison a sort or a tree is given, a type's own `equals`, `hash`,
+    `compare` and `display`, and a collection being gone through by `foreach` or a `for`.
 
 ## Open
 

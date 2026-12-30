@@ -1,0 +1,175 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.buf
+
+// A body passed to `RwLock.read` that changes the value is refused where it does, and one that changes
+// nothing of it, or whose changes cannot be known, is accepted.
+
+const ReadPrelude: string = """
+import avin.collections.mutable
+import avin.threads.{Atomic, Mutex, RwLock}
+
+class Node(var n: int, var next: Option[Node])
+  bump() = n += 1
+  // Recurs, and changes an object further on.
+  bumpLast() -> unit = next match
+    Some(m) -> m.bumpLast()
+    None -> n += 1
+class Pair(val left: Node, val right: Buffer[Node], val hits: Atomic[int], val log: Mutex[Buffer[int]])
+  last -> Node = right(right.length - 1)
+  copied -> Node = Node(left.n, None)
+  lazy val total = right.map(x -> x.n).sum
+  pick(own: bool, other: Node) -> Node = if own then left else other
+class Fresh(val many: int): Iterable[Node]
+  override iterator() -> Iterator[Node] = (0..<many).iterator().map(i -> Node(i, None))
+trait Shape
+  grow() -> unit
+class Square(var side: int): Shape
+  override grow() = side += 1
+class Disc(var radius: int): Shape
+  override grow() = radius += 1
+trait Door
+  open() -> unit
+class Real(var isOpen: bool): Door
+  override open() = isOpen = true
+class Painted(): Door
+  override open() = ()
+open class Base(var n: int)
+  step() = n += 1
+class Derived(): Base(1)
+  override step() = n += 2
+bumped(x: Node) = x.bump()
+bumpTwice(x: Node) = bumped(x)
+count(x: Node) -> int = x.n
+emptied[T](b: Buffer[T]) = b.clear()
+applied(b: Buffer[Node], f: (Node) -> unit) = b.foreach(f)
+stored(l: RwLock[Buffer[Node]], @isolating f: (Buffer[Node]) -> unit) = l.read(f)
+made() -> Buffer[Node] = Buffer(Node(1, None))
+
+main()
+  val nodes = RwLock(made())
+  val pair = RwLock(Pair(Node(1, None), made(), Atomic(0), Mutex(Buffer[int]())))
+  val fresh = RwLock(Fresh(3))
+  val byName = RwLock(mutable.Map[string, Buffer[int]]())
+  val linked = RwLock(mutable.LinkedMap[string, Buffer[int]]())
+  val shapes = RwLock(Buffer[Shape]())
+  val doors = RwLock(Buffer[Door]())
+  val bases = RwLock(Buffer[Base]())
+  val grid = RwLock(Array.fill(3, Array.fill(3, 0)))
+  val set = RwLock(mutable.Set[int]())
+  val deque = RwLock(Deque[Node]())
+  val seq = RwLock[Seq[Node]](made())
+  val any = RwLock[Any](made())
+"""
+
+private read_report(lines: string) -> string
+    unwrapped(check_for(repository_toolchain(), single_file(source_of("test.avin", ReadPrelude + "  " + lines + "\n")), true, buf(), "").render())
+
+// Asserts that `lines`, after the prelude, give one error, that `what` happens, placed at `at`.
+private read_refused(lines: string, what: string, at: string)
+    val said = read_report(lines)
+    val message = s"error: a body passed to `RwLock.read` may not change the value, which other threads may be reading, but $what; make the change in `write`\n"
+    assert(said.starts_with(message), lines + "\n" + said)
+    assert(said.split("error: ").len == 2, lines + "\n" + said)
+    // The place is that of the change: the text `at` in `lines`.
+    val start = ReadPrelude + "  " + lines.split(at)[0]
+    var line = 1
+    var column = 1
+    for ch in start.bytes
+        if ch == u8('\n')
+            line += 1
+            column = 1
+        else column += 1
+    assert(said.contains(s"test.avin:$line:$column\n"), s"$lines at $line:$column\n$said")
+
+private read_accepted(lines: string)
+    val said = read_report(lines)
+    assert(said == "", lines + "\n" + said)
+
+@test("a read body that changes the value itself is refused at the change, which is named")
+read_changes_value()
+    read_refused("nodes.read(b -> b.clear())", "`Buffer.clear` changes `b`", "b.clear())")
+    read_refused("nodes.read(_.clear())", "`Buffer.clear` changes a part of the value", "_.clear")
+    read_refused("nodes.read(b -> b(0) = Node(1, None))", "`Buffer.update` changes `b`", "b(0) = Node")
+    read_refused("byName.read(m -> m(\"a\") = Buffer[int]())", "`Map.update` changes `m`", "m(\"a\") =")
+    read_refused("byName.read(m -> m.getOrElseUpdate(\"a\", Buffer[int]()).length)", "`Map.getOrElseUpdate` changes `m`", "m.getOr")
+    read_refused("byName.read(m -> m.remove(\"a\").isDefined)", "`Map.remove` changes `m`", "m.remove")
+    read_refused("set.read(s -> s.add(1))", "`Set.add` changes `s`", "s.add")
+    read_refused("set.read(s -> s += 1)", "`Set.+=` changes `s`", "s += 1")
+    read_refused("nodes.read(b -> b.sortInPlaceBy(x -> x.n))", "`Buffer.sortInPlaceBy` changes `b`", "b.sortIn")
+    // One line of several, inside a branch and in a loop.
+    read_refused("nodes.read(b ->\n    val n = b.length\n    if n > 9\n      while b.length > 9 do b.trimEnd(1)\n    n)", "`Buffer.trimEnd` changes `b`", "b.trimEnd")
+
+@test("a read body that changes what the value holds, however it is reached, is refused")
+read_changes_part()
+    read_refused("nodes.read(b -> b(0).n = 5)", "this changes the `n` of a part of the value", "b(0).n = 5")
+    read_refused("nodes.read(b -> b(0).n += 5)", "this changes the `n` of a part of the value", "b(0).n += 5")
+    read_refused("pair.read(p -> p.left.n++)", "this changes `p.left.n`", "p.left.n++")
+    read_refused("pair.read(p -> p.left.n = 5)", "this changes `p.left.n`", "p.left.n = 5")
+    read_refused("pair.read(p -> p.right.append(Node(1, None)))", "`Buffer.append` changes `p.right`", "p.right.append")
+    read_refused("pair.read(p -> p.last.n = 4)", "this changes the `n` of a part of the value", "p.last.n = 4")
+    read_refused("pair.read(p ->\n    val x = p.left\n    x.bump())", "`Node.bump` changes `x`", "x.bump())")
+    read_refused("grid.read(g -> g(1)(2) = 5)", "`Array.update` changes a part of the value", "g(1)(2)")
+    read_refused("byName.read(m -> m(\"a\").append(1))", "`Buffer.append` changes a part of the value", "m(\"a\").append")
+    read_refused("byName.read(m -> m.get(\"a\").foreach(v -> v.append(1)))", "`Buffer.append` changes `v`", "v.append")
+    read_refused("nodes.read(b ->\n    if b.find(x -> x.n > 1) is Some(x) then x.bump())", "`Node.bump` changes `x`", "x.bump())")
+    read_refused("nodes.read(b -> b(0).next match\n    Some(m) -> m.n = 3\n    None -> ())", "this changes `m.n`", "m.n = 3")
+    // Followed from one to the next.
+    read_refused("nodes.read(b ->\n    var at = b(0)\n    while at.next is Some(m) do at = m\n    at.next = None)", "this changes `at.next`", "at.next = None")
+
+@test("a read body that changes an element it goes through is refused")
+read_changes_element()
+    read_refused("nodes.read(b ->\n    for x in b do x.n += 1)", "this changes `x.n`", "x.n += 1)")
+    read_refused("nodes.read(b -> b.foreach(x -> x.n += 1))", "this changes `x.n`", "x.n += 1))")
+    read_refused("nodes.read(b -> b.foreach(_.bump()))", "`Node.bump` changes a part of the value", "_.bump")
+    read_refused("nodes.read(b -> b.map(x ->\n    x.bump()\n    x.n).sum)", "`Node.bump` changes `x`", "x.bump()\n    x.n")
+    read_refused("byName.read(m ->\n    for (k, v) in m do v.append(1))", "`Buffer.append` changes `v`", "v.append")
+    read_refused("byName.read(m ->\n    for v in m.valuesIterator() do v.append(1))", "`Buffer.append` changes `v`", "v.append")
+    read_refused("byName.read(m -> m.foreach((k, v) -> v.append(1)))", "`Buffer.append` changes `v`", "v.append")
+    read_refused("linked.read(m ->\n    for (k, v) in m do v.append(1))", "`Buffer.append` changes `v`", "v.append")
+    read_refused("deque.read(d ->\n    for x in d do x.bump())", "`Node.bump` changes `x`", "x.bump())")
+
+@test("a read body that hands the value to a function that changes it is refused at the call, which names the function")
+read_changes_by_call()
+    read_refused("nodes.read(b -> bumpTwice(b(0)))", "`bumpTwice` changes a part of the value", "bumpTwice(b")
+    read_refused("nodes.read(b -> emptied(b))", "`emptied` changes `b`", "emptied(b))")
+    read_refused("nodes.read(emptied)", "`emptied` changes what it is given", "emptied)")
+    read_refused("nodes.read(b -> b(0).bumpLast())", "`Node.bumpLast` changes a part of the value", "b(0).bumpLast")
+    read_refused("nodes.read(b -> b.foreach(bumped))", "`bumped` changes what it is given", "bumped))")
+    read_refused("nodes.read(b -> applied(b, x -> x.n = 2))", "this changes `x.n`", "x.n = 2")
+    read_refused("nodes.read(b ->\n    val f = () -> b.clear()\n    f())", "`Buffer.clear` changes `b`", "b.clear()\n")
+    read_refused("nodes.read(b ->\n    empty(c: Buffer[Node]) = c.clear()\n    empty(b))", "`Buffer.clear` changes `c`", "c.clear()")
+    read_refused("val body = (b: Buffer[Node]) -> b.clear()\n  nodes.read(body)", "`Buffer.clear` changes `b`", "b.clear()")
+    // Every type the value may have changes.
+    read_refused("shapes.read(b -> b(0).grow())", "`Shape.grow` changes a part of the value", "b(0).grow")
+    read_refused("bases.read(b -> b(0).step())", "`Base.step` changes a part of the value", "b(0).step")
+
+@test("a read body that changes only what it made, or what threads share safely, is accepted")
+read_changes_its_own()
+    read_accepted("nodes.read(b ->\n    val copy = Buffer[Node]()\n    for x in b do copy.append(x)\n    copy.sortInPlaceBy(x -> x.n)\n    copy.clear())")
+    read_accepted("nodes.read(b ->\n    for x in b.map(x -> Node(x.n, None)) do x.bump())")
+    read_accepted("pair.read(p -> p.copied.bump())")
+    read_accepted("pair.read(p -> p.pick(false, Node(1, None)).bump())")
+    read_accepted("pair.read(p ->\n    var x = p.left\n    x = Node(x.n, None)\n    x.bump())")
+    read_accepted("fresh.read(f ->\n    for x in f do x.bump())")
+    read_accepted("fresh.read(f -> f.foreach(x -> x.bump()))")
+    read_accepted("fresh.read(f -> f.foreach(bumped))")
+    read_accepted("pair.read(p -> p.hits.add(1))")
+    read_accepted("pair.read(p -> p.log.with(b -> b.append(1)))")
+    read_accepted("println(pair.read(p -> p.total))")
+    read_accepted("byName.read(m ->\n    val by = mutable.Map[int, Buffer[string]]()\n    for (k, v) in m do by.getOrElseUpdate(v.length, Buffer[string]()).append(k))")
+    read_accepted("nodes.read(b ->\n    var n = 0\n    b.foreach(x -> n += x.n)\n    val it = b.iterator()\n    while it.hasNext() do n += it.next().n\n    n)")
+
+@test("a write body changes what a read body may not")
+write_changes()
+    read_accepted("nodes.write(b ->\n    for x in b do x.n += 1\n    b.foreach(bumped)\n    b.clear())")
+    read_accepted("byName.write(m -> m(\"a\") = Buffer(1))\n  byName.write(m -> m(\"a\").append(1))")
+
+@test("a read body whose changes cannot be known, by a stored function, a method only some types change by, a trait's value or `Any`, is accepted")
+read_undecided()
+    read_accepted("stored(nodes, b -> b.clear())")
+    read_accepted("doors.read(b -> b(0).open())")
+    read_accepted("seq.read(s ->\n    for x in s do x.bump())")
+    read_accepted("any.read(a -> a match\n    b: Buffer[Node] -> b.length\n    _ -> 0)")
