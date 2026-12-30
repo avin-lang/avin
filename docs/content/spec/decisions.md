@@ -22710,6 +22710,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   could pass for one. A Sysl reached through a script that is not itself changed, or whose library is
   edited in place, is not told apart; `avin cache clean` is for that. An executable whose program
   reaches no binding is linked again after a change of Sysl though a shipped runtime needs none, once.
+- **Proposed** (branch `rwlock-write`; [the memory model](/spec/threads/#the-memory-model)): **a race on a library collection
+  loses elements or traps, and never reads or writes outside an object or follows a null.** A mutable
+  collection is several words (an array, a count, a place), and threads that change it at once leave
+  them disagreeing.
+  - **A copy of a run of elements checks both ranges in the runtime**, against the arrays it copies,
+    and traps with `slice out of range`. WHY: every growth, insertion and removal goes through that one
+    entry, a range is checked once for however many elements, and the arrays checked are those copied,
+    so nothing can change in between. ALTERNATIVES: checks in each collection, which are more code and
+    can be left out of one; a lock in each collection, a cost on every use for a race the program
+    should not have.
+  - **An element is tested for null where it leaves an array with spare capacity**, if its type is
+    always a reference: one element as it is read, and an array copied out of a collection or assembled
+    into a vector all at once, before it is handed out. A null traps with `an element was read before it
+    was written`. So does a field left unset by `field_unset`. WHY: a count may be seen before the element
+    it counts, and a slot one thread clears is read by another. Numbers need no test, since zero is a
+    value. ALTERNATIVES: a test on every element read from any array, one rule for all but half as much
+    time again in a tight loop over an array of strings, and some hundredths for a vector; answering some
+    other element, which hides the fault; a fault handler for the first page of memory, which cannot tell
+    whose fault it is nor unwind from inside the runtime.
+  - **A string writer's storage and count are read once each and checked against each other.**
+  - **A lookup or insertion in a map whose table was changed by two threads may loop for ever.** It is
+    no fault of memory, and the loop polls, so other threads and the collector go on. WHY: bounding
+    each probe costs every lookup. ALTERNATIVES: counting the slots probed. Review with the user.
 
 ## Open
 

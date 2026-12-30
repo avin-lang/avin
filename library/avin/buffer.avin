@@ -7,6 +7,10 @@ module avin
 // The elements are the first `count` of `items`. The array's later elements are spare capacity:
 // each is zero bytes, never read before an element is written to it, so the buffer needs no value
 // to fill them with. When the array is full it is replaced by one twice as long.
+//
+// Threads that change one buffer at once, which a program must not do, may leave `count` and `items`
+// disagreeing. Every read, write and copy of elements is checked against the very array it touches, and
+// an element that leaves the buffer is checked to have been written (`written`, `filled`), so such a race loses elements or traps and harms no memory.
 
 // A mutable sequence that grows: the one to collect elements in when their number is not known.
 // `Buffer[int]()` is a new, empty one.
@@ -36,7 +40,7 @@ class Buffer[T](): Seq[T]
   // The element at `index`; traps when there is none.
   override apply(index: int) -> T
     if index < 0 or index >= count then fail("index out of range")
-    items(index)
+    written(items, index)
 
   // Replaces the element at `index` with `value`: `b(index) = value`. Traps when there is no
   // element there.
@@ -103,7 +107,7 @@ class Buffer[T](): Seq[T]
   // Takes out the element at `index` and returns it, moving the elements after it one place back.
   remove(index: int) -> T
     if index < 0 or index >= count then fail("index out of range")
-    val removed = items(index)
+    val removed = written(items, index)
     copyElements(items, index + 1, items, index, count - 1 - index)
     count -= 1
     clearElements(items, count, count + 1)
@@ -136,7 +140,7 @@ class Buffer[T](): Seq[T]
     // Bit `i` is set where the element at `i` stays.
     val stays = newArray[long]((n >> 6) + 1)
     for i in 0..<n
-      val keep = p(items(i))
+      val keep = p(written(items, i))
       if count != n then fail("buffer changed during filterInPlace")
       if keep then stays(i >> 6) = stays(i >> 6) | bitOf(i)
     var kept = 0
@@ -152,7 +156,7 @@ class Buffer[T](): Seq[T]
   mapInPlace(f: (T) -> T)
     val n = count
     for i in 0..<n
-      val y = f(items(i))
+      val y = f(written(items, i))
       if count != n then fail("buffer changed during mapInPlace")
       items(i) = y
 
@@ -193,26 +197,29 @@ class Buffer[T](): Seq[T]
     count = 0
 
   // A new array of the elements.
-  toArray() -> Array[T] = items.slice(0, count)
+  toArray() -> Array[T]
+    val a = items.slice(0, count)
+    requireWritten(freeze(a))
+    a
 
   // A vector of the elements as they are now.
   override toVector -> Vector[T]
     // Fewer elements than a leaf holds are the one leaf the assembler would make of them.
     if count == 0 then return Vector0()
-    if count < 32 then return Vector1(freeze(items.slice(0, count)))
+    if count < 32 then return Vector1(filled(items.slice(0, count)))
     val b = VectorAssembler[T]()
     b.addElements(freeze(items), 0, count)
     b.result()
 
   // The elements as they are now, in one array read in constant time.
-  override toArraySeq -> ArraySeq[T] = ArraySeq(freeze(items.slice(0, count)))
+  override toArraySeq -> ArraySeq[T] = ArraySeq(filled(items.slice(0, count)))
 
   // A new buffer of `f` of each element, in order.
   map[U](f: (T) -> U) -> Buffer[U]
     val out = Buffer[U]()
     var i = 0
     while i < count
-      out.addOne(f(items(i)))
+      out.addOne(f(written(items, i)))
       i += 1
     out
 
@@ -222,7 +229,7 @@ class Buffer[T](): Seq[T]
     val out = Buffer[U]()
     var i = 0
     while i < count
-      if f(items(i)) is Some(u) then out.addOne(u)
+      if f(written(items, i)) is Some(u) then out.addOne(u)
       i += 1
     out
 
@@ -231,7 +238,7 @@ class Buffer[T](): Seq[T]
     val out = Buffer[U]()
     var i = 0
     while i < count
-      out.addAll(f(items(i)))
+      out.addAll(f(written(items, i)))
       i += 1
     out
 
@@ -251,14 +258,14 @@ class Buffer[T](): Seq[T]
   // argument orders before, with or after its second. The sort is stable. It must not change the
   // buffer: one it adds elements to or takes them out of is left as it left it, not sorted.
   sortInPlaceWith(compare: (T, T) -> int)
-    val sorted = items.slice(0, count)
+    val sorted = toArray()
     sortElements(sorted, sorted.length, compare)
     if count == sorted.length then copyElements(sorted, 0, items, 0, count)
 
   // Reorders the elements in place by their keys, `key` being computed once for each element. The
   // sort is stable. `key` must not change the buffer, as `sortInPlaceWith` says.
   sortInPlaceBy[K: Ord](key: (T) -> K)
-    val sorted = items.slice(0, count)
+    val sorted = toArray()
     sortElementsBy(sorted, sorted.length, key)
     if count == sorted.length then copyElements(sorted, 0, items, 0, count)
 
@@ -293,7 +300,7 @@ impl[T: Display] Display for Buffer[T]
     var i = 0
     while i < count
       if i > 0 then out.write(", ")
-      items(i).display(out, FormatSpec())
+      written(items, i).display(out, FormatSpec())
       i += 1
     out.write("]")
 
@@ -309,7 +316,7 @@ impl[T: Debug] Debug for Buffer[T]
     var i = 0
     while i < count
       if i > 0 then out.write(", ")
-      items(i).debug(out, FormatSpec())
+      written(items, i).debug(out, FormatSpec())
       i += 1
     out.write("]")
 

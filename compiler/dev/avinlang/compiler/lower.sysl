@@ -8576,6 +8576,10 @@ private const ArrayOwner: usize = 8
 /** What a use of an array moved away from the code running stops the program with. */
 private const ArrayForeign: string = "`Array` was moved to another owner"
 
+/** What a read of an element, or of a field left unset, that no value was written to stops the program
+ * with. */
+private const UnwrittenElement: string = "an element was read before it was written"
+
 // The length word of the array `a`. For an array never moved it is the length. For one ever moved
 // the top bit is set, so that as a signed number it is negative, the length is in bits 32 to 62, and
 // the low 32 bits are zero, so that the bounds check every element use makes, the index against the
@@ -8703,7 +8707,8 @@ private array_operation(l: *Lowering, name: string, array: &Type, args: Buf[Oper
         l.insts.push(Call(None, Runtime("avin_rt_array_spread", l.signatures.plain(types, None)), args))
         return None
     // A move of a run of elements from one array into another of the same element type, or within
-    // one, whose ranges the library has checked.
+    // one. The runtime checks the ranges, which another thread may have made stale since the library
+    // computed them.
     if name == "array_copy"
         var types: Buf[MirType] = buf()
         types.push(MRef)
@@ -8711,13 +8716,25 @@ private array_operation(l: *Lowering, name: string, array: &Type, args: Buf[Oper
         types.push(MRef)
         types.push(MInt(32))
         types.push(MInt(32))
+        types.push(MPtr)
+        args.push(TrapSiteAddress(trap_site(l, "slice out of range", at)))
         l.insts.push(Call(None, Runtime("avin_rt_array_copy", l.signatures.plain(types, None)), args))
         return None
     if name == "array_slice"
         trap_if(l, compare(l, CmpUgt, args[2], if movable then checked_length(l, a, at) else byte_length(l, a)), "slice out of range", at)
         trap_if(l, compare(l, CmpUgt, args[1], args[2]), "slice out of range", at)
         return Some(runtime_call(l, "avin_rt_array_slice", [MRef, MInt(32), MInt(32)], MRef, [a, args[1], args[2]]))
-    // `array_apply` and `array_update`: the element at the index, checked against the length.
+    // Every element of an array about to be handed out has been written.
+    if name == "array_all_written"
+        if never_zero(l, element, m)
+            var types: Buf[MirType] = buf()
+            types.push(MRef)
+            types.push(MPtr)
+            args.push(TrapSiteAddress(trap_site(l, UnwrittenElement, at)))
+            l.insts.push(Call(None, Runtime("avin_rt_array_all_written", l.signatures.plain(types, None)), args))
+        return None
+    // `array_apply`, `array_written` and `array_update`: the element at the index, checked against the
+    // length, and for `array_written`, which reads an array with spare capacity, to have been written.
     if movable then element_in_bounds(l, a, args[1], at)
     else trap_if(l, compare(l, CmpUge, args[1], byte_length(l, a)), "index out of range", at)
     val t = m match
@@ -8732,7 +8749,32 @@ private array_operation(l: *Lowering, name: string, array: &Type, args: Buf[Oper
     if name == "array_update"
         store_at(l, Value(address), t, args[2])
         return None
-    Some(load_at(l, Value(address), t))
+    val v = load_at(l, Value(address), t)
+    if name == "array_written" then trap_if_unwritten(l, element, t, v, at)
+    Some(v)
+
+// Whether zero bytes, which an array's spare element or a field left unset holds, are no value of the
+// type `t`, stored as `m`: they are not where a value is always a reference. They are a value of every
+// number, `None` of an option kept as a pointer, and in a union's words `load_at` reads them as a scalar
+// member's.
+private never_zero(l: *Lowering, t: &Type, m: Option[MirType]) -> bool = m is Some(MRef) && !pointer_option(l, t)
+
+// Stops the program where `v`, read from an array's spare capacity or a field left unset, is the zero word
+// of memory no value was written to yet. The library reads only what it has written, so the test fails
+// only where threads change one collection at once, and a count one stored is seen before the element it
+// counts, or beside another thread's array.
+private trap_if_unwritten(l: *Lowering, t: &Type, m: MirType, v: Operand, at: Span)
+    if !never_zero(l, t, Some(m)) then return
+    trap_if(l, compare(l, CmpEq, v, NullAddress), UnwrittenElement, at)
+
+/** Whether field `index` of the class type `t` is one its constructor leaves unset (`field_unset`). */
+private unset_field(l: *Lowering, t: &Type, index: usize) -> bool = *t match
+    Class(k, _, _) -> class_field_unset(l.program, k, index)
+    _ -> false
+
+private class_field_unset(program: TProgram, k: usize, index: usize) -> bool
+    val fields = program.classes[k].fields
+    index < fields.len() && fields[index].unset
 
 /** Whether the `Atomic` type `atomic` holds values that have no identity, which `compareAndSet`
  * compares with `==`: a data value (an `Option` among them), a tuple, a string or an `Any`. A scalar,
@@ -9340,7 +9382,10 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
         layout(l, concrete(l, value.ty)).variants[0].fields[index] match
             Some(field) -> constant_field(l, object, field) match
                 Some(known) -> Some(known)
-                None -> Some(load_field(l, object, field))
+                None ->
+                    val v = load_field(l, object, field)
+                    if unset_field(l, read_type, index) then trap_if_unwritten(l, e.ty, field.ty, v, e.span)
+                    Some(v)
             None -> None
     New ->
         val object = fresh(l, MRef)
