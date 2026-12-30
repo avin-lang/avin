@@ -7938,6 +7938,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   overload; a collection, a recursive data type, a mutable value and a function value would stay
   refused, so the rule would have to be learned type by type. Review with the user: it would save
   `r.mapErr(e -> e)` where errors of two functions meet.
+- Proposed (built on branch `any-inside`; [subtyping](/spec/generics/#subtyping)): **a value being made
+  takes an `Any` or a trait inside its type from the expected type where it is refused otherwise.**
+  `Vector(1, 2)` expected as an `Iterable[Any]` makes a `Vector[Any]`, and a function named where a
+  `() -> Any` is expected is one that calls it and boxes the result; so do an argument of an overloaded
+  call and a lambda given to one. The call is checked for itself first, and again with the expected type
+  deciding only where what it yields is no value of that type; an overload that takes the arguments as
+  they are comes before one they are made again for. *Why*: it is the rule for a union with a scalar member,
+  since no value exists yet that would have to be boxed inside another; but a value of a reference type
+  is one of the type expected already, so `Vector("a")` there stays a `Vector[string]`, which a type
+  pattern can tell. *Alternatives*: the expected type deciding at once, as it does for a union (a program
+  matching on what it made would change its meaning); writing the type argument at each such call.
 - Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
   **an instance of a generic type is seen as another only where every union the type makes with its
   parameter keeps its layout.** With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a

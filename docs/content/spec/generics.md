@@ -494,7 +494,24 @@ ordinary recursion: it compiles, and its derived and structural methods have one
 
 A value type is never a subtype of a trait or of `Any` without conversion. A value converts to a trait
 type or `Any` by **boxing at a single site**, such as an argument or an assignment. Boxing never
-happens inside a container: `List[int]` is not a `List[Display]`.
+happens inside a container already made: `List[int]` is not a `List[Display]`, and the error gives the
+expression that builds one, `xs.map(x -> x)`.
+
+A value only just being made is made with the type expected inside its own, so nothing is converted:
+
+```avin
+val a: Vector[Any] = ints.map(x -> x)               // `map` makes a `Vector[Any]`
+val b: Iterable[Any] = ints.map(x -> x)             // so it does here, expected through a supertype
+val c: Vector[Any] = ints.flatMap(x -> [x, x])      // each vector is one of `Any`
+val d = anys ++ ints.map(x -> x)                    // for `anys: Vector[Any]`
+val e: () -> Any = one                              // for `one() -> int`: calls it and boxes the result
+val f: Iterable[Any] = Vector("a")                  // a `Vector[string]`, which is one already
+```
+
+Where a call yields a subtype of the type expected, as in `b` and `f`, the expected `Any` or trait decides
+what the call makes only if the call is refused otherwise: `f` stays the `Vector[string]` it is made as,
+which a type pattern tells from a `Vector[Any]`. In choosing an overload, likewise, one that takes the
+arguments as they are comes before one they would be made again for.
 
 ## Variance
 
@@ -511,7 +528,7 @@ constructor passed, not a variance of the parameter.
   and unions over them. Because reference types share one representation (a pointer to
   an object whose header carries its type), `List[Dog]` is a `List[Animal]` with no conversion at
   all, and `List[string]` is a `List[Any]`. A value of a value type becomes an `Any` or a trait only
-  by boxing, which never happens inside a container, so `List[int]` is not a `List[Any]`.
+  by boxing, which never happens inside a container already made, so `List[int]` is not a `List[Any]`.
   `Nothing` is the exception: no value has it, so a covariant `Nothing` argument is any type, and
   `List[Nothing]` is a `List[int]` too.
 - A type that makes a union with its parameter, `data D[+T](x: T | long)`, varies only where that
