@@ -13501,7 +13501,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   chain returns to the reader, cheap on the slow path. **Review with the user:** it is liveness, not
   soundness, but it is the one way a lazy read can still hang.
 
-- **Proposed** (branch `lazy-self`; [lazy val](/spec/declarations/#lazy-val)): **a lambda a lazy value's
+- **Settled on the user's delegation 2026-12-30** (built on branch `lazy-self`; [lazy val](/spec/declarations/#lazy-val)): **a lambda a lazy value's
   initializer calls itself is its own code, and a read of the value that every evaluation makes there is
   a compile error**, for a module-level value, a field, a local and a `static lazy val`; so is one a
   `static lazy val` of an impl with no type parameters is sure to make through the methods it calls. The
@@ -13512,13 +13512,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   ALTERNATIVES: following the lambda as a called function is, conditions and all, which refuses programs
   that are correct; the trap alone, which leaves a certain cycle to a run; following a lambda into the
   functions it is handed to, where whether it runs is rarely certain (`xs.map` of an empty vector).
-- **Proposed** (branch `lazy-self`): **a call of the function declaring a local `lazy val` makes another
+  **Review with the user:** it turns a trap into a compile error, so a program that always trapped there no longer compiles.
+- **Settled on the user's delegation 2026-12-30** (built on branch `lazy-self`): **a call of the function declaring a local `lazy val` makes another
   value, so a chain through such a call is no cycle**, and a `var` that starts as the object is not taken
   for it, since it may come to hold another. WHY: both refused correct programs, a recursive function
   whose lazy local calls it again and a field's initializer walking a structure with a `var`.
   ALTERNATIVE: keeping the refusals, which name a cycle that is not there. A `var` that does still hold
   the object traps at the read.
-- **Proposed** (branch `lazy-self`): **threads waiting for one another only through lazy values trap at
+- **Settled on the user's delegation 2026-12-30** (built on branch `lazy-self`): **threads waiting for one another only through lazy values trap at
   the read that would close the circle**, with the message a value read by its own thread has. A waiting
   thread keeps the value it waits for, and one about to wait follows them, under the lock the slow path
   already takes. WHY: none of the threads could ever go on. ALTERNATIVE: following a `join`, a lock or a
