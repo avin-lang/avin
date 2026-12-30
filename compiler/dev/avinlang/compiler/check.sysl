@@ -11130,6 +11130,10 @@ private signature_read(c: *Checker, unit: usize, module_name: string, f: &Functi
                 _ -> false
             if module_name != CoreModule then c.note(unit, f.name_span, s"`$name` is an intrinsic of the core library")
             elif params.len() != 0 || type_params.len() != 1 || !answers_field_type then c.note(unit, f.name_span, s"intrinsic `$name` takes no value and answers a `FieldType`")
+        // The walk of a union's members, `[A, V](visitor: V) -> V`, whose calls `member_walk` writes.
+        elif name == "walk_members"
+            if module_name != CoreModule then c.note(unit, f.name_span, s"`$name` is an intrinsic of the core library")
+            elif params.len() != 1 || type_params.len() != 2 || !same_type(params[0], result.unwrap_or(Unit)) then c.note(unit, f.name_span, s"intrinsic `$name` takes a visitor and answers one")
         // The operations of memory crossing a C binding in place, on objects laid out as the runtime's
         // `CMemory`, which only `avin.c` declares.
         elif is_c_memory_intrinsic(name)
@@ -34839,7 +34843,61 @@ private call_function(c: *Checker, at: Span, name_span: Span, id: usize, args: B
     val declared = result_of(c, id, at)
     val applied = apply(c, at, name_span, function_signature(c, id, declared), args, explicit, expected, typed)
     note_threaded_arguments(c, id, applied)
+    if c.symbols[id].intrinsic is Some("walk_members") then return member_walk(c, at, name_span, id, applied)
     applied.wrap(at, Call(id, applied.args, applied.type_args))
+
+// `walkMembers[A](visitor)`: the visitor is kept in a local, and the walk is a call of the intrinsic
+// whose one argument stores in that local what the visitor's `member[A]()` answers. The call is
+// checked at `A` itself, whose members each meet any bound it does; an instance makes it once for each
+// member of the union `A` is there, at the member, and not at all where `A` is no union (`walk_members`
+// in lowering).
+private member_walk(c: *Checker, at: Span, name_span: Span, id: usize, applied: AppliedCall) -> &TExpr
+    val failed = TExpr(at, ErrorType, UnitConst)
+    if applied.cut || applied.args.len() != 1 || applied.type_args.len() != 2 then return failed
+    val walked = zonk(c, applied.type_args[0])
+    val visitor = zonk(c, applied.args[0].ty)
+    if *walked is ErrorType || *visitor is ErrorType || *visitor is Nothing then return failed
+    if !has_member_hook(c, visitor)
+        c.note(unit_of(c), name_span, s"`walkMembers` calls its visitor's method `member[M]() -> Self`, with one type parameter and no parameters, which ${type_name_quoted(visitor)} does not declare")
+        return failed
+    val held = c.body.locals.len()
+    c.body.locals.push(TLocal("", visitor, true, c.current))
+    val subject = Expr(at, Checked(c.checked_slots.len()))
+    c.checked_slots.push(TExpr(at, visitor, Local(held)))
+    // The call is written nowhere, so no place of the source refers to the method through it.
+    val index = c.index
+    c.index = None
+    val call = check_expr(c, method_call(at, subject, "member", buf(), Some(resolved(c, at, walked))), None)
+    c.index = index
+    val answered = zonk(c, call.ty)
+    if *answered is ErrorType then return failed
+    if !same_type(answered, visitor)
+        c.note(unit_of(c), name_span, s"`walkMembers` calls `member` on what the call before answered, so it answers the visitor's own type, ${type_name_quoted(visitor)}, not ${type_name_quoted(answered)}")
+        return failed
+    var step: Buf[&TExpr] = buf()
+    step.push(TExpr(at, Unit, Store(held, call, false)))
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(at, Unit, Let(held, applied.args[0])))
+    items.push(TExpr(at, Unit, Call(id, step, applied.type_args)))
+    items.push(TExpr(at, visitor, Local(held)))
+    applied.wrap(at, Block(items))
+
+/** Whether a value of type `t` has a method `member` of one type parameter of its own and no
+ * parameters, declared by its type or by a bound. */
+private has_member_hook(c: *Checker, t: &Type) -> bool
+    var found: Buf[usize] = buf()
+    *t match
+        Class(k, _, _) -> found = methods_named(c, k, "member")
+        TypeVar(_, _, _) ->
+            for b in bounds_of(c, t)
+                if *zonk(c, b) is Class(k, _, _)
+                    for m in methods_named(c, k, "member")
+                        found.push(m)
+        _ -> found = receiver_methods(c, t, "member")
+    for m in found
+        val s = c.symbols[m]
+        if !s.static_member && s.decl.type_params.len() == 1 && s.decl.params.len() == 0 && !s.decl.parameterless then return true
+    false
 
 // Records each function a call of `id` passes to a `@threaded` parameter, which is held to what
 // another thread may run once the body's captures are known. A method's parameters follow its
@@ -40892,6 +40950,8 @@ private parameterless_function_called(c: *Checker, at: Span, name_span: Span, id
 private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&TypeExpr]], expected: Option[&Type]) -> &TExpr
     val unit = unit_of(c)
     val target = c.symbols[id]
+    // The visitor's method is found where the walk is called, for the visitor's type there.
+    if target.intrinsic is Some("walk_members") then c.note(unit, at, s"`${target.name}` is called by name, where its visitor's `member` is found, and is not a value; write a function that calls it")
     // What a `@threaded` parameter is given is checked at the call, which a function value hides.
     for p in target.decl.params
         if is_threaded_param(p)
