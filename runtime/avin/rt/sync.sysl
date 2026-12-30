@@ -412,7 +412,8 @@ private var lazy_stored: Condvar = Condvar.new()
  * where the calling thread has claimed the value and is to run its initializer, and 0 once another
  * thread has stored it, having waited for that thread, safe for the collector. A thread whose read
  * of a value runs while its own initialization of the value is running, so that the initializer
- * needs its own result, stops the program at `site`. */
+ * needs its own result, stops the program at `site`; so does one whose read would wait for a thread
+ * that waits, through any number of lazy values, for one the calling thread is initializing. */
 @export("avin_rt_lazy_begin")
 lazy_begin(ctx: *Context, state: *i64, site: *TrapSite) -> int
     val me = i64(usize(ctx))
@@ -424,11 +425,31 @@ lazy_begin(ctx: *Context, state: *i64, site: *TrapSite) -> int
     if found == me then stop(ctx, site)
     enter_safe(ctx)
     lazy_lock.lock()
+    if waits_for_itself(me, state)
+        lazy_lock.unlock()
+        leave_safe(ctx)
+        stop(ctx, site)
+    ctx.lazy_wait = state
     while atomic_load(state, Acquire) != LazyReady
         lazy_stored.wait_raw(&lazy_lock)
+    ctx.lazy_wait = null
     lazy_lock.unlock()
     leave_safe(ctx)
     0
+
+// Whether thread `me`, waiting for the lazy value whose state is at `state`, would wait for itself:
+// the thread initializing that value waits for another, and so on to one `me` is initializing. The
+// lock of the lazy values is held, so of the threads making such a circle the last to wait sees it
+// whole. A thread initializing a value is alive, and a value stored ends the search.
+private waits_for_itself(me: i64, state: *i64) -> bool
+    var at = state
+    while at != null
+        val by = atomic_load(at, Acquire)
+        if by == me then return true
+        if by == LazyReady || by == 0 then return false
+        val holder: *Context = ptr_cast(usize(by))
+        at = holder.lazy_wait
+    false
 
 /** Ends the initialization of the lazy value whose state is at `state`, which the calling thread has
  * stored: marks it ready with a release store, so a thread that sees the mark sees the whole value,

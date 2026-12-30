@@ -1790,11 +1790,13 @@ impl[A: Describe] Describe for Box[A]
 - **A value whose initializer needs its own value is a compile error** when the initializer's own
   code reads it by name, directly or through the initializers of the impl's other values it reads by
   name; the chain is reported from its earliest-declared member: ``the `static lazy val` `first`
-  needs its own value to initialize: `first` → `second` → `first` ``. A read reached through a
-  function the initializer calls is found at run time instead, since whether a call through a type
-  parameter reads the same type's value depends on the type argument: the read traps, ``avin: trap:
-  `text` is read while it is being initialized``, on the slow path of the first read, as a `lazy
-  val`'s read through a function it handed on does.
+  needs its own value to initialize: `first` → `second` → `first` ``. So is one whose initializer,
+  in an impl with no type parameters, is sure to read it through the methods it calls, and one that
+  reads it in a lambda its initializer calls itself, as for a [`lazy val`](#lazy-val). Any other read
+  reached through a function the initializer calls is found at run time instead, since whether a call
+  through a type parameter reads the same type's value depends on the type argument: the read traps,
+  ``avin: trap: `text` is read while it is being initialized``, on the slow path of the first read,
+  as a `lazy val`'s read through a function it handed on does.
 
 *Why it is sound:* each compiled copy of the impl's code, one for each list of type arguments, reads
 its own copy of the value through the same gate a `lazy val` has, which either finds the value stored
@@ -3058,6 +3060,18 @@ passed by name, a method value), and it traps at that read rather than read what
     n
   ```
 
+  Each call of the function declaring a local `lazy val` makes a value of its own, so an initializer
+  that calls that function again reads another value, and recursion is fine.
+
+  A lambda the initializer calls itself, where it is written or through the `val` holding it, is its
+  own code too. A read of the value there is an error where every evaluation makes it, and not where
+  it is under a condition or after a way out of the lambda:
+
+  ```avin
+  lazy val total: int = (() -> total + 1)() // error: the `lazy val` `total` needs its own value to initialize: `total` → `total`
+  lazy val part: int = (() -> if ready then 1 else part)() // checked when it runs
+  ```
+
   Code the initializer makes and hands on without running it itself (a lambda, an argument passed by
   name, a method value) may read the value: that is how a value refers to itself, as a lazy list
   whose tail is itself, `lazy val ones = LazyList.cons(1, ones)`, or a button whose handler names the
@@ -3078,11 +3092,13 @@ passed by name, a method value), and it traps at that read rather than read what
   then all see the same, whole value. A read after the value is stored is one atomic load and a
   branch. A trap in the initializer stops the program while the others still wait, so none of them
   goes on without the value. The read that traps as needing its own value is one made by the thread
-  running the initializer, whichever thread that is; a read by any other thread waits. So an
-  initializer that waits for another thread which reads the same value, through a lambda it handed
-  that thread, waits for ever, as any threads waiting for each other do ([threads](threads.md)).
-  Two lazy values whose initializers' own code needs each other, run on two threads, are a cycle the
-  compile-time rule reports, so they cannot wait for each other that way.
+  running the initializer, whichever thread that is; a read by any other thread waits. Where threads
+  running the initializers of several lazy values each read, through a lambda handed on, a value
+  another of them is computing, none could go on: the read that would close the circle traps in the
+  same way, naming the value it reads. An initializer that waits for another thread by other means, as
+  by joining it, while that thread reads the same value waits for ever, as any threads waiting for
+  each other do ([threads](threads.md)). Two lazy values whose initializers' own code needs each
+  other, run on two threads, are a cycle the compile-time rule reports.
 
 ### Locals
 

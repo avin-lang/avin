@@ -830,8 +830,8 @@ on its own, in this order:
    value, a method value stored, self-recursive and mutually recursive lambdas, a generic cell, a
    chain with no cycle, the two objects, a value holding a class and a generic class whose lazy
    field reads it, threads), `tests/programs/run/lazy_objects_modules` (the objects across two
-   modules), `tests/run/lazy_deferred_trap.avin` (a lambda the initializer makes and calls at once:
-   still the trap, `.err`) and `tests/run/lazy_deferred_trap_passed.avin` (one passed to a function
+   modules), `tests/run/lazy_deferred_trap.avin` (a lambda the initializer makes and calls at once,
+   its read under a condition: the trap, `.err`) and `tests/run/lazy_deferred_trap_passed.avin` (one passed to a function
    that calls it).
 4. **Done: field and local lazy cycles at compile time.** `check_lazy_field_cycles` in `check.sysl`
    follows each lazy field's initializer (`reach_function`, `LazyReach`) with the places its code
@@ -839,8 +839,14 @@ on its own, in this order:
    receives it in, and an object's name anywhere), through calls, the overrides a call through a
    slot on the object may reach in classes descending from the field's, operators and local
    functions; a read of another instance is not followed. `check_local_lazy_cycles` follows each
-   local `lazy val`'s lambda through its block and the local functions it calls. Both report
-   through `report_lazy_cycle`, worded as the module-level check. Tests:
+   local `lazy val`'s lambda through its block and the local functions it calls, but not into the
+   function declaring the value, a call of which makes another. Both report through
+   `report_lazy_chain`, worded as the module-level check. `check_sure_lazy_cycles` follows only the
+   code every evaluation runs, and so into the lambdas an initializer calls itself and, for a
+   `static lazy val`, the methods it calls (`tests/reject/lazy_called_lambda_cycles.avin`;
+   `tests/run/lazy_not_its_own.avin` holds what must stay accepted). Threads waiting for one another
+   through lazy values trap (`tests/run/lazy_threads_circle_trap.avin`, `lazy_begin` in
+   `sync.sysl`). Tests:
    `tests/reject/lazy_field_cycles.avin` (direct, through another lazy field, a method, `self.x`, a
    subclass's override), `lazy_field_cycles_generic.avin` (a generic class, a chain, a generic
    method, a generic subclass's override, a generic function given `self`),

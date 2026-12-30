@@ -9493,14 +9493,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     every capture of a lazy local by a `@sendable` closure (simpler, but refuses the plain case of
     a sendable value computed from sendable `val`s); checking the value's type alone (unsound: an
     initializer capturing a `Buffer` or a `var` would run on another thread).
-  - *A self-read follows the other lazy values*: today it traps at run time, ``avin: trap: `x` is
-    read while it is being initialized``, as a field's and a module-level value's do, and a lazy
-    list may refer to itself through its cells. The sound-initialization design (`### lazy val` in
-    declarations) makes a read the initializer's own code reaches a compile error; a local is held
-    to it in the same way when that is built, and its run tests `lazy_local_self_direct` (a direct
-    read, which becomes a reject test) and `lazy_local_self` (a read through a closure the
-    initializer calls, which stays a trap) say which side each falls on. A trap in the initializer
-    stops the program as any trap does.
+  - *A self-read follows the other lazy values*: a read the initializer's own code reaches is a
+    compile error (`### lazy val` in declarations; the reject test `lazy_local_self_direct`), and any
+    other made while the value is being computed traps, ``avin: trap: `x` is read while it is being
+    initialized``, as a field's and a module-level value's do (the run test `lazy_local_self`, a
+    closure called under a condition). A lazy list may refer to itself through its cells. A trap in
+    the initializer stops the program as any trap does.
   - *The type must be known where it is declared*: an initializer whose type is not settled there
     (one reading only its own value) is refused with "cannot infer the type of `x`", as a field's
     is, rather than settled by later uses as a plain `val`'s may be. An initializer that never
@@ -13502,6 +13500,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   through the initializing thread's own wait (a `join`, another lazy value) and trapping when the
   chain returns to the reader, cheap on the slow path. **Review with the user:** it is liveness, not
   soundness, but it is the one way a lazy read can still hang.
+
+- **Proposed** (branch `lazy-self`; [lazy val](/spec/declarations/#lazy-val)): **a lambda a lazy value's
+  initializer calls itself is its own code, and a read of the value that every evaluation makes there is
+  a compile error**, for a module-level value, a field, a local and a `static lazy val`; so is one a
+  `static lazy val` of an impl with no type parameters is sure to make through the methods it calls. The
+  lambda is called where it is written or through the `val` holding it; one handed to a function stays
+  the function's to call, and traps. Only code sure to run is followed: not an `if`'s branches, a loop's
+  body, a `match`'s arms, or what follows a way out. WHY: `(() -> total + 1)()` can never give a value,
+  and a program that runs today with such a read under a condition that does not hold keeps compiling.
+  ALTERNATIVES: following the lambda as a called function is, conditions and all, which refuses programs
+  that are correct; the trap alone, which leaves a certain cycle to a run; following a lambda into the
+  functions it is handed to, where whether it runs is rarely certain (`xs.map` of an empty vector).
+- **Proposed** (branch `lazy-self`): **a call of the function declaring a local `lazy val` makes another
+  value, so a chain through such a call is no cycle**, and a `var` that starts as the object is not taken
+  for it, since it may come to hold another. WHY: both refused correct programs, a recursive function
+  whose lazy local calls it again and a field's initializer walking a structure with a `var`.
+  ALTERNATIVE: keeping the refusals, which name a cycle that is not there. A `var` that does still hold
+  the object traps at the read.
+- **Proposed** (branch `lazy-self`): **threads waiting for one another only through lazy values trap at
+  the read that would close the circle**, with the message a value read by its own thread has. A waiting
+  thread keeps the value it waits for, and one about to wait follows them, under the lock the slow path
+  already takes. WHY: none of the threads could ever go on. ALTERNATIVE: following a `join`, a lock or a
+  channel as well, which the entry before this one leaves as any wait of threads for each other.
 
 **The security primitives an API server needs** (branch `security`; [`avin.encoding`](/spec/system-library/#avinencoding), [`avin.crypto`](/spec/system-library/#avincrypto), [`avin.random`](/spec/system-library/#avinrandom))
 

@@ -1333,12 +1333,14 @@ const SendableUndecided: int = 0
 const SendableTaken: int = 1
 const SendableRefused: int = 2
 
-/** A local `lazy val` named `name`, declared at `span` of `unit`, and the lambda computing it. */
+/** A local `lazy val` named `name`, declared at `span` of `unit`, the lambda computing it, and the
+ * function whose code declares it, each call of which makes a value of its own. */
 struct LocalLazy
     function: usize
     name: string
     unit: usize
     span: Span
+    declared_in: usize
 
 /** Where a diagnostic reported at `at` is shown: the place the nearest entry of `shown` for `at`
  * gives, or `at` itself. */
@@ -2119,9 +2121,11 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     var reach = reach_graph(&c)
     check_module_state_in_threads(&c, &reach)
     check_lent_reads(&c, &reach)
-    check_lazy_cycles(&c, &reach)
-    check_lazy_field_cycles(&c)
-    check_local_lazy_cycles(&c)
+    var told: Map[usize, bool] = map()
+    check_lazy_cycles(&c, &reach, &told)
+    check_lazy_field_cycles(&c, &told)
+    check_local_lazy_cycles(&c, &told)
+    check_sure_lazy_cycles(&c, &told)
     check_givens(&c)
     check_exposure(&c)
     val init = initializer(&c, initialization_order(&c, &reach), testing)
@@ -27622,7 +27626,7 @@ private lazy_binding_expr(c: *Checker, e: &Expr, name: string, declared: Option[
     val typed = check_expr(c, Expr(e.span, Lambda(buf(), value)), Some(run))
     if typed.kind is FunctionValue(f, _)
         c.lazy_locals.put(key, f)
-        c.local_lazies.push(LocalLazy(f, name, unit, e.span))
+        c.local_lazies.push(LocalLazy(f, name, unit, e.span, c.current))
     // An initializer that never finishes gives a value of no type of its own.
     if *zonk(c, ty) is Var(v)
         if *zonk(c, typed.ty) is Function(_, r, _)
@@ -28628,7 +28632,7 @@ private report_cycle(c: *Checker, o: *InitOrder, start: usize)
 // other lazy values it reads, would read it while it is being initialized: an error naming the
 // chain of lazy values. A function the code only makes is not followed, since it may run after the
 // initializer has returned; a read through one is checked when it runs.
-private check_lazy_cycles(c: *Checker, reach: *ReachGraph)
+private check_lazy_cycles(c: *Checker, reach: *ReachGraph, told: *Map[usize, bool])
     var stops: Buf[bool] = buf()
     var made: Buf[bool] = buf()
     for _ in c.symbols
@@ -28642,43 +28646,52 @@ private check_lazy_cycles(c: *Checker, reach: *ReachGraph)
     for g in c.globals
         o.needs.push(if g.lazy then values_reached(c, &graph, g.init, true, stops) else buf())
         o.state.push(0)
-        members.push(LazyMember(g.unit, g.span, g.name))
+        members.push(LazyMember(g.unit, g.span, g.name, g.init, false))
     for g in 0..<c.globals.len()
-        if o.state[g] == 0 && c.globals[g].lazy then follow_lazy(c, &o, members, g)
+        if o.state[g] == 0 && c.globals[g].lazy then follow_lazy(c, &o, members, g, told)
 
-/** A lazy value as a lazy cycle names it: where it is declared, and its name. */
+/** A lazy value as a lazy cycle names it: where it is declared, its name, the function computing it,
+ * and whether it is a `static lazy val`. */
 private struct LazyMember
     unit: usize
     span: Span
     name: string
+    function: usize
+    of_type: bool
 
-private follow_lazy(c: *Checker, o: *InitOrder, members: Buf[LazyMember], g: usize)
+private follow_lazy(c: *Checker, o: *InitOrder, members: Buf[LazyMember], g: usize, told: *Map[usize, bool])
     o.state[g] = 1
     o.path.push(g)
     for need in o.needs[g]
-        if o.state[need] == 1 then report_lazy_cycle(c, o, members, need)
-        elif o.state[need] == 0 then follow_lazy(c, o, members, need)
+        if o.state[need] == 1 then report_lazy_cycle(c, o, members, need, told)
+        elif o.state[need] == 0 then follow_lazy(c, o, members, need, told)
     o.path.truncate(o.path.len() - 1)
     o.state[g] = 2
 
-// The chain runs from `start` to the path's end and back, reported from its earliest-declared
-// member as a cycle of module values is.
-private report_lazy_cycle(c: *Checker, o: *InitOrder, members: Buf[LazyMember], start: usize)
-    var chain_of: Buf[usize] = buf()
+// The chain runs from `start` to the path's end and back.
+private report_lazy_cycle(c: *Checker, o: *InitOrder, members: Buf[LazyMember], start: usize, told: *Map[usize, bool])
+    var chain: Buf[LazyMember] = buf()
     var on = false
     for g in o.path
         if g == start then on = true
-        if on then chain_of.push(g)
+        if on then chain.push(members[g])
+    report_lazy_chain(c, chain, told)
+
+// A chain of lazy values needing one another is reported from its earliest-declared member, as a
+// cycle of module values is, and each of them is marked in `told` by the function computing it.
+private report_lazy_chain(c: *Checker, members: Buf[LazyMember], told: *Map[usize, bool])
     var earliest = 0
-    for i in 1..<chain_of.len()
-        val a = members[chain_of[i]]
-        val b = members[chain_of[earliest]]
+    for i in 0..<members.len()
+        val a = members[i]
+        val b = members[earliest]
+        told.put(a.function, true)
         if a.unit < b.unit || (a.unit == b.unit && a.span.start < b.span.start) then earliest = i
-    val first = members[chain_of[earliest]]
+    val first = members[earliest]
     var chain = ""
-    for i in 0..<chain_of.len()
-        chain = chain + s"`${members[chain_of[(earliest + i) % chain_of.len()]].name}` → "
-    c.note(first.unit, first.span, s"the `lazy val` `${first.name}` needs its own value to initialize: $chain`${first.name}`")
+    for i in 0..<members.len()
+        chain = chain + s"`${members[(earliest + i) % members.len()].name}` → "
+    val kind = if first.of_type then "static lazy val" else "lazy val"
+    c.note(first.unit, first.span, s"the `$kind` `${first.name}` needs its own value to initialize: $chain`${first.name}`")
 
 // A field's `lazy val` is its object's, so its initializer needs its own value when its own code
 // reads the same field of the same object: by bare name or through `self`, in a method called on
@@ -28687,39 +28700,268 @@ private report_lazy_cycle(c: *Checker, o: *InitOrder, members: Buf[LazyMember], 
 // object's other lazy fields it reads. For an object's field every read through the object's name is
 // of the same instance. A read of another instance's field is a different value and is not followed,
 // nor is a function the code only makes. Such a read is an error naming the chain of lazy fields.
-private check_lazy_field_cycles(c: *Checker)
+private check_lazy_field_cycles(c: *Checker, told: *Map[usize, bool])
     var o = InitOrder(buf(), buf(), buf(), buf())
     var members: Buf[LazyMember] = buf()
     for init in c.lazy_initializers
         val k = c.classes[init.owner]
-        var r = LazyReach(init.owner, k.global, false, map(), buf(), buf())
+        var r = LazyReach(init.owner, k.global, false, NoReach, map(), buf(), buf())
         var at = SelfAt(buf(), buf())
         at.locals.push(init.receiver)
         reach_function(c, &r, init.function, at)
         o.needs.push(r.fields)
         o.state.push(0)
         val field = k.fields[init.index]
-        members.push(LazyMember(k.unit, field.span, field.name))
+        members.push(LazyMember(k.unit, field.span, field.name, init.function, false))
     for i in 0..<c.lazy_initializers.len()
-        if o.state[i] == 0 then follow_lazy(c, &o, members, i)
+        if o.state[i] == 0 then follow_lazy(c, &o, members, i, told)
 
 // A local `lazy val` is held to the same rule: its initializer's own code is the code it runs and
 // the local functions that code calls, and the initializers of the other local lazy values it reads.
-private check_local_lazy_cycles(c: *Checker)
-    var o = InitOrder(buf(), buf(), buf(), buf())
-    var members: Buf[LazyMember] = buf()
+// Each call of the function declaring the value makes a value of its own, so what is reached through
+// such a call is not a read of the same one, and recursion is no cycle.
+private check_local_lazy_cycles(c: *Checker, told: *Map[usize, bool])
     for l in c.local_lazies
-        var r = LazyReach(0, None, true, map(), buf(), buf())
-        reach_function(c, &r, l.function, SelfAt(buf(), buf()))
-        var needs: Buf[usize] = buf()
-        for f in r.locals
-            for j in 0..<c.local_lazies.len()
-                if c.local_lazies[j].function == f then add_once(&needs, j)
-        o.needs.push(needs)
-        o.state.push(0)
-        members.push(LazyMember(l.unit, l.span, l.name))
-    for i in 0..<c.local_lazies.len()
-        if o.state[i] == 0 then follow_lazy(c, &o, members, i)
+        if told.get(l.function) is Some(_) then continue
+        var path: Buf[usize] = buf()
+        var seen: Map[usize, bool] = map()
+        if !local_lazy_path(c, l, l.function, &path, &seen) then continue
+        var members: Buf[LazyMember] = buf()
+        for f in path
+            for other in c.local_lazies
+                if other.function == f then members.push(LazyMember(other.unit, other.span, other.name, f, false))
+        report_lazy_chain(c, members, told)
+
+// Whether the initializer `at` reaches a read of the local lazy value `goal`, through the initializers
+// of the local lazy values added to `path`.
+private local_lazy_path(c: *Checker, goal: LocalLazy, at: usize, path: *Buf[usize], seen: *Map[usize, bool]) -> bool
+    seen.put(at, true)
+    path.push(at)
+    var r = LazyReach(0, None, true, goal.declared_in, map(), buf(), buf())
+    reach_function(c, &r, at, SelfAt(buf(), buf()))
+    for f in r.locals
+        if f == goal.function then return true
+        if seen.get(f) is None && local_lazy_path(c, goal, f, path, seen) then return true
+    path.truncate(path.len() - 1)
+    false
+
+/** What the code a lazy value's initializer is sure to run was found to do: go on past it, leave the
+ * function it is in, or perhaps never come back. */
+private const GoesOn: int = 0
+private const LeavesFunction: int = 1
+private const NeverBack: int = 2
+
+/** Following only the code that computing the lazy value `goal` is sure to run, `goal` being the
+ * function computing it. */
+private struct SureRun
+    goal: usize
+    /** The object the value is a field of, where it is one, and the function that is not entered
+     * since a call of it makes another value (`LocalLazy.declared_in`). */
+    reach: LazyReach
+    /** The lazy values being computed, each by the function computing it, `goal` first. */
+    path: Buf[usize]
+    /** The lambda each `val` followed holds, by `"<root>:<local>"`. */
+    lambdas: Map[string, usize]
+    /** Each function entered: whether control comes back from it, `false` while it is running. */
+    entered: Map[string, bool]
+    /** Whether the code reads `goal`, `path` then being the way there. */
+    found: bool
+
+// A lambda an initializer calls itself, where it is written or through the `val` holding it, is the
+// initializer's own code, and a `static lazy val` may be read through the functions its initializer
+// calls. Neither is followed by the checks before this one, so here only a read that every
+// evaluation makes is reported: one under a condition, after a way out, or in a function handed to
+// another is left to the check made when it runs.
+private check_sure_lazy_cycles(c: *Checker, told: *Map[usize, bool])
+    var lazies: Map[usize, LazyMember] = map()
+    var starts: Buf[usize] = buf()
+    for g in c.globals
+        if g.lazy
+            lazies.put(g.init, LazyMember(g.unit, g.span, g.name, g.init, false))
+            starts.push(g.init)
+    for init in c.lazy_initializers
+        val k = c.classes[init.owner]
+        val field = k.fields[init.index]
+        lazies.put(init.function, LazyMember(k.unit, field.span, field.name, init.function, false))
+        starts.push(init.function)
+    for l in c.local_lazies
+        lazies.put(l.function, LazyMember(l.unit, l.span, l.name, l.function, false))
+        starts.push(l.function)
+    for x in 0..<c.type_values.len()
+        val v = c.type_values[x]
+        lazies.put(v.function, LazyMember(v.unit, v.span, v.name, v.function, true))
+        var path: Buf[usize] = buf()
+        for read in v.reads
+            if type_value_path(c, read, x, &path, 0) then told.put(v.function, true)
+        starts.push(v.function)
+    for start in starts
+        if told.get(start) is Some(_) then continue
+        var w = SureRun(start, LazyReach(NoReach, None, false, NoReach, map(), buf(), buf()), buf(), map(), map(), false)
+        var at = SelfAt(buf(), buf())
+        for init in c.lazy_initializers
+            if init.function == start
+                w.reach.owner = init.owner
+                w.reach.object = c.classes[init.owner].global
+                at.locals.push(init.receiver)
+        for l in c.local_lazies
+            if l.function == start then w.reach.without = l.declared_in
+        w.path.push(start)
+        sure_function(c, &w, start, at)
+        if !w.found then continue
+        var members: Buf[LazyMember] = buf()
+        for f in w.path
+            if lazies.get(f) is Some(m) then members.push(m)
+        report_lazy_chain(c, members, told)
+
+// Follows function `f`, and says whether control comes back from it.
+private sure_function(c: *Checker, w: *SureRun, f: usize, at: SelfAt) -> bool
+    if f == w.reach.without || f >= c.bodies.len() then return true
+    val key = self_key(f, at)
+    if w.entered.get(key) is Some(back) then return back
+    val body = c.bodies[f] match
+        Some(b) -> b
+        None -> return true
+    w.entered.put(key, false)
+    var here = at
+    val back = sure_expr(c, w, f, &here, body) != NeverBack
+    w.entered.put(key, back)
+    back
+
+// A read of the lazy value `f` computes.
+private sure_read(c: *Checker, w: *SureRun, f: usize, at: SelfAt) -> int
+    if f == w.goal
+        w.found = true
+        return NeverBack
+    w.path.push(f)
+    val back = sure_function(c, w, f, at)
+    if w.found then return NeverBack
+    w.path.truncate(w.path.len() - 1)
+    if back then GoesOn else NeverBack
+
+private sure_all(c: *Checker, w: *SureRun, f: usize, at: *SelfAt, items: Buf[&TExpr]) -> int
+    for x in items
+        val out = sure_expr(c, w, f, at, x)
+        if out != GoesOn then return out
+    GoesOn
+
+private sure_expr(c: *Checker, w: *SureRun, f: usize, at: *SelfAt, e: &TExpr) -> int
+    val root = c.symbols[f].root.unwrap_or(f)
+    e.kind match
+        // What runs only sometimes is not followed, but may keep what comes after it from running.
+        If(condition, yes, no) ->
+            val out = sure_expr(c, w, f, at, condition)
+            if out != GoesOn then return out
+            val other = no match
+                Some(x) -> may_leave(c, x)
+                None -> GoesOn
+            return greater(may_leave(c, yes), other)
+        Logic(_, a, b) ->
+            val out = sure_expr(c, w, f, at, a)
+            return if out != GoesOn then out else may_leave(c, b)
+        While(_, condition, _, _) ->
+            val out = sure_expr(c, w, f, at, condition)
+            return if out != GoesOn then out else may_leave(c, e)
+        Match(subject, _) ->
+            val out = sure_expr(c, w, f, at, subject)
+            return if out != GoesOn then out else may_leave(c, e)
+        Clauses(subjects, _) ->
+            val out = sure_all(c, w, f, at, subjects)
+            return if out != GoesOn then out else may_leave(c, e)
+        // A chain always runs its first link, and the rest while each holds.
+        Compare(operands, _, methods) ->
+            for i in 0..<operands.len()
+                val out = if i < 2 then sure_expr(c, w, f, at, operands[i]) else may_leave(c, operands[i])
+                if out != GoesOn then return out
+            if methods.len() > 0
+                if methods[0] is Some(link) then return sure_expr(c, w, f, at, link.call)
+            return GoesOn
+        Defer(_) -> return GoesOn
+        Break(_, _) ->
+            val out = sure_all(c, w, f, at, texpr_children(e))
+            return if out != GoesOn then out else LeavesFunction
+        Continue(_) -> return LeavesFunction
+        Return(_) ->
+            val out = sure_all(c, w, f, at, texpr_children(e))
+            return if out != GoesOn then out else LeavesFunction
+        CallValue(callee, args) ->
+            val called = callee.kind match
+                FunctionValue(g, _) -> Some(g)
+                Local(x) -> w.lambdas.get(s"$root:$x")
+                _ -> None
+            val before = if called is None then sure_expr(c, w, f, at, callee) else GoesOn
+            if before != GoesOn then return before
+            val out = sure_all(c, w, f, at, args)
+            if out != GoesOn then return out
+            if called is Some(g) then return sure_call(c, w, f, at, e, g, args)
+            return if never_returns(c, e) then NeverBack else GoesOn
+        _ -> ()
+    val out = sure_all(c, w, f, at, texpr_children(e))
+    if out != GoesOn then return out
+    e.kind match
+        Let(x, value) ->
+            if !c.locals[root][x].mutable
+                if is_self(&w.reach, at, value) then add_once(&at.locals, x)
+                if value.kind is FunctionValue(g, _) then w.lambdas.put(s"$root:$x", g)
+            GoesOn
+        LazyGlobal(g, _, _) -> sure_read(c, w, c.globals[g].init, SelfAt(buf(), buf()))
+        LazyField(object, index, _, _) ->
+            if !is_self(&w.reach, at, object) then return GoesOn
+            lazy_initializer_of(c, object.ty, index) match
+                Some(i) ->
+                    var there = SelfAt(buf(), buf())
+                    there.locals.push(c.lazy_initializers[i].receiver)
+                    sure_read(c, w, c.lazy_initializers[i].function, there)
+                None -> GoesOn
+        LazyLocal(_, _, function, _) -> sure_read(c, w, function, *at)
+        Call(g, args, _) ->
+            // Each list of an impl's type arguments has a value of its own, so a read of a generic
+            // impl's is known to be of the same one only in the impl's own code.
+            if c.type_value_of.get(g) is Some(_)
+                if c.symbols[g].type_params.len() > 0 && root != w.goal then return GoesOn
+                return sure_read(c, w, g, SelfAt(buf(), buf()))
+            sure_call(c, w, f, at, e, g, args)
+        _ -> if never_returns(c, e) then NeverBack else GoesOn
+
+// The call `e` of function `g`, whose arguments have been followed. A local function sees the object
+// where its caller does, and any function in the parameters given it.
+private sure_call(c: *Checker, w: *SureRun, f: usize, at: *SelfAt, e: &TExpr, g: usize, args: Buf[&TExpr]) -> int
+    if g >= c.symbols.len() then return GoesOn
+    var next = SelfAt(buf(), buf())
+    if c.symbols[g].root is Some(_)
+        val given = c.symbols[g].param_locals
+        for p in at.params
+            next.params.push(p)
+        for l in at.locals
+            if !holds(given, l) then next.locals.push(l)
+        for i in 0..<args.len()
+            if i < given.len() && is_self(&w.reach, at, args[i]) then add_once(&next.locals, given[i])
+    else
+        for i in 0..<args.len()
+            if is_self(&w.reach, at, args[i]) then next.params.push(i)
+    if !sure_function(c, w, g, next) || never_returns(c, e) then NeverBack else GoesOn
+
+/** Whether `e` is a call that never comes back, as one that stops the program is. */
+private never_returns(c: *Checker, e: &TExpr) -> bool
+    val calls = e.kind match
+        Call(_, _, _) -> true
+        Dispatch(_, _, _, _) -> true
+        BoundCall(_, _, _, _) -> true
+        CallValue(_, _) -> true
+        _ -> false
+    calls && *zonk(c, e.ty) is Nothing
+
+// What code that runs only sometimes may do to what follows it.
+private may_leave(c: *Checker, e: &TExpr) -> int
+    var out = e.kind match
+        Return(_) -> LeavesFunction
+        Break(_, _) -> LeavesFunction
+        Continue(_) -> LeavesFunction
+        _ -> if never_returns(c, e) then NeverBack else GoesOn
+    for x in texpr_children(e)
+        out = greater(out, may_leave(c, x))
+    out
+
+private greater(a: int, b: int) -> int = if a > b then a else b
 
 /** Following a lazy value's initializer: the object it belongs to and the lazy values its code reaches. */
 private struct LazyReach
@@ -28729,6 +28971,8 @@ private struct LazyReach
     object: Option[usize]
     /** Whether a local `lazy val` read is a value reached rather than code to follow. */
     locals_as_values: bool
+    /** A function not entered, or `NoReach`: the one declaring the local lazy value followed. */
+    without: usize
     /** Each function followed, with where it holds the object (`self_key`). */
     seen: Map[string, bool]
     /** The lazy fields of the object read, by their place in `lazy_initializers`. */
@@ -28769,7 +29013,7 @@ private is_self(r: *LazyReach, at: *SelfAt, e: &TExpr) -> bool = e.kind match
     _ -> false
 
 private reach_function(c: *Checker, r: *LazyReach, f: usize, at: SelfAt)
-    if f >= c.bodies.len() then return
+    if f == r.without || f >= c.bodies.len() then return
     val key = self_key(f, at)
     if r.seen.get(key) is Some(_) then return
     r.seen.put(key, true)
@@ -28788,9 +29032,9 @@ private reach_expr(c: *Checker, r: *LazyReach, f: usize, at: *SelfAt, e: &TExpr)
             if r.locals_as_values then add_once(&r.locals, function)
             else reach_call(c, r, f, at, function, buf())
         LazyGlobal(g, _, _) -> reach_call(c, r, f, at, c.globals[g].init, buf())
-        // A local given the object holds it too.
+        // A `val` given the object holds it too; a `var` may come to hold another.
         Let(x, value) ->
-            if is_self(r, at, value) then add_once(&at.locals, x)
+            if is_self(r, at, value) && !c.locals[c.symbols[f].root.unwrap_or(f)][x].mutable then add_once(&at.locals, x)
         Call(g, args, _) -> reach_call(c, r, f, at, g, args)
         Dispatch(g, slot, args, _) -> reach_dispatch(c, r, f, at, g, slot, args)
         BoundCall(g, slot, args, _) -> slot match
