@@ -815,6 +815,7 @@ struct SteppedAside
     whole_names: bool
     orphan_lambda: bool
     asked_call: Option[AskedCall]
+    choosing: bool
     /** The inference variables, where the body is reached from a trial. */
     vars: Option[SavedVars]
     sendables: usize
@@ -1202,6 +1203,17 @@ struct Checker
     asked_call: Option[AskedCall] = None
     /** The type expected of the call whose overload is about to be chosen, which `choose_among` takes. */
     call_expected: Option[&Type] = None
+    /** Whether the expected type of the call being checked decides its type arguments also through a
+     * supertype of what it yields, whatever they are (`unify_expected_seen`): it is refused otherwise. */
+    expected_decides: bool = false
+    /** Whether an argument is on trial against a candidate of an overloaded call that takes it as it is,
+     * so that one made again for the candidate (`takes_converted`) counts only where none does. */
+    choosing: bool = false
+    /** Whether no candidate of an overloaded call takes its arguments as they are, so `fits_call` counts
+     * one built around number literals that is made for what the other arguments decided. */
+    remaking: bool = false
+    /** Whether the call being checked had a type argument that `expected_decides` would decide. */
+    left_open: bool = false
     /** A call checked by itself where a union is expected of it, and that union: what is advised where an
      * argument it refuses would be the union's. */
     union_call: Option[(Span, &Type)] = None
@@ -2907,12 +2919,13 @@ private step_aside(c: *Checker) -> SteppedAside
     c.in_trial = outer || c.muted > 0
     if !c.in_trial then c.kept_bindings = buf()
     val vars: Option[SavedVars] = if c.in_trial then Some(save_vars(c)) else None
-    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, vars, c.late_sendables.len(), c.unknowns.len())
+    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, c.choosing, vars, c.late_sendables.len(), c.unknowns.len())
     c.muted = 0
     c.trying_reference = 0
     c.whole_names = false
     c.orphan_lambda = false
     c.asked_call = None
+    c.choosing = false
     aside
 
 private step_back(c: *Checker, aside: SteppedAside)
@@ -2935,6 +2948,7 @@ private step_back(c: *Checker, aside: SteppedAside)
     c.whole_names = aside.whole_names
     c.orphan_lambda = aside.orphan_lambda
     c.asked_call = aside.asked_call
+    c.choosing = aside.choosing
 
 // Reports a type of qualified name `key` declared again, naming the data type or class that has it.
 private note_type_duplicate(c: *Checker, unit: usize, at: Span, name: string, key: string)
@@ -33875,6 +33889,7 @@ struct SceneState
     delayed: bool
     deferred: bool
     quiet: bool
+    choosing: bool
     contract_mode: u8
     yields: usize
 
@@ -33979,7 +33994,7 @@ private scene_of(c: *Checker, value: &Expr, expected: Option[&Type]) -> Scene
         types.push(zonk(c, t))
     for v in unknowns
         c.vars[v] = None
-    val state = SceneState(expected is Some(_), c.whole_names, c.orphan_lambda, c.trying_reference > 0, c.sendable_match, c.symbols[c.current].delayed, c.body.defer_floor is Some(_), c.body.quiet_discards > 0, c.contract_mode, c.yield_results.len())
+    val state = SceneState(expected is Some(_), c.whole_names, c.orphan_lambda, c.trying_reference > 0, c.sendable_match, c.symbols[c.current].delayed, c.body.defer_floor is Some(_), c.body.quiet_discards > 0, c.choosing, c.contract_mode, c.yield_results.len())
     Scene(names, types, marks, unknowns.len(), state)
 
 /** The innermost local in scope named `name`. */
@@ -34009,7 +34024,7 @@ private same_scene(a: Scene, b: Scene) -> bool
     true
 
 private same_scene_state(a: SceneState, b: SceneState) -> bool =
-    a.expects == b.expects && a.whole_names == b.whole_names && a.orphan_lambda == b.orphan_lambda && a.trying_reference == b.trying_reference && a.sendable_match == b.sendable_match && a.delayed == b.delayed && a.deferred == b.deferred && a.quiet == b.quiet && a.contract_mode == b.contract_mode && a.yields == b.yields
+    a.expects == b.expects && a.whole_names == b.whole_names && a.orphan_lambda == b.orphan_lambda && a.trying_reference == b.trying_reference && a.sendable_match == b.sendable_match && a.delayed == b.delayed && a.deferred == b.deferred && a.quiet == b.quiet && a.choosing == b.choosing && a.contract_mode == b.contract_mode && a.yields == b.yields
 
 /** What was found of `value` in the scene it is about to be checked in, if it was checked there before. */
 private found_before(c: *Checker, value: &Expr, expected: Option[&Type]) -> Option[Finding]
@@ -35324,7 +35339,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 if !bound_signatures[k].variadic && fit then fixed_fits = true
                 if !untupling[k] && fit then direct_fits = true
     // An argument checked by itself took its own types where the receiver, or another argument, asks for
-    // a union laid out by its tag: `mixed ++ ints.map(x -> x)`. It is made again for the one chosen, among
+    // a type it converts to inside its own: `mixed ++ ints.map(x -> x)`. It is made again for the one chosen, among
     // the candidates that take it so.
     var misfits: Buf[bool] = buf()
     for _ in 0..<bound.len()
@@ -35343,9 +35358,10 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             for k in 0..<bound.len()
                 if !taken[k] then misfits[k] = true
             remade.push(j)
-        if remade.len() > 0
-            for j in remade
-                typed[j] = None
+        for j in remade
+            typed[j] = None
+        c.remaking = true
+        if remade.len() > 0 || any_fits(c, bound_signatures, bindings, args, typed, written, reach)
             // The number literals reached for every type while nothing took the call, and are held back again.
             reach = 0
             while reach < 3 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
@@ -35359,6 +35375,8 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     var considered: Buf[bool] = buf()
     for k in 0..<bound.len()
         considered.push(!misfits[k] && !(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach))
+    val remaking = c.remaking
+    c.remaking = false
     // A lambda whose body never returns fits every candidate alike, so the first is chosen.
     var never_returns = false
     var opened: Buf[Option[&Type]] = buf()
@@ -35396,6 +35414,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             c.whole_names = true
             for k in 0..<bound.len()
                 if considered[k] && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
+            if survivors.len() == 0
+                for k in 0..<bound.len()
+                    if considered[k] && remade_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
             c.whole_names = outer_whole
             if survivors.len() == 0 && !outer_whole
                 for k in 0..<bound.len()
@@ -35407,6 +35428,9 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         else
             for k in 0..<bound.len()
                 if considered[k] && refused[k] != Some(j) && argument_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
+            if survivors.len() == 0
+                for k in 0..<bound.len()
+                    if considered[k] && refused[k] != Some(j) && remade_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
         val alone = survivors.len() == 1 && (only is None || only == Some(survivors[0]))
         if alone then only = Some(survivors[0])
         // What a name taking a tuple apart yields is left open, and chooses among the candidates that
@@ -35481,7 +35505,10 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
         if direct_fits && untupling[k] then continue
         if only is Some(o) && o != k then continue
         if dropped[k] then continue
-        if !fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then continue
+        c.remaking = remaking
+        val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
+        c.remaking = false
+        if !fit then continue
         fitting.push(bound[k])
         exact.push(fills_without_defaults(bound_signatures[k], bindings[k]))
         var params: Buf[&Type] = buf()
@@ -35813,6 +35840,14 @@ private most_specific_of(c: *Checker, owners: Buf[usize], counts: Buf[usize], co
 // Whether one candidate of an overloaded call accepts its arguments: those already typed, then the
 // literals and lambdas, by what their parameter types allow.
 private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int) -> bool
+    // Asked for this call's own arguments, and for no call among them.
+    val remaking = c.remaking
+    c.remaking = false
+    val fit = fits_candidate(c, s, binding, args, typed, written, reach, remaking)
+    c.remaking = remaking
+    fit
+
+private fits_candidate(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], reach: int, remaking: bool) -> bool
     val saved = save_vars(c)
     var type_args: Buf[&Type] = buf()
     for i in 0..<s.type_params.len()
@@ -35842,11 +35877,18 @@ private fits_call(c: *Checker, s: Signature, binding: Binding, args: Buf[Argumen
             if !is_literal(value) && !takes_parameter_type(value) && holds_literal(value)
                 // A value built around number literals fits where it checks against the parameter,
                 // its literals taking the numbers the parameter decides.
-                trial_type(c, value, Some(loosen_for(c, declared, &open, true, true))) match
+                val before = save_vars(c)
+                val taken = trial_type(c, value, Some(loosen_for(c, declared, &open, true, true))) match
                     Some(t) ->
                         val q = strict(t)
-                        if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, p)) then ok = false
-                    None -> ok = false
+                        if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, p)
+                    None -> false
+                if !taken
+                    ok = false
+                    // `anys ++ [1, 2]` makes a `Vector[Any]`.
+                    if remaking && converted_inside(c, p)
+                        restore_vars(c, before)
+                        if trial_type(c, value, Some(p)) is Some(t) then ok = fits(c, strict(t), p)
             elif is_number_literal(value)
                 if !number_literal_fits(c, s, type_args, &open, value, p, reach) then ok = false
             elif literal_type(value) is Some(own)
@@ -36162,11 +36204,26 @@ private trial_expected(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     strict(argument_type(c, s, substitute_all(s.params, s.owner, type_args), binding, args, j).unwrap())
 
 /** Whether argument `j` checks, with nothing reported, against the type candidate `s` gives it, and
- * fits it; nothing it settles is kept. */
+ * fits it; nothing it settles is kept. One made again for that type to fit it (`takes_converted`) does
+ * not, so that `x -> Vector(x)` is no argument for an `(int) -> Iterable[Any]` beside an
+ * `(int) -> Vector[int]`; where no candidate takes it otherwise, `remade_trial` asks of it. */
 private argument_trial(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], j: usize, written: Buf[&Type]) -> bool
+    val outer = c.choosing
+    c.choosing = true
+    val ok = trial_of(c, s, binding, args, j, written, false)
+    c.choosing = outer
+    ok
+
+/** `argument_trial` for an argument no candidate takes as it is, made again for the type of `s`. */
+private remade_trial(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], j: usize, written: Buf[&Type]) -> bool = !c.choosing && trial_of(c, s, binding, args, j, written, true)
+
+private trial_of(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], j: usize, written: Buf[&Type], again: bool) -> bool
     val saved = save_vars(c)
     val sendables = c.late_sendables.len()
     val p = trial_expected(c, s, binding, args, j, written)
+    if again && !converted_inside(c, p)
+        restore_vars(c, saved)
+        return false
     val value = argument_value(args[j])
     val scene = scene_of(c, value, Some(p))
     val known = taken_before(c, value, scene)
@@ -36182,7 +36239,7 @@ private argument_trial(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
 
 /** Whether argument `j`, checked by itself as one that candidate `s` does not take, checks against the
  * type its parameter has there once the receiver's bounds, the other arguments and the type `expected`
- * of the call have decided a union laid out by its tag in it; nothing it settles is kept. */
+ * of the call have decided a type in it that a value converts to; nothing it settles is kept. */
 private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, expected: Option[&Type]) -> bool
     val saved = save_vars(c)
     var type_args: Buf[&Type] = buf()
@@ -36201,11 +36258,14 @@ private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argum
             var later_declared: Buf[&Type] = buf()
             var later_wanted: Buf[&Type] = buf()
             val before = save_vars(c)
+            val outer = c.expected_decides
+            c.expected_decides = true
             unify_expected(c, substitute(s.result, s.owner, type_args), want, &later_declared, &later_wanted)
+            c.expected_decides = outer
             if !admits_lowers(c, s.owner, s.type_params, s.known.len(), type_args) then restore_vars(c, before)
     val p = argument_type(c, s, params, binding, args, j).unwrap()
     val now = zonk(c, strict(p))
-    val ok = holds_tagged_union(c, now) && quiet_argument(c, args[j], p, &open) is Some(_)
+    val ok = converted_inside(c, now) && quiet_argument(c, args[j], p, &open) is Some(_)
     restore_vars(c, saved)
     ok
 
@@ -39555,16 +39615,15 @@ private bound_names(c: *Checker, s: Signature, i: usize, k: usize) -> bool
         Some(l) -> names_type_var(l, s.owner, k)
         None -> false
 
-/** The receiver `r` of a call of `s` rebuilt to hold each union laid out by its tag that the expected type
- * decided a type argument as, where the parameter's lower bound is what the receiver holds and is only a
- * member of it. `None` where no call of the core library's rebuilds it. */
+/** The receiver `r` of a call of `s` rebuilt to hold each type the expected type decided a type argument
+ * as, where the parameter's lower bound is what the receiver holds and becomes it only by conversion. `None` where no call of the core library's rebuilds it. */
 private union_receiver(c: *Checker, s: Signature, type_args: Buf[&Type], r: &TExpr) -> Option[string]
     for i in s.known.len()..<s.type_params.len()
         val lower = lower_at(c, s.owner, s.type_params, i) match
             Some(l) -> zonk(c, substitute(l, s.owner, type_args))
             None -> continue
         val union = zonk(c, type_args[i])
-        if !tagged_union(c, union) || same_type(lower, union) || !fits(c, lower, union) then continue
+        if !converts_apart(c, union, lower) then continue
         return rebuilt(c, receiver_text(c, r.span, example_name(c, r.ty)), zonk(c, r.ty), lower, union)
     None
 
@@ -39582,7 +39641,73 @@ private unanswered_call(args: Buf[Argument], type_params: usize) -> AppliedCall
 // Checks a call against a signature: binds its arguments to the parameters, solves the type
 // arguments, and checks each argument against its parameter's type. `checked` holds, for an
 // overloaded call, the arguments checked while its overload was chosen; it is empty otherwise.
+//
+// The expected type decides the type arguments through a supertype of what the call yields only where the
+// call is refused otherwise, since what it is made with shows: it is then checked again so, and what the
+// first check reported of it is taken back where that one reports nothing.
 private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], written_checked: Buf[Option[&TExpr]]) -> AppliedCall
+    val left = c.left_open
+    c.left_open = false
+    val checked = apply_expecting(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    c.left_open = left
+    checked
+
+private apply_expecting(c: *Checker, at: Span, name_span: Span, s: Signature, written_args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], written_checked: Buf[Option[&TExpr]]) -> AppliedCall
+    val want = expected match
+        Some(w) -> zonk(c, w)
+        None -> return apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    if !converted_inside(c, want) then return apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    val unit = unit_of(c)
+    val shown = c.units[unit].report.len()
+    val reported = c.reported_count
+    val muted_notes = c.muted_notes
+    val start = check_mark(c)
+    val saved = save_vars(c)
+    val first = apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    if !c.left_open || c.derived_context is Some(_) then return first
+    val failed = c.reported_count > reported || c.muted_notes > muted_notes
+    if !failed && suits(c, first.result, want) then return first
+    // An error elsewhere is in a body this call was the first to reach, and stays.
+    for i in shown..<c.units[unit].report.len()
+        val d = c.units[unit].report.at(i)
+        if d.is_error() && !within(d.span, at) then return first
+    val middle = check_mark(c)
+    val settled = save_vars(c)
+    val before = c.muted_notes
+    val seen = c.reported_count
+    c.muted = c.muted + 1
+    val second = apply_deciding(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    val passes = c.muted_notes == before && c.reported_count == seen && suits(c, second.result, want)
+    c.muted = c.muted - 1
+    c.muted_notes = before
+    if !passes
+        reset_vars(c, settled)
+        drop_check(c, middle, check_mark(c))
+        return first
+    reset_vars(c, saved)
+    drop_check(c, start, check_mark(c))
+    c.muted_notes = muted_notes
+    c.reported_count = reported
+    var kept = shown
+    for i in shown..<c.units[unit].report.len()
+        val d = c.units[unit].report.at(i)
+        if within(d.span, at) then continue
+        c.units[unit].report.items[kept] = d
+        kept += 1
+    c.units[unit].report.items.truncate(kept)
+    apply_deciding(c, at, name_span, s, written_args, explicit, expected, written_checked)
+
+/** `apply_once` with the expected type deciding through a supertype too (`expected_decides`). */
+private apply_deciding(c: *Checker, at: Span, name_span: Span, s: Signature, written_args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], written_checked: Buf[Option[&TExpr]]) -> AppliedCall
+    c.expected_decides = true
+    val made = apply_once(c, at, name_span, s, written_args, explicit, expected, written_checked)
+    c.expected_decides = false
+    made
+
+private apply_once(c: *Checker, at: Span, name_span: Span, s: Signature, written_args: Buf[Argument], explicit: Option[Buf[&TypeExpr]], expected: Option[&Type], written_checked: Buf[Option[&TExpr]]) -> AppliedCall
+    // It is asked for this call's own expected type, and for no call among its arguments.
+    val decides = c.expected_decides
+    c.expected_decides = false
     val unit = unit_of(c)
     val name = s.name
     val called = s.called
@@ -39643,7 +39768,9 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     var later_wanted: Buf[&Type] = buf()
     if expected is Some(want)
         val saved = save_vars(c)
+        c.expected_decides = decides
         unify_expected(c, declared, want, &later_declared, &later_wanted)
+        c.expected_decides = false
         if !admits_lowers(c, owner, type_params, known.len(), type_args)
             if s.receiver is Some(r)
                 if union_receiver(c, s, type_args, r) is Some(form) then rebuilt_for = s"; to yield `${type_name(zonk(c, want))}`, call it on `$form`"
@@ -39666,7 +39793,10 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
             for i in 0..<made.len()
                 if *made[i] is Function(_, _, true) then unify(c, Var(sendable_args[i]), made[i])
             val decided = save_vars(c)
-            if !unify_expected(c, declared, want, &later_declared, &later_wanted) || !admits_lowers(c, owner, type_params, known.len(), type_args)
+            c.expected_decides = decides
+            val agreed = unify_expected(c, declared, want, &later_declared, &later_wanted)
+            c.expected_decides = false
+            if !agreed || !admits_lowers(c, owner, type_params, known.len(), type_args)
                 restore_vars(c, decided)
                 later_declared.clear()
                 later_wanted.clear()
@@ -40726,9 +40856,9 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
                             val saved = save_vars(c)
                             var agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
-                            if !agrees && holds_tagged_union(c, p)
+                            if !agrees && converted_inside(c, p)
                                 // Checked before the call's other arguments and its own expected type
-                                // had decided the union: it is made again where they have.
+                                // had decided the type it holds: it is made again where they have.
                                 restore_vars(c, saved)
                                 quiet_argument(c, args[i], p, open) match
                                     Some(again) ->
@@ -40801,9 +40931,17 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
         typed.push(t)
     typed
 
-/** Argument `arg` checked against its parameter's type `p` as `call_argument` checks it, or `None`,
- * with nothing reported or settled, where something would be reported. */
+/** Argument `arg` checked against its parameter's type `p` as `call_argument` checks it, or else against
+ * `p` as the other arguments decided it so far: they may widen a type argument that is a reference
+ * type, so the argument is not checked against that at first. `None`, with nothing reported or settled,
+ * where something would be reported either way. */
 private quiet_argument(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) -> Option[&TExpr]
+    val first = unreported_argument(c, arg, p, open)
+    if first is Some(_) || !mentions_open(p, open) then return first
+    var none: Buf[usize] = buf()
+    unreported_argument(c, arg, p, &none)
+
+private unreported_argument(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) -> Option[&TExpr]
     val saved = save_vars(c)
     val sendables = c.late_sendables.len()
     val before = c.muted_notes
@@ -41168,13 +41306,13 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     TExpr(at, made, FunctionValue(closure.id, buf()))
 
 /** The function type `expected`, where a function or method of `params` and `result`, named as a value
- * there, is not of it as it is, but its result is or holds a union laid out by its tag, which what
- * a call yields may become: `name` where a `() -> int | string` is expected, for
- * `name() -> string`. The type arguments still open in `params` and `result` are left so. */
+ * there, is not of it as it is, but its result is or holds a type that what a call yields converts
+ * to: `name` where a `() -> int | string` is expected, for `name() -> string`, and `one` where a
+ * `() -> Any` is, for `one() -> int`. The type arguments still open in `params` and `result` are left so. */
 private injecting_result(c: *Checker, params: Buf[&Type], result: &Type, expected: Option[&Type]) -> Option[&Type]
     val want = zonk(c, expected?)
     *want match
-        Function(ps, r, _) -> if ps.len() != params.len() || contextual_count(ps) > 0 || !holds_tagged_union(c, r) then return None
+        Function(ps, r, _) -> if ps.len() != params.len() || contextual_count(ps) > 0 || !holds_converted(c, r) then return None
         _ -> return None
     if has_unknowns(want) then return None
     val saved = save_vars(c)
@@ -41201,10 +41339,13 @@ private injecting_value(c: *Checker, at: Span, id: usize, receiver: Option[&TExp
     val args = spread_arguments(c, at, closure, passing.unwrap_or(Passing(params, 0, false)))
     c.muted = c.muted + 1
     c.current = closure.id
+    // What an `Any` is made of says itself what it is, as where a call is written in place of one.
+    val result = zonk(c, closure.result)
+    val yields: Option[&Type] = if *result is AnyType then None else Some(result)
     val call = receiver match
-        Some(r) -> method_call(c, at, at, r, id, args, explicit, Some(closure.result), false, buf())
-        None -> call_function(c, at, at, id, args, explicit, Some(closure.result), buf())
-    val body = inject(c, call, closure.result)
+        Some(r) -> method_call(c, at, at, r, id, args, explicit, yields, false, buf())
+        None -> call_function(c, at, at, id, args, explicit, yields, buf())
+    val body = if *result is AnyType then to_any(c, call) elif *result is Union(_) then inject(c, call, result) else to_trait(c, call, result)
     c.current = outer
     c.muted = c.muted - 1
     c.body.visible.truncate(shown)
@@ -42098,7 +42239,22 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             val taken = TExpr(value.span, option_of(c, element), NoneAs(value))
             if !constrain(c, p, taken.ty, open, true) then c.note(unit, arg.value.span, mismatch_for(c, zonk(c, p), value.ty, place, arg.value, true))
             return taken
-        if !(*value.ty is Nothing) && !constrain(c, p, value.ty, open, true)
+        val before = save_vars(c)
+        var held = *value.ty is Nothing || constrain(c, p, value.ty, open, true)
+        if !held && mentions_open(p, &undecided) && converted_inside(c, p)
+            // Refused as it is, it is made again for what the arguments before it decided:
+            // `joined(anys, ints.map(x -> x))`.
+            var none: Buf[usize] = buf()
+            reset_vars(c, before)
+            unreported_argument(c, arg, p, &none) match
+                Some(again) ->
+                    open.clear()
+                    for v in undecided
+                        open.push(v)
+                    value = again
+                    held = true
+                None -> constrain(c, p, value.ty, open, true)
+        if !held
             // A literal a decided number type cannot take is reported as it is where that type is
             // written, since it is read at that type and no union is what was meant.
             val decided = zonk(c, p)
@@ -42488,7 +42644,7 @@ private scalar_union_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[
     if a.len() != b.len() then return None
     for i in 0..<a.len()
         val u = zonk(c, a[i])
-        if tagged_union(c, u) && !same_type(u, zonk(c, b[i])) && fits(c, zonk(c, b[i]), u) then return Some(u)
+        if converts_apart(c, u, b[i]) then return Some(u)
     None
 
 // How a tuple already made is given the names of the tuple wanted: by writing one, since nothing says
@@ -42549,7 +42705,7 @@ private rebuilding_call(c: *Checker, wanted: &Type, found: &Type, at: Span, open
     for i in 0..<a.len()
         val u = zonk(c, a[i])
         val had = zonk(c, b[i])
-        val changes = tagged_union(c, u) && !same_type(u, had) && fits(c, had, u)
+        val changes = converts_apart(c, u, had)
         if changes then unions.push(i)
         parts.push(if changes then u else had)
     val made: &Type = *found match
@@ -42573,30 +42729,7 @@ private expected_found_for(c: *Checker, wanted: &Type, found: &Type, place: stri
     // A generic function value holds nothing to go over one by one.
     if is_generic_function_type(zonk(c, wanted)) then return text
     if narrowed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a collection is not narrowed; write `v.map(n -> $name(n))`"
-    if boxed_inside(c, zonk(c, wanted), zonk(c, found)) is Some(name) then return s"$text: a value of a value type becomes `$name` only by boxing, one value at a time, never inside a container; write `v.map(x -> (x: $name))`"
     text
-
-/** The `Any` or trait that `wanted`, an instance of the same generic type as `found`, takes as a type
- * argument where `found` has a value type converting to it: each value would box, but a container's
- * arguments follow variance, which only reference types share one representation for. */
-private boxed_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[string]
-    var a: Buf[&Type] = buf()
-    var b: Buf[&Type] = buf()
-    if *wanted is Data(x, _, xs) && *found is Data(y, _, ys)
-        if x != y then return None
-        a = xs
-        b = ys
-    elif *wanted is Class(x, _, xs) && *found is Class(y, _, ys)
-        if x != y then return None
-        a = xs
-        b = ys
-    else return None
-    if a.len() != b.len() then return None
-    for i in 0..<a.len()
-        val w = zonk(c, a[i])
-        val f = zonk(c, b[i])
-        if (*w is AnyType || is_trait_type(c, w)) && !held_as_reference(c.narrowing, f) && !(*f is Nothing) && (fits(c, f, w) || boxes_to(c, f, w)) then return Some(type_name(w))
-    None
 
 /** The ordinal word of a 1-based position from "first" to "tenth", and `None` past that. */
 private ordinal_word(n: usize) -> Option[string] = n match
@@ -42972,8 +43105,8 @@ private replace_last(text: string, old: string, new: string) -> string
         at -= 1
     text
 
-/** The first union laid out by its tag inside `wanted` where `found` holds, in the same place, a value of
- * one of its members. */
+/** The first type inside `wanted` that what `found` holds in the same place becomes only by conversion
+ * (`converts_apart`). */
 private member_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[&Type]
     val w = zonk(c, wanted)
     var f = zonk(c, found)
@@ -42994,14 +43127,14 @@ private member_at(c: *Checker, wanted: &Type, found: &Type) -> Option[&Type]
     val w = zonk(c, wanted)
     val f = zonk(c, found)
     if same_type(w, f) || *f is Var(_) || *f is ErrorType then return None
-    if tagged_union(c, w) then return if fits(c, f, w) then Some(w) else None
+    if converts_apart(c, w, f) then return Some(w)
+    if tagged_union(c, w) then return None
     member_inside(c, w, f)
 
 /** What to write for the value at `at`, a `found` holding a member of `union` where `wanted` holds the
  * union, and why it is no `wanted` as it is. */
 private remade_hint(c: *Checker, wanted: &Type, found: &Type, union: &Type, at: Span, open: bool) -> string
-    val why = if is_scalar_union(union) then s"`${type_name(union)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
-    else s"`${type_name(union)}` has a member of an opaque type, so a value inside another type becomes one of it only when rebuilt"
+    val why = apart_why(union)
     for d in c.units[unit_of(c)].report.items
         if at.start <= d.span.start && d.span.end <= at.end then return s"; $why"
     val subject = receiver_text(c, at, example_name(c, found))
@@ -43028,8 +43161,7 @@ private mismatch_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr, op
         val stored = assignment_hint(c, yielded_part(value), w)
         if stored != "" then return stored
     if scalar_union_inside(c, w, f) is Some(u)
-        val why = if is_scalar_union(u) then s"`${type_name(u)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
-        else s"`${type_name(u)}` has a member of an opaque type, so a value inside another type becomes one of it only when rebuilt"
+        val why = apart_why(u)
         return rebuilding_call(c, w, f, yield_site(value), open) match
             Some(form) -> s"; write `$form`: $why"
             None -> remade_hint(c, w, f, u, yield_site(value), open)
@@ -46298,12 +46430,14 @@ private unify_expected(c: *Checker, declared: &Type, want: &Type, later_declared
 
 /** `unify_expected` where the type expected is class or trait `k` at `ys`, and the call yields another
  * type that is one, as `Vector(1, 2)` is where an `Iterable[int | string]` is expected. Only an
- * argument holding a union laid out by its tag decides: a value made with any other type there is
- * refused, while one of a reference type is seen as the type expected, whatever it was made with. */
+ * argument holding a union laid out by its tag decides at once: a value made with any other type there is
+ * refused, while one of a reference type is seen as the type expected, whatever it was made with. One
+ * holding an `Any` or a trait decides where the call is refused otherwise (`expected_decides`): a
+ * `Vector("a")` expected as an `Iterable[Any]` is a `Vector[string]`, and a `Vector(1)` a `Vector[Any]`. */
 private unify_expected_seen(c: *Checker, x: &Type, k: usize, ys: Buf[&Type], later_declared: *Buf[&Type], later_wanted: *Buf[&Type]) -> bool
     var held = false
     for y in ys
-        if holds_tagged_union(c, y) then held = true
+        if holds_converted(c, y) then held = true
     if !held then return false
     val xs = ancestor_type(c.classes, c.data, x, k) match
         Some(up) -> *up match
@@ -46315,10 +46449,13 @@ private unify_expected_seen(c: *Checker, x: &Type, k: usize, ys: Buf[&Type], lat
     var seen: Buf[&Type] = buf()
     var wanted: Buf[&Type] = buf()
     for i in 0..<ys.len()
-        if holds_tagged_union(c, ys[i])
+        val at_once = holds_tagged_union(c, ys[i])
+        if !at_once && !c.expected_decides && holds_converted(c, ys[i]) && has_unknowns(zonk(c, xs[i])) then c.left_open = true
+        if at_once || c.expected_decides && holds_converted(c, ys[i])
             if i < c.classes[k].decl.type_params.len() then params.push(c.classes[k].decl.type_params[i])
             seen.push(xs[i])
             wanted.push(ys[i])
+    if seen.len() == 0 then return false
     unify_expected_args(c, params, seen, wanted, later_declared, later_wanted)
 
 /** Whether `t` is a union laid out by its tag, or a value of it holds or yields one. */
@@ -46330,6 +46467,52 @@ private holds_tagged_union(c: *Checker, t: &Type) -> bool
     for part in type_parts(x)
         if holds_tagged_union(c, part) then return true
     false
+
+/** Whether a value laid out otherwise than a `t` may become one where it is passed: `t` is a union laid
+ * out by its tag, `Any` or a trait, or a union with one of those among its members. Only the first counts
+ * while an overload is chosen (`choosing`). */
+private takes_converted(c: *Checker, t: &Type) -> bool
+    val x = zonk(c, t)
+    if tagged_union(c, x) then return true
+    if c.choosing then return false
+    if *x is AnyType || is_trait_type(c, x) then return true
+    *x match
+        Union(members) ->
+            for m in members
+                if takes_converted(c, m) then return true
+            false
+        _ -> false
+
+/** Whether `t` is a type another converts to (`takes_converted`), or a value of it holds or yields one. */
+private holds_converted(c: *Checker, t: &Type) -> bool = takes_converted(c, t) || converted_inside(c, t)
+
+/** Whether a value of type `t` made again for it may be one where the value itself did not convert: `t`
+ * is a union laid out by its tag, or holds or yields a type another converts to. */
+private converted_inside(c: *Checker, t: &Type) -> bool
+    val x = zonk(c, t)
+    if tagged_union(c, x) then return true
+    if *x is Function(_, r, _) then return holds_converted(c, r)
+    if *x is Union(_) then return false
+    for part in type_parts(x)
+        if holds_converted(c, part) then return true
+    false
+
+/** Whether a value of type `had` becomes a `want` only by conversion, so that one inside another type
+ * becomes one only when that is built again: a member of a union laid out by its tag, or a value of a
+ * value type where an `Any` or a trait is wanted. */
+private converts_apart(c: *Checker, want: &Type, had: &Type) -> bool
+    val w = zonk(c, want)
+    val f = zonk(c, had)
+    if same_type(w, f) then return false
+    if tagged_union(c, w) then return fits(c, f, w)
+    if !takes_converted(c, w) || held_as_reference(c.narrowing, f) || has_unknowns(f) || *f is Nothing || *f is ErrorType then return false
+    fits(c, f, w) || boxes_to(c, f, w)
+
+/** Why a value of a type that `converts_apart` to `t` is none inside another type. */
+private apart_why(t: &Type) -> string
+    if !(*t is Union(_)) || is_reference(t) then return s"`${type_name(t)}` holds a value of a value type in a box, so one inside another type becomes ${type_article_quoted(t)} only when rebuilt"
+    val why = if is_scalar_union(t) then "has a scalar member" else "has a member of an opaque type"
+    s"`${type_name(t)}` $why, so a value inside another type becomes one of it only when rebuilt"
 
 private unify_expected_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type], later_declared: *Buf[&Type], later_wanted: *Buf[&Type]) -> bool
     var ok = true
