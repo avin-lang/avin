@@ -359,8 +359,9 @@ A union takes part in subtyping by its members:
 - **A type whose own declaration makes a union with its parameter** varies only where that union keeps
   its layout too. With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a `D[Dog]` a
   `D[Animal]`, while a `D[string]` is no `D[Any]`: the one holds a `string | long`, a tag and its
-  payload, and the other an `Any`, one pointer. With `T | int` a `D[Percent]` is no `D[int]` either,
-  which holds a plain `int`. The rule reads every union a value is reached through: in the type's fields
+  payload, and the other an `Any`, one pointer. With `T | int` a `D[Percent]` is a `D[int]` too,
+  since `Percent | int` is `int`, and with `data P[+A, +B](x: A | B)` a `P[int, Dog]` is no
+  `P[int, Display]`: it holds an `int | Dog`, and the other a `Display`, which absorbs the `int`. The rule reads every union a value is reached through: in the type's fields
   and parents, in what the methods called through its method table take and answer, and in the generic
   types those name. The error says which union differs and, where it can, the value to build instead. A field or method of a class whose inferred type would be
   the first to bring it such a union is asked to write the type:
