@@ -286,6 +286,21 @@ A value already made converts only where it already has the target's layout, as
 `Vector[Dog]` is a `Vector[Dog | Cat]` with no conversion, and a `Vector[int]` is not a
 `Vector[int | string]`.
 
+A value only just being made takes the union inside its type from the type expected of it, so nothing
+is converted: the expected type decides the type arguments of a call, also where the call yields a
+subtype of it, and reaches a lambda or an argument given to an overloaded method:
+
+```avin
+val a: Option[int | string] = Some(1)
+val b: Iterable[int | string] = ints.map(x -> x)          // `map` makes a `Vector[int | string]`
+val c: Vector[int | string] = ints.flatMap(x -> [x, x])   // each vector is one of `int | string`
+val d = mixed ++ ints.map(x -> x)                         // for `mixed: Vector[int | string]`
+```
+
+One already made is built again by hand, and the error gives the expression: `xs.map(x -> x)`,
+`r.mapErr(e -> e)`, `(t.0, t.1)` for a tuple `t`, `x -> f(x)` for a function `f`, and
+`Box[int | string](b.value)` for a data type's value.
+
 **Overloads.** A union parameter accepts every value that injects into it, and an overload whose
 parameter is the argument's own type is more specific than one taking a union it belongs to, just as
 it is more specific than one taking a trait. A union is more specific than any type its members all
@@ -311,7 +326,10 @@ suggests a `match`.
 **References to named functions.** A named function or method written where a function type is
 expected whose parameters inject into its union parameters is made at that site as a function that
 injects them, as a lambda would be: `val f: (int) -> string = describe` with
-`describe(x: int | string)`. A function value already made converts only where its layout already
+`describe(x: int | string)`. So is one whose result becomes the expected function's union, or a
+value holding it: `val g: () -> int | string = name` with `name() -> string`, and
+`val h: (int) -> Option[int | string] = wrap` with `wrap[T](x: T) -> Option[T]`. One whose result
+would have to be built again is not. A function value already made converts only where its layout already
 fits, by the variance of [function types](/spec/generics/#variance).
 
 ## Subtyping
