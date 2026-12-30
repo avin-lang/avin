@@ -599,8 +599,8 @@ of a million numbers or strings starts as fast as one that reads none.
 - **`RwLock[T](value)`**, a value many threads may read at once and one at a time may write. It owns
   its value as a `Mutex` does, made in the argument, and its bodies are `@isolating` and give back a
   sendable value: `read[R: Sendable](@isolating body: (T) -> R) -> R` runs alongside any other
-  readers, `write[R: Sendable](@isolating body: (T) -> R) -> R` alone. A read body only reads; one
-  that changes a value other readers are reading races with them, which nothing checks. For a
+  readers, `write[R: Sendable](@isolating body: (T) -> R) -> R` alone. A read body only reads: one
+  that changes the value is an error where it does so ([below](#what-a-read-body-may-change)). For a
   sendable value `get()` reads, `set(v)` writes and `update(f)` replaces the value with `f` of it,
   giving back the new value. **Writers come first**: once a writer waits, a thread that asks to read
   waits behind it, so a stream of overlapping readers never keeps a writer out; and when a write
@@ -661,6 +661,55 @@ that end sooner than that may never reach some of the threads waiting. Waiters a
 taking a lock it already holds traps at once. A program whose threads, `main` among them, all wait for
 each other stops with a [deadlock report](#deadlock); threads that wait for each other while another
 still runs sleep for ever.
+
+### What a read body may change
+
+Other threads may be reading a `RwLock`'s value while a body passed to `read` runs, so the body changes
+neither the value nor anything reached from it. A change is an error at the place that makes it, which
+names what it changes:
+
+```avin
+class Route(val path: string, var hits: int)
+
+main()
+  val routes = RwLock(Buffer[Route]())
+  routes.read(b -> b.clear())       // error: `Buffer.clear` changes `b`
+  routes.read(b ->
+    for r in b do r.hits += 1)      // error: this changes `r.hits`
+  routes.write(b -> b.clear())      // a change belongs in `write`
+```
+
+An assignment to a field or an element is a change, and so is a call of a function or a method that
+makes one, however many calls further on, in a closure too, whether or not the body takes that path when
+it runs. An element a standard library collection gives, by index, by key or in a loop, is a part of the
+collection. What the body makes itself is its own to change, whatever it holds, and what threads share
+safely, an `Atomic` or a `Mutex` inside the value or a `lazy val` read for the first time, is no change:
+
+```avin run
+import avin.threads.{Atomic, RwLock}
+
+class Stock(val items: Buffer[int], val reads: Atomic[int])
+
+main()
+  val stock = RwLock(Stock(Buffer(3, 1, 2), Atomic(0)))
+  println(stock.read(s ->
+    s.reads.add(1)
+    val sorted = s.items.map(x -> x * 10)
+    sorted.sortInPlace()
+    sorted.toVector))
+  println(stock.read(s -> s.reads.load()))
+```
+
+```text output
+[10, 20, 30]
+1
+```
+
+Where the code does not say what a body does, it is accepted, and runs beside the other readers as any
+body does: one that calls a stored function, or a method that only some of the types the value may have
+change it by, or that takes the value out of an `Any`, and one that changes what may be a new object or
+a part of the value. A change such a body does make races with the other readers: it may lose changes,
+trap or loop for ever, and never harms memory ([the memory model](#the-memory-model)).
 
 ### Rendezvous
 
@@ -1397,6 +1446,18 @@ wrote. The compiler gives each access to a heap field, an array element or a mod
 LLVM's `unordered` atomic ordering: it costs nothing on the machines Avin targets, and it is exactly
 the promise that a word is never torn and a racing load is never undefined. A reference is one word,
 and so is every built-in scalar.
+
+**A race never breaks memory.** Neither a program's own code nor the library's collections, builders and
+writers read or write outside an object, or use a reference no write stored, however many threads change
+one of them at once. What a racing program loses is its data's meaning: threads that change one `Buffer`,
+`Deque`, `Map` or other mutable collection together, as a body passed to `RwLock.read` must not and the
+compiler refuses wherever it can tell, may lose elements, find one twice or out of its place, see an old
+length, or build a wrong text. The program may also trap, where a length and the elements it counts no
+longer agree: `index out of range`, `slice out of range`, `an element was read before it was written`, or
+another check of the collection's own. And a map or set whose table was changed by two threads may leave
+a later lookup or insertion looking for ever, using its processor; such a loop still lets the other
+threads run and the collector work. A mutable collection belongs to one thread at a time; a `Mutex` or a
+`RwLock`'s `write` keeps it so.
 
 **An integer wider than 64 bits and a union with a scalar member are the exceptions.** An `i128` or
 an `i257` is several words, and so is a union such as `int | string` (its tag, its bits and its
