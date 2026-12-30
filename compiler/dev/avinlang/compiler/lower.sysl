@@ -478,6 +478,8 @@ struct ConformanceMemo
     type_ids: Map[string, usize]
     ancestors: Map[usize, Option[&Type]]
     always: Map[usize, bool]
+    /** What `declared_below` answers, by the declarations it was asked of. */
+    below: Map[usize, bool]
     /** What `find_implementations` answers of each library collection asked of, by its class. */
     implementations: Map[usize, Option[Buf[Implementation]]]
     /** The answers the conformances of the finished program work out on the way to these. */
@@ -518,8 +520,113 @@ struct ConformanceMemo
         self.always.put(key, answer)
         answer
 
+    /** Whether the instance `from` of a class or trait could be the instance `to` of it, by what their
+     * arguments are made of: false only where it is not. It walks the two types without making a key of
+     * either, so most of the pairs a large program asks of, a `Seq[(string, Shape)]` and a
+     * `Seq[Option[Shape]]`, are answered with no conformance looked for. Of any other two types it is
+     * true. */
+    instance_could_be(*self, f: Conformances, from: &Type, to: &Type) -> bool
+        if *from is Class(k, _, xs)
+            if *to is Class(j, _, ys) then return k != j || self.arguments_could_be(f, f.classes[k].decl.type_params, xs, ys)
+        true
+
+    private arguments_could_be(*self, f: Conformances, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type]) -> bool
+        if xs.len() != ys.len() || xs.len() != params.len() then return true
+        for i in 0..<xs.len()
+            val could = if params[i].variance is Contravariant then self.part_could_be(f, ys[i], xs[i], false) else self.part_could_be(f, xs[i], ys[i], false)
+            if !could then return false
+        true
+
+    // Whether `x`, inside another type, could be seen as `to`, as `view_part` sees it. A plain type is
+    // only itself, a tuple one of as many parts, a data type or a class nothing extends one instance of it
+    // as another, and a function one of as many parameters; a trait or a class that may be extended is
+    // what a class or data type below it is, and `Any` what every reference is. `Nothing`, an opaque,
+    // ranged, predicate or literal type, a tuple with named parts and a type parameter could each be
+    // anything. A member of a union may also be boxed into a trait or `Any`, which `boxed` allows.
+    private part_could_be(*self, f: Conformances, x: &Type, to: &Type, boxed: bool) -> bool
+        if *x is Union(xs)
+            for m in xs
+                if !self.part_could_be(f, m, to, true) then return false
+            return true
+        if !has_one_form(x) then return true
+        *to match
+            Unit -> *x is Unit
+            Bool -> *x is Bool
+            Char -> *x is Char
+            Real -> *x is Real
+            Str -> *x is Str
+            Byte -> *x is Byte
+            Int(b) -> *x match
+                Int(a) -> a == b
+                _ -> false
+            AnyType -> boxed || is_reference(x)
+            Tuple(ys) -> *x match
+                Tuple(xs) ->
+                    if xs.len() != ys.len() then return false
+                    for i in 0..<xs.len()
+                        if !self.part_could_be(f, xs[i], ys[i], false) then return false
+                    true
+                _ -> false
+            Data(d, _, ys) -> *x match
+                Data(e, _, xs) -> d == e && self.arguments_could_be(f, f.data[d].decl.type_params, xs, ys)
+                _ -> false
+            Class(k, _, ys) -> *x match
+                Class(j, _, xs) ->
+                    if f.classes[k].decl.modifier != "" then return self.declared_below(f, x, k)
+                    j == k && self.arguments_could_be(f, f.classes[k].decl.type_params, xs, ys)
+                Data(_, _, _) -> f.classes[k].decl.modifier != "" && self.declared_below(f, x, k)
+                _ -> boxed && f.classes[k].decl.modifier != ""
+            // An object of a class or data type may be a function.
+            Function(ys, s, _) -> *x match
+                Function(xs, r, _) ->
+                    if xs.len() != ys.len() then return false
+                    for i in 0..<xs.len()
+                        if !self.part_could_be(f, ys[i], xs[i], false) then return false
+                    self.part_could_be(f, r, s, false)
+                Data(_, _, _) -> true
+                Class(_, _, _) -> true
+                _ -> false
+            Union(ys) ->
+                for y in ys
+                    if self.part_could_be(f, x, y, true) then return true
+                false
+            _ -> true
+
+    // Whether the class or data type `x` is an instance of has the class or trait `target` among its
+    // ancestors at any type arguments, whatever bounds the conformances ask for. A conformance of one
+    // instance alone counts as every type's.
+    private declared_below(*self, f: Conformances, x: &Type, target: usize) -> bool
+        val number = *x match
+            Class(k, _, _) -> 2 * k
+            Data(d, _, _) -> 2 * d + 1
+            _ -> return true
+        val key = pair_key(number, target)
+        if self.below.get(key) is Some(known) then return known
+        var answer = ancestor_type(f.classes, f.data, x, target) is Some(_)
+        for n in 0..<f.instances.len()
+            if !answer && ancestor_type(f.classes, f.data, f.instances[n].trait_type, target) is Some(_) then answer = true
+        self.below.put(key, answer)
+        answer
+
+/** Whether `t` is a type whose values, inside another type, are seen as another only by what `t` is made
+ * of: a plain type, a tuple, a function, a data type or a class. `Any` is one, seen as nothing else. */
+private has_one_form(t: &Type) -> bool = *t match
+    AnyType -> true
+    Unit -> true
+    Bool -> true
+    Char -> true
+    Real -> true
+    Str -> true
+    Byte -> true
+    Int(_) -> true
+    Tuple(_) -> true
+    Function(_, _, _) -> true
+    Data(_, _, _) -> true
+    Class(_, _, _) -> true
+    _ -> false
+
 /** A memo with no answers yet. */
-conformance_memo() -> ConformanceMemo = ConformanceMemo(map(), map(), map(), map(), conformance_answers())
+conformance_memo() -> ConformanceMemo = ConformanceMemo(map(), map(), map(), map(), map(), conformance_answers())
 
 /** One number for a pair of numbers each below 2^32. */
 private pair_key(a: usize, b: usize) -> usize = a * 4294967296 + b
@@ -3674,7 +3781,9 @@ private always_is_known(l: *Lowering, from: KnownType, to: KnownType) -> bool
     if *to.ty is Class(head, _, _) && !(l.narrows && takes_narrow(l, to.ty))
         view_through(l, from, head) match
             Never -> return false
-            Through(view) -> return if has_settled_args(l, view) && has_settled_args(l, to) then same_number(view, to) else always_is_kept(l, view, to)
+            Through(view) ->
+                if has_settled_args(l, view) && has_settled_args(l, to) then return same_number(view, to)
+                return l.memo.instance_could_be(lowering_conformances(l), view.ty, to.ty) && always_is_kept(l, view, to)
             Itself -> ()
     always_is_kept(l, from, to)
 
@@ -4260,9 +4369,8 @@ private union_rendering(l: *Lowering, function: usize, t: &Type, operands: Buf[O
 // there to call. Where all of those hold the same method at the call's position, that method is the one
 // every receiver runs. A descriptor of a type that is no class or data type, a boxed value's, cannot be
 // placed, so it counts as holding a method of its own. The guards are the placed descriptors, each with
-// its method.
+// its method, kept only for a call that reaches several methods through few enough of them to test.
 private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
-    val f = lowering_conformances(l)
     var out: Buf[DispatchSite] = buf()
     var types: Buf[KnownType] = buf()
     var by_name: Buf[NamedDescriptor] = buf()
@@ -4285,7 +4393,8 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
             holding[p].push(d)
     var answered: Map[usize, usize] = map()
     var answers: Buf[DispatchAnswer] = buf()
-    var held_groups: Map[usize, HeldGroup] = map()
+    var viewed_groups: Map[usize, HeldGroup] = map()
+    var typed_groups: Map[usize, HeldGroup] = map()
     for call in l.dispatches
         val head = *call.receiver match
             Class(k, _, _) -> k
@@ -4299,70 +4408,95 @@ private dispatch_sites(l: *Lowering) -> Buf[DispatchSite]
                 if same_type(answers[a].receiver, call.receiver)
                     out.push(DispatchSite(call.function, call.code, answers[a].single, answers[a].guards))
                     continue
-        var single: Option[usize] = None
-        var many = false
-        var guards: Buf[DispatchGuard] = buf()
         // The descriptors holding a method at the position whose type conforms to the receiver's class
         // or trait are the same for every receiver of that class or trait.
+        val by_view = !(l.narrows && takes_narrow(l, receiver.ty))
         val group_key = pair_key(call.position, head)
-        val group = held_groups.get(group_key) match
+        val made = if by_view then viewed_groups.get(group_key) else typed_groups.get(group_key)
+        val group = made match
             Some(found) -> found
             None ->
-                var made: Buf[HeldMethod] = buf()
-                var views: Buf[KnownType] = buf()
-                var settled_views: Buf[bool] = buf()
-                var view_index: Map[usize, usize] = map()
                 val holders: Buf[usize] = if call.position < holding.len() then holding[call.position] else buf()
-                for d in holders
-                    val g = l.descriptors[d].methods[call.position].unwrap()
-                    val t = types[d].ty
-                    if *t is Class(_, _, _) || *t is Data(_, _, _)
-                        if l.memo.ancestor(f, types[d], head) is None then continue
-                        var at: Option[usize] = None
-                        if view_through(l, types[d], head) is Through(view)
-                            val id = view.id.unwrap()
-                            if view_index.get(id) is None
-                                view_index.put(id, views.len())
-                                views.push(view)
-                                settled_views.push(has_settled_args(l, view))
-                            at = view_index.get(id)
-                        made.push(HeldMethod(d, g, true, at))
-                    else made.push(HeldMethod(d, g, false, None))
-                val group = HeldGroup(made, views, settled_views)
-                held_groups.put(group_key, group)
+                val group = held_group(l, types, holders, call.position, head, by_view)
+                if by_view then viewed_groups.put(group_key, group) else typed_groups.put(group_key, group)
                 group
-        // What is found of each of the group's views, asked once one is met: 0 not yet asked, 1 it is
-        // the receiver's type, 2 it is not.
-        var viewed: Buf[u8] = buf()
-        for _ in group.views do viewed.push(0u8)
-        val by_view = !(l.narrows && takes_narrow(l, receiver.ty))
-        val settled = has_settled_args(l, receiver)
-        for held in group.methods
-            val g = held.function
-            if held.placed
-                var reaches = false
-                if by_view && held.view is Some(at)
-                    if viewed[at] == 0u8
-                        val view = group.views[at]
-                        val is = if settled && group.settled[at] then same_number(view, receiver) else always_is_known(l, view, receiver)
-                        viewed[at] = if is then 1u8 else 2u8
-                    reaches = viewed[at] == 1u8
-                else reaches = always_is_known(l, types[held.descriptor], receiver)
-                if !reaches then continue
-            single match
-                Some(s) -> if s != g then many = true
-                None -> single = Some(g)
-            if held.placed then guards.push(DispatchGuard(held.descriptor, g))
-            // A call reaching more than one method through more guards than a guarded call tests
-            // stays a call through the table, whatever else the descriptors hold.
-            if many && guards.len() > MaxGuards then break
-        val reached = if many then None else single
+        val answer = group_answer(l, group, receiver)
         if key is Some(k)
             if answered.get(k) is None
                 answered.put(k, answers.len())
-                answers.push(DispatchAnswer(call.receiver, reached, guards))
-        out.push(DispatchSite(call.function, call.code, reached, guards))
+                answers.push(DispatchAnswer(call.receiver, answer.single, answer.guards))
+        out.push(DispatchSite(call.function, call.code, answer.single, answer.guards))
     out
+
+/** The group of the descriptors `holders`, in the order of their names, that hold a method at `position`
+ * and whose types, in `types`, conform to the class or trait `head`. */
+private held_group(l: *Lowering, types: Buf[KnownType], holders: Buf[usize], position: usize, head: usize, by_view: bool) -> HeldGroup
+    val f = lowering_conformances(l)
+    var group = HeldGroup(buf(), buf(), map(), buf(), HeldMethods(None, false))
+    var view_index: Map[usize, usize] = map()
+    for d in holders
+        val g = l.descriptors[d].methods[position].unwrap()
+        val t = types[d]
+        if !(*t.ty is Class(_, _, _) || *t.ty is Data(_, _, _))
+            group.unplaced.add(g)
+            continue
+        val seen = if by_view then view_through(l, t, head) else Itself
+        val view = seen match
+            Through(view) -> view
+            Never -> continue
+            Itself -> if l.memo.ancestor(f, t, head) is None then continue else t
+        var at = group.views.len()
+        var known = false
+        if view.id is Some(id)
+            if view_index.get(id) is Some(found)
+                at = found
+                known = true
+            else view_index.put(id, at)
+        if !known
+            group.views.push(HeldView(view, buf(), HeldMethods(None, false)))
+            // Two instances of `head` with only settled arguments are one another only where they are
+            // the same, so a receiver of such a type finds such a view by its number.
+            var settled = false
+            if *view.ty is Class(k, _, _) then settled = k == head && has_settled_args(l, view)
+            if settled then group.settled.put(view.id.unwrap(), at) else group.unsettled.push(at)
+        group.views[at].placed.push(group.guards.len())
+        group.views[at].methods.add(g)
+        group.guards.push(DispatchGuard(d, g))
+    group
+
+/** What a call on `receiver` reaches of `group`. */
+private group_answer(l: *Lowering, group: HeldGroup, receiver: KnownType) -> GroupAnswer
+    val f = lowering_conformances(l)
+    var methods = group.unplaced
+    var placed: Buf[usize] = buf()
+    var reached = 0usize
+    var candidates = group.unsettled
+    if has_settled_args(l, receiver)
+        if group.settled.get(receiver.id.unwrap()) is Some(at) then reach(group, at, &methods, &placed, &reached)
+    else
+        candidates = buf()
+        for at in 0..<group.views.len() do candidates.push(at)
+    for at in candidates
+        // A call reaching more than one method through more guards than a guarded call tests stays a
+        // call through the table, whatever else the descriptors hold.
+        if methods.many && reached > MaxGuards then break
+        val view = group.views[at].ty
+        if !l.memo.instance_could_be(f, view.ty, receiver.ty) then continue
+        if always_is_known(l, view, receiver) then reach(group, at, &methods, &placed, &reached)
+    var guards: Buf[DispatchGuard] = buf()
+    if !methods.many then return GroupAnswer(methods.first, guards)
+    if reached > MaxGuards then return GroupAnswer(None, guards)
+    sort(placed.view_mut())
+    for p in placed do guards.push(group.guards[p])
+    GroupAnswer(None, guards)
+
+/** Adds to what a call reaches the descriptors seen as the view at `at` of `group`: their methods, how
+ * many they are, and, while they are few enough for a guarded call to test, their places. */
+private reach(group: HeldGroup, at: usize, methods: *HeldMethods, placed: *Buf[usize], reached: *usize)
+    methods.join(group.views[at].methods)
+    *reached += group.views[at].placed.len()
+    if *reached <= MaxGuards
+        for p in group.views[at].placed do placed.push(p)
 
 /** The descriptor at `index`, by its name: no two descriptors share one. */
 private struct NamedDescriptor
@@ -4371,23 +4505,46 @@ private struct NamedDescriptor
 
 private descriptor_before(a: NamedDescriptor, b: NamedDescriptor) -> bool = a.name < b.name
 
-/** A descriptor holding `function` at a position: of a type conforming to a call's class or trait,
- * where `placed`, or a boxed value's, which cannot be placed. `view` is the place among its group's
- * views of the instance its type is seen as (`view_through`), where it has one. */
-private struct HeldMethod
-    descriptor: usize
-    function: usize
-    placed: bool
-    view: Option[usize]
+/** The methods some descriptors hold at one position: the first met, and whether any other is held too. */
+private struct HeldMethods
+    first: Option[usize]
+    many: bool
 
-/** The descriptors holding a method at one position whose types conform to one class or trait, and the
- * instances of it those types are seen as, each once: many types are one `Seq[int]`, and which
- * receivers' types they have is decided by that alone. `settled` says which views have only settled
- * arguments. */
+    add(*self, function: usize)
+        self.first match
+            Some(f) -> if f != function then self.many = true
+            None -> self.first = Some(function)
+
+    join(*self, other: HeldMethods)
+        if other.first is Some(f) then self.add(f)
+        if other.many then self.many = true
+
+/** The instance `ty` of a class or trait that the types of some descriptors are seen as (`view_through`),
+ * or the one type itself where it is seen as none. `placed` has the places of those descriptors in their
+ * group's `guards`, ascending, and `methods` what they hold. */
+private struct HeldView
+    ty: KnownType
+    placed: Buf[usize]
+    methods: HeldMethods
+
+/** The descriptors holding a method at one position whose types conform to one class or trait, each with
+ * its method in `guards`, in the order of the descriptors' names, by the instance of it their types are
+ * seen as: many types are one `Seq[int]`, and which receivers' types they have is decided by that alone.
+ * `settled` has the places of the views with only settled arguments by the number of the view's type, and
+ * `unsettled` those of the others. `unplaced` is what is held by the descriptors of types that are no
+ * class or data type, which count at every receiver. */
 private struct HeldGroup
-    methods: Buf[HeldMethod]
-    views: Buf[KnownType]
-    settled: Buf[bool]
+    guards: Buf[DispatchGuard]
+    views: Buf[HeldView]
+    settled: Map[usize, usize]
+    unsettled: Buf[usize]
+    unplaced: HeldMethods
+
+/** The one method a call reaches, or, where it reaches several through no more descriptors than a guarded
+ * call tests, those descriptors with their methods. */
+private struct GroupAnswer
+    single: Option[usize]
+    guards: Buf[DispatchGuard]
 
 /** What `dispatch_sites` found of the calls at one position on a receiver of type `receiver`. */
 private struct DispatchAnswer

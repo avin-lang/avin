@@ -477,6 +477,70 @@ varied_instances_answer()
     // Types that are not settled are seen as others, so the rule is not one of every type.
     assert(apart > 0)
 
+/** Types of `varied_pool` and types made of them: tuples, functions, unions and instances of traits,
+ * classes and data types, each inside another. */
+private nested_pool(p: TProgram) -> Buf[&Type]
+    val pool = varied_pool(p)
+    var out: Buf[&Type] = buf()
+    for t in pool do out.push(t)
+    for t in pool
+        if *t is Nothing || *t is Union(_) then continue
+        out.push(trait_of(p, "Source", t))
+        out.push(trait_of(p, "Sink", t))
+        out.push(trait_of(p, "One", t))
+        out.push(trait_of(p, "Slot", t))
+        out.push(Data(data_named(p, "Leaf"), "Leaf", one(t)))
+        out.push(Tuple(two(t, int_type())))
+        out.push(Function(one(t), t, false))
+        out.push(Function(one(t), t, true))
+        out.push(Function(two(t, t), t, false))
+        if !(*t is AnyType) && !(*t is Real) then out.push(Union(two(t, Real)))
+        out.push(Labeled(two_names("a", "b"), Tuple(two(t, int_type()))))
+    out
+
+private trait_of(p: TProgram, name: string, arg: &Type) -> &Type = Class(class_named(p, name), name, one(arg))
+
+@test("an instance that could not be another by what their arguments are made of never is it, under every variance, and one that is it could be")
+instances_that_could_not_be_never_are()
+    val p = checked(Varied)
+    val f = finished(p)
+    var memo = conformance_memo()
+    val pool = nested_pool(p)
+    var refused = 0usize
+    var held = 0usize
+    for name in ["Source", "Sink", "Cell", "One"]
+        for a in pool
+            for b in pool
+                val from = trait_of(p, name, a)
+                val to = trait_of(p, name, b)
+                val is = value_always_is(f, from, to)
+                if is then held += 1
+                if !memo.instance_could_be(f, from, to)
+                    assert(!is, s"${type_name(from)} is ${type_name(to)}")
+                    refused += 1
+    assert(held > pool.len() * 4)
+    // Most pairs are refused so.
+    val pairs = pool.len() * pool.len() * 4
+    assert(refused * 2 > pairs, s"$refused refused and $held held of $pairs")
+
+@test("which instances could be others: unrelated classes, tuples of other lengths and numbers beside `Any` could not; a subclass, an implementer and `Nothing` could")
+instances_that_could_be()
+    val p = checked(Varied)
+    val f = finished(p)
+    var memo = conformance_memo()
+    val animal: &Type = Class(class_named(p, "Animal"), "Animal", buf())
+    val dog: &Type = Class(class_named(p, "Dog"), "Dog", buf())
+    val stone: &Type = Class(class_named(p, "Stone"), "Stone", buf())
+    val leaf: &Type = Data(data_named(p, "Leaf"), "Leaf", one(dog))
+    val source = trait_of(p, "Source", animal)
+    for (a, b) in [(dog, animal), (leaf, source), (Nothing, int_type()), (Tuple(two(dog, Str)), Tuple(two(animal, Str))), (Str, AnyType), (dog, Union(two(animal, Str))), (int_type(), Union(two(AnyType, Str)))]
+        assert(memo.instance_could_be(f, trait_of(p, "Source", a), trait_of(p, "Source", b)), s"${type_name(a)} as ${type_name(b)}")
+        assert(memo.instance_could_be(f, trait_of(p, "Sink", b), trait_of(p, "Sink", a)), s"${type_name(b)} for ${type_name(a)}")
+    for (a, b) in [(stone, animal), (animal, dog), (stone, source), (int_type(), AnyType), (int_type(), Int(64)), (Tuple(two(dog, Str)), Tuple(two(stone, Str))), (AnyType, Str), (dog, Union(two(stone, Str))), (Str, source)]
+        assert(!memo.instance_could_be(f, trait_of(p, "Source", a), trait_of(p, "Source", b)), s"${type_name(a)} as ${type_name(b)}")
+        assert(!memo.instance_could_be(f, trait_of(p, "Sink", b), trait_of(p, "Sink", a)), s"${type_name(b)} for ${type_name(a)}")
+    assert(memo.instance_could_be(f, source, trait_of(p, "Sink", animal)))
+
 @test("a type seen as others inside a type is not settled, nor is one that names it")
 unsettled_types()
     val p = checked(Varied)
@@ -512,7 +576,24 @@ private asked_with(n: usize, m: usize) -> usize
 questions_grow_with_the_types()
     val few = asked_with(10, 10)
     val many = asked_with(20, 10)
-    assert(many <= few * 2, s"$few, then $many")
+    // Twice the types, twice the questions, and a tenth for what other parts of lowering ask.
+    assert(many <= few * 2 + few / 10, s"$few, then $many")
+
+/** `asked_with`, each data type holding an open class, so that no instance is settled. */
+private asked_unsettled(n: usize) -> usize
+    var text = "open class Animal\n\nclass Dog: Animal()\n\ntrait Source[+A]\n  get() -> A\n\nclass Box[A](val item: A): Source[A]\n  override get() -> A = item\n\n"
+    var body = ""
+    for i in 0..<n
+        text = text + s"data D$i[+T](item: T)\n\nread$i(s: Source[D$i[Animal]]) -> D$i[Animal] = s.get()\n\n"
+        body = body + s"  println(read$i(Box(D$i[Animal](Animal()))).item == read$i(Box(D$i[Dog](Dog()))).item)\n"
+    lower_program(checked(text + "main()\n" + body)).key_inputs.asked
+
+@test("a call at an instance of a trait whose argument holds an open class asks nothing of the instances at other data types")
+questions_of_unsettled_types()
+    val few = asked_unsettled(10)
+    val many = asked_unsettled(20)
+    // Each further data type brings its own questions, some forty, and none for each type before it.
+    assert(many - few <= 10 * 50, s"$few, then $many")
 
 /** How many ancestors `f` works out to say of each of `n` types whether it is each of `n` instances of
  * one trait. */
