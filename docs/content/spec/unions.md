@@ -513,6 +513,67 @@ iany
 iint
 ```
 
+**Walking the member types.** `walkMembers[A](visitor)`, a function of the core library, reaches the
+members of a union where there is no value: it calls the visitor's `member[M]()` once for each member
+type, compiled at that type, each call taking the visitor the one before returned, and the last one
+returned is the answer. It is what the default of a static member is written with, where a union's
+answer is made from its members':
+
+```avin run
+trait Schema
+  static schema() -> string =
+    val members = walkMembers[Self](Choices([])).items
+    if members.isEmpty then "any" else members.mkString(" or ")
+
+data Choices(items: Vector[string])
+
+impl Choices
+  member[M: Schema]() -> Choices = Choices(items :+ M.schema())
+
+type Percent = int within 0..100
+
+impl Schema for int
+  static schema() -> string = "integer"
+
+impl Schema for string
+  static schema() -> string = "text"
+
+impl Schema for bool
+
+schemaOf[A: Schema]() -> string = A.schema()
+
+data Limits(items: Vector[string])
+
+impl Limits
+  member[M]() -> Limits =
+    Limits(items :+ typeOf[M]().interval().map(i -> i.text()).getOrElse("any"))
+
+main()
+  println(schemaOf[string | int]())
+  println(schemaOf[bool]())
+  println(walkMembers[Percent | string](Limits([])).items)
+```
+
+```text output
+integer or text
+any
+[0..100, any]
+```
+
+- The visitor's type declares `member[M: Bound]() -> Self`, with one type parameter and no
+  parameters; a visitor without it, or whose `member` answers another type, is an error at the call.
+  `walkMembers` is called by name and is not a value.
+- `A` must meet the bound of `M`, and then every member does, since a union conforms only where each of
+  its members does. So `Self` in a trait's default meets the trait, and a parameter its own bounds.
+- `A` is written, and in generic code is the type of the instance compiled, as for
+  [`typeOf`](/spec/derivation/#which-instance-typeof).
+- Members are those of the normal form, so a nested union is flat, in one order, fixed by their
+  names, whatever order the union is written in: `int` before `string` in `string | int`. A ranged,
+  predicate or literal member is itself, with its limits and values.
+- **A type that is no union has no members**: `member` is not called and the visitor comes back as it
+  was given. A default asks so whether it runs for a union, and one that walks `Self` never calls
+  itself for a type taking the default.
+
 **Member calls.** `u.m(args)` on a union is looked up where it would be on the members' join, the
 type the branches of an `if` yielding each member agree on, and in the traits the union conforms to:
 
