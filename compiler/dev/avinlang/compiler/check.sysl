@@ -13892,6 +13892,8 @@ private struct LentGraph
     waiting: Buf[bool]
     pending: Buf[usize]
     inner: Map[usize, Buf[usize]]
+    /** Whether changes are recorded: only once where every value comes from is known. */
+    changing: bool
 
 /** One pass over a function and its local functions. `locals` holds where each local's value comes from
  * and `held` the function a `val` holds; `results`, what each local function gives back. */
@@ -13925,7 +13927,7 @@ private check_lent_reads(c: *Checker, reach: *ReachGraph)
             val root = c.symbols[id].root.unwrap_or(id)
             if lends && !contains_index(readers, root) then readers.push(root)
     if readers.len() == 0 then return
-    var g = LentGraph(reach, c.core.trait_named("Iterator"), c.core.trait_named("Iterable"), sendable, map(), map(), buf(), buf(), buf(), buf(), buf(), map())
+    var g = LentGraph(reach, c.core.trait_named("Iterator"), c.core.trait_named("Iterable"), sendable, map(), map(), buf(), buf(), buf(), buf(), buf(), map(), false)
     if g.iterator is None then g.iterator = core_class(c, "Iterator")
     if g.iterable is None then g.iterable = core_class(c, "Iterable")
     for id in 0..<c.symbols.len()
@@ -13935,19 +13937,31 @@ private check_lent_reads(c: *Checker, reach: *ReachGraph)
             g.inner.put(root, own)
     for root in readers
         _ = lent_node(&g, root)
+    // Where values come from is settled first, for a value found to be something else as well takes back a
+    // change of it. Each of the two then only adds to what is known, so functions that call each other
+    // come to an end.
+    settle_lent(c, &g)
+    g.changing = true
+    for n in 0..<g.functions.len()
+        wait_lent(&g, n)
+    settle_lent(c, &g)
+    for root in readers
+        _ = lent_pass(c, &g, lent_node(&g, root), true)
+
+// Follows each function waiting, and those calling one whose summary changed, until none does.
+private settle_lent(c: *Checker, g: *LentGraph)
     var next = 0usize
     while next < g.pending.len()
         val n = g.pending[next]
         next += 1
         g.waiting[n] = false
-        val made = lent_pass(c, &g, n, false)
+        val made = lent_pass(c, g, n, false)
         val before = g.summaries[n]
         if same_summary(before, made) then continue
         g.summaries[n] = made
         for caller in g.callers[n]
-            wait_lent(&g, caller)
-    for root in readers
-        _ = lent_pass(c, &g, lent_node(&g, root), true)
+            wait_lent(g, caller)
+    g.pending = buf()
 
 /** Whether `f` is the method that lends its lock's value to a body that may only read it. */
 private lends_to_read(c: *Checker, f: usize) -> bool =
@@ -13969,14 +13983,19 @@ private wait_lent(g: *LentGraph, n: usize)
     g.waiting[n] = true
     g.pending.push(n)
 
+/** Whether two summaries say the same, in whatever order they were learnt. */
 private same_summary(a: LentSummary, b: LentSummary) -> bool
     if !same_origin(a.result, b.result) || a.loose != b.loose || a.changes.len() != b.changes.len() || a.calls.len() != b.calls.len() then return false
-    for i in 0..<a.changes.len()
-        if !same_origin(a.changes[i], b.changes[i]) then return false
-    for i in 0..<a.calls.len()
-        val x = a.calls[i]
-        val y = b.calls[i]
-        if x.param != y.param || x.arg != y.arg || !same_origin(x.from, y.from) then return false
+    for x in a.changes
+        var found = false
+        for y in b.changes
+            if same_origin(x, y) then found = true
+        if !found then return false
+    for x in a.calls
+        var found = false
+        for y in b.calls
+            if x.param == y.param && x.arg == y.arg && same_origin(x.from, y.from) then found = true
+        if !found then return false
     true
 
 // Follows the function of node `n` and its local functions until nothing more is learnt of its locals;
@@ -14241,7 +14260,7 @@ private lent_loose(p: *LentPass, i: usize)
     if i < LentParams then p.summary.loose = p.summary.loose | (1u64 << u64(i))
 
 private lent_change(p: *LentPass, from: Origin)
-    if from.other || from.bits == 0u64 || (from.bits & LentBit) != 0u64 then return
+    if !p.graph.changing || from.other || from.bits == 0u64 || (from.bits & LentBit) != 0u64 then return
     for known in p.summary.changes
         if same_origin(known, from) then return
     p.summary.changes.push(from)

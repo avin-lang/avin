@@ -700,7 +700,7 @@ main()
   println(stock.read(s -> s.reads.load()))
 ```
 
-```output
+```text output
 [10, 20, 30]
 1
 ```
@@ -1447,17 +1447,17 @@ LLVM's `unordered` atomic ordering: it costs nothing on the machines Avin target
 the promise that a word is never torn and a racing load is never undefined. A reference is one word,
 and so is every built-in scalar.
 
-**A race never breaks memory.** Neither a program's own code nor the library's collections, builders
-and writers read or write outside an object, or use a reference no write stored, however many threads
-change one of them at once. What a racing program loses is its data's meaning: threads that change one
-`Buffer`, `Deque`, `Map` or other mutable collection together, as a body passed to `RwLock.read` must not
-and the compiler refuses wherever it can tell, may lose elements, find one twice or out of its place, see an old length, or build a wrong text. The
-program may also trap, where a length and the elements it counts no longer agree: `index out of
-range`, `slice out of range`, `an element was read before it was written`, or another check of the
-collection's own. And a map or set whose table was changed by two threads may leave a later lookup or
-insertion looking for ever, using its processor; such a loop still lets the other threads run and the
-collector work. A mutable collection belongs to one thread at a time; a `Mutex` or a `RwLock`'s
-`write` keeps it so.
+**A race never breaks memory.** Neither a program's own code nor the library's collections, builders and
+writers read or write outside an object, or use a reference no write stored, however many threads change
+one of them at once. What a racing program loses is its data's meaning: threads that change one `Buffer`,
+`Deque`, `Map` or other mutable collection together, as a body passed to `RwLock.read` must not and the
+compiler refuses wherever it can tell, may lose elements, find one twice or out of its place, see an old
+length, or build a wrong text. The program may also trap, where a length and the elements it counts no
+longer agree: `index out of range`, `slice out of range`, `an element was read before it was written`, or
+another check of the collection's own. And a map or set whose table was changed by two threads may leave
+a later lookup or insertion looking for ever, using its processor; such a loop still lets the other
+threads run and the collector work. A mutable collection belongs to one thread at a time; a `Mutex` or a
+`RwLock`'s `write` keeps it so.
 
 **An integer wider than 64 bits and a union with a scalar member are the exceptions.** An `i128` or
 an `i257` is several words, and so is a union such as `int | string` (its tag, its bits and its

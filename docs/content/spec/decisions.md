@@ -22708,7 +22708,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   could pass for one. A Sysl reached through a script that is not itself changed, or whose library is
   edited in place, is not told apart; `avin cache clean` is for that. An executable whose program
   reaches no binding is linked again after a change of Sysl though a shipped runtime needs none, once.
-- **Proposed** (branch `rwlock-write`; [the memory model](/spec/threads/#the-memory-model)): **a race on a library collection
+- Settled on the user's delegation 2026-12-30 (branch `rwlock-write`; [the memory model](/spec/threads/#the-memory-model)): **a race on a library collection
   loses elements or traps, and never reads or writes outside an object or follows a null.** A mutable
   collection is several words (an array, a count, a place), and threads that change it at once leave
   them disagreeing.
@@ -22732,7 +22732,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     no fault of memory, and the loop polls, so other threads and the collector go on. WHY: bounding
     each probe costs every lookup. ALTERNATIVES: counting the slots probed. Review with the user.
 
-- **Proposed** (branch `read-writes`; [what a read body may change](/spec/threads/#what-a-read-body-may-change)): **a
+- Settled on the user's delegation 2026-12-30 (branch `read-writes`; [what a read body may change](/spec/threads/#what-a-read-body-may-change)): **a
   body passed to `RwLock.read` that changes the value is a compile error at the change; one whose
   changes cannot be known is accepted.** The compiler follows where each value in the body comes from,
   through locals, patterns, calls and the closures passed to them, and refuses a change where all the
