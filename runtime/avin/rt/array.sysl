@@ -126,25 +126,98 @@ array_slice(ctx: *Context, p: *u8, from: int, until: int) -> *u8
     copy(array_elements(q)[0..<n * size], array_elements(p)[start..<start + n * size])
     published(q)
 
-/** Copies `count` elements of `p` from `from` on into `q` from `at` on, as one move of their bytes;
- * the compiler and the library have checked that both ranges lie within their arrays and that the
- * arrays have one element type. The two may be one array, the ranges overlapping: the elements land
- * as they were before the call. Nothing is allocated, so no collection runs while it copies. */
+/** Whether the `count` elements from `from` on lie within the array `p`. A negative number is past the
+ * end of every array when seen without its sign, as each is here. */
+run_within(p: *u8, from: int, count: int) -> bool
+    val n = array_length(p)
+    val start = usize(u32.wrap(from))
+    val wanted = usize(u32.wrap(count))
+    start <= n && wanted <= n - start
+
+/** Copies `count` elements of `p` from `from` on into `q` from `at` on, as one move of their bytes; the
+ * compiler has checked that the arrays have one element type. The two may be one array, the ranges
+ * overlapping: the elements land as they were before the call. Nothing is allocated, so no collection
+ * runs while it copies.
+ *
+ * Both ranges are checked here, against the very arrays the copy reads and writes, and one outside its
+ * array stops the program for the reason `site` gives. The library computes a range from a collection's
+ * fields, which threads that change the collection at once may leave disagreeing with its array: the
+ * check is what keeps such a race from reading or writing past the array. */
 @export("avin_rt_array_copy")
-array_copy(ctx: *Context, p: *u8, from: int, q: *u8, at: int, count: int)
+array_copy(ctx: *Context, p: *u8, from: int, q: *u8, at: int, count: int, site: *TrapSite)
+    // An array never moved holds its length in the low 32 bits of its length word, where a moved one holds
+    // zero. Two numbers seen without their signs cannot wrap a word, and a negative one is past any length.
+    if low_length(p) < usize(u32.wrap(from)) + usize(u32.wrap(count)) || low_length(q) < usize(u32.wrap(at)) + usize(u32.wrap(count))
+        return copy_moved(ctx, p, from, q, at, count, site)
+    copy_run(p, from, q, at, count)
+
+private low_length(p: *u8) -> usize
+    val h: *ArrayHeader = ptr_cast(p)
+    h.length & 4294967295
+
+// `array_copy` where the quick test failed: a range is outside its array, or an array was moved, which
+// keeps its length elsewhere.
+private copy_moved(ctx: *Context, p: *u8, from: int, q: *u8, at: int, count: int, site: *TrapSite)
+    if !run_within(p, from, count) || !run_within(q, at, count) then stop_at_caller(ctx, site)
+    copy_run(p, from, q, at, count)
+
+private copy_run(p: *u8, from: int, q: *u8, at: int, count: int)
     val size = descriptor_of(p).size
     val n = usize(count) * size
     val source = usize(from) * size
     val target = usize(at) * size
     copy(array_elements(q)[target..<target + n], array_elements(p)[source..<source + n])
 
+/** Stops the program for the reason `site` gives where an element of `p`, an array of references, is null:
+ * no value was written to it. The library checks an array so before handing it out where it copied the
+ * elements from a collection's spare capacity, or counted them by a field, which threads that change the
+ * collection at once may leave wrong; every read of the array afterwards needs no test. */
+@export("avin_rt_array_all_written")
+array_all_written(ctx: *Context, p: *u8, site: *TrapSite)
+    if !all_written(p) then stop_at_caller(ctx, site)
+
+/** Whether no element of the array of references at `p` is null. No address has its top bit set, so one
+ * less than a word has it only where the word is zero. */
+all_written(p: *u8) -> bool
+    val n = array_length(p)
+    val words: *u64 = ptr_cast(array_elements(p))
+    var i = 0usize
+    var a = 0u64
+    var b = 0u64
+    while i + 8 <= n
+        val w: *u64 = &words[i]
+        a = a | (w[0] -% 1) | (w[1] -% 1) | (w[2] -% 1) | (w[3] -% 1)
+        b = b | (w[4] -% 1) | (w[5] -% 1) | (w[6] -% 1) | (w[7] -% 1)
+        i += 8
+    while i < n
+        a = a | (words[i] -% 1)
+        i += 1
+    (a | b) < 0x8000000000000000u64
+
 /** Sets the elements of `p` from `from` up to `until`, which the compiler has checked lie in order
- * within it, to zero bytes. */
+ * within it, to zero bytes. An element that is or holds a reference is cleared a word at a time, so a
+ * thread that reads it at once sees the reference or none, never part of one. */
 @export("avin_rt_array_clear")
 array_clear(ctx: *Context, p: *u8, from: int, until: int)
     val size = descriptor_of(p).size
+    // One element of a word or half of one, as a deque clears the place it took an element from.
+    if until - from == 1
+        if size == 8
+            val words: *u64 = ptr_cast(array_elements(p))
+            words[from] = 0
+            return
+        if size == 4
+            val halves: *u32 = ptr_cast(array_elements(p))
+            halves[from] = 0
+            return
+    val start = usize(from) * size
+    val end = usize(until) * size
+    if size >= 8
+        val words: *u64 = ptr_cast(array_elements(p))
+        for i in start / 8 ..< end / 8 do words[i] = 0
+        return
     val elements = array_elements(p)
-    for i in usize(from) * size ..< usize(until) * size do elements[i] = 0
+    for i in start ..< end do elements[i] = 0
 
 /** How many bytes `array_spread` copies at once, at most: few enough that what it copies from stays
  * in the processor's nearest cache. */

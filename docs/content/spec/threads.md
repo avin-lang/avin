@@ -600,7 +600,8 @@ of a million numbers or strings starts as fast as one that reads none.
   its value as a `Mutex` does, made in the argument, and its bodies are `@isolating` and give back a
   sendable value: `read[R: Sendable](@isolating body: (T) -> R) -> R` runs alongside any other
   readers, `write[R: Sendable](@isolating body: (T) -> R) -> R` alone. A read body only reads; one
-  that changes a value other readers are reading races with them, which nothing checks. For a
+  that changes the value races with the other readers, which nothing checks: it may lose changes, trap
+  or loop for ever, and never harms memory ([the memory model](#the-memory-model)). For a
   sendable value `get()` reads, `set(v)` writes and `update(f)` replaces the value with `f` of it,
   giving back the new value. **Writers come first**: once a writer waits, a thread that asks to read
   waits behind it, so a stream of overlapping readers never keeps a writer out; and when a write
@@ -1397,6 +1398,18 @@ wrote. The compiler gives each access to a heap field, an array element or a mod
 LLVM's `unordered` atomic ordering: it costs nothing on the machines Avin targets, and it is exactly
 the promise that a word is never torn and a racing load is never undefined. A reference is one word,
 and so is every built-in scalar.
+
+**A race never breaks memory.** Neither a program's own code nor the library's collections, builders
+and writers read or write outside an object, or use a reference no write stored, however many threads
+change one of them at once. What a racing program loses is its data's meaning: threads that change one
+`Buffer`, `Deque`, `Map` or other mutable collection together, as `RwLock.read`'s body can and must not,
+may lose elements, find one twice or out of its place, see an old length, or build a wrong text. The
+program may also trap, where a length and the elements it counts no longer agree: `index out of
+range`, `slice out of range`, `an element was read before it was written`, or another check of the
+collection's own. And a map or set whose table was changed by two threads may leave a later lookup or
+insertion looking for ever, using its processor; such a loop still lets the other threads run and the
+collector work. A mutable collection belongs to one thread at a time; a `Mutex` or a `RwLock`'s
+`write` keeps it so.
 
 **An integer wider than 64 bits and a union with a scalar member are the exceptions.** An `i128` or
 an `i257` is several words, and so is a union such as `int | string` (its tag, its bits and its

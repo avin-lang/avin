@@ -1492,7 +1492,8 @@ fence is one `dmb ish`; on x86-64 it is no instruction at all, only an order the
 Arrays and strings are made by the runtime, which makes the fence for them through `published`: a
 string after its bytes are written, `avin_rt_new_array` after the array's length and zero bytes, and
 a slice after its elements are copied, as are the runtime's lock and condition objects. A string
-writer's storage is never handed out, so filling it needs none. The elements the library stores into
+writer's storage is published with its length when it is made, and never handed out, so filling it
+needs none. The elements the library stores into
 a new array after `avin_rt_new_array` returns are published by the library: the intrinsic
 `array_publish`, which only the core library may declare, lowers to the same `fence release` and
 ends the fill in `Array.fill`, `Array.tabulate`, `Deque.toArray` and the growth of a buffer's or a
@@ -1693,6 +1694,13 @@ constructor cannot be called. `length`, `apply`, `update` and `slice` are intrin
 call: the length word, then for an element an unsigned compare of the index against it (so a
 negative index is out of range too, trapping with `index out of range` at the caller's line), the
 element's address as the header plus the sign-extended index times the size, and a load or store.
+An array handed out holds an element at every place. One with spare capacity, which a buffer, a deque
+and a vector's builder keep to themselves, is read with `written(items, i)` (`array_written`), the same
+operation with one test more: an element whose type is always a reference is tested for null, a word no
+value was written to yet, and traps with `an element was read before it was written`. What is copied
+out of one, or counted by a field, is tested whole before it is handed out (`array_all_written`,
+`avin_rt_array_all_written`), so no later read needs a test. Only threads changing one collection at
+once can meet such a null. A read of a field left unset by `field_unset` is tested the same.
 A private generic intrinsic, `newArray[T](n)`, traps on a negative length and calls
 `avin_rt_new_array` with the instance's descriptor, which allocates the zeroed object and stores the
 length; only `Array.fill`, `tabulate` and `empty` call it, and they set every element before the
@@ -1707,7 +1715,10 @@ the library (the caller site above).
 (`is_array_storage`): its `length`, `apply` and `slice` are the array intrinsics, and
 `freeze(a)` (`array_freeze`) is the array itself, so a `Vector` keeps its elements unboxed with no
 copy and stays covariant. `clearElements` (`array_clear`, `avin_rt_array_clear`) zeroes a range, so
-a buffer's vacated capacity keeps nothing alive.
+a buffer's vacated capacity keeps nothing alive. `copyElements` (`array_copy`, `avin_rt_array_copy`)
+moves a run of elements, and the runtime checks both ranges against the two arrays itself, trapping
+with `slice out of range`: the library computes them from a collection's fields, which threads that
+change it at once may leave disagreeing with its array.
 
 `Array.fill` and `fillInPlace` store the first eight elements one at a time and set the rest with
 `spreadElement` (`array_spread`, `avin_rt_array_spread`), which copies one element's bytes over a run

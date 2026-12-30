@@ -1,0 +1,185 @@
+// expect: exit 0
+// Threads that change one collection at once, which a program must not do, may lose elements or trap,
+// and never harm memory: no read or write outside an object, no null followed, no heap the collector
+// cannot walk. Each race is a child of this program, since it may trap; it runs several times, each with
+// its own time limit, since a map two threads changed may be searched for ever. A child must return,
+// trap or run out of time, and is a failure where any other signal ends it, or where it finds a text
+// holding bytes nothing wrote (status 9).
+import avin.collections.mutable
+import avin.process
+import avin.process.{Command, Exited, Signalled, TimedOut}
+import avin.threads.{RwLock, scope}
+import avin.time.millis
+
+// How long an element is, read from the element itself.
+trait Sized
+  size -> int
+
+class Named(val name: string): Sized
+  override size -> int = name.byteLength
+
+// Four threads at once run `body` on one value, `times` times each, on `rounds` values one after
+// another.
+race[T](rounds: int, times: int, @isolating make: () -> T, @sendable body: (T, int) -> int)
+  for r in 0..<rounds
+    val shared = RwLock(make())
+    scope(s ->
+      for t in 0..<4
+        s.spawn(() ->
+          var seen = 0
+          for i in 0..<times do seen = seen +% shared.read(v -> body(v, i * 4 + t))
+          if seen == 123456789 then println(seen)))
+
+lengths(xs: Iterable[string]) -> int
+  var n = 0
+  for x in xs do n += x.byteLength
+  n
+
+child(how: string) = how match
+  "buffer append" -> race(40, 2000, () -> Buffer[string](), (b, i) ->
+    b.append(s"e$i")
+    0)
+  "buffer append and read" -> race(200, 200, () -> Buffer[string](), (b, i) ->
+    if i rem 2 == 0 then b.append(s"e$i")
+    val n = b.length
+    if n > 0 then b(n - 1).byteLength else 0)
+  "buffer objects" -> race(200, 200, () -> Buffer[Sized](), (b, i) ->
+    if i rem 2 == 0 then b.append(Named(s"e$i"))
+    val n = b.length
+    if n > 0 then b(n - 1).size else 0)
+  "buffer insert" -> race(100, 200, () -> Buffer[long](), (b, i) ->
+    b.insert(0, long(i))
+    0)
+  "buffer insert text" -> race(100, 200, () -> Buffer[string](), (b, i) ->
+    b.insert(b.length / 2, s"e$i")
+    0)
+  "buffer insert all" -> race(100, 100, () -> Buffer[string](), (b, i) ->
+    b.insertAll(0, ["a", "b", s"$i"])
+    0)
+  "buffer remove" -> race(100, 200, () -> Buffer.from((0..<900).map(i -> s"e$i")), (b, i) ->
+    if b.length > 1 then b.remove(0).byteLength else 0)
+  "buffer remove run" -> race(100, 100, () -> Buffer.from((0..<900).map(i -> s"e$i")), (b, i) ->
+    if b.length > 4 then b.remove(b.length / 2, 2)
+    lengths(b))
+  "buffer clear" -> race(200, 200, () -> Buffer[string](), (b, i) ->
+    if i rem 16 == 0 then b.clear() else b.append(s"e$i")
+    lengths(b))
+  "buffer copies" -> race(100, 200, () -> Buffer[string](), (b, i) ->
+    if i rem 2 == 0 then b.append(s"e$i")
+    if i rem 64 == 1 then b.clear()
+    lengths(b.toVector) + lengths(b.toArray()) + lengths(b.toArraySeq))
+  "buffer in place" -> race(100, 100, () -> Buffer.from((0..<100).map(i -> s"e$i")), (b, i) ->
+    i rem 5 match
+      0 -> b.append(s"e$i")
+      1 -> b.reverseInPlace()
+      2 -> b.sortInPlace()
+      3 -> b.filterInPlace(x -> x.byteLength > 1)
+      _ -> b.sizeHint(b.length * 2 + 1)
+    0)
+  "buffer union" -> race(100, 200, () -> Buffer[int | string](), (b, i) ->
+    if i rem 3 == 0 then b.insert(0, i) elif i rem 3 == 1 then b.append(s"e$i")
+    val n = b.length
+    if n == 0 then 0 else b(n - 1) match
+      s: string -> s.byteLength
+      k: int -> k)
+  "deque" -> race(100, 400, () -> Deque[string](), (d, i) ->
+    i rem 7 match
+      0 | 1 -> d.append(s"e$i")
+      2 | 3 -> d.prepend(s"e$i")
+      4 -> if d.length > 0 then return d.removeHead().byteLength
+      5 -> if d.length > 0 then return d.removeLast().byteLength
+      _ -> if d.length > 0 then return d(d.length - 1).byteLength
+    0)
+  "deque copies" -> race(100, 200, () -> Deque[string](), (d, i) ->
+    if i rem 2 == 0 then d.append(s"e$i") elif i rem 3 == 0 then d.prepend(s"p$i")
+    lengths(d.toVector) + lengths(d))
+  "deque middle" -> race(60, 100, () -> Deque.from((0..<64).map(i -> s"e$i")), (d, i) ->
+    if i rem 2 == 0 then d.insert(d.length / 2, s"e$i") elif d.length > 4 then d.remove(1, 2)
+    lengths(d))
+  "map" -> race(60, 400, () -> mutable.Map[string, string](), (m, i) ->
+    if i rem 3 == 2 then m.remove(s"${i - 2}") else m(s"$i") = s"e$i"
+    m.getOrElse(s"${i / 2}", "").byteLength)
+  "map walk" -> race(60, 100, () -> mutable.Map[int, string](), (m, i) ->
+    m(i) = s"e$i"
+    var n = 0
+    for (k, v) in m do n += v.byteLength
+    n)
+  "linked map" -> race(60, 200, () -> mutable.LinkedMap[int, string](), (m, i) ->
+    if i rem 3 == 2 then m.remove(i - 2) else m(i) = s"e$i"
+    var n = 0
+    if i rem 16 == 0 then for (k, v) in m do n += v.byteLength
+    n)
+  "tree map" -> race(60, 200, () -> mutable.TreeMap[int, string](), (m, i) ->
+    if i rem 3 == 2 then m.remove(i - 2) else m(i) = s"e$i"
+    var n = 0
+    if i rem 16 == 0 then for (k, v) in m do n += v.byteLength
+    n)
+  "set" -> race(60, 400, () -> mutable.Set[string](), (m, i) ->
+    if i rem 3 == 2 then m.remove(s"${i - 2}") else m.add(s"$i")
+    if m.contains(s"$i") then 1 else 0)
+  "linked set" -> race(60, 200, () -> mutable.LinkedSet[string](), (m, i) ->
+    if i rem 3 == 2 then m.remove(s"${i - 2}") else m.add(s"$i")
+    if i rem 16 == 0 then lengths(m) else 0)
+  "tree set" -> race(60, 200, () -> mutable.TreeSet[string](), (m, i) ->
+    if i rem 3 == 2 then m.remove(s"${i - 2}") else m.add(s"$i")
+    if i rem 16 == 0 then lengths(m) else 0)
+  "bit set" -> race(60, 400, () -> mutable.BitSet(), (m, i) ->
+    if i rem 3 == 2 then m.remove(i - 2) else m.add(i)
+    if m.contains(i / 2) then 1 else 0)
+  "priority queue" -> race(60, 200, () -> mutable.PriorityQueue[string]((x, y) -> x.compare(y)), (q, i) ->
+    if i rem 3 == 2 then q.dequeueOption().map(x -> x.byteLength).getOrElse(0) else
+      q.addOne(s"e$i")
+      0)
+  "vector builder" -> race(100, 300, () -> Vector.newBuilder[string](), (b, i) ->
+    b.addOne(s"e$i")
+    if i rem 32 == 0 then lengths(b.result()) else 0)
+  "text" -> race(200, 300, () -> StringWriter(), (w, i) ->
+    if i rem 20 == 0 then w.clear() else w.write("aaaaaaaa")
+    val text = w.text
+    for j in 0..<text.byteLength
+      val b = text.byteAt(j)
+      if b != 0 and int(b) != int('a') then process.exit(9)
+    0)
+  "text characters" -> race(200, 100, () -> StringWriter(), (w, i) ->
+    if i rem 50 == 0 then w.clear() else w.write(if i rem 2 == 0 then "é" else "a")
+    var n = 0
+    for c in w.text.chars do n = n +% int(c)
+    n)
+  "lazy list" -> race(
+    3000,
+    40,
+    () -> LazyList.from(0).map(i -> s"e$i"),
+    (xs, i) -> xs.take(i / 4 + 1).toVector.last.byteLength,
+  )
+  "array copy" -> race(60, 400, () -> Array.fill(64, "a"), (a, i) ->
+    if i rem 2 == 0 then a.copyTo(a, 1, 0, 63) else a(i rem 64) = s"e$i"
+    lengths(a.toArraySeq))
+  _ -> println(s"no race called $how")
+
+val kinds = [
+  "buffer append", "buffer append and read", "buffer objects", "buffer insert",
+  "buffer insert text", "buffer insert all", "buffer remove", "buffer remove run", "buffer clear",
+  "buffer copies", "buffer in place", "buffer union", "deque", "deque copies", "deque middle",
+  "map", "map walk", "linked map", "tree map", "set", "linked set", "tree set", "bit set",
+  "priority queue", "vector builder", "text", "text characters", "lazy list", "array copy",
+]
+
+// Runs each race and names those that ended in a way none may.
+main(args: Vector[string])
+  if args.length == 2
+    child(args(1))
+    return ()
+  val program = process.executable().getOrElse("")
+  for kind in kinds
+    for i in 0..<3
+      Command(
+        program,
+        "child",
+        kind,
+      ).withTimeout(millis(1500)).errorsToFile("/dev/null").run() match
+        // A trap is signal 5 or 4, as the processor names its trap instruction.
+        Ok(Exited(0) | Signalled(4 | 5) | TimedOut) -> ()
+        Ok(Exited(code)) -> println(s"$kind: status $code")
+        Ok(Signalled(signal)) -> println(s"$kind: signal $signal")
+        Err(e) -> println(s"$kind: ${e.message}")
+  println("done")
