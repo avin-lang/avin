@@ -1200,6 +1200,13 @@ struct Checker
     generic_values: Map[string, usize] = map()
     /** The call asked which of its arguments decide its type, while it is (`open_values`). */
     asked_call: Option[AskedCall] = None
+    /** The type expected of the call whose overload is about to be chosen, which `choose_among` takes. */
+    call_expected: Option[&Type] = None
+    /** A call checked by itself where a union is expected of it, and that union: what is advised where an
+     * argument it refuses would be the union's. */
+    union_call: Option[(Span, &Type)] = None
+    /** Whether what follows the mismatch being worded says how to rebuild the value (`mismatch_beside`). */
+    rebuild_said: bool = false
     /** The answers `open_values` was given, by the call's `span_key`. */
     open_answers: Map[string, Buf[usize]] = map()
     /** Whether the body being checked was reached from an expression checked on trial, whose variables
@@ -23233,7 +23240,11 @@ private union_value(c: *Checker, e: &Expr, want: &Type, used: bool) -> &TExpr
     val hint = union_hint(c, e, want) match
         Some(h) -> h
         None -> return TExpr(e.span, ErrorType, UnitConst)
-    inject(c, check_value(c, e, hint, used), want)
+    val outer = c.union_call
+    c.union_call = if hint is None && calls(e) then Some((e.span, want)) else None
+    val value = check_value(c, e, hint, used)
+    c.union_call = outer
+    inject(c, value, want)
 
 // The member an expression is checked as, where its form decides it, or `None` inside the outer
 // option where the form's member could not be decided, which is reported.
@@ -25132,6 +25143,18 @@ private method_value(c: *Checker, at: Span, receiver: &TExpr, m: usize, explicit
     if passing is Some(p)
         params = p.params
         names = spread_names(p.params.len())
+    if !keeps
+        val yielded = substitute(with_self(c, m, receiver.ty, result), target.type_owner, type_args)
+        if injecting_result(c, substitute_all(params, target.type_owner, type_args), yielded, expected) is Some(want)
+            val typed_receiver = receiver.kind is TypeReceiver
+            val local = if typed_receiver then 0usize else hidden_local(c, receiver.ty)
+            if injecting_value(c, at, m, Some(if typed_receiver then receiver else TExpr(at, receiver.ty, Local(local))), explicit, passing, want) is Some(made)
+                if typed_receiver then return made
+                if made.kind is FunctionValue(id, _) then c.body.uses.push(CaptureUse(id, local, false))
+                var items: Buf[&TExpr] = buf()
+                items.push(TExpr(receiver.span, Unit, Let(local, receiver)))
+                items.push(made)
+                return TExpr(at, made.ty, Block(items))
     val value_params = if passing is Some(_) then params else substitute_all(marked_value_params(c, m, 1, params, expected), target.type_owner, type_args)
     val declared: &Type = Function(value_params, substitute(with_self(c, m, receiver.ty, result), target.type_owner, type_args), sendable_wanted(c, expected))
     if expected is Some(want) then unify(c, declared, want)
@@ -32812,6 +32835,7 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
                     n = inject(c, n, t)
                 None ->
                     if either_in_error(c, y.ty, n.ty) then ()
+                    elif note_missed_branches(c, yes, y.ty, other, n.ty, wanted) then ()
                     elif *zonk(c, n.ty) is Unit && ends_without_else(other) then c.note(unit_of(c), e.span, no_else_message(type_name(zonk(c, y.ty))))
                     else c.note(unit_of(c), e.span, s"the branches of this `if` agree on no type: `${type_name(y.ty)}` and `${type_name(n.ty)}`${said_or(either_hint(c, yes, other, wanted, wanted), no_single_join(c, y.ty, n.ty))}")
                     ty = ErrorType
@@ -32841,6 +32865,20 @@ private note_missed_expected(c: *Checker, at: Span, agreed: &Type, branch: &TExp
     val w = zonk(c, expected.unwrap_or(ErrorType))
     c.note(unit_of(c), at, s"this $what yields ${type_name_quoted(branch.ty)}, not the ${type_name_quoted(w)} expected of the `$keyword`")
     true
+
+/** Reports a branch or arm of type `found` that holds a member of a union laid out by its tag where the
+ * type expected of it holds the union, with how to rebuild it, and whether it did: the type is declared
+ * already, so what the branches agree on is not what to change. */
+private note_missed_union(c: *Checker, value: &Expr, found: &Type, expected: Option[&Type], what: string, keyword: string) -> bool
+    val w = zonk(c, expected.unwrap_or(ErrorType))
+    val f = zonk(c, found)
+    if *w is ErrorType || has_unknowns(w) || has_unknowns(f) || member_inside(c, w, f) is None then return false
+    c.note(unit_of(c), yield_site(value), s"this $what yields ${type_name_quoted(f)}, not the ${type_name_quoted(w)} expected of the `$keyword`${mismatch_hint(c, w, f, value, false)}")
+    true
+
+private note_missed_branches(c: *Checker, yes: &Expr, y: &Type, other: &Expr, n: &Type, expected: Option[&Type]) -> bool
+    val first = note_missed_union(c, yes, y, expected, "branch", "if")
+    note_missed_union(c, other, n, expected, "branch", "if") || first
 
 /** Where a union and a value of one of its members meet, as two branches, they agree on the union,
  * as a class and its superclass agree on the superclass. */
@@ -34956,6 +34994,7 @@ private call_expr(c: *Checker, at: Span, callee: &Expr, args: Buf[Argument], exp
     var called: &TExpr = TExpr(at, ErrorType, UnitConst)
     if ids.len() == 1 then called = call_function(c, at, named.span, ids[0], args, explicit, expected, buf())
     else
+        c.call_expected = expected
         val choice = choose_overload(c, at, named.span, name, ids, args, explicit)
         if choice.id is Some(id) then called = call_function(c, at, named.span, id, args, explicit, expected, choice.typed)
     if c.reported_count > reported then note_hidden_function(c, unit, shown_from, at, named.span, name, ids, args, explicit)
@@ -35347,6 +35386,8 @@ private choose(c: *Checker, at: Span, name_span: Span, name: string, ids: Buf[us
 // position among them, and the arguments as checked while choosing.
 private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signatures: Buf[Signature], labels: Buf[string], args: Buf[Argument], explicit: Option[Buf[&TypeExpr]]) -> Choice
     val unit = unit_of(c)
+    val expected = c.call_expected
+    c.call_expected = None
     var written: Buf[&Type] = buf()
     if explicit is Some(types)
         // The first candidate's type parameters say which written argument is a constructor.
@@ -35529,9 +35570,42 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 val fit = fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
                 if !bound_signatures[k].variadic && fit then fixed_fits = true
                 if !untupling[k] && fit then direct_fits = true
+    // An argument checked by itself took its own types where the receiver, or another argument, asks for
+    // a union laid out by its tag: `mixed ++ ints.map(x -> x)`. It is made again for the one chosen, among
+    // the candidates that take it so.
+    var misfits: Buf[bool] = buf()
+    for _ in 0..<bound.len()
+        misfits.push(false)
+    if !fixed_fits && !direct_fits && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+        var remade: Buf[usize] = buf()
+        for j in 0..<args.len()
+            if typed[j] is None then continue
+            var taken: Buf[bool] = buf()
+            var any_taken = false
+            for k in 0..<bound.len()
+                val ok = remade_fits(c, bound_signatures[k], bindings[k], args, typed, written, j, None)
+                taken.push(ok)
+                if ok then any_taken = true
+            if !any_taken then continue
+            for k in 0..<bound.len()
+                if !taken[k] then misfits[k] = true
+            remade.push(j)
+        if remade.len() > 0
+            for j in remade
+                typed[j] = None
+            // The number literals reached for every type while nothing took the call, and are held back again.
+            reach = 0
+            while reach < 3 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+                reach += 1
+            fixed_fits = false
+            direct_fits = false
+            for k in 0..<bound.len()
+                val fit = !misfits[k] && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach)
+                if !bound_signatures[k].variadic && fit then fixed_fits = true
+                if !untupling[k] && fit then direct_fits = true
     var considered: Buf[bool] = buf()
     for k in 0..<bound.len()
-        considered.push(!(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach))
+        considered.push(!misfits[k] && !(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach))
     // A lambda whose body never returns fits every candidate alike, so the first is chosen.
     var never_returns = false
     var opened: Buf[Option[&Type]] = buf()
@@ -35555,7 +35629,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     var undefined = false
     var dropped: Buf[bool] = buf()
     for k in 0..<bound.len()
-        dropped.push(false)
+        dropped.push(misfits[k])
     for j in trials
         var survivors: Buf[usize] = buf()
         val value = argument_value(args[j])
@@ -35588,7 +35662,20 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             typed[j] = Some(check_expr(c, value, Some(Function(one_type(tuple), fresh_var(c), false))))
         elif alone
             if !takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, Some(trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written))))
-        elif takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, opened[j]))
+        elif takes_parameter_type(value)
+            // A body no candidate takes alone, `x -> if c then Some(x) else Some("a")`, may be one that
+            // the type expected of the call gives the union it yields.
+            var remade = false
+            if survivors.len() == 0 && expected is Some(_)
+                var taken: Buf[bool] = buf()
+                for k in 0..<bound.len()
+                    val ok = considered[k] && !dropped[k] && remade_fits(c, bound_signatures[k], bindings[k], args, typed, written, j, expected)
+                    taken.push(ok)
+                    if ok then remade = true
+                if remade
+                    for k in 0..<bound.len()
+                        if !taken[k] then dropped[k] = true
+            if !remade then typed[j] = Some(check_expr(c, value, opened[j]))
         // The body of a block to each candidate that takes it is left for the one chosen, and chooses
         // among them no further.
         elif survivors.len() > 1 && all_make_body(c, bound_signatures, views, bindings, args, j, written, survivors)
@@ -36338,6 +36425,35 @@ private argument_trial(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
         c.late_sendables.pop()
+    ok
+
+/** Whether argument `j`, checked by itself as one that candidate `s` does not take, checks against the
+ * type its parameter has there once the receiver's bounds, the other arguments and the type `expected`
+ * of the call have decided a union laid out by its tag in it; nothing it settles is kept. */
+private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, expected: Option[&Type]) -> bool
+    val saved = save_vars(c)
+    var type_args: Buf[&Type] = buf()
+    for i in 0..<s.type_params.len()
+        type_args.push(if i < s.known.len() then s.known[i] else fresh_var(c))
+    for i in 0..<written.len()
+        unify(c, type_args[s.known.len() + i], written[i])
+    var open = open_type_args(c, type_args, s.known.len())
+    constrain_lowers(c, s.owner, s.type_params, s.known.len(), type_args, &open)
+    val params = substitute_all(s.params, s.owner, type_args)
+    for i in 0..<args.len()
+        if i == j then continue
+        if typed[i] is Some(t) then constrain(c, strict(argument_type(c, s, params, binding, args, i).unwrap()), strict(t.ty), &open, true)
+    if expected is Some(want)
+        if !(*s.result is ErrorType)
+            var later_declared: Buf[&Type] = buf()
+            var later_wanted: Buf[&Type] = buf()
+            val before = save_vars(c)
+            unify_expected(c, substitute(s.result, s.owner, type_args), want, &later_declared, &later_wanted)
+            if !admits_lowers(c, s.owner, s.type_params, s.known.len(), type_args) then restore_vars(c, before)
+    val p = argument_type(c, s, params, binding, args, j).unwrap()
+    val now = zonk(c, strict(p))
+    val ok = holds_tagged_union(c, now) && quiet_argument(c, args[j], p, &open) is Some(_)
+    restore_vars(c, saved)
     ok
 
 /** The tuple that argument `j`, a function's name, takes apart where candidate `s` expects a function of
@@ -38510,7 +38626,9 @@ private call_method(c: *Checker, at: Span, name_span: Span, receiver: &TExpr, na
             check_ignored(c, a.value)
         return TExpr(at, ErrorType, UnitConst)
     if ms.len() == 1 && is_parameterless(c, ms[0]) then return parameterless_called(c, at, name_span, receiver, ms[0], args, explicit, direct)
+    c.call_expected = expected
     val choice = pick_method(c, at, name_span, receiver, name, ms, args, explicit)
+    c.call_expected = None
     choice.id match
         Some(m) -> method_call(c, at, name_span, receiver, m, args, explicit, expected, direct, choice.typed)
         None -> TExpr(at, ErrorType, UnitConst)
@@ -39684,6 +39802,19 @@ private bound_names(c: *Checker, s: Signature, i: usize, k: usize) -> bool
         Some(l) -> names_type_var(l, s.owner, k)
         None -> false
 
+/** The receiver `r` of a call of `s` rebuilt to hold each union laid out by its tag that the expected type
+ * decided a type argument as, where the parameter's lower bound is what the receiver holds and is only a
+ * member of it. `None` where no call of the core library's rebuilds it. */
+private union_receiver(c: *Checker, s: Signature, type_args: Buf[&Type], r: &TExpr) -> Option[string]
+    for i in s.known.len()..<s.type_params.len()
+        val lower = lower_at(c, s.owner, s.type_params, i) match
+            Some(l) -> zonk(c, substitute(l, s.owner, type_args))
+            None -> continue
+        val union = zonk(c, type_args[i])
+        if !tagged_union(c, union) || same_type(lower, union) || !fits(c, lower, union) then continue
+        return rebuilt(c, receiver_text(c, r.span, example_name(c, r.ty)), zonk(c, r.ty), lower, union)
+    None
+
 /** What `apply` answers for a call asked only which of its arguments decide its type: a call in error,
  * its arguments unchecked. */
 private unanswered_call(args: Buf[Argument], type_params: usize) -> AppliedCall
@@ -39750,6 +39881,9 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     for j in 0..<binding.targets.len()
         targets.push(argument_type(c, s, wanted, binding, args, j))
     val sendable_args = sendable_lambda_args(c, owner, type_params, known.len(), type_args, args, targets)
+    // How to rebuild a receiver that keeps the expected type from deciding a type argument, said where
+    // an argument is then refused.
+    var rebuilt_for = ""
     // The expected type's arguments at a contravariant parameter bound the call's from below only, so
     // they are unified after the arguments, and only where those leave the call's unknown.
     var later_declared: Buf[&Type] = buf()
@@ -39758,6 +39892,8 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
         val saved = save_vars(c)
         unify_expected(c, declared, want, &later_declared, &later_wanted)
         if !admits_lowers(c, owner, type_params, known.len(), type_args)
+            if s.receiver is Some(r)
+                if union_receiver(c, s, type_args, r) is Some(form) then rebuilt_for = s"; to yield `${type_name(zonk(c, want))}`, call it on `$form`"
             restore_vars(c, saved)
             later_declared.clear()
             later_wanted.clear()
@@ -39781,6 +39917,15 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
                 restore_vars(c, decided)
                 later_declared.clear()
                 later_wanted.clear()
+    elif c.union_call is Some((site, union)) && s.receiver is Some(r)
+        if site.start == at.start && site.end == at.end && tagged_union(c, union)
+            val saved = save_vars(c)
+            unify_expected(c, declared, union, &later_declared, &later_wanted)
+            if !admits_lowers(c, owner, type_params, known.len(), type_args)
+                if union_receiver(c, s, type_args, r) is Some(form) then rebuilt_for = s"; to yield `${type_name(zonk(c, union))}`, call it on `$form`"
+            restore_vars(c, saved)
+            later_declared.clear()
+            later_wanted.clear()
     var open = open_type_args(c, type_args, known.len())
     constrain_lowers(c, owner, type_params, known.len(), type_args, &open)
     note_bounded_vars(c, owner, type_params, known.len(), type_args, &open)
@@ -39809,6 +39954,11 @@ private apply(c: *Checker, at: Span, name_span: Span, s: Signature, written_args
     var typed = check_arguments_after(c, passed_args, targets, checked, &open, &later_declared, &later_wanted, places)
     c.advised = outer_advised
     val refused = c.reported_count > reported
+    if rebuilt_for != "" && c.units[unit].report.len() > before_arguments
+        var d = c.units[unit].report.at(before_arguments)
+        if !d.message.contains("; ")
+            d.message = d.message + rebuilt_for
+            c.units[unit].report.items[before_arguments] = d
     if name == "fold" && typed.len() == 2 && c.units[unit].report.len() > before_arguments then hint_fold_shape(c, unit, callee, passed_args, typed[0], before_arguments)
     if name == "traverse" && typed.len() == 1 && c.units[unit].report.len() > before_arguments
         if s.receiver is Some(r) then hint_future_traverse(c, unit, r.ty, typed[0], before_arguments)
@@ -40821,7 +40971,17 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             // A value given for a union parameter is injected where it is written.
                             if *zonk(c, p) is Union(_) then t = inject(c, t, zonk(c, p))
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
-                            val agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
+                            val saved = save_vars(c)
+                            var agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
+                            if !agrees && holds_tagged_union(c, p)
+                                // Checked before the call's other arguments and its own expected type
+                                // had decided the union: it is made again where they have.
+                                restore_vars(c, saved)
+                                quiet_argument(c, args[i], p, open) match
+                                    Some(again) ->
+                                        t = again
+                                        agrees = true
+                                    None -> constrain(c, p, t.ty, open, true)
                             if !agrees
                                 c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), value, true) + value_hint(c, value, p, t.ty))
                         early[i] = Some(t)
@@ -40884,9 +41044,31 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                 t = as_decided(c, t, p)
                 if other_layout_inside(c, p, t.ty)
                     val hint = if widened_clash(c, p, t.ty) is Some(clash) then clash_hint(c, p, t.ty, clash, "", "") else ""
-                    c.note(unit_of(c), args[i].value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), args[i].value, true) + hint)
+                    c.note(unit_of(c), args[i].value.span, mismatch_beside(c, hint, zonk(c, p), t.ty, place_of(places, i), args[i].value, true) + hint)
         typed.push(t)
     typed
+
+/** Argument `arg` checked against its parameter's type `p` as `call_argument` checks it, or `None`,
+ * with nothing reported or settled, where something would be reported. */
+private quiet_argument(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) -> Option[&TExpr]
+    val saved = save_vars(c)
+    val sendables = c.late_sendables.len()
+    val before = c.muted_notes
+    var undecided: Buf[usize] = buf()
+    for v in *open
+        undecided.push(v)
+    c.muted = c.muted + 1
+    val typed = call_argument(c, arg, Some(p), open, "")
+    c.muted = c.muted - 1
+    if c.muted_notes == before then return Some(typed)
+    c.muted_notes = before
+    restore_vars(c, saved)
+    while c.late_sendables.len() > sendables
+        c.late_sendables.pop()
+    open.clear()
+    for v in undecided
+        open.push(v)
+    None
 
 /** `value`, passed for a parameter whose whole type `p` is a type argument, as a value of the type
  * all the arguments decided: `"z" :: list` with `list: List[int | string]` puts the `"z"` in the
@@ -41172,6 +41354,9 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     // as one tuple, the value is a closure making that call.
     val passing = if keeps then None else passing_for(c, substitute_all(taken, target.type_owner, type_args), declares_variadic(target.decl), type_args, expected)
     if passing is Some(p) then taken = p.params
+    if !keeps
+        if injecting_result(c, substitute_all(taken, target.type_owner, type_args), substitute(result, target.type_owner, type_args), expected) is Some(want)
+            if injecting_value(c, at, id, None, explicit, passing, want) is Some(made) then return made
     val spread = passing is Some(_)
     var value_params = if spread then taken else marked_value_params(c, id, 0, taken, expected)
     if keeps
@@ -41228,6 +41413,57 @@ private function_value(c: *Checker, at: Span, id: usize, explicit: Option[Buf[&T
     c.current = outer
     c.bodies[closure.id] = Some(call)
     TExpr(at, made, FunctionValue(closure.id, buf()))
+
+/** The function type `expected`, where a function or method of `params` and `result`, named as a value
+ * there, is not of it as it is, but its result is or holds a union laid out by its tag, which what
+ * a call yields may become: `name` where a `() -> int | string` is expected, for
+ * `name() -> string`. The type arguments still open in `params` and `result` are left so. */
+private injecting_result(c: *Checker, params: Buf[&Type], result: &Type, expected: Option[&Type]) -> Option[&Type]
+    val want = zonk(c, expected?)
+    *want match
+        Function(ps, r, _) -> if ps.len() != params.len() || contextual_count(ps) > 0 || !holds_tagged_union(c, r) then return None
+        _ -> return None
+    if has_unknowns(want) then return None
+    val saved = save_vars(c)
+    val own: &Type = Function(params, result, is_sendable_function(want))
+    val as_it_is = unify(c, own, want) || fits(c, own, want)
+    restore_vars(c, saved)
+    if as_it_is then None else Some(want)
+
+/** The value of the function type `want` made where function `id` is named, or method `id` of the
+ * local `receiver`: a closure that calls it with its own parameters, so that what the call yields
+ * becomes `want`'s result as a lambda's body would; `passing` is how it passes them where not each as an
+ * argument. `None`, with nothing reported, where such a call
+ * does not check. */
+private injecting_value(c: *Checker, at: Span, id: usize, receiver: Option[&TExpr], explicit: Option[Buf[&TypeExpr]], passing: Option[Passing], want: &Type) -> Option[&TExpr]
+    val saved = save_vars(c)
+    val sendables = c.late_sendables.len()
+    val shown = c.body.visible.len()
+    val outer = c.current
+    val before = c.muted_notes
+    val params = *want match
+        Function(ps, _, _) -> ps
+        _ -> return None
+    val closure = value_closure(c, at, want, spread_names(params.len()))
+    val args = spread_arguments(c, at, closure, passing.unwrap_or(Passing(params, 0, false)))
+    c.muted = c.muted + 1
+    c.current = closure.id
+    val call = receiver match
+        Some(r) -> method_call(c, at, at, r, id, args, explicit, Some(closure.result), false, buf())
+        None -> call_function(c, at, at, id, args, explicit, Some(closure.result), buf())
+    val body = inject(c, call, closure.result)
+    c.current = outer
+    c.muted = c.muted - 1
+    c.body.visible.truncate(shown)
+    if c.muted_notes == before && fits(c, body.ty, closure.result)
+        c.body.calls.push(LocalCall(c.current, closure.id))
+        c.bodies[closure.id] = Some(body)
+        return Some(TExpr(at, want, FunctionValue(closure.id, buf())))
+    c.muted_notes = before
+    restore_vars(c, saved)
+    while c.late_sendables.len() > sendables
+        c.late_sendables.pop()
+    None
 
 // The parameter types of the value a function with a repeated parameter is made where the function type
 // `expected` is: those expected, where a call passing one argument of each is a call the function
@@ -42075,7 +42311,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
                     undecided.push(v)
                 if !(*yields is Nothing) && !constrain(c, raw, yields, open, true)
                     val hint = if *raw is Var(v) then type_argument_union_hint(c, v, yields, &undecided, place) else widened_union_hint(c, raw, yields, &undecided)
-                    c.note(unit, arg.value.span, mismatch_for(c, zonk(c, raw), yields, place, arg.value, has_unknowns(raw)) + hint + misnamed_hint(c, arg.value, Some(raw)))
+                    c.note(unit, arg.value.span, mismatch_beside(c, hint, zonk(c, raw), yields, place, arg.value, has_unknowns(raw)) + hint + misnamed_hint(c, arg.value, Some(raw)))
             return delayed
     // Holding the argument to its parameter may decide a type argument for good, and what a refusal
     // advises is about those the arguments before it left open.
@@ -42118,7 +42354,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             if *p is Var(v)
                 if !read_as_number then hint = type_argument_union_hint(c, v, value.ty, &undecided, place)
             else hint = widened_union_hint(c, p, value.ty, &undecided)
-            c.note(unit, arg.value.span, mismatch_for(c, decided, value.ty, place, arg.value, has_unknowns(p)) + hint + value_hint(c, arg.value, p, value.ty))
+            c.note(unit, arg.value.span, mismatch_beside(c, hint, decided, value.ty, place, arg.value, has_unknowns(p)) + hint + value_hint(c, arg.value, p, value.ty))
         elif c.advised is Some(call)
             var seen = call
             seen.params.push(p)
@@ -42448,6 +42684,15 @@ private mismatch(c: *Checker, wanted: &Type, found: &Type, value: &Expr) -> stri
 private mismatch_for(c: *Checker, wanted: &Type, found: &Type, place: string, value: &Expr, open: bool) -> string
     if constructor_mismatch(c, zonk(c, wanted), zonk(c, found)) is Some(why) then return why
     expected_found_for(c, wanted, found, place, value, open)
+
+/** `mismatch_for` followed by `hint`: where that says itself which call rebuilds the value, nothing is
+ * said of it twice. */
+private mismatch_beside(c: *Checker, hint: string, wanted: &Type, found: &Type, place: string, value: &Expr, open: bool) -> string
+    val outer = c.rebuild_said
+    c.rebuild_said = hint.contains("only when rebuilt")
+    val text = mismatch_for(c, wanted, found, place, value, open)
+    c.rebuild_said = outer
+    text
 
 /** The ranged or predicate type `wanted`, an instance of the same generic type as `found`, takes as a
  * type argument where `found` has its root there: a single value is narrowed, never a collection. */
@@ -42797,17 +43042,18 @@ private laid_apart_hint(c: *Checker, wanted: &Type, found: &Type, at: Span) -> s
     val needs = type_name(substitute(apart.union.written, owner, ys))
     val why = s"`${type_name(apart.found)}` holds `$has` where `${type_name(apart.wanted)}` holds `$needs`, which is laid out differently, so a value of one becomes the other only when built again"
     if same_type(apart.found, found)
-        if built_again(c, apart, receiver_text(c, at, "x")) is Some(form) then return s"; write `$form`: $why"
+        if built_again(c, apart.wanted, apart.found, receiver_text(c, at, "x")) is Some(form) then return s"; write `$form`: $why"
         return s"; $why"
     // One argument of a collection, an option or a result is built again by its `map`.
     val parts = inner_types(found)
     for i in 0..<parts.len()
         if !same_type(zonk(c, parts[i]), apart.found) || !instances_alike(c, found, wanted, i) then continue
-        val each = built_again(c, apart, "x")
+        val each = built_again(c, apart.wanted, apart.found, "x")
         val whole = rebuilt_at(c, receiver_text(c, at, example_name(c, found)), found, i, "")
         if each is Some(made)
             if whole is Some(form)
                 if form.ends_with("(x -> x)") then return s"; write `${form[0..<form.bytes.len - 7]}x -> $made)`: $why"
+    if remade_form(c, wanted, found, receiver_text(c, at, example_name(c, found)), false) is Some(form) then return s"; write `$form`: $why"
     s"; $why"
 
 /** Whether `x` and `y` are instances of one class or data type with the same type arguments but for the
@@ -42846,17 +43092,17 @@ private apart_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[LaidApa
             if apart_inside(c, ys[i], xs[i]) is Some(x) then return Some(x)
     None
 
-/** The construction that makes `subject`, a value of `apart.found`, an `apart.wanted`: `D[int](d.x)`,
+/** The construction that makes `subject`, a value of type `found`, a `wanted`: `D[int](d.x)`,
  * where the type has one variant or is a final class made of fields the code may read, each of which is
- * or converts to the field it becomes. */
-private built_again(c: *Checker, apart: LaidApart, subject: string) -> Option[string]
-    val xs = inner_types(apart.found)
-    val ys = inner_types(apart.wanted)
+ * or converts to the field it becomes, or is written as one (`remade_form`). */
+private built_again(c: *Checker, wanted: &Type, found: &Type, subject: string) -> Option[string]
+    val xs = inner_types(found)
+    val ys = inner_types(wanted)
     var names: Buf[string] = buf()
     var types: Buf[&Type] = buf()
     var name = ""
     var owner = 0usize
-    *apart.wanted match
+    *wanted match
         Data(d, _, _) ->
             val variants = c.data[d].variants
             if variants.len() != 1 || variants[0].params.len() != xs.len() then return None
@@ -42880,12 +43126,137 @@ private built_again(c: *Checker, apart: LaidApart, subject: string) -> Option[st
     for i in 0..<names.len()
         val had = zonk(c, substitute(zonk(c, types[i]), owner, xs))
         val needed = zonk(c, substitute(zonk(c, types[i]), owner, ys))
-        if names[i] == "" || names[i] == "_" || !(fits(c, had, needed) || all_down_to(c, had, needed)) then return None
-        args = args + (if i > 0 then ", " else "") + s"$subject.${names[i]}"
+        if names[i] == "" || names[i] == "_" then return None
+        val read = s"$subject.${names[i]}"
+        val given = if fits(c, had, needed) || all_down_to(c, had, needed) then read else remade_form(c, needed, had, read, false)?
+        args = args + (if i > 0 then ", " else "") + given
     var written = ""
     for i in 0..<ys.len()
         written = written + (if i > 0 then ", " else "") + type_name(ys[i])
     Some(s"$name[$written]($args)")
+
+/** How `subject`, a value of type `found`, is written as a `wanted` that holds a union laid out by its
+ * tag where `found` holds one of its members: a tuple by its parts, `(t.0, t.1)`; a function by a lambda
+ * calling it, `x -> f(x)`; a value of a data type by its construction; and a collection, an option or
+ * a result by its `map`, its parts written so in turn. A `subject` that takes a call to make is read
+ * once, so one read several times is `None`, as is a type with no such form. `open` is as
+ * `mismatch_hint` has it. */
+private remade_form(c: *Checker, wanted: &Type, found: &Type, subject: string, open: bool) -> Option[string]
+    val w = zonk(c, wanted)
+    val f = zonk(c, found)
+    if fits(c, f, w) || boxes_to(c, f, w) then return Some(subject)
+    if *plain(w) is Tuple(xs)
+        val ys = *plain(f) match
+            Tuple(ys) -> ys
+            _ -> return None
+        if xs.len() != ys.len() || (part_names(w) is Some(_) && part_names_differ(w, f)) || subject.contains("(") then return None
+        val names = part_names(w)
+        var out = ""
+        for i in 0..<xs.len()
+            val read = names match
+                Some(ns) -> s"$subject.${ns[i]}"
+                None -> s"$subject.$i"
+            val part = remade_form(c, xs[i], ys[i], read, false)?
+            // The union is written in a part where nothing else says it.
+            val shown = if open && part == read && !same_type(zonk(c, xs[i]), zonk(c, ys[i])) then s"($part: ${type_name(zonk(c, xs[i]))})" else part
+            out = out + (if i > 0 then ", " else "") + (if names is Some(ns) then s"${ns[i]} = " else "") + shown
+        return Some(s"($out)")
+    if *w is Function(ps, r, false)
+        val (qs, s) = *f match
+            Function(qs, s, _) -> (qs, s)
+            _ -> return None
+        if ps.len() != qs.len() || ps.len() > 3 || contextual_count(ps) > 0 || contextual_count(qs) > 0 || subject.contains("(") then return None
+        var names: Buf[string] = buf()
+        for i in 0..<ps.len()
+            if !(fits(c, zonk(c, ps[i]), zonk(c, qs[i])) || boxes_to(c, zonk(c, ps[i]), zonk(c, qs[i]))) then return None
+            names.push(fresh_letter(subject, names))
+        val taken = if names.len() == 1 then names[0] else s"(${joined_names(names)})"
+        val body = remade_form(c, r, s, s"$subject(${joined_names(names)})", false)?
+        return Some(s"$taken -> $body")
+    val xs = inner_types(w)
+    val ys = inner_types(f)
+    // A collection wanted as an `Iterable` of what it holds is one of its own kind once rebuilt.
+    val alike = same_generic(w, f)
+    if !alike && (xs.len() != 1 || ys.len() != 1) then return None
+    if xs.len() != ys.len() then return None
+    var form = subject
+    var apart = 0
+    for i in 0..<xs.len()
+        if !same_type(zonk(c, xs[i]), zonk(c, ys[i])) then apart += 1
+    for i in 0..<xs.len()
+        if same_type(zonk(c, xs[i]), zonk(c, ys[i])) then continue
+        // The type expected reaches the last call alone, which for the left of an `Either` is `swap`.
+        val written = if open || apart > 1 || (i == 0 && core_type_named(c, f, "Either")) then s"[${type_name(zonk(c, xs[i]))}]" else ""
+        val mapped = rebuilt_at(c, form, f, i, written) match
+            Some(m) -> m
+            None -> return if alike then built_again(c, w, f, subject) else None
+        val one = if mapped.contains("(e -> e)") then "e" else "x"
+        val letter = if one == "x" then fresh_letter(subject, buf()) else one
+        val part = remade_form(c, xs[i], ys[i], letter, false)?
+        form = replace_last(mapped, s"($one -> $one)", s"($letter -> $part)")
+    Some(form)
+
+/** A lambda's parameter for a message's example: the first of a few letters that neither `subject` nor
+ * `taken` is or reads from. */
+private fresh_letter(subject: string, taken: Buf[string]) -> string
+    for name in ["x", "y", "z", "a", "b", "c", "d"]
+        if contains_name(taken, name) || subject == name || subject.starts_with(name + ".") || subject.starts_with(name + "(") || subject.contains("(" + name) then continue
+        return name
+    "it"
+
+private joined_names(names: Buf[string]) -> string
+    var out = ""
+    for i in 0..<names.len()
+        out = out + (if i > 0 then ", " else "") + names[i]
+    out
+
+/** `text` with the last `old` in it as `new`. */
+private replace_last(text: string, old: string, new: string) -> string
+    var at = text.bytes.len
+    while at >= old.bytes.len
+        val from = at - old.bytes.len
+        if text[from..<at] == old then return text[0..<from] + new + text[at..<text.bytes.len]
+        at -= 1
+    text
+
+/** The first union laid out by its tag inside `wanted` where `found` holds, in the same place, a value of
+ * one of its members. */
+private member_inside(c: *Checker, wanted: &Type, found: &Type) -> Option[&Type]
+    val w = zonk(c, wanted)
+    var f = zonk(c, found)
+    if *w is Function(_, r, _)
+        return *f match
+            Function(_, s, _) -> member_at(c, r, s)
+            _ -> None
+    if *w is Class(k, _, _) && !same_generic(w, f) then f = ancestor_type(c.classes, c.data, f, k)?
+    if !same_generic(w, f) then return None
+    val xs = type_parts(w)
+    val ys = type_parts(f)
+    if xs.len() != ys.len() then return None
+    for i in 0..<xs.len()
+        if member_at(c, xs[i], ys[i]) is Some(u) then return Some(u)
+    None
+
+private member_at(c: *Checker, wanted: &Type, found: &Type) -> Option[&Type]
+    val w = zonk(c, wanted)
+    val f = zonk(c, found)
+    if same_type(w, f) || *f is Var(_) || *f is ErrorType then return None
+    if tagged_union(c, w) then return if fits(c, f, w) then Some(w) else None
+    member_inside(c, w, f)
+
+/** What to write for the value at `at`, a `found` holding a member of `union` where `wanted` holds the
+ * union, and why it is no `wanted` as it is. */
+private remade_hint(c: *Checker, wanted: &Type, found: &Type, union: &Type, at: Span, open: bool) -> string
+    val why = if is_scalar_union(union) then s"`${type_name(union)}` has a scalar member, so a value inside another type becomes one of it only when rebuilt"
+    else s"`${type_name(union)}` has a member of an opaque type, so a value inside another type becomes one of it only when rebuilt"
+    for d in c.units[unit_of(c)].report.items
+        if at.start <= d.span.start && d.span.end <= at.end then return s"; $why"
+    val subject = receiver_text(c, at, example_name(c, found))
+    if remade_form(c, wanted, found, subject, open) is Some(form) then return s"; write `$form`: $why"
+    val name = if *found is Function(_, _, _) then "f" elif is_tuple(found) then "t" else "v"
+    if subject != name
+        if remade_form(c, wanted, found, name, open) is Some(form) then return s"; hold it in a `val $name` and write `$form`: $why"
+    s"; $why"
 
 /** What to write where `value`, of type `found`, does not fit the function type or the union `wanted`,
  * after a `;`, or nothing. */
@@ -42908,7 +43279,9 @@ private mismatch_hint(c: *Checker, wanted: &Type, found: &Type, value: &Expr, op
         else s"`${type_name(u)}` has a member of an opaque type, so a value inside another type becomes one of it only when rebuilt"
         return rebuilding_call(c, w, f, yield_site(value), open) match
             Some(form) -> s"; write `$form`: $why"
-            None -> s"; $why"
+            None -> remade_hint(c, w, f, u, yield_site(value), open)
+    if c.rebuild_said then return ""
+    if member_inside(c, w, f) is Some(u) && !(part_names(w) is Some(_) && part_names_differ(w, f)) then return remade_hint(c, w, f, u, yield_site(value), open)
     val unmarked: &Type = *w match
         Labeled(_, _) -> return unnamed_parts_hint(w, f)
         Function(ps, r, true) -> Function(ps, r, false)
@@ -43974,7 +44347,12 @@ private match_expr(c: *Checker, e: &Expr, subject: &Expr, arms: Buf[Arm], expect
                     Some(t) -> ty = t
                     None ->
                         val written = s"this arm yields ${type_name_quoted(body.ty)}, but the arms before it yield ${type_name_quoted(ty)}${said_or(misnamed_hint(c, arm.body, wanted), no_single_join(c, ty, body.ty))}"
-                        if either_in_error(c, ty, body.ty) || refined_in_error(refined_arms) then ()
+                        var missed = false
+                        if !either_in_error(c, ty, body.ty) && !refines
+                            for i in 0..<typed.len()
+                                if note_missed_union(c, arms[i].body, typed[i].body.ty, wanted, "arm", "match") then missed = true
+                            if note_missed_union(c, arm.body, body.ty, wanted, "arm", "match") then missed = true
+                        if missed || either_in_error(c, ty, body.ty) || refined_in_error(refined_arms) then ()
                         elif refines || c.body.equalities.len() > 0 then arm_clash = Some(ArmClash(yield_site(arm.body), typed.len(), refined_arms.len(), body.ty, ty, written))
                         else c.note(unit, yield_site(arm.body), written)
                         agreed = false
@@ -46153,15 +46531,52 @@ private unify_expected(c: *Checker, declared: &Type, want: &Type, later_declared
     *x match
         Class(i, _, xs) -> *y match
             Class(j, _, ys) ->
-                if i != j || xs.len() != ys.len() then return unify(c, x, y)
+                if i != j then return unify_expected_seen(c, x, j, ys, later_declared, later_wanted)
+                if xs.len() != ys.len() then return unify(c, x, y)
                 unify_expected_args(c, c.classes[i].decl.type_params, xs, ys, later_declared, later_wanted)
             _ -> unify(c, x, y)
         Data(i, _, xs) -> *y match
             Data(j, _, ys) ->
                 if i != j || xs.len() != ys.len() then return unify(c, x, y)
                 unify_expected_args(c, c.data[i].decl.type_params, xs, ys, later_declared, later_wanted)
+            Class(j, _, ys) -> unify_expected_seen(c, x, j, ys, later_declared, later_wanted)
             _ -> unify(c, x, y)
         _ -> unify(c, x, y)
+
+/** `unify_expected` where the type expected is class or trait `k` at `ys`, and the call yields another
+ * type that is one, as `Vector(1, 2)` is where an `Iterable[int | string]` is expected. Only an
+ * argument holding a union laid out by its tag decides: a value made with any other type there is
+ * refused, while one of a reference type is seen as the type expected, whatever it was made with. */
+private unify_expected_seen(c: *Checker, x: &Type, k: usize, ys: Buf[&Type], later_declared: *Buf[&Type], later_wanted: *Buf[&Type]) -> bool
+    var held = false
+    for y in ys
+        if holds_tagged_union(c, y) then held = true
+    if !held then return false
+    val xs = ancestor_type(c.classes, c.data, x, k) match
+        Some(up) -> *up match
+            Class(_, _, xs) -> xs
+            _ -> return false
+        None -> return false
+    if xs.len() != ys.len() then return false
+    var params: Buf[TypeParam] = buf()
+    var seen: Buf[&Type] = buf()
+    var wanted: Buf[&Type] = buf()
+    for i in 0..<ys.len()
+        if holds_tagged_union(c, ys[i])
+            if i < c.classes[k].decl.type_params.len() then params.push(c.classes[k].decl.type_params[i])
+            seen.push(xs[i])
+            wanted.push(ys[i])
+    unify_expected_args(c, params, seen, wanted, later_declared, later_wanted)
+
+/** Whether `t` is a union laid out by its tag, or a value of it holds or yields one. */
+private holds_tagged_union(c: *Checker, t: &Type) -> bool
+    val x = zonk(c, t)
+    if tagged_union(c, x) then return true
+    if *x is Function(_, r, _) then return holds_tagged_union(c, r)
+    if *x is Union(_) then return false
+    for part in type_parts(x)
+        if holds_tagged_union(c, part) then return true
+    false
 
 private unify_expected_args(c: *Checker, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type], later_declared: *Buf[&Type], later_wanted: *Buf[&Type]) -> bool
     var ok = true

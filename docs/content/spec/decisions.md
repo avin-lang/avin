@@ -7917,6 +7917,27 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   converts, and such a call read the one layout as the other. *Alternatives*: refusing the value
   itself too (a number at the head of a `List[Any]` is what `::` is for); rebuilding the collection (an
   allocation and a copy nothing in the source shows).
+- Settled on the user's delegation 2026-12-30 (built on branch `union-inside`; [making a union value](/spec/unions/#making-a-union-value)): **a
+  value being made takes a union with a scalar member inside its type from wherever the expected type
+  says it.** The expected type decides a call's type arguments where the call yields a subtype of it
+  (`Iterable[int | string]` from `ints.map(x -> x)`); an argument of an overloaded call, checked by itself to
+  choose the overload, is checked again for the one chosen where the union is decided only then; and a
+  function or method named as a value is made one that calls it where its result becomes the union.
+  Each applies only where the value was refused, and a supertype decides only the arguments that hold such
+  a union, so no program means anything else. *Why*: no value exists yet, so there is no copy to
+  hide. *Alternatives*: a supertype deciding every type argument (an `Iterable[Any]` would make a
+  `Vector[Any]` where a `Vector[string]` is made, which a type pattern can tell).
+- Settled on the user's delegation 2026-12-30 (built on branch `union-inside`): **a value already made stays refused where a type holding a union
+  with a scalar member is expected**, a tuple, an `Option` or a `Result` as much as a collection, and the
+  error gives the expression that builds it again. *Why*: a tuple and a data value have no identity, so
+  converting one would be sound, but it allocates where nothing in the source shows it, and `fits` would
+  then hold of types with different layouts: overloads that choose between an `Option[int | string]`
+  and an `Any` would choose otherwise, and `if` branches would join where they are refused.
+  *Alternatives*: converting a tuple, an `Option`, a `Result`, an `Either` and a data value whose size its
+  type fixes, at the sites that box a value for an `Any`, below every other conversion in choosing an
+  overload; a collection, a recursive data type, a mutable value and a function value would stay
+  refused, so the rule would have to be learned type by type. Review with the user: it would save
+  `r.mapErr(e -> e)` where errors of two functions meet.
 - Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
   **an instance of a generic type is seen as another only where every union the type makes with its
   parameter keeps its layout.** With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a
