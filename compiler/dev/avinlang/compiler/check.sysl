@@ -2902,6 +2902,13 @@ private restore_vars(c: *Checker, saved: SavedVars)
     c.vars.truncate(if c.kept_vars > saved.count then c.kept_vars else saved.count)
     c.saved_vars = saved.count
     keep_bindings(c, saved.count)
+    // What bounds a variable made since the save goes with it, since the next one made takes its number.
+    while c.capped.len() > 0 && c.capped[c.capped.len() - 1].id >= c.vars.len()
+        c.capped.pop()
+    while c.bounded.len() > 0 && c.bounded[c.bounded.len() - 1].id >= c.vars.len()
+        c.bounded.pop()
+    while c.widening.len() > 0 && c.widening[c.widening.len() - 1] >= c.vars.len()
+        c.widening.pop()
     // An unknown recorded for a variable made since the save goes with the variable, as a collection
     // literal checked on trial records its element's. Each was recorded after the save, so after any
     // mark taken before it, and the unknowns before such a mark keep their places.
@@ -33915,6 +33922,8 @@ struct Finding
     unanswered: bool = false
     /** How it checks as the operand of a `?` (`propagated_operand`). */
     operand: Option[OperandOutcome] = None
+    /** It is refused there as an argument and had to be made again (`checked_argument`). */
+    again: bool = false
 
 struct Visit
     scene: Scene
@@ -34074,7 +34083,7 @@ private remember(c: *Checker, value: &Expr, scene: Scene, found: Finding)
     c.body.remembered.put(key, kept)
 
 private both_findings(a: Finding, b: Finding) -> Finding =
-    Finding(a.refused || b.refused, if b.taken is Some(_) then b.taken else a.taken, if b.yielded is Some(_) then b.yielded else a.yielded, a.unanswered || b.unanswered, if b.operand is Some(_) then b.operand else a.operand)
+    Finding(a.refused || b.refused, if b.taken is Some(_) then b.taken else a.taken, if b.yielded is Some(_) then b.yielded else a.yielded, a.unanswered || b.unanswered, if b.operand is Some(_) then b.operand else a.operand, a.again || b.again)
 
 /** The names written in `e` that may be a local's, or `None` where it holds a form whose names are not
  * all followed here. */
@@ -35279,7 +35288,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             // generic function named as a value, is tried against each candidate below. One built
             // around number literals that does not check by itself, `[5_000_000_000]`, takes them
             // from each candidate's parameter.
-            muted_check(c, value, None) match
+            typed_check(c, value, None, c.vars.len()) match
                 Some(t) ->
                     typed.push(Some(t))
                     if holds_literal(value) then built.push(j)
@@ -35393,11 +35402,12 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     for j in 0..<args.len()
         opened.push(None)
         if typed[j] is None
+            val own = c.vars.len()
             if result_open_params(c, bound_signatures, views, bindings, args, j, considered) is Some(want)
                 opened[j] = Some(want)
                 // A body whose branches join only at the result a candidate expects, `if … then
                 // aList else aVector` for an `Iterable[U]`, is tried against each candidate instead.
-                muted_check(c, argument_value(args[j]), Some(want)) match
+                typed_check(c, argument_value(args[j]), Some(want), own) match
                     Some(t) ->
                         if returns_nothing(c, t.ty) then never_returns = true
                         else typed[j] = Some(t)
@@ -35888,7 +35898,8 @@ private fits_candidate(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
                 // A value built around number literals fits where it checks against the parameter,
                 // its literals taking the numbers the parameter decides.
                 val before = save_vars(c)
-                val taken = trial_type(c, value, Some(loosen_for(c, declared, &open, true, true))) match
+                val own = c.vars.len()
+                val taken = trial_type(c, value, Some(loosen_for(c, declared, &open, true, true)), own) match
                     Some(t) ->
                         val q = strict(t)
                         if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, p)
@@ -35898,7 +35909,7 @@ private fits_candidate(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
                     // `anys ++ [1, 2]` makes a `Vector[Any]`.
                     if remaking && converted_inside(c, p)
                         restore_vars(c, before)
-                        if trial_type(c, value, Some(p)) is Some(t) then ok = fits(c, strict(t), p)
+                        if trial_type(c, value, Some(p), c.vars.len()) is Some(t) then ok = fits(c, strict(t), p)
             elif is_number_literal(value)
                 if !number_literal_fits(c, s, type_args, &open, value, p, reach) then ok = false
             elif literal_type(value) is Some(own)
@@ -35920,7 +35931,8 @@ private fits_candidate(c: *Checker, s: Signature, binding: Binding, args: Buf[Ar
                 val value = argument_value(args[j])
                 if !follows_parameter(c, value) || (pass == 0) != decimal_first(c, value) then continue
                 val declared = strict(argument_type(c, s, params, binding, args, j).unwrap())
-                trial_type(c, value, follower_expected(c, value, declared, &open)) match
+                val own = c.vars.len()
+                trial_type(c, value, follower_expected(c, value, declared, &open), own) match
                     Some(t) ->
                         val q = strict(t)
                         if !(if mentions_open(declared, &open) then constrain(c, declared, q, &open, true) else fits(c, q, zonk(c, declared))) then ok = false
@@ -36184,19 +36196,35 @@ private muted_check(c: *Checker, e: &Expr, expected: Option[&Type]) -> Option[&T
     None
 
 /** The type `e` checks as against `expected` with nothing reported, or `None` where something would be;
- * for a trial that wants no more than the type, which is remembered where no unknown takes part. */
-private trial_type(c: *Checker, e: &Expr, expected: Option[&Type]) -> Option[&Type]
+ * for a trial that wants no more than the type. The inference variables from `own` on were made for
+ * `expected`, and may be left unsettled where the type is one remembered. */
+private trial_type(c: *Checker, e: &Expr, expected: Option[&Type], own: usize) -> Option[&Type] = typed_check(c, e, expected, own) match
+    Some(t) -> Some(zonk(c, t.ty))
+    None -> None
+
+/** `muted_check`, but `Unmade` of the type `e` has where that is remembered. Whoever keeps the
+ * expression checks it then, so one that is only asked its type, or is made again for another, is not
+ * checked at every level of the calls around it. The type is remembered where finding it is all the
+ * check did: it holds no unknown, and no inference variable made before `own` was settled. */
+private typed_check(c: *Checker, e: &Expr, expected: Option[&Type], own: usize) -> Option[&TExpr]
     val scene = scene_of(c, e, expected)
     if remembered(c, e) is Some(r)
         if found_in(r.visits, scene) is Some(f)
             if f.refused then return None
-            if f.yielded is Some(t) then return Some(t)
-    muted_check(c, e, expected) match
-        Some(t) ->
-            val ty = zonk(c, t.ty)
-            if scene.unknowns == 0 && !has_unknowns(ty) then remember(c, e, scene, Finding(yielded = Some(ty)))
-            Some(ty)
-        None -> None
+            if f.yielded is Some(t) then return Some(TExpr(e.span, t, Unmade(expected)))
+    val writes = c.var_writes.len()
+    val made = muted_check(c, e, expected)
+    if made is Some(t)
+        val found = zonk(c, t.ty)
+        if !has_unknowns(found) && !settled_before(c, writes, own) then remember(c, e, scene, Finding(yielded = Some(found)))
+    made
+
+/** Whether a variable made before `own` was settled by a write from the one numbered `writes` on. */
+private settled_before(c: *Checker, writes: usize, own: usize) -> bool
+    for i in writes..<c.var_writes.len()
+        val v = c.var_writes[i].id
+        if v < own && c.vars[v] is Some(_) then return true
+    false
 
 /** Whether `t` is a function whose result is `Nothing`: one that never returns. */
 private returns_nothing(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
@@ -36275,7 +36303,11 @@ private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argum
             if !admits_lowers(c, s.owner, s.type_params, s.known.len(), type_args) then restore_vars(c, before)
     val p = argument_type(c, s, params, binding, args, j).unwrap()
     val now = zonk(c, strict(p))
-    val ok = converted_inside(c, now) && quiet_argument(c, args[j], p, &open) is Some(_)
+    // What the call around this one is advised of is not this trial's.
+    val advised = c.advised
+    c.advised = None
+    val ok = converted_inside(c, now) && takes_quietly(c, args[j], p, &open)
+    c.advised = advised
     restore_vars(c, saved)
     ok
 
@@ -40864,7 +40896,12 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
             if i < checked.len()
                 if checked[i] is Some(given)
                     if pass == 0
+                        // One known only by its type is made here, unless what the call decided
+                        // since is to make it again.
                         var t = given
+                        if given.kind is Unmade(against)
+                            val again = if param is Some(p) then refused_as_it_is(c, given, p, open) else false
+                            if !again then t = check_expr(c, value, against)
                         // An argument delayed for a candidate that takes it by name is evaluated
                         // once, at the call, by one that takes it strictly.
                         if param is Some(p)
@@ -40892,7 +40929,9 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                                     Some(again) ->
                                         t = again
                                         agrees = true
-                                    None -> constrain(c, p, t.ty, open, true)
+                                    None ->
+                                        if given.kind is Unmade(against) then t = check_expr(c, value, against)
+                                        constrain(c, p, t.ty, open, true)
                             if !agrees
                                 c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), value, true) + value_hint(c, value, p, t.ty))
                         early[i] = Some(t)
@@ -40969,11 +41008,42 @@ private quiet_argument(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) 
     var none: Buf[usize] = buf()
     unreported_argument(c, arg, p, &none)
 
+/** Whether an argument of the type of `given`, checked before the call's other arguments and its own
+ * expected type had decided its parameter's type `p`, is refused there and may be made again for it.
+ * Nothing it asks is settled. */
+private refused_as_it_is(c: *Checker, given: &TExpr, p: &Type, open: *Buf[usize]) -> bool
+    val want = zonk(c, p)
+    if *want is Union(_) || *want is ByName(_) || is_trait_type(c, want) || is_sendable_function(want) || !converted_inside(c, p) then return false
+    if *given.ty is Nothing || converts_none(c, given.ty, p) then return false
+    var still_open: Buf[usize] = buf()
+    for v in *open
+        still_open.push(v)
+    val saved = save_vars(c)
+    val agrees = same_type(given.ty, p) || constrain(c, p, given.ty, &still_open, true)
+    restore_vars(c, saved)
+    !agrees
+
+/** Whether `quiet_argument` checks `arg`, which is not checked again where that is remembered. */
+private takes_quietly(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) -> bool
+    if remembered(c, arg.value) is Some(r)
+        if found_in(r.visits, quiet_scene(c, arg, p, open)) is Some(f)
+            if f.taken == Some(true) then return true
+    quiet_argument(c, arg, p, open) is Some(_)
+
+/** The scene `unreported_argument` remembers `arg` in: that of a type no expression is checked against,
+ * which tells apart how much of `p` is open. */
+private quiet_scene(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) -> Scene
+    var asked: Buf[&Type] = buf()
+    asked.push(p)
+    for v in *open
+        var one: Buf[usize] = buf()
+        one.push(v)
+        if mentions_open(p, &one) then asked.push(Var(v))
+    scene_of(c, arg.value, Some(ByName(Tuple(asked))))
+
 private unreported_argument(c: *Checker, arg: Argument, p: &Type, open: *Buf[usize]) -> Option[&TExpr]
     // What was refused so is refused again in the same scene, so nested calls do not multiply the checking.
-    // The type it is remembered under is one no expression is checked against, with how much is open.
-    val asked: &Type = if mentions_open(p, open) then one_part(p) else ByName(one_part(p))
-    val scene = scene_of(c, arg.value, Some(asked))
+    val scene = quiet_scene(c, arg, p, open)
     if remembered(c, arg.value) is Some(r)
         if found_in(r.visits, scene) is Some(f)
             if f.refused then return None
@@ -40986,7 +41056,9 @@ private unreported_argument(c: *Checker, arg: Argument, p: &Type, open: *Buf[usi
     c.muted = c.muted + 1
     val typed = call_argument(c, arg, Some(p), open, "")
     c.muted = c.muted - 1
-    if c.muted_notes == before then return Some(typed)
+    if c.muted_notes == before
+        remember(c, arg.value, scene, Finding(taken = Some(true)))
+        return Some(typed)
     c.muted_notes = before
     restore_vars(c, saved)
     while c.late_sendables.len() > sendables
@@ -42251,8 +42323,23 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
     // A `match` function so passed where a `PartialFunction` is expected makes its two lambdas as
     // `@sendable` functions, checked where they are made as a lambda passed there is.
     val outer_match = c.sendable_match
+    // The scene of one that may be made again below, where that it had to be is remembered.
+    var scene: Option[Scene] = None
+    if param is Some(p)
+        if !sendable && may_be_made_again(c, p, &undecided)
+            val asked = quiet_scene(c, arg, p, &undecided)
+            if made_again(c, arg, p, asked) is Some(again)
+                open.clear()
+                for v in undecided
+                    open.push(v)
+                advise(c, p, again.ty)
+                return again
+            scene = Some(asked)
     c.sendable_match = sendable && arg.value.kind is MatchFunction(_)
+    val muted = c.muted_notes
+    val reported = c.reported_count
     var value = check_expr(c, arg.value, wanted)
+    val checks = c.muted_notes == muted && c.reported_count == reported
     c.sendable_match = outer_match
     if param is Some(p)
         if *p is Var(v)
@@ -42277,13 +42364,14 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             return taken
         val before = save_vars(c)
         var held = *value.ty is Nothing || constrain(c, p, value.ty, open, true)
-        if !held && mentions_open(p, &undecided) && converted_inside(c, p) && !holds_tagged_union(c, p)
+        if !held && may_be_made_again(c, p, &undecided)
             // Refused as it is, it is made again for what the arguments before it decided:
             // `joined(anys, ints.map(x -> x))`. A union so decided is expected of it from the start.
             var none: Buf[usize] = buf()
             reset_vars(c, before)
             unreported_argument(c, arg, p, &none) match
                 Some(again) ->
+                    if checks && scene is Some(s) then remember(c, arg.value, s, Finding(again = true))
                     open.clear()
                     for v in undecided
                         open.push(v)
@@ -42300,12 +42388,28 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
                 if !read_as_number then hint = type_argument_union_hint(c, v, value.ty, &undecided, place)
             else hint = widened_union_hint(c, p, value.ty, &undecided)
             c.note(unit, arg.value.span, mismatch_beside(c, hint, decided, value.ty, place, arg.value, has_unknowns(p)) + hint + value_hint(c, arg.value, p, value.ty))
-        elif c.advised is Some(call)
-            var seen = call
-            seen.params.push(p)
-            seen.given.push(value.ty)
-            c.advised = Some(seen)
+        else advise(c, p, value.ty)
     value
+
+/** Records for the advice of a later refusal that an argument of type `given` was taken for `p`. */
+private advise(c: *Checker, p: &Type, given: &Type)
+    if c.advised is Some(call)
+        var seen = call
+        seen.params.push(p)
+        seen.given.push(given)
+        c.advised = Some(seen)
+
+/** Whether an argument its parameter's type `p` refuses as it is may be made again for what the
+ * arguments before it decided of the type arguments `undecided`. */
+private may_be_made_again(c: *Checker, p: &Type, undecided: *Buf[usize]) -> bool = mentions_open(p, undecided) && converted_inside(c, p) && !holds_tagged_union(c, p)
+
+/** Argument `arg` made for `p` as the arguments before it decided it, where it is remembered to have
+ * been refused in `scene` until it was, so that it is not checked so first at every level of the calls
+ * around it. */
+private made_again(c: *Checker, arg: Argument, p: &Type, scene: Scene) -> Option[&TExpr]
+    if !found_in(remembered(c, arg.value)?.visits, scene)?.again then return None
+    var none: Buf[usize] = buf()
+    unreported_argument(c, arg, p, &none)
 
 // What a mismatch adds of `value`, of type `found`, where `wanted` is: the variant of `wanted` its
 // name was likely meant for, or, where a function value `value` takes the elements of the one tuple
