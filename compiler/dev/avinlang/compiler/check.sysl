@@ -1971,6 +1971,9 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * the lines it names. */
 check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
     var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), map(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
+    val outer_checker = union_checker
+    union_checker = Some(&c)
+    defer union_checker = outer_checker
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -2201,12 +2204,11 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         sources.push(u.src)
     val views = solved_views(c.vars, c.views)
     val type_tests = solved_views(c.vars, c.type_tests)
-    var opaques: Buf[string] = buf()
+    val opaques = alias_symbols(&c)
     var narrow_entries: Buf[Option[usize]] = buf()
     var narrow_tests: Buf[Option[usize]] = buf()
     var narrow_rules: Buf[NarrowRule] = buf()
     for a in c.aliases
-        opaques.push(qualified(a.module_name, alias_symbol(a)))
         narrow_entries.push(a.entry)
         narrow_tests.push(a.test)
         narrow_rules.push(NarrowRule(a.interval, a.predicate is Some(_)))
@@ -20417,6 +20419,13 @@ private alias_symbol(a: AliasSymbol) -> string
             out = out + "%" + digits[high..<high + 1] + digits[low..<low + 1]
     out
 
+/** Each alias's qualified name in the symbols of a compiled program, by the index an `Opaque` type has. */
+private alias_symbols(c: *Checker) -> Buf[string]
+    var out: Buf[string] = buf()
+    for a in c.aliases
+        out.push(qualified(a.module_name, alias_symbol(a)))
+    out
+
 /** `t` with the literal types that came together in each union in it, through an alias's type
  * arguments, made one, as they are where a union is written. */
 private literals_settled(c: *Checker, unit: usize, at: Span, t: &Type) -> &Type
@@ -21290,7 +21299,7 @@ private resolve_union(c: *Checker, unit: usize, t: &TypeExpr, members: Buf[&Type
     collect_union(c, unit, members, &written, &spans, &all)
     for m in all
         if *m is ErrorType then return ErrorType
-    val normal = absorb_members(c, union_of(literals_joined(c, unit, t.span, all)))
+    val normal = union_of(literals_joined(c, unit, t.span, all))
     val whole = type_name(union_of_written(all))
     for i in 0..<written.len()
         val w = written[i]
@@ -21404,30 +21413,60 @@ private names_alias(c: *Checker, unit: usize, t: &TypeExpr) -> bool = t.kind mat
     _ -> false
 
 /** Whether a value of member `m` converts to member `other` of the same union, so that a union
- * holding both is `other`: by subtyping, by boxing into a trait `m` conforms to, or as a ranged or
- * predicate type converts to every type its base converts to. */
-private member_converts(c: *Checker, m: &Type, other: &Type) -> bool
-    if *m is Var(_) || *other is Var(_) || *m is ErrorType || *other is ErrorType then return false
-    if *other is AnyType then return true
-    if fits(c, m, other) || boxes_to(c, m, other) then return true
-    narrow_base(c, m) match
-        Some(b) -> member_converts(c, b, other)
-        None -> false
+ * holding both is `other`. */
+private member_converts(c: *Checker, m: &Type, other: &Type) -> bool = converts_into(conformances(c), m, other)
 
-/** `t` with every member that converts to another member absorbed into it. */
-private absorb_members(c: *Checker, t: &Type) -> &Type
-    val members = *t match
-        Union(ms) -> ms
-        _ -> return t
+/** Whether a value of member `m` converts to member `other` of the same union: by subtyping, by boxing
+ * into a trait `m` conforms to, or as a ranged, predicate or literal type converts to every type its
+ * base converts to. A type still to be inferred converts to none: the union is brought to its normal
+ * form again once it is known. */
+private converts_into(f: Conformances, m: &Type, other: &Type) -> bool
+    if has_unknowns(m) || has_unknowns(other) || holds_error(m) || holds_error(other) then return false
+    // Deciding a conformance may make the union being decided. What is still being asked is not so by
+    // way of itself.
+    for q in converting
+        if same_type(q.0, m) && same_type(q.1, other) then return false
+    converting.push((m, other))
+    defer _ = converting.pop()
+    if into_member(f, m, other) || literal_subset(f.literals, m, other) then return true
+    *m match
+        Opaque(id, _, _, base) -> id < f.narrowing.len() && f.narrowing[id] && converts_into(f, base, other)
+        _ -> false
+
+/** The questions `converts_into` is answering. */
+private var converting: Buf[(&Type, &Type)] = buf()
+
+/** The check under way, whose declarations say which members of a union convert to others. */
+private var union_checker: Option[*Checker] = None
+
+/** The conformances of the finished program being lowered, which say it there. */
+private var union_program: Option[Conformances] = None
+
+/** Has unions read the conformances of `program`, a finished one, until `forget_union_program`. */
+read_union_program(program: TProgram)
+    union_program = Some(Conformances(program.classes, program.data, program.builtins, program.conditional, program.instances, program.core, program.bounds, None, map(), None, buf(), program.laid, program.narrowing, program.literals, conformance_answers()))
+
+/** Ends what `read_union_program` began. */
+forget_union_program()
+    union_program = None
+
+/** `members`, each named once, without those that convert to another of them. With no declarations
+ * known, all of them. */
+absorbed(members: Buf[&Type]) -> Buf[&Type]
+    if union_program is Some(f) then return absorbed_by(f, members)
+    if union_checker is Some(c) then return absorbed_by(conformances(c), members)
+    members
+
+private absorbed_by(f: Conformances, members: Buf[&Type]) -> Buf[&Type]
     var kept: Buf[&Type] = buf()
     for i in 0..<members.len()
-        var absorbed = false
+        var taken = false
         for j in 0..<members.len()
-            if i != j && member_converts(c, members[i], members[j])
+            if !taken && i != j && converts_into(f, members[i], members[j])
                 // Of two members that convert to each other, the first written stays.
-                if !(member_converts(c, members[j], members[i]) && j > i) then absorbed = true
-        if !absorbed then kept.push(members[i])
-    union_of(kept)
+                if j < i || !converts_into(f, members[j], members[i]) then taken = true
+        if !taken then kept.push(members[i])
+    kept
 
 /** A type's name in backticks with its article: an `int`, a `Dog`. */
 private type_article_quoted(t: &Type) -> string
@@ -47619,7 +47658,8 @@ private field_type_value(c: *Checker, at: Span, owner: string, variant: usize, f
 // with no module, a type parameter marked as one, and a tuple, a function type or a union named for
 // its form with its parts as arguments, a tuple's with the names of its parts where they have them. A
 // literal type is named by its values, in one order wherever it is written. A ranged, predicate or
-// literal type says what it narrows (`narrowing_code`).
+// literal type says what it narrows (`narrowing_code`). A union's members are in one order however it is
+// written (`members_in_order`).
 private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
     var name = type_name(t)
     var home = ""
@@ -47644,7 +47684,9 @@ private field_type_code(c: *Checker, at: Span, t: &Type) -> &Expr
             parts.push(result)
         Union(members) ->
             name = "union"
-            parts = members
+            var solved: Buf[&Type] = buf()
+            for m in members do solved.push(zonk(c, m))
+            parts = members_in_order(NamedTypes(c.data, c.classes, alias_symbols(c)), solved)
         Data(id, n, xs) ->
             name = n
             home = c.data[id].module_name

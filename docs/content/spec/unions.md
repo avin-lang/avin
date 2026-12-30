@@ -101,7 +101,9 @@ val d: int | Nothing = 1 // error: `Nothing` adds no value to a union; write `in
 Where the members come together through a type argument or an alias, the same cases are absorbed
 silently, since nothing written was wrong: `T | int` at `T = int` is `int`, `T | Animal` at
 `T = Dog` is `Animal`, `T | string` at `T = int | bool` is `int | bool | string`, and
-`Key | string` with `type Key = int | string` is `int | string`.
+`Key | string` with `type Key = int | string` is `int | string`. A union so made is the type it is
+written out, wherever a value of it goes: with `back[A](a: A) -> A | Display = a`, `back[int](4)` is
+a `Display`, and a `Vector[A | Display]` made at `A = int` is a `Vector[Display]`.
 
 Two members that are both supertypes of some third type stay apart: `Named | Pet`, for unrelated
 traits `Named` and `Pet`, is a union of two members, even though a `Parrot` may be both (see
@@ -113,7 +115,9 @@ error as it is for [any alias](/spec/declarations/#type). A union may name a dat
 the union back: `data Node(kids: Vector[Node | string])`.
 
 Compiler messages print a union with its aliases expanded and its members flattened, in the order
-they were written: `int | long | string`.
+they were written: `int | long | string`. [`typeOf`](/spec/derivation/#which-instance-typeof), a
+field's shape and [`walkMembers`](#what-a-union-value-can-do) have the members in one order, that of their
+qualified names, however the union is written.
 
 ## Literal types
 
@@ -585,8 +589,9 @@ any
   its members does. So `Self` in a trait's default meets the trait, and a parameter its own bounds.
 - `A` is written, and in generic code is the type of the instance compiled, as for
   [`typeOf`](/spec/derivation/#which-instance-typeof).
-- Members are those of the normal form, so a nested union is flat, in one order, fixed by their
-  names, whatever order the union is written in: `int` before `string` in `string | int`. A ranged,
+- Members are those of the normal form, so a nested union is flat and a member another absorbs is not
+  visited, in one order, fixed by their names, whatever order the union is written in: `int` before
+  `string` in `string | int`. A ranged,
   predicate or literal member is itself, with its limits and values.
 - **A type that is no union has no members**: `member` is not called and the visitor comes back as it
   was given. A default asks so whether it runs for a union, and one that walks `Self` never calls

@@ -1,6 +1,7 @@
 module dev.avinlang.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
 
 // The unions a generic type is laid out by.
 //
@@ -79,8 +80,9 @@ union_layouts(classes: Buf[ClassSymbol], data: Buf[DataSymbol], symbols: Buf[Fun
  * at `xs` and one at `ys` lay out differently, if one is. */
 union_laid_apart(unions: Buf[LaidUnion], owner: usize, xs: Buf[&Type], ys: Buf[&Type]) -> Option[LaidUnion]
     for u in unions
-        val a = substitute(u.form, owner, layout_args(xs))
-        val b = substitute(u.form, owner, layout_args(ys))
+        // Which members absorb others is the arguments' own to say, before a reference is a string.
+        val a = layout_type(substitute(u.written, owner, xs))
+        val b = layout_type(substitute(u.written, owner, ys))
         if same_type(a, b) || *a is ErrorType || *b is ErrorType then continue
         // No value has type `Nothing`, so none is laid out by a union that is `Nothing`.
         if *a is Nothing || *b is Nothing then continue
@@ -168,10 +170,66 @@ private add_union(t: &Type, owner: usize, found: *Buf[LaidUnion])
             if *m is TypeVar(o, _, _)
                 if o == owner then named = true
     if !named then return
+    // Two unions of one form may still differ at some arguments, where a reference member of one
+    // absorbs what the other's does not.
     val form = layout_type(t)
+    val shape = cut(unlabeled(t), 5)
     for u in *found
-        if same_type(u.form, form) then return
+        if same_type(u.form, form) && same_type(cut(unlabeled(u.written), 5), shape) then return
     found.push(LaidUnion(t, form))
+
+/** The declarations a type's qualified spelling reads its names from. */
+struct NamedTypes
+    data: Buf[DataSymbol]
+    classes: Buf[ClassSymbol]
+    /** Each alias's qualified name, by the index an `Opaque` type has. */
+    opaques: Buf[string]
+
+/** `t` spelled by qualified names: see `stable_type_key`. */
+named_type_key(names: NamedTypes, t: &Type) -> string = *plain(t) match
+    Tuple(items) -> "(" + named_key_list(names, items) + ")"
+    Function(params, result, sendable) -> (if sendable then "@sendable (" else "(") + named_key_list(names, params) + ") -> " + named_type_key(names, result)
+    ByName(inner) -> "-> " + named_type_key(names, inner)
+    Contextual(inner) -> "using " + named_type_key(names, inner)
+    Data(id, _, args) ->
+        val d = names.data[id]
+        s"${module_prefix(d.module_name)}.${d.name}[" + named_key_list(names, args) + "]"
+    Class(id, _, args) ->
+        val k = names.classes[id]
+        val kind = if k.decl.object then "object " else "class "
+        s"$kind${module_prefix(k.module_name)}.${k.name}[" + named_key_list(names, args) + "]"
+    Opaque(id, _, args, _) -> s"opaque ${names.opaques[id]}[" + named_key_list(names, args) + "]"
+    // The members' keys in sorted order, so a union is one key whatever order it was written in.
+    Union(members) ->
+        var out = "union("
+        val ordered = members_in_order(names, members)
+        for i in 0..<ordered.len()
+            if i > 0 then out = out + " | "
+            out = out + named_type_key(names, ordered[i])
+        out + ")"
+    _ -> type_name(t)
+
+named_key_list(names: NamedTypes, items: Buf[&Type]) -> string
+    var out = str_builder()
+    for i in 0..<items.len()
+        if i > 0 then out.push(", ")
+        out.push(named_type_key(names, items[i]))
+    out.finish()
+
+/** A union's members in the one order they are told in, that of their qualified names. It is the same
+ * however the union is written and whatever else the program holds, as an instance's key in the cache
+ * is. */
+members_in_order(names: NamedTypes, members: Buf[&Type]) -> Buf[&Type]
+    var keys: Buf[string] = buf()
+    var out: Buf[&Type] = buf()
+    for m in members
+        val k = named_type_key(names, m)
+        var at = keys.len()
+        while at > 0 && k < keys[at - 1]
+            at -= 1
+        keys.insert(at, k)
+        out.insert(at, m)
+    out
 
 /** The types written directly inside `t`. */
 inner_types(t: &Type) -> Buf[&Type]
@@ -190,11 +248,6 @@ inner_types(t: &Type) -> Buf[&Type]
             for p in params do out.push(p)
             out.push(result)
         _ -> ()
-    out
-
-private layout_args(items: Buf[&Type]) -> Buf[&Type]
-    var out: Buf[&Type] = buf()
-    for t in items do out.push(layout_type(t))
     out
 
 // `t` as far as a union holding it goes: a reference is a string, but a data type stays itself,

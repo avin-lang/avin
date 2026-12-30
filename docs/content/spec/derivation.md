@@ -347,7 +347,9 @@ Box[int].id() == Box[string].id()  // false
 - **Every argument is resolved**: `parameter` is set nowhere in it, and `partNames` is `None`, since an
   instance is compiled without the names of tuples' parts. A type argument of any form is
   described as a field's declared type is, a tuple, a function type and a union by their forms, an
-  alias seen through; a union is the same whatever order its members are written in.
+  alias seen through; a union is the same whatever order its members are written in, and has them in
+  the order [`walkMembers`](/spec/unions/#what-a-union-value-can-do) calls in: `string | int` is
+  `int | string`.
 - **It is the instance's identity.** Two descriptions are `==` exactly where they describe one
   type, and equal ones hash alike, so a `FieldType` keys a `Set` or a `Map` of the types a template
   has met. `qualifiedText()` spells it with each named type after its module, `app.Box[app.Item]`, a

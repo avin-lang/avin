@@ -658,6 +658,8 @@ private layouts_text(program: TProgram) -> string
  * of, by their place among the program's tests: only what they, their modules' hooks and the module-level
  * values reach is compiled, and the program's bindings, which Sysl or the C compiler checks. */
 lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf(), profile: int = NotProfiled, picked: Buf[bool] = buf()) -> MirProgram
+    read_union_program(program)
+    defer forget_union_program()
     val some = picked.len() > 0
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
@@ -2262,6 +2264,7 @@ private constant_vector(l: *Lowering, e: &TExpr, elements: Buf[&TExpr]) -> Optio
 // read-only data, the `type_of` intrinsic's value: a named type by its name and the module declaring
 // it, a built-in one with the empty module, and a tuple, a function type or a union named for its
 // form with its parts as arguments, as the checker writes a field's declared type (`field_type_code`).
+// A union's members are in one order however it is written (`members_in_order`).
 // A literal type is named by its values, in one order wherever it is written. A ranged, predicate or
 // literal type says what it narrows (`narrowing_description`).
 // The type's parameters are substituted first, so `parameter` is set nowhere an instance is complete.
@@ -2283,7 +2286,7 @@ private type_description(l: *Lowering, t: &Type) -> Option[Operand]
             parts.push(result)
         Union(members) ->
             name = "union"
-            parts = members
+            parts = ordered_members(l, members)
         Data(id, n, xs) ->
             name = n
             home = l.program.data[id].module_name
@@ -4595,19 +4598,9 @@ private ending_in(types: Buf[&Type], last: &Type) -> Buf[&Type]
     out.push(last)
     out
 
-/** A union's members in the order `walkMembers` calls in: that of their keys. It is the same however
- * the union is written and whatever else the program holds, as an instance's key in the cache is. */
-private ordered_members(l: *Lowering, members: Buf[&Type]) -> Buf[&Type]
-    var keys: Buf[string] = buf()
-    var out: Buf[&Type] = buf()
-    for m in members
-        val k = stable_type_key(l.program, m)
-        var at = keys.len()
-        while at > 0 && k < keys[at - 1]
-            at -= 1
-        keys.insert(at, k)
-        out.insert(at, m)
-    out
+/** A union's members in the order `walkMembers` calls in and `typeOf` lists them: see
+ * `members_in_order`. */
+private ordered_members(l: *Lowering, members: Buf[&Type]) -> Buf[&Type] = members_in_order(named_types(l.program), members)
 
 private direct_call_keeping(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr], type_args: Buf[&Type], kept: *Buf[Operand]) -> Option[Operand]
     val callee = l.program.symbols[function]
@@ -5290,7 +5283,7 @@ symbol_spelling(program: TProgram, ordinals: Buf[usize], id: usize, type_args: B
     val prefix = module_prefix(symbol.module_name)
     var arguments = ""
     if type_args.len() > 0
-        arguments = "[" + stable_key_list(program, type_args) + "]"
+        arguments = "[" + named_key_list(named_types(program), type_args) + "]"
     symbol.root match
         Some(root) -> s"$prefix.${declared_name(program, root)}${program.symbols[root].overload}$arguments.${symbol.name}#${ordinals[id]}"
         None -> prefix + "." + declared_name(program, id) + symbol.overload + arguments
@@ -5311,41 +5304,9 @@ module_prefix(module_name: string) -> string = if module_name == "" then "<progr
  * type arguments. It tells apart any two types `type_key` tells apart, since two types of one module
  * never share a name but an object and its companion, and it never depends on the numbers the checker
  * gave the program's types in the order it found them, which an edit elsewhere moves. */
-stable_type_key(program: TProgram, t: &Type) -> string = *plain(t) match
-    Tuple(items) -> "(" + stable_key_list(program, items) + ")"
-    Function(params, result, sendable) -> (if sendable then "@sendable (" else "(") + stable_key_list(program, params) + ") -> " + stable_type_key(program, result)
-    ByName(inner) -> "-> " + stable_type_key(program, inner)
-    Contextual(inner) -> "using " + stable_type_key(program, inner)
-    Data(id, _, args) ->
-        val d = program.data[id]
-        s"${module_prefix(d.module_name)}.${d.name}[" + stable_key_list(program, args) + "]"
-    Class(id, _, args) ->
-        val k = program.classes[id]
-        val kind = if k.decl.object then "object " else "class "
-        s"$kind${module_prefix(k.module_name)}.${k.name}[" + stable_key_list(program, args) + "]"
-    Opaque(id, _, args, _) -> s"opaque ${program.opaques[id]}[" + stable_key_list(program, args) + "]"
-    // The members' keys in sorted order, so a union is one key whatever order it was written in.
-    Union(members) ->
-        var keys: Buf[string] = buf()
-        for m in members
-            val k = stable_type_key(program, m)
-            var at = keys.len()
-            while at > 0 && k < keys[at - 1]
-                at -= 1
-            keys.insert(at, k)
-        var out = "union("
-        for i in 0..<keys.len()
-            if i > 0 then out = out + " | "
-            out = out + keys[i]
-        out + ")"
-    _ -> type_name(t)
+stable_type_key(program: TProgram, t: &Type) -> string = named_type_key(named_types(program), t)
 
-private stable_key_list(program: TProgram, items: Buf[&Type]) -> string
-    var out = str_builder()
-    for i in 0..<items.len()
-        if i > 0 then out.push(", ")
-        out.push(stable_type_key(program, items[i]))
-    out.finish()
+private named_types(program: TProgram) -> NamedTypes = NamedTypes(program.data, program.classes, program.opaques)
 
 private lower_function(l: *Lowering, k: usize) -> MirFunction
     val inst = l.instances[k]
@@ -9327,7 +9288,7 @@ private lowering_scope(l: *Lowering) -> string
     if l.function_index >= l.instances.len() then return "<program>"
     val inst = l.instances[l.function_index]
     if inst.generated == Written then function_symbol(l, inst.function, inst.type_args)
-    else "generated " + stable_key_list(l.program, inst.type_args)
+    else "generated " + named_key_list(named_types(l.program), inst.type_args)
 
 /** **A trap site's name**: the innermost top-level function or method declared around it, by its
  * symbol, then the site's byte offset from that declaration's start and a hash of its reason. Lines
