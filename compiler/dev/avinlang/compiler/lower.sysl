@@ -587,8 +587,6 @@ struct ConformanceMemo
                 Class(_, _, _) -> true
                 _ -> false
             Union(ys) ->
-                // An `Any` may be a union of references, erased.
-                if *x is AnyType && f.erased then return true
                 for y in ys
                     if self.part_could_be(f, x, y, true) then return true
                 false
@@ -2123,7 +2121,7 @@ private made_shape(l: *Lowering, e: &TExpr, variant: usize, hidden: Buf[&Type]) 
         return layout(l, t).variants[variant]
     var pack: Buf[&Type] = buf()
     for h in hidden
-        pack.push(concrete(l, h))
+        pack.push(written_concrete(l, h))
     pack_layout(l, t, variant, pack)
 
 // Values made at compile time. A data value or a tuple built only of literals and other such values
@@ -2804,9 +2802,11 @@ private record_made(l: *Lowering, t: &Type) -> usize
 /** The type whose equality and hash a value of type `t` has where its type is known only at run time:
  * `t` with each ranged or predicate type in it, itself, a tuple's part or a covariant type argument,
  * taken as its root, as a type test sees `t`. So an `Option[Percent]` and an `Option[int]` holding equal
- * values are equal as two `Any`s, as they are compared directly. An impl of `Eq` holds of every instance
+ * values are equal as two `Any`s, as they are compared directly. A union of references is taken as the
+ * `Any` it is laid out as, so an `Option[Dog | Cat]` equals an `Option[Any]`. An impl of `Eq` holds of every instance
  * of a type alike, so both have one `equals`. */
-private compared_as(l: *Lowering, t: &Type) -> &Type
+private compared_as(l: *Lowering, given: &Type) -> &Type
+    val t = erase_reference_unions(given)
     if !names_narrow(l, t) then return t
     *t match
         Opaque(_, _, _, _) -> if is_narrow(l, t) then narrow_root_of(l, t) else t
@@ -3462,6 +3462,7 @@ private cell_test(l: *Lowering, t: &Type, to: &Type, cell: Operand, fail: usize)
         if !every
             val object = load_field(l, cell, cell_reference())
             continue_if(l, type_test(l, object, to), fail)
+            union_part_tests(l, object, to, fail)
         finish(l, Jump(matched))
     else finish(l, Jump(fail))
     l.current = matched
@@ -3475,7 +3476,11 @@ private const DescriptorRecord: usize = 64
 //
 // An object holds a ranged or predicate value as its root's, so a test for such a type asks for the
 // root and then whether the type admits the value.
-private type_test(l: *Lowering, object: Operand, t: &Type) -> Operand
+//
+// A tuple type is tested with `Any` for each part naming a union of references, which holds any object;
+// `union_part_tests` then tests the object.
+private type_test(l: *Lowering, object: Operand, tested: &Type) -> Operand
+    val t = with_any_parts(tested)
     if narrow_test_of(l, t) is Some(test)
         val root = narrow_root_of(l, t)
         val slot = machine_slot(l, MBool)
@@ -3493,6 +3498,18 @@ private type_test(l: *Lowering, object: Operand, t: &Type) -> Operand
     note_tested(l, index)
     val found = runtime_call(l, "avin_rt_conforms", [MPtr, MPtr], MInt(32), [record, target])
     compare(l, CmpNe, found, ConstInt(32, 0))
+
+/** The tuple type `t` with each part that is a union of references, at any depth of tuples in tuples,
+ * taken as the `Any` it is laid out as; any other type as it is. */
+private with_any_parts(t: &Type) -> &Type
+    if !has_reference_union(t) then return t
+    *t match
+        Tuple(items) ->
+            var parts: Buf[&Type] = buf()
+            for item in items
+                parts.push(with_any_parts(laid_out_as(item)))
+            Tuple(parts)
+        _ -> t
 
 /** Whether the ranged or predicate type with the test `test` admits `value`, a value of its root. */
 private admitted(l: *Lowering, test: usize, value: Operand) -> Operand = call_instance(l, instance(l, test, buf()), one(value), Some(MBool)).unwrap()
@@ -3557,7 +3574,7 @@ private exact(l: *Lowering, t: &Type) -> bool = *t match
     Function(_, _, _) -> false
     Tuple(items) ->
         for item in items
-            if *item is AnyType || !exact(l, item) then return false
+            if *laid_out_as(item) is AnyType || !exact(l, item) then return false
         true
     Opaque(id, _, _, _) -> !narrows_alias(l, id)
     _ -> !is_narrow_root(l, t)
@@ -4082,8 +4099,8 @@ private closure_type(l: *Lowering, function: usize, type_args: Buf[&Type]) -> &T
     val owner = l.program.symbols[symbol.root.unwrap_or(function)].type_owner
     var params: Buf[&Type] = buf()
     for p in symbol.params
-        params.push(erase_reference_unions(substitute(solve(l.program.vars, p), owner, type_args)))
-    Function(params, erase_reference_unions(substitute(solve(l.program.vars, symbol.result.unwrap_or(Unit)), owner, type_args)), false)
+        params.push(unlabeled(substitute(solve(l.program.vars, p), owner, type_args)))
+    Function(params, unlabeled(substitute(solve(l.program.vars, symbol.result.unwrap_or(Unit)), owner, type_args)), false)
 
 // The type arguments of the copy of `symbol` a call or a function value in the instance being
 // lowered reaches. A local function without type parameters of its own shares those of the code it
@@ -4282,7 +4299,7 @@ private dispatch_keeping(l: *Lowering, function: usize, slot: usize, args: Buf[&
     val symbol = l.program.symbols[function]
     var concrete_args: Buf[&Type] = buf()
     for t in type_args
-        concrete_args.push(concrete(l, t))
+        concrete_args.push(written_concrete(l, t))
     var params: Buf[MirType] = buf()
     for p in symbol.params
         if signature_machine(l, substitute(p, symbol.type_owner, concrete_args)) is Some(t) then params.push(t)
@@ -4929,18 +4946,18 @@ private bound_call(l: *Lowering, e: &TExpr, function: usize, slot: Option[usize]
     if l.program.meetings.get(meeting_key(m, function)) is Some(decided)
         var trait_args: Buf[&Type] = buf()
         for t in type_args
-            trait_args.push(concrete(l, t))
+            trait_args.push(written_concrete(l, t))
         var outer: Buf[&Type] = buf()
         for a in concrete_args
             outer.push(a)
         while outer.len() < l.program.symbols[m].type_params.len()
             outer.push(ErrorType)
         for d in decided
-            concrete_args.push(concrete(l, substitute(substitute(d, l.program.symbols[m].type_owner, outer), l.program.symbols[function].type_owner, trait_args)))
+            concrete_args.push(written_concrete(l, substitute(substitute(d, l.program.symbols[m].type_owner, outer), l.program.symbols[function].type_owner, trait_args)))
         return direct_call(l, e, m, args, concrete_args)
     val own = l.program.symbols[function].decl.type_params.len()
     for i in type_args.len() - own..<type_args.len()
-        concrete_args.push(concrete(l, type_args[i]))
+        concrete_args.push(written_concrete(l, type_args[i]))
     direct_call(l, e, m, args, concrete_args)
 
 /** Whether table position `p` of class `k` is called at the type its receiver is seen as, by `k`'s
@@ -4970,7 +4987,7 @@ private conformance_member(l: *Lowering, receiver: &Type, function: usize, table
     if !several_conformances(l.program.classes[k].decl) then return table_member
     var concrete_args: Buf[&Type] = buf()
     for t in type_args
-        concrete_args.push(concrete(l, t))
+        concrete_args.push(written_concrete(l, t))
     var implementer: Buf[&Type] = buf()
     implementer.push(receiver)
     var wanted: Buf[&Type] = buf()
@@ -5084,12 +5101,16 @@ private bind_local(l: *Lowering, x: usize, value: Option[Operand])
     l.insts.push(Publish)
     store(l, l.local_slots[x], Some(Value(box)))
 
-/** A type of the code being lowered, with the instance's type arguments substituted. A union of
- * references is laid out as an `Any` holding its member, so lowering sees it as `Any`; a union with
- * a scalar member is kept, since it has a layout of its own (see `make_cell`). */
-private concrete(l: *Lowering, t: &Type) -> &Type = erase_reference_unions(written_concrete(l, t))
+/** A type of the code being lowered, with the instance's type arguments substituted: the type a value
+ * of it is laid out as. A union of references is laid out as an `Any` holding its member, so lowering
+ * sees it as `Any`; a union with a scalar member is kept, since it has a layout of its own (see
+ * `make_cell`). A union inside the type, a type argument or a tuple's part, is kept too: it decides
+ * what the type conforms to, so a `Box[Dog | Cat]` is no `Box[Any]`, though the two are laid out
+ * alike. */
+private concrete(l: *Lowering, t: &Type) -> &Type = laid_out_as(written_concrete(l, t))
 
-/** `t` in the instance being lowered, with its unions kept: what a type pattern naming a union tests.
+/** `t` in the instance being lowered, itself kept where it is a union: what a type argument is, and
+ * what a type pattern naming a union tests.
  * Inside an arm on a refined variant, the variant's parameters are what the arm read back; in an
  * instance of a constructor trait's method, `Self` is the constructor implementing it. */
 private written_concrete(l: *Lowering, t: &Type) -> &Type
@@ -5176,7 +5197,7 @@ private pack_args(l: *Lowering, function: usize, base: Buf[&Type]) -> Buf[&Type]
             for x in out
                 copied.push(x)
             for i in 0..<width
-                copied.push(if i < args.len() then concrete(l, args[i]) else Nothing)
+                copied.push(if i < args.len() then written_concrete(l, args[i]) else Nothing)
             out = copied
         break
     out
@@ -10575,18 +10596,18 @@ private member_test(l: *Lowering, from: &Type, to: &Type, value: Option[Operand]
         finish(l, Jump(fail))
         l.current = matched
         return
-    val target = erase_reference_unions(to)
-    if always_is(l, from, target) then return
-    if asks_admission(l, from, target)
-        if value is Some(v) then _ = admission(l, from, target, v, fail)
+    if always_is(l, from, to) then return
+    if asks_admission(l, from, to)
+        if value is Some(v) then _ = admission(l, from, to, v, fail)
         return
     if is_scalar_union(from)
-        if value is Some(cell) then cell_test(l, from, target, cell, fail)
+        if value is Some(cell) then cell_test(l, from, to, cell, fail)
         return
     if *from is AnyType || *from is Class(_, _, _) || *from is Tuple(_) || *from is Data(_, _, _) || *from is Function(_, _, _)
         if value is Some(v)
             val object = if pointer_option(l, from) then option_object(l, from, v) else v
-            continue_if(l, type_test(l, object, target), fail)
+            continue_if(l, type_test(l, object, to), fail)
+            union_part_tests(l, object, to, fail)
     else continue_if(l, ConstBool(false), fail)
 
 // A tuple type pattern with a union of references among its parts, `(Dog | Cat, int)`, tests the
@@ -10598,10 +10619,10 @@ private union_part_tests(l: *Lowering, object: Operand, written: &Type, fail: us
         Tuple(items) -> items
         _ -> return
     if !has_reference_union(written) then return
-    val fields = layout(l, erase_reference_unions(written)).variants[0].fields
+    val fields = layout(l, written).variants[0].fields
     for i in 0..<items.len()
         val item = items[i]
-        val union_part = *item is Union(_) && !is_scalar_union(erase_reference_unions(item))
+        val union_part = *item is Union(_) && !is_scalar_union(item)
         if !union_part && !(*item is Tuple(_) && has_reference_union(item)) then continue
         val field = fields[i] match
             Some(f) -> f
@@ -10615,7 +10636,7 @@ private union_part_tests(l: *Lowering, object: Operand, written: &Type, fail: us
 private has_reference_union(t: &Type) -> bool
     if *t is Tuple(items)
         for item in items
-            if *item is Union(_) && !is_scalar_union(erase_reference_unions(item)) then return true
+            if *item is Union(_) && !is_scalar_union(item) then return true
             if *item is Tuple(_) && has_reference_union(item) then return true
     false
 
@@ -10690,10 +10711,6 @@ private test_pattern(l: *Lowering, p: &TPattern, value: Option[Operand], fail: u
             val pointer = pointer_option(l, from)
             if always_is(l, from, to)
                 if (*to is AnyType && !(*from is AnyType)) || (pointer && !pointer_option(l, to)) then bound = box_value(l, from, value)
-                // A tuple whose type says it holds objects where the target names a union of them
-                // still has each such object tested.
-                if *from is Tuple(_)
-                    if value is Some(v) then union_part_tests(l, v, written_concrete(l, target), fail)
             elif asks_admission(l, from, to)
                 if value is Some(v) then bound = Some(admission(l, from, to, v, fail))
             elif is_scalar_union(from)
@@ -10706,7 +10723,7 @@ private test_pattern(l: *Lowering, p: &TPattern, value: Option[Operand], fail: u
                 if value is Some(v)
                     val object = if pointer then option_object(l, from, v) else v
                     continue_if(l, type_test(l, object, to), fail)
-                    union_part_tests(l, object, written_concrete(l, target), fail)
+                    union_part_tests(l, object, to, fail)
                     bound = unbox(l, to, object)
             else
                 // A value that is neither `Any` nor an object of a class has exactly its static

@@ -333,8 +333,7 @@ variant_fields(d: DataSymbol, id: usize, variant: usize, args: Buf[&Type]) -> Bu
 /** The type arguments of variant `variant` (its type's, then its own) in a value of the concrete
  * type `Data(id, _, args)`, read back from the instance by the variant's result; `None` where the
  * variant makes no value of that instance: its result is another instance, or one of its parameters
- * is hidden, named by its fields and not by its result. A parameter named by neither is `Nothing`.
- * The arguments may have their reference unions erased, as a layout's are. */
+ * is hidden, named by its fields and not by its result. A parameter named by neither is `Nothing`. */
 variant_args(d: DataSymbol, id: usize, variant: usize, args: Buf[&Type]) -> Option[Buf[&Type]] = packed_variant_args(d, id, variant, args, None)
 
 /** The positions among variant `variant`'s parameters (its type's, then its own) that are hidden:
@@ -405,12 +404,12 @@ packed_fields_at(d: DataSymbol, id: usize, variant: usize, args: Buf[&Type], pac
 
 // Whether `actual` is an instance of `pattern`, a part of a refined variant's result: each parameter
 // of `owner` in it stands for one type throughout, recorded in `found`. A part with no parameter is
-// the same type, its reference unions erased or not.
+// the same type.
 private reads_back(pattern: &Type, actual: &Type, owner: usize, found: *Buf[Option[&Type]]) -> bool = *pattern match
     TypeVar(o, j, _) ->
         if o != owner || j >= found.len() then return same_type(pattern, actual)
         found[j] match
-            Some(t) -> same_type(t, actual) || same_type(erase_reference_unions(t), erase_reference_unions(actual))
+            Some(t) -> same_type(t, actual)
             None ->
                 found[j] = Some(actual)
                 true
@@ -432,7 +431,7 @@ private reads_back(pattern: &Type, actual: &Type, owner: usize, found: *Buf[Opti
     Class(x, _, xs) -> *actual match
         Class(y, _, ys) -> x == y && reads_back_all(xs, ys, owner, found)
         _ -> false
-    _ -> same_type(pattern, actual) || same_type(erase_reference_unions(pattern), erase_reference_unions(actual))
+    _ -> same_type(pattern, actual)
 
 private reads_back_all(xs: Buf[&Type], ys: Buf[&Type], owner: usize, found: *Buf[Option[&Type]]) -> bool
     if xs.len() != ys.len() then return false
@@ -6090,25 +6089,13 @@ private is_trait_class(f: Conformances, t: &Type) -> bool = *t match
     Class(k, _, _) -> f.classes[k].decl.modifier == "trait"
     _ -> false
 
-// Whether `x` and `to` are one type once their reference unions are erased, where the question's types
-// have theirs erased.
-private same_erased(f: Conformances, x: &Type, to: &Type) -> bool =
-    f.erased && (has_union(x) || has_union(to)) && same_type(erase_reference_unions(x), erase_reference_unions(to))
-
-// Whether `up`, an instance a type states it conforms to, is `bound`: with the reference unions of both
-// erased where the question's are.
-private states(f: Conformances, up: &Type, bound: &Type) -> bool
-    if conforms(up, bound) then return true
-    f.erased && (has_union(up) || has_union(bound)) && conforms(erase_reference_unions(up), erase_reference_unions(bound))
-
 // A trait type's own conformance is no way to see a value: the value is of some type implementing
 // the trait type, and is of the conformance's trait only where that type is.
 private view_as_type(f: Conformances, x: &Type, to: &Type) -> &Type = *to match
     Class(k, name, ys) -> holding_ancestor_from(f, x, k, false) match
         Some(up) -> *up match
             Class(_, _, xs) ->
-                val seen = Class(k, name, vary_args(f, f.classes[k].decl.type_params, f.laid.of_class(k), class_owner(k), xs, ys))
-                if same_erased(f, seen, to) then to else seen
+                Class(k, name, vary_args(f, f.classes[k].decl.type_params, f.laid.of_class(k), class_owner(k), xs, ys))
             _ -> up
         None -> x
     Data(d, name, ys) -> *x match
@@ -6225,7 +6212,7 @@ private view_contra(f: Conformances, x: &Type, to: &Type) -> &Type
             _ -> x
     if conforms(x, to) && !(*x is Nothing) then return x
     val seen = view_part(f, to, x)
-    if conforms(seen, x) || same_erased(f, seen, x) then to else x
+    if conforms(seen, x) then to else x
 
 /** Whether a value of type `t` is a reference to an object, which every type it may be seen as
  * shares: `Any`, a string, a tuple, a function, a data type, a class or a trait. */
@@ -12223,12 +12210,11 @@ struct Conformances
      * `Conformances` with any fact changed starts fresh ones (`without_instances`), and one that rests
      * on a conversion still being worked out is not kept (`unsettled_reads`). */
     answers: ConformanceAnswers
-    /** Whether the types asked of have their reference unions erased to `Any`, as lowering's do, while the
-     * conformances are stated with theirs: a `Same[Dog | string]` is then a `Same[Any]`. */
-    erased: bool
+    /** Whether these are the facts of a program the checker has accepted. */
+    accepted: bool
 
     /** These conformances without the instance impls, which answer from scratch. */
-    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, self.literals, conformance_answers(), self.erased)
+    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, self.literals, conformance_answers(), self.accepted)
 
 /** What `holding_ancestors` answered of a closed type and a target, by `answer_key`, worked out from
  * one `Conformances`'s facts. Whether a type meets an impl's bounds asks the same of each of its type
@@ -12431,7 +12417,7 @@ private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
                     val modifier = f.classes[bj].decl.modifier
                     if modifier == "open" || modifier == "abstract" || inherited_self_conformance(f, b, k) is Some(_) then continue
                 if bound_ancestor(f, b, k) is Some(up)
-                    if states(f, up, bound) then return true
+                    if conforms(up, bound) then return true
             false
         _ ->
             if names_core_trait(f.core, k, "Eq") || names_core_trait(f.core, k, "Hash") then return true
@@ -12443,14 +12429,14 @@ private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
                 if *x is Int(_)
                     if f.core.trait_named("Integer") is Some(integer)
                         if ancestor_type(f.classes, f.data, own_class_type(f.classes[integer], integer), k) is Some(up)
-                            if states(f, up, bound) then return true
+                            if conforms(up, bound) then return true
                 for b in f.builtins
                     if builtin_covers(b.ty, x) && tuple_parts_hold(f, b.owner, b.params, x)
                         if ancestor_type(f.classes, f.data, stated_trait(b, x), k) is Some(up)
-                            if states(f, up, bound) then return true
+                            if conforms(up, bound) then return true
                 return false
             for up in holding_ancestors(f, x, k)
-                if states(f, up, bound) then return true
+                if conforms(up, bound) then return true
             false
 
 /** The root of `t` where it is a ranged or predicate type, by `narrowing`, over a data type or a class,
@@ -21502,7 +21488,7 @@ private conversion(f: Conformances, m: &Type, other: &Type) -> bool
             if q.open && q.size < size && q.growth >= growth && same_head(q.from, m) && same_head(q.to, other) then growth = q.growth + 1
         if growth >= ConversionGrowth || conversions_asked >= ConversionDepth || at >= ConversionLimit
             // The checker refuses a program that leads here, so lowering is never asked.
-            if f.erased then panic(s"whether `${type_name(m)}` converts to `${type_name(other)}` asks the same of ever larger types")
+            if f.accepted then panic(s"whether `${type_name(m)}` converts to `${type_name(other)}` asks the same of ever larger types")
             if growing_conversion is None then growing_conversion = Some((conversions[0].from, conversions[0].to, m))
             unsettled_reads += 1
             return false
