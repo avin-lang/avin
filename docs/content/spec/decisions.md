@@ -22924,7 +22924,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   **a library linked from its archive and dynamically in one program is an error, where one of the two
   is for a Sysl package**. WHY: the linker takes it without a word. With libcrypto's archive beside a
   dynamic libssl, the program's own calls reach the archive's copy and libssl its shared one: a refused
-  certificate was answered as `HandshakeFailed` with no reason, since the error was in the other copy's
+  certificate was answered as `Handshake` with no reason, since the error was in the other copy's
   queue, and certificates and buffers one copy made were read by the other. Where the archives cover
   everything, the shared library is still loaded, and the program does not start without it.
   ALTERNATIVES: a warning, which a release ships past; linking the second statically too, which
