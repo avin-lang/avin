@@ -35856,6 +35856,11 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // `Map[string, string]`. Where no candidate takes it so, it is tried against each candidate's
     // parameter instead, as it would be checked against a single function's, so it becomes the
     // `Map[string, Param]` the one candidate it can be asks for.
+    // The ones of them that are collection literals, and each as it checked by itself.
+    var again: Buf[usize] = buf()
+    var by_itself: Buf[Option[&TExpr]] = buf()
+    for t in typed
+        by_itself.push(t)
     if !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
         var retried = false
         for j in 0..<args.len()
@@ -35864,6 +35869,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             // candidate's asks for.
             if typed[j] is Some(t)
                 if collection_literal(argument_value(args[j])) || (names_function(argument_value(args[j])) && apart_offered(c, t.ty, views, bound_signatures, bindings, args, j)) || is_generic_function_type(zonk(c, t.ty))
+                    if collection_literal(argument_value(args[j])) then again.push(j)
                     typed[j] = None
                     trials.push(j)
                     retried = true
@@ -35901,8 +35907,17 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             remade.push(j)
         for j in remade
             typed[j] = None
+        // Then by the type expected of the call, which decides what the others leave: `strs ++ Vector(z)`
+        // expected as a `Vector[Any]`.
+        var formed = false
+        if remade.len() == 0
+            for j in 0..<args.len()
+                if typed[j] is None && !built.contains(j) then continue
+                if expected_form(c, bound_signatures, bindings, args, typed, written, j, all_of(bound.len()), expected) is Some(t)
+                    typed[j] = Some(t)
+                    formed = true
         c.remaking = true
-        if remade.len() > 0 || any_fits(c, bound_signatures, bindings, args, typed, written, reach)
+        if remade.len() > 0 || formed || any_fits(c, bound_signatures, bindings, args, typed, written, reach)
             // The number literals reached for every type while nothing took the call, and are held back again.
             reach = 0
             while reach < 3 && !any_fits(c, bound_signatures, bindings, args, typed, written, reach)
@@ -35916,7 +35931,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     var considered: Buf[bool] = buf()
     for k in 0..<bound.len()
         considered.push(!misfits[k] && !(fixed_fits && bound_signatures[k].variadic) && !(direct_fits && untupling[k]) && fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach))
-    val remaking = c.remaking
+    var remaking = c.remaking
     c.remaking = false
     // A lambda whose body never returns fits every candidate alike, so the first is chosen.
     var never_returns = false
@@ -35937,6 +35952,8 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
     // Each argument tried against each candidate: where exactly one candidate takes it, that one is
     // chosen; otherwise the argument is checked as it would have been, and reports what is wrong.
     var only: Option[usize] = None
+    // The same, by the arguments other than the ones in `again`.
+    var settled: Option[usize] = None
     // Whether an argument reported here names a value that is not defined, which no candidate could
     // take whatever the others are, so the call has no error of its own.
     var undefined = false
@@ -35974,13 +35991,21 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 for k in 0..<bound.len()
                     if considered[k] && refused[k] != Some(j) && remade_trial(c, bound_signatures[k], bindings[k], args, j, written) then survivors.push(k)
         val alone = survivors.len() == 1 && (only is None || only == Some(survivors[0]))
-        if alone then only = Some(survivors[0])
+        if alone
+            only = Some(survivors[0])
+            if !again.contains(j) then settled = only
         // What a name taking a tuple apart yields is left open, and chooses among the candidates that
         // give it that tuple as any argument's type does.
         if wanted_apart is Some(tuple) && (alone || !apart_differs)
             typed[j] = Some(check_expr(c, value, Some(Function(one_type(tuple), fresh_var(c), false))))
         elif alone
-            if !takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, Some(trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written))))
+            if again.contains(j)
+                val own = c.vars.len()
+                val wanted = trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written)
+                typed[j] = Some(typed_check(c, value, Some(wanted), own) match
+                    Some(t) -> t
+                    None -> check_expr(c, value, Some(wanted)))
+            elif !takes_parameter_type(value) then typed[j] = Some(check_expr(c, value, Some(trial_expected(c, bound_signatures[survivors[0]], bindings[survivors[0]], args, j, written))))
         elif takes_parameter_type(value)
             // A body no candidate takes alone, `x -> if c then Some(x) else Some("a")`, may be one that
             // the type expected of the call gives the union it yields.
@@ -35995,6 +36020,10 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                     for k in 0..<bound.len()
                         if !taken[k] then dropped[k] = true
             if !remade then typed[j] = Some(check_expr(c, value, opened[j]))
+        // Nor may a collection literal whose elements share no type of their own check alone, though
+        // the receiver or another argument asks for one they all are: `anys ++ [z, "b"]`.
+        elif survivors.len() == 0 && settle_literal(c, bound_signatures, bindings, args, typed, written, j, again, considered, &dropped) then remaking = true
+        elif survivors.len() == 0 && collection_literal(value) && expected_form(c, bound_signatures, bindings, args, typed, written, j, all_of(bound.len()), expected) is Some(t) then typed[j] = Some(t)
         // The body of a block to each candidate that takes it is left for the one chosen, and chooses
         // among them no further.
         elif survivors.len() > 1 && all_make_body(c, bound_signatures, views, bindings, args, j, written, survivors)
@@ -36003,6 +36032,7 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
                 for t in survivors
                     if t == k then takes = true
                 if !takes then dropped[k] = true
+        elif again.contains(j) then typed[j] = by_itself[j]
         else
             // A name that is no value is reported against the first candidate wanting a type with a
             // variant of that name.
@@ -36042,6 +36072,38 @@ private choose_among(c: *Checker, at: Span, name_span: Span, name: string, signa
             for i in 0..<live.len()
                 if !taken[i] then dropped[live[i]] = true
         else typed[j] = Some(check_expr(c, value, None))
+    // A collection literal tried against each candidate by itself took its elements' own types again,
+    // `[z]` a `Vector[int]`. Where no candidate takes it so, it is made again for the type the receiver
+    // or another argument asks for: `anys ++ [z]` is a `Vector[Any]`.
+    if again.len() > 0
+        var live: Buf[usize] = buf()
+        var taken = false
+        for k in 0..<bound.len()
+            if !considered[k] || dropped[k] then continue
+            if only is None || only == Some(k)
+                c.remaking = remaking
+                if fits_call(c, bound_signatures[k], bindings[k], args, typed, written, reach) then taken = true
+                c.remaking = false
+            if settled is None || settled == Some(k) then live.push(k)
+        var remade: Buf[usize] = buf()
+        if !taken
+            for j in again
+                if typed[j] is None then continue
+                val takers = remade_takers(c, bound_signatures, bindings, args, typed, written, j, again, live)
+                if takers.len() == 0
+                    if expected_form(c, bound_signatures, bindings, args, typed, written, j, live, expected) is Some(t)
+                        typed[j] = Some(t)
+                        only = settled
+                    continue
+                live = takers
+                remade.push(j)
+        if remade.len() > 0
+            for j in remade
+                typed[j] = None
+            only = settled
+            remaking = true
+            for k in 0..<bound.len()
+                if !live.contains(k) then dropped[k] = true
     for k in 0..<bound.len()
         if fixed_fits && bound_signatures[k].variadic then continue
         if direct_fits && untupling[k] then continue
@@ -36800,7 +36862,12 @@ private trial_of(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument
 /** Whether argument `j`, checked by itself as one that candidate `s` does not take, checks against the
  * type its parameter has there once the receiver's bounds, the other arguments and the type `expected`
  * of the call have decided a type in it that a value converts to; nothing it settles is kept. */
-private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, expected: Option[&Type]) -> bool
+private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, expected: Option[&Type]) -> bool = remade_form(c, s, binding, args, typed, written, j, expected, false) is Some(_)
+
+/** `remade_fits`, giving the argument where it does, known only by its type. Where `ahead` is set, the
+ * type expected decides before the bounds and the other arguments do, as in a call to one function, and
+ * the type must be known whole. */
+private remade_form(c: *Checker, s: Signature, binding: Binding, args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, expected: Option[&Type], ahead: bool) -> Option[&TExpr]
     val saved = save_vars(c)
     var type_args: Buf[&Type] = buf()
     for i in 0..<s.type_params.len()
@@ -36808,30 +36875,93 @@ private remade_fits(c: *Checker, s: Signature, binding: Binding, args: Buf[Argum
     for i in 0..<written.len()
         unify(c, type_args[s.known.len() + i], written[i])
     var open = open_type_args(c, type_args, s.known.len())
+    if ahead then decide_by_expected(c, s, type_args, expected)
     constrain_lowers(c, s.owner, s.type_params, s.known.len(), type_args, &open)
     val params = substitute_all(s.params, s.owner, type_args)
     for i in 0..<args.len()
         if i == j then continue
         if typed[i] is Some(t) then constrain(c, strict(argument_type(c, s, params, binding, args, i).unwrap()), strict(t.ty), &open, true)
-    if expected is Some(want)
-        if !(*s.result is ErrorType)
-            var later_declared: Buf[&Type] = buf()
-            var later_wanted: Buf[&Type] = buf()
-            val before = save_vars(c)
-            val outer = c.expected_decides
-            c.expected_decides = true
-            unify_expected(c, substitute(s.result, s.owner, type_args), want, &later_declared, &later_wanted)
-            c.expected_decides = outer
-            if !admits_lowers(c, s.owner, s.type_params, s.known.len(), type_args) then restore_vars(c, before)
+    if !ahead then decide_by_expected(c, s, type_args, expected)
     val p = argument_type(c, s, params, binding, args, j).unwrap()
     val now = zonk(c, strict(p))
     // What the call around this one is advised of is not this trial's.
     val advised = c.advised
     c.advised = None
     val ok = converted_inside(c, now) && takes_quietly(c, args[j], p, &open)
+    var form: Option[&TExpr] = None
+    if ok
+        val value = argument_value(args[j])
+        if !ahead then form = Some(TExpr(value.span, ErrorType, Unmade(None)))
+        elif !has_unknowns(now)
+            if trial_type(c, value, Some(now), c.vars.len()) is Some(t)
+                if !has_unknowns(zonk(c, t)) then form = Some(TExpr(value.span, zonk(c, t), Unmade(Some(now))))
     c.advised = advised
     restore_vars(c, saved)
-    ok
+    form
+
+/** Lets the type `expected` of a call decide the type arguments `type_args` of candidate `s` in its
+ * result, unless their bounds refuse what it decides. */
+private decide_by_expected(c: *Checker, s: Signature, type_args: Buf[&Type], expected: Option[&Type])
+    val want = expected match
+        Some(t) -> t
+        None -> return ()
+    if *s.result is ErrorType then return ()
+    var later_declared: Buf[&Type] = buf()
+    var later_wanted: Buf[&Type] = buf()
+    val before = save_vars(c)
+    val outer = c.expected_decides
+    c.expected_decides = true
+    unify_expected(c, substitute(s.result, s.owner, type_args), want, &later_declared, &later_wanted)
+    c.expected_decides = outer
+    if !admits_lowers(c, s.owner, s.type_params, s.known.len(), type_args) then restore_vars(c, before)
+
+/** Those of the candidates `live` that take argument `j` made again (`remade_fits`). What the others
+ * decide is asked first without the collection literals `again`, which are to be made again
+ * themselves, then with them. */
+private remade_takers(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, again: Buf[usize], live: Buf[usize]) -> Buf[usize]
+    var others: Buf[Option[&TExpr]] = buf()
+    var apart = false
+    for i in 0..<typed.len()
+        val left_out = i != j && again.contains(i) && typed[i] is Some(_)
+        if left_out then apart = true
+        others.push(if left_out then None else typed[i])
+    var takers: Buf[usize] = buf()
+    for k in live
+        if remade_fits(c, signatures[k], bindings[k], args, others, written, j, None) then takers.push(k)
+    if takers.len() == 0 && apart
+        for k in live
+            if remade_fits(c, signatures[k], bindings[k], args, typed, written, j, None) then takers.push(k)
+    takers
+
+/** Argument `j` as the first of the candidates `live` to take it where the type `expected` of the call
+ * decides its parameter's type takes it, known only by its type: `[z]` is a `Vector[Any]` in
+ * `strs ++ [z]` expected as one, with `strs: Vector[string]`. */
+private expected_form(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, live: Buf[usize], expected: Option[&Type]) -> Option[&TExpr]
+    if expected is None || takes_parameter_type(argument_value(args[j])) then return None
+    for k in live
+        if remade_form(c, signatures[k], bindings[k], args, typed, written, j, expected, true) is Some(t)
+            if !(*t.ty is ErrorType) then return Some(t)
+    None
+
+/** The numbers below `count`. */
+private all_of(count: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for k in 0..<count
+        out.push(k)
+    out
+
+/** Whether argument `j`, a collection literal that does not check by itself, is taken by a candidate
+ * once it is made for what the others decide; the candidates that do not take it are `dropped`. */
+private settle_literal(c: *Checker, signatures: Buf[Signature], bindings: Buf[Binding], args: Buf[Argument], typed: Buf[Option[&TExpr]], written: Buf[&Type], j: usize, again: Buf[usize], considered: Buf[bool], dropped: *Buf[bool]) -> bool
+    if !collection_literal(argument_value(args[j])) then return false
+    var live: Buf[usize] = buf()
+    for k in 0..<signatures.len()
+        if considered[k] && !(*dropped)[k] then live.push(k)
+    val takers = remade_takers(c, signatures, bindings, args, typed, written, j, again, live)
+    if takers.len() == 0 then return false
+    for k in live
+        if !takers.contains(k) then (*dropped)[k] = true
+    true
 
 /** The tuple that argument `j`, a function's name, takes apart where candidate `s` expects a function of
  * it: with the type arguments the other arguments, checked already, decide, since the
@@ -41162,6 +41292,13 @@ private collection_literal(e: &Expr) -> bool = e.kind match
     MapLit(_, _) -> true
     _ -> false
 
+/** Whether `e` is a collection literal of two elements or more, which may share no type. */
+private many_elements(e: &Expr) -> bool = e.kind match
+    ListLit(items) -> items.len() > 1
+    SetLit(items) -> items.len() > 1
+    MapLit(keys, _) -> keys.len() > 1
+    _ -> false
+
 /** Whether `e` is made of number literals alone: a literal, or an operation or an `if` whose operands
  * or branches are, as `1_000_000_000_000 + 2001` is. Its type comes wholly from context. */
 private literal_expression(e: &Expr) -> bool
@@ -41443,7 +41580,9 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                             if converts_none(c, t.ty, p) then t = TExpr(t.span, p, NoneAs(t))
                             val saved = save_vars(c)
                             var agrees = *t.ty is Nothing || same_type(t.ty, p) || constrain(c, p, t.ty, open, true)
-                            if !agrees && converted_inside(c, p)
+                            // One that agrees may hold a value laid out otherwise than `p` says.
+                            val apart = agrees && other_layout_inside(c, p, t.ty)
+                            if (!agrees || apart) && converted_inside(c, p)
                                 // Checked before the call's other arguments and its own expected type
                                 // had decided the type it holds: it is made again where they have.
                                 restore_vars(c, saved)
@@ -41453,7 +41592,8 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
                                         agrees = true
                                     None ->
                                         if given.kind is Unmade(against) then t = check_expr(c, value, against)
-                                        constrain(c, p, t.ty, open, true)
+                                        val held = constrain(c, p, t.ty, open, true)
+                                        if apart then agrees = held
                             if !agrees
                                 c.note(unit_of(c), value.span, mismatch_for(c, zonk(c, p), t.ty, place_of(places, i), value, true) + value_hint(c, value, p, t.ty))
                         early[i] = Some(t)
@@ -41514,6 +41654,12 @@ private check_arguments_after(c: *Checker, args: Buf[Argument], wanted: Buf[Opti
         if sound && i < wanted.len()
             if wanted[i] is Some(p)
                 t = as_decided(c, t, p)
+                // One still to be made, checked before a type inside it was decided, is made again for
+                // it: `joined(pairs, [(z, "c")])` with `pairs: Vector[(int | string, string)]`.
+                if other_layout_inside(c, p, t.ty)
+                    var none: Buf[usize] = buf()
+                    if unreported_argument(c, args[i], p, &none) is Some(made)
+                        if !other_layout_inside(c, p, made.ty) then t = made
                 if other_layout_inside(c, p, t.ty)
                     val hint = if widened_clash(c, p, t.ty) is Some(clash) then clash_hint(c, p, t.ty, clash, "", "") else ""
                     c.note(unit_of(c), args[i].value.span, mismatch_beside(c, hint, zonk(c, p), t.ty, place_of(places, i), args[i].value, true) + hint)
@@ -41541,7 +41687,7 @@ private refused_as_it_is(c: *Checker, given: &TExpr, p: &Type, open: *Buf[usize]
     for v in *open
         still_open.push(v)
     val saved = save_vars(c)
-    val agrees = same_type(given.ty, p) || constrain(c, p, given.ty, &still_open, true)
+    val agrees = same_type(given.ty, p) || (constrain(c, p, given.ty, &still_open, true) && !other_layout_inside(c, p, given.ty))
     restore_vars(c, saved)
     !agrees
 
@@ -42865,7 +43011,22 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
     c.sendable_match = sendable && arg.value.kind is MatchFunction(_)
     val muted = c.muted_notes
     val reported = c.reported_count
-    var value = check_expr(c, arg.value, wanted)
+    // A collection literal whose elements share no type of their own is made for the one decided, as
+    // `[z, "b"]` is beside a `Vector[Any]`; nothing is reported unless that is refused too.
+    var alone: Option[&TExpr] = None
+    if scene is Some(asked) && many_elements(arg.value)
+        alone = muted_check(c, arg.value, wanted)
+        if alone is None
+            var none: Buf[usize] = buf()
+            if param is Some(p)
+                if unreported_argument(c, arg, p, &none) is Some(made)
+                    remember(c, arg.value, asked, Finding(again = true))
+                    c.sendable_match = outer_match
+                    advise(c, p, made.ty)
+                    return made
+    var value = alone match
+        Some(t) -> t
+        None -> check_expr(c, arg.value, wanted)
     val checks = c.muted_notes == muted && c.reported_count == reported
     c.sendable_match = outer_match
     if param is Some(p)
@@ -42891,7 +43052,9 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
             return taken
         val before = save_vars(c)
         var held = *value.ty is Nothing || constrain(c, p, value.ty, open, true)
-        if !held && may_be_made_again(c, p, &undecided)
+        // One taken may hold a value laid out otherwise than what `p` says is there by now: a
+        // `Vector[Option[int]]` for a `Vector[Option[int | string]]`.
+        if may_be_made_again(c, p, &undecided) && (!held || other_layout_inside(c, p, value.ty))
             // Refused as it is, it is made again for what the arguments before it decided:
             // `joined(anys, ints.map(x -> x))`. A union so decided is expected of it from the start.
             var none: Buf[usize] = buf()
@@ -42904,7 +43067,7 @@ private checked_argument(c: *Checker, arg: Argument, param: Option[&Type], open:
                         open.push(v)
                     value = again
                     held = true
-                None -> constrain(c, p, value.ty, open, true)
+                None -> if held then held = constrain(c, p, value.ty, open, true) else constrain(c, p, value.ty, open, true)
         if !held
             // A literal a decided number type cannot take is reported as it is where that type is
             // written, since it is read at that type and no union is what was meant.
@@ -42928,7 +43091,7 @@ private advise(c: *Checker, p: &Type, given: &Type)
 
 /** Whether an argument its parameter's type `p` refuses as it is may be made again for what the
  * arguments before it decided of the type arguments `undecided`. */
-private may_be_made_again(c: *Checker, p: &Type, undecided: *Buf[usize]) -> bool = mentions_open(p, undecided) && converted_inside(c, p) && !holds_tagged_union(c, p)
+private may_be_made_again(c: *Checker, p: &Type, undecided: *Buf[usize]) -> bool = mentions_open(p, undecided) && converted_inside(c, p)
 
 /** Argument `arg` made for `p` as the arguments before it decided it, where it is remembered to have
  * been refused in `scene` until it was, so that it is not checked so first at every level of the calls

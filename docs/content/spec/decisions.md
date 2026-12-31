@@ -7949,6 +7949,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   is one of the type expected already, so `Vector("a")` there stays a `Vector[string]`, which a type
   pattern can tell. Review with the user. *Alternatives*: the expected type deciding at once, as it does for a union (a program
   matching on what it made would change its meaning); writing the type argument at each such call.
+- Settled on the user's delegation 2026-12-30 (built on branch `named-elements`; [subtyping](/spec/generics/#subtyping)): **the type expected of
+  an overloaded call decides what the receiver and the other arguments leave of an argument being made, as
+  it does in a call to one function**, so `strs ++ [n]` with `strs: Vector[string]` is a `Vector[Any]` where
+  one is expected; it is asked only where every overload refuses the arguments otherwise. *Why*: the same
+  call written to one function, or with its type argument, was taken, and the number of overloads says
+  nothing of what is meant. *Alternatives*: writing `strs.++[Any]([n])` at each such call; the expected type
+  deciding before the arguments, which would change which overload an accepted call means. Review with
+  the user.
+- Settled on the user's delegation 2026-12-30 (built on branch `named-elements`; [making a union value](/spec/unions/#making-a-union-value)): **what the other
+  arguments decided reaches every value being made, however deep the union, the `Any` or the trait is inside
+  it**, in a call to one function as in an overloaded one: `pairs ++ [(n, "c")]` with
+  `pairs: Vector[(int | string, string)]`, `same(result, Err("s"))` with `result: Result[int, bool | string]`,
+  and a lambda written beside an `Any`. Each was refused, so no program means anything else. *Why*: a value
+  not made yet needs no conversion, whether the type is one level inside it or two. *Alternatives*: one level
+  only, with the type argument written for the rest. Review with
+  the user.
 - Settled on the user's delegation 2026-12-25 (built on branch `covariant-unions`; [union types](/spec/unions/#subtyping)):
   **an instance of a generic type is seen as another only where every union the type makes with its
   parameter keeps its layout.** With `data D[+T](x: T | long)`, a `D[Percent]` is a `D[int]` and a

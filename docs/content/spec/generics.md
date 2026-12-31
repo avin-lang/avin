@@ -504,6 +504,8 @@ val a: Vector[Any] = ints.map(x -> x)               // `map` makes a `Vector[Any
 val b: Iterable[Any] = ints.map(x -> x)             // so it does here, expected through a supertype
 val c: Vector[Any] = ints.flatMap(x -> [x, x])      // each vector is one of `Any`
 val d = anys ++ ints.map(x -> x)                    // for `anys: Vector[Any]`
+val g = anys ++ [n, "b"]                            // so are named values, for `val n = 1`
+val h: Vector[Any] = strs ++ [n]                    // for `strs: Vector[string]`, by the type expected
 val e: () -> Any = one                              // for `one() -> int`: calls it and boxes the result
 val f: Iterable[Any] = Vector("a")                  // a `Vector[string]`, which is one already
 ```
