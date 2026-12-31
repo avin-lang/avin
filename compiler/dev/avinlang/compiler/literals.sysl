@@ -1,0 +1,179 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Literal types that come together.
+//
+// The literal types of one root among the members of a union are one literal type, wherever the union
+// is made: where it is written, by an alias's type arguments, or by a generic function's or type's. The
+// set may be one no place in the program writes, so it is made when it is first met: by the checker as
+// it checks (`literal_type_joined`), and by lowering as it compiles an instance (`literal_type_made`).
+//
+// A set is one type whichever unions made it, so nothing about it may depend on which did, nor on when:
+// an instance read back from the cache is not lowered, and what it would have made first, another then
+// makes. Its values are in the order the program writes the set in, and where it writes it nowhere, in
+// the order of the values themselves; its declaration is that of its first value's own literal type; and
+// an instance's key spells it by its values, never by its place among the aliases.
+
+/** Members of a union that are one: a member as it stands, or the literal types of `root` that hold the
+ * values `keys` between them, `several` of them, the first being `member`. */
+struct LiteralGroup
+    member: &Type
+    root: &Type
+    keys: Buf[string]
+    several: bool
+
+/** The place of literal type `t` among `literals`, the values and root of each by its alias. */
+literal_place(literals: Buf[(Buf[string], &Type)], t: &Type) -> Option[usize] = *t match
+    Opaque(id, _, _, _) -> if id < literals.len() && literals[id].0.len() > 0 then Some(id) else None
+    _ -> None
+
+/** Whether two of `members` are literal types of one root. */
+literals_meet_among(literals: Buf[(Buf[string], &Type)], members: Buf[&Type]) -> bool
+    for i in 1..<members.len()
+        if literal_place(literals, members[i]) is Some(x)
+            for j in 0..<i
+                if literal_place(literals, members[j]) is Some(y)
+                    if same_type(literals[x].1, literals[y].1) then return true
+    false
+
+/** `members` with the literal types of each root among them together, where the first of them stands. */
+literal_groups(literals: Buf[(Buf[string], &Type)], members: Buf[&Type]) -> Buf[LiteralGroup]
+    var out: Buf[LiteralGroup] = buf()
+    for m in members
+        val id = literal_place(literals, m) match
+            Some(id) -> id
+            None ->
+                out.push(LiteralGroup(m, m, buf(), false))
+                continue
+        val (values, root) = literals[id]
+        var at: Option[usize] = None
+        for g in 0..<out.len()
+            if out[g].keys.len() > 0 && same_type(out[g].root, root) then at = Some(g)
+        var keys: Buf[string] = buf()
+        if at is Some(g)
+            for v in out[g].keys do keys.push(v)
+        for v in values
+            if !contains_name(keys, v) then keys.push(v)
+        at match
+            Some(g) -> out[g] = LiteralGroup(out[g].member, root, keys, true)
+            None -> out.push(LiteralGroup(m, root, keys, false))
+    out
+
+/** `keys` in the order of the strings themselves. */
+private in_text_order(keys: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+    for k in keys
+        var i = out.len()
+        while i > 0 && k < out[i - 1]
+            i -= 1
+        out.insert(i, k)
+    out
+
+/** The values `keys` of a literal type over `root` from the least: numbers by value, `char`s by code,
+ * strings by their bytes. */
+in_value_order(root: &Type, keys: Buf[string]) -> Buf[string]
+    if *root is Str || *root is Bool then return in_text_order(keys)
+    var out: Buf[string] = buf()
+    for k in keys
+        var i = out.len()
+        while i > 0 && lesser_number(k, out[i - 1])
+            i -= 1
+        out.insert(i, k)
+    out
+
+/** Whether the integer written `a` in decimal, with no zeros before it, is less than `b`. */
+private lesser_number(a: string, b: string) -> bool
+    val below = a.starts_with("-")
+    if below != b.starts_with("-") then return below
+    val less = if a.bytes.len != b.bytes.len then a.bytes.len < b.bytes.len else a < b
+    if below then a != b && !less else less
+
+/** What tells the literal type over `root` with the values `keys`, in any order, from every other. */
+literal_set_key(root: &Type, keys: Buf[string]) -> string
+    var key = type_key(root)
+    for k in in_text_order(keys)
+        key = key + s" ${k.bytes.len}:$k"
+    key
+
+/** The name the literal type over `root` with the values `keys`, in any order, is declared by. */
+literal_set_name(root: &Type, keys: Buf[string]) -> string
+    val name = literals_text(root, in_text_order(keys))
+    // A `long` small enough to be spelled as an `int` is not one: the declared name tells them apart.
+    if *root is Int(64) then "long " + name else name
+
+/** The literal type with the place `id` among the aliases, over `root`, shown with its values as `keys`
+ * has them. */
+literal_type_named(id: usize, root: &Type, keys: Buf[string]) -> &Type = Opaque(id, literals_text(root, keys), buf(), root)
+
+/** The place of each literal type of `program` among its aliases, by `literal_set_key`. */
+literal_places(program: TProgram) -> Map[string, usize]
+    var out: Map[string, usize] = map()
+    for id in 0..<program.literals.len()
+        val (keys, root) = program.literals[id]
+        if keys.len() > 0 then out.put(literal_set_key(root, keys), id)
+    out
+
+/** The literal type over `root` whose values are `keys`, in the finished program `program`, whose
+ * literal types' places are `ids`. One the program does not have is declared in it, with everything the
+ * checker gives one: its conformances, which are those of every literal type of the root, and the
+ * functions that admit a value to it and ask whether it may be. */
+literal_type_made(program: TProgram, ids: *Map[string, usize], root: &Type, keys: Buf[string]) -> &Type
+    if *root is Bool && keys.len() == 2 then return Bool
+    val key = literal_set_key(root, keys)
+    if ids.get(key) is Some(id) then return literal_type_named(id, root, program.literals[id].0)
+    val ordered = in_value_order(root, keys)
+    // The first value's own literal type, which the program has wherever it has the value in one.
+    var one: Buf[string] = buf()
+    one.push(ordered[0])
+    val like = ids.get(literal_set_key(root, one)).unwrap()
+    val id = program.literals.len()
+    val made = literal_type_named(id, root, ordered)
+    val name = literal_set_name(root, keys)
+    val symbol = literal_symbol(name)
+    ids.put(key, id)
+    program.literals.push((ordered, root))
+    program.narrowing.push(true)
+    program.opaques.push(qualified(CoreModule, symbol))
+    program.narrow_rules.push(program.narrow_rules[like])
+    for i in 0..<program.builtins.len()
+        val b = program.builtins[i]
+        if *b.ty is Opaque(own, _, _, _)
+            if own == like then program.builtins.push(BuiltinConformance(made, b.trait_type, b.unit, b.span, b.table, b.owner, b.params))
+    program.narrow_entries.push(Some(literal_entry(program, program.narrow_entries[like].unwrap(), made, symbol + ".entry", root, ordered, name)))
+    program.narrow_tests.push(Some(literal_test(program, program.narrow_tests[like].unwrap(), symbol + ".is", root, ordered)))
+    made
+
+/** The entry of the literal type `made`, named `name`, over `root` with the values `keys`, declared
+ * beside the entry `like`: `(self: root) -> made`, which stops the program on any other value. */
+private literal_entry(program: TProgram, like: usize, made: &Type, symbol: string, root: &Type, keys: Buf[string], name: string) -> usize
+    val f = program.symbols.len()
+    val at = program.symbols[like].decl.span
+    var locals: Buf[TLocal] = buf()
+    locals.push(TLocal("narrowed value 0", root, false, f))
+    val held = TExpr(at, root, Local(0))
+    var items: Buf[&TExpr] = buf()
+    items.push(TExpr(at, Unit, Let(0, TExpr(at, root, Param(0)))))
+    if predicate_refusal(program.symbols, held, root, name, at, false) is Some(refused)
+        items.push(TExpr(at, Unit, If(TExpr(at, Bool, Not(one_of_literals(held, root, keys, at))), refused, None)))
+    items.push(TExpr(at, made, Reveal(held)))
+    declare_beside(program, like, symbol, made, TExpr(at, made, Block(items)), locals)
+
+/** The test of a literal type over `root` with the values `keys`, declared beside the test `like`:
+ * `(self: root) -> bool`. */
+private literal_test(program: TProgram, like: usize, symbol: string, root: &Type, keys: Buf[string]) -> usize
+    val at = program.symbols[like].decl.span
+    declare_beside(program, like, symbol, Bool, one_of_literals(TExpr(at, root, Param(0)), root, keys, at), buf())
+
+/** A function `symbol` answering `result`, otherwise declared as function `like` is, with the body `body`
+ * and the locals `locals`. */
+private declare_beside(program: TProgram, like: usize, symbol: string, result: &Type, body: &TExpr, locals: Buf[TLocal]) -> usize
+    val f = program.symbols.len()
+    var declared = program.symbols[like]
+    declared.name = symbol
+    declared.result = Some(result)
+    declared.type_owner = f
+    program.symbols.push(declared)
+    program.functions.push(TFunction(f, Some(body), locals, no_contract()))
+    f

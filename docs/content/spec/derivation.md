@@ -476,7 +476,8 @@ path: string, any
   as source does. An integer is held as a `long`, and `root()` says whether it is an `int`'s.
 - **They stand in `narrowing.literals`**, whose `base` is the type the literals are of. A set of literals
   is one type whatever order they are written in, so it has one description: its values, and its
-  `name`, are in the order the program first writes them.
+  `name`, are in the order the program first writes the set in, or from the least where only
+  [type arguments](/spec/unions/#literal-types) bring it together.
 - **`literals()` is never a part of the answer.** It lists every value the type may have, or none. A
   predicate type over a literal type has its base's, some of which its `where` may refuse, as
   `hasPredicate()` says. A union of literals of several types, `"auto" | 0`, has them all, a member at a

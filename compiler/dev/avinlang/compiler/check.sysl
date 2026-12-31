@@ -1079,6 +1079,11 @@ struct Checker
     in_pattern: bool = false
     /** Each literal type's place among the aliases, by its root and its values in order. */
     literal_types: Map[string, usize] = map()
+    /** The literal types no place writes, which type arguments bring together. */
+    unwritten_literals: Map[usize, bool] = map()
+    /** Where the alias being expanded is named, while its type arguments are put in it: literal types
+     * they bring together are written there. */
+    writing_union: Option[(usize, Span)] = None
     /** Whether each alias, by its index, is a ranged or predicate type. */
     narrowing: Buf[bool] = buf()
     /** Each literal type's values and its root, by its index among the aliases; no values for any other
@@ -2196,14 +2201,16 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for u in c.units
         if u.report.has_errors() then failed = true
     if failed then return Checked(c.units, None, references, overrides, completions, c.forms_checked, c.writes_undone, c.functions_searched)
+    val views = solved_views(c.vars, c.views)
+    val type_tests = solved_views(c.vars, c.type_tests)
+    // What came together since is declared too.
+    declare_literal_entries(&c)
     var functions: Buf[TFunction] = buf()
     for i in 0..<c.symbols.len()
         functions.push(TFunction(i, c.bodies[i], c.locals[i], c.contracts.get(i).unwrap_or(no_contract())))
     var sources: Buf[Source] = buf()
     for u in c.units
         sources.push(u.src)
-    val views = solved_views(c.vars, c.views)
-    val type_tests = solved_views(c.vars, c.type_tests)
     val opaques = alias_symbols(&c)
     var narrow_entries: Buf[Option[usize]] = buf()
     var narrow_tests: Buf[Option[usize]] = buf()
@@ -11049,7 +11056,7 @@ private inherited_matching(c: *Checker, id: usize, self_type: &Type, m: usize) -
 /** `n` and a noun, plural unless `n` is one: "1 field", "2 fields". */
 private count(n: usize, noun: string) -> string = if n == 1 then s"1 $noun" else s"$n ${noun}s"
 
-private contains_name(names: Buf[string], name: string) -> bool
+contains_name(names: Buf[string], name: string) -> bool
     for n in names
         if n == name then return true
     false
@@ -11936,7 +11943,7 @@ private class_bound(c: *Checker, bounds: Buf[&Type]) -> Option[&Type]
     None
 
 // Whether `t` is one of `types`.
-private contains_type(types: Buf[&Type], t: &Type) -> bool
+contains_type(types: Buf[&Type], t: &Type) -> bool
     for e in types
         if same_type(e, t) then return true
     false
@@ -19467,7 +19474,12 @@ private expand_alias(c: *Checker, unit: usize, at: Span, path: string, id: usize
         return Opaque(id, c.aliases[id].decl.name, resolved, substitute(body, alias_owner(id), resolved))
     if params.len() == 0 then return body
     hold_alias_body(c, unit, at, body, alias_owner(id), resolved)
-    literals_settled(c, unit, at, substitute(body, alias_owner(id), resolved))
+    // Literal types an alias's arguments bring together are written there, so their values keep the
+    // order they are written in.
+    val outer = c.writing_union
+    c.writing_union = Some((unit, at))
+    defer c.writing_union = outer
+    substitute(body, alias_owner(id), resolved)
 
 // The expansion of alias `id`, resolved the first time it is asked for, in the alias's own file with
 // its type parameters in scope and no other: an alias is declared at the top level, so it sees no
@@ -20034,15 +20046,19 @@ private predicate_test(c: *Checker, id: usize, held: &TExpr, type_args: Buf[&Typ
     if c.aliases[id].literals.len() > 0
         // A literal type's rule is that the value is one of its literals.
         val root = zonk(c, held.ty)
-        var options: Buf[&TPattern] = buf()
-        for key in c.aliases[id].literals
-            options.push(TPattern(at, root, PLiteral(literal_constant(root, key, at))))
-        val any: &TPattern = if options.len() == 1 then options[0] else TPattern(at, root, PAlternatives(options))
-        return Some(TExpr(at, Bool, Is(held, any, false)))
+        return Some(one_of_literals(held, root, c.aliases[id].literals, at))
     val f = c.aliases[id].predicate?
     var args: Buf[&TExpr] = buf()
     args.push(TExpr(at, substitute(c.aliases[id].body, alias_owner(id), type_args), Reveal(held)))
     Some(TExpr(at, Bool, Call(f, args, type_args)))
+
+/** Whether `held`, a value of `root`, is one of the literals `keys`, as a `bool`. */
+one_of_literals(held: &TExpr, root: &Type, keys: Buf[string], at: Span) -> &TExpr
+    var options: Buf[&TPattern] = buf()
+    for key in keys
+        options.push(TPattern(at, root, PLiteral(literal_constant(root, key, at))))
+    val any: &TPattern = if options.len() == 1 then options[0] else TPattern(at, root, PAlternatives(options))
+    TExpr(at, Bool, Is(held, any, false))
 
 /** The ranged type whose interval a value of ranged or predicate type `id` is in: `id` itself where it
  * has one, and otherwise the nearest type enclosing it that does, which every wider one encloses. */
@@ -20067,17 +20083,20 @@ private predicate_failure(c: *Checker, id: usize, held: &TExpr, at: Span, reason
     else
         val rule = from_utf8_unchecked(c.units[a.unit].src.text(a.decl.predicate.unwrap().span))
         s"${article(a.decl.name)} ${a.decl.name} ($rule)"
-    val ordered = to_root(c, held)
-    val root = zonk(c, ordered.ty)
+    predicate_refusal(c.symbols, to_root(c, held), zonk(c, to_root(c, held).ty), what, at, reason)
+
+/** The call of the core library's `predicateFailure`, or with `reason` its `predicateReason`, on
+ * `ordered`, a value of `root` that `what` refused. */
+predicate_refusal(symbols: Buf[FunctionSymbol], ordered: &TExpr, root: &Type, what: string, at: Span, reason: bool) -> Option[&TExpr]
     var args: Buf[&TExpr] = buf()
     if *root is Int(bits)
         args.push(if bits != 64 then TExpr(at, Int(64), Convert(ordered, false)) else ordered)
     elif *root is Real || *root is Char || *root is Bool
         args.push(ordered)
+    val first: &Type = if args.len() == 0 then Str else args[0].ty
     args.push(TExpr(at, Str, StrConst(what)))
+    val f = core_function_at(symbols, if reason then "predicateReason" else "predicateFailure", first)?
     val text: &Type = Str
-    val first = if args.len() == 2 then zonk(c, args[0].ty) else text
-    val f = core_function_at(c, if reason then "predicateReason" else "predicateFailure", first)?
     Some(TExpr(at, if reason then text else Nothing, Call(f, args, buf())))
 
 // Whether ranged type `id`'s interval holds `held`, a value of its root, as a `bool`: a bound that is
@@ -20119,7 +20138,7 @@ private narrow_failure(c: *Checker, id: usize, held: &TExpr, at: Span, reason: b
     var arg = held
     if *root is Int(bits)
         if bits != 64 then arg = TExpr(at, Int(64), Convert(held, false))
-    val f = core_function_at(c, if reason then "rangeReason" else "rangeFailure", zonk(c, arg.ty))?
+    val f = core_function_at(c.symbols, if reason then "rangeReason" else "rangeFailure", zonk(c, arg.ty))?
     var args: Buf[&TExpr] = buf()
     args.push(arg)
     args.push(TExpr(at, Str, StrConst(narrow_shown(c, id))))
@@ -20138,9 +20157,9 @@ private narrow_reasons(c: *Checker, id: usize, held: &TExpr, at: Span, checks: *
         if predicate_failure(c, id, held, at, true) is Some(why) then checks.push((admitted, why))
 
 /** The core library's function `name` whose first parameter is of type `first`. */
-private core_function_at(c: *Checker, name: string, first: &Type) -> Option[usize]
-    for i in 0..<c.symbols.len()
-        val s = c.symbols[i]
+core_function_at(symbols: Buf[FunctionSymbol], name: string, first: &Type) -> Option[usize]
+    for i in 0..<symbols.len()
+        val s = symbols[i]
         if s.module_name == CoreModule && s.name == name && s.params.len() > 0 && same_type(s.params[0], first) then return Some(i)
     None
 
@@ -20374,23 +20393,15 @@ private integer_literal_root(value: &Expr, keys: *Buf[string]) -> &Type
  * first of its set. Both values of `bool` are `bool`. */
 private literal_type_of(c: *Checker, unit: usize, at: Span, root: &Type, keys: Buf[string]) -> &Type
     if *root is Bool && keys.len() == 2 then return Bool
-    var shown = ""
-    var sorted: Buf[string] = buf()
-    for k in keys
-        shown = shown + (if shown == "" then "" else " | ") + spell_literal(root, k)
-        var i = sorted.len()
-        while i > 0 && k < sorted[i - 1]
-            i -= 1
-        sorted.insert(i, k)
-    var key = type_key(root)
-    var name = ""
-    for k in sorted
-        key = key + s" ${k.bytes.len}:$k"
-        name = name + (if name == "" then "" else " | ") + spell_literal(root, k)
-    // A `long` small enough to be spelled as an `int` is not one: the declared name tells them apart.
-    if *root is Int(64) then name = "long " + name
-    val no_args: Buf[&Type] = buf()
-    if c.literal_types.get(key) is Some(id) then return Opaque(id, shown, no_args, root)
+    val key = literal_set_key(root, keys)
+    if c.literal_types.get(key) is Some(id)
+        // A set that only came together before has the order it is written in from here on.
+        if c.unwritten_literals.get(id) is Some(_)
+            c.unwritten_literals.remove(id)
+            c.aliases[id].literals = keys
+            c.literals[id] = (keys, root)
+        return literal_type_named(id, root, keys)
+    val name = literal_set_name(root, keys)
     val id = c.aliases.len()
     c.literal_types.put(key, id)
     val decl = AliasDecl(at, at, name, buf(), TypeExpr(at, InvalidType), true, false, true, None, None)
@@ -20402,15 +20413,17 @@ private literal_type_of(c: *Checker, unit: usize, at: Span, root: &Type, keys: B
         val first = c.builtins.len()
         declare_narrow_conformance(c, id, first)
         if c.tables_built && c.builtins.len() > first then build_narrow_table(c, first, trait_ids(c, opaque_own_type(c, id)))
-    Opaque(id, shown, no_args, root)
+    literal_type_named(id, root, keys)
 
 /** The name of alias `a` in the symbols of a compiled program: its own, and for a literal type its
  * values with every byte but a letter or a digit written `%xx`, since a symbol is quoted. */
-private alias_symbol(a: AliasSymbol) -> string
-    if a.literals.len() == 0 then return a.decl.name
+private alias_symbol(a: AliasSymbol) -> string = if a.literals.len() == 0 then a.decl.name else literal_symbol(a.decl.name)
+
+/** The name the literal type named `name` (`literal_set_name`) has in a compiled program's symbols. */
+literal_symbol(name: string) -> string
     val digits = "0123456789abcdef"
     var out = "literal "
-    for b in a.decl.name.bytes
+    for b in name.bytes
         val plain = b >= u8('a') && b <= u8('z') || b >= u8('A') && b <= u8('Z') || b >= u8('0') && b <= u8('9')
         if plain then out = out + char(b).to_string()
         else
@@ -20426,58 +20439,40 @@ private alias_symbols(c: *Checker) -> Buf[string]
         out.push(qualified(a.module_name, alias_symbol(a)))
     out
 
-/** `t` with the literal types that came together in each union in it, through an alias's type
- * arguments, made one, as they are where a union is written. */
-private literals_settled(c: *Checker, unit: usize, at: Span, t: &Type) -> &Type
-    if !has_union(t) then return t
-    *t match
-        Union(members) -> union_of(literals_joined(c, unit, at, literals_settled_in(c, unit, at, members)))
-        Tuple(items) -> Tuple(literals_settled_in(c, unit, at, items))
-        Labeled(names, tuple) -> Labeled(names, literals_settled(c, unit, at, tuple))
-        Function(params, result, sendable) -> Function(literals_settled_in(c, unit, at, params), literals_settled(c, unit, at, result), sendable)
-        Data(id, name, args) -> Data(id, name, literals_settled_in(c, unit, at, args))
-        Class(id, name, args) -> Class(id, name, literals_settled_in(c, unit, at, args))
-        _ -> t
-
-private literals_settled_in(c: *Checker, unit: usize, at: Span, items: Buf[&Type]) -> Buf[&Type]
-    var out: Buf[&Type] = buf()
-    for item in items
-        out.push(literals_settled(c, unit, at, item))
-    out
-
 /** Declares and checks the entry of each literal type, once every type of the program is resolved: a
  * type may be resolved while a function's place among the symbols is taken and not yet filled. */
 private declare_literal_entries(c: *Checker)
-    for id in 0..<c.aliases.len()
-        if c.aliases[id].literals.len() == 0 || c.aliases[id].entry is Some(_) then continue
-        add_entry(c, id, c.aliases[id].body)
-        check_function(c, c.aliases[id].entry.unwrap())
-        check_function(c, c.aliases[id].test.unwrap())
+    var id = 0usize
+    while id < c.aliases.len()
+        if c.aliases[id].literals.len() > 0 && c.aliases[id].entry is None
+            add_entry(c, id, c.aliases[id].body)
+            check_function(c, c.aliases[id].entry.unwrap())
+            check_function(c, c.aliases[id].test.unwrap())
+        id += 1
 
-/** `members` with the literal types of each root among them brought together as one, where the first
- * of them stands. */
+/** `members`, those of a union written at `at` in `unit`, with the literal types of each root among them
+ * brought together as one, where the first of them stands. */
 private literals_joined(c: *Checker, unit: usize, at: Span, members: Buf[&Type]) -> Buf[&Type]
     var out: Buf[&Type] = buf()
-    for i in 0..<members.len()
-        if literal_values(c, members[i]) is None
-            out.push(members[i])
-            continue
-        val root = narrow_root(c, members[i])
-        var keys: Buf[string] = buf()
-        var earlier = false
-        var more = false
-        for j in 0..<members.len()
-            literal_values(c, members[j]) match
-                Some(vs) ->
-                    if same_type(root, narrow_root(c, members[j]))
-                        if j < i then earlier = true
-                        if j > i then more = true
-                        for v in vs
-                            if !contains_name(keys, v) then keys.push(v)
-                None -> ()
-        if earlier then continue
-        out.push(if more then literal_type_of(c, unit, at, root, keys) else members[i])
+    for g in literal_groups(c.literals, members)
+        out.push(if g.several then literal_type_of(c, unit, at, g.root, g.keys) else g.member)
     out
+
+/** The literal type over `root` whose values are `keys`, of several literal types that came together
+ * with no place writing them so. It is the type a program writing those values has: their order is the
+ * one written there, and otherwise that of the values themselves (`in_value_order`). */
+private literal_type_joined(c: *Checker, root: &Type, keys: Buf[string]) -> &Type
+    if c.writing_union is Some((unit, at)) then return literal_type_of(c, unit, at, root, keys)
+    if *root is Bool && keys.len() == 2 then return Bool
+    if c.literal_types.get(literal_set_key(root, keys)) is Some(id) then return literal_type_named(id, root, c.literals[id].0)
+    val ordered = in_value_order(root, keys)
+    // Declared where the literal type of its first value is, whichever union makes it first.
+    var one: Buf[string] = buf()
+    one.push(ordered[0])
+    val first = c.literal_types.get(literal_set_key(root, one)).unwrap_or(0)
+    val made = literal_type_of(c, c.aliases[first].unit, c.aliases[first].decl.span, root, ordered)
+    if *made is Opaque(id, _, _, _) then c.unwritten_literals.put(id, true)
+    made
 
 /** The literal `e` as a literal type names its values (`literal_key`); `None` for a decimal literal, an
  * integer too large for a `long` and any other expression. */
@@ -21439,23 +21434,62 @@ private var converting: Buf[(&Type, &Type)] = buf()
 /** The check under way, whose declarations say which members of a union convert to others. */
 private var union_checker: Option[*Checker] = None
 
+/** The finished program being lowered, which the literal types its instances bring together join. */
+private var literal_program: Option[TProgram] = None
+
+/** The place of each literal type of `literal_program` among its aliases, by `literal_set_key`. */
+private var literal_ids: Map[string, usize] = map()
+
 /** The conformances of the finished program being lowered, which say it there. */
 private var union_program: Option[Conformances] = None
 
 /** Has unions read the conformances of `program`, a finished one, until `forget_union_program`. */
 read_union_program(program: TProgram)
+    literal_program = Some(program)
+    literal_ids = literal_places(program)
     union_program = Some(Conformances(program.classes, program.data, program.builtins, program.conditional, program.instances, program.core, program.bounds, None, map(), None, buf(), program.laid, program.narrowing, program.literals, conformance_answers()))
 
 /** Ends what `read_union_program` began. */
 forget_union_program()
     union_program = None
+    literal_program = None
+    literal_ids = map()
 
 /** `members`, each named once, without those that convert to another of them. With no declarations
  * known, all of them. */
 absorbed(members: Buf[&Type]) -> Buf[&Type]
     if union_program is Some(f) then return absorbed_by(f, members)
-    if union_checker is Some(c) then return absorbed_by(conformances(c), members)
+    if union_checker is Some(c)
+        // The unions a conformance is worked out from are written nowhere.
+        val outer = c.writing_union
+        c.writing_union = None
+        val kept = absorbed_by(conformances(c), members)
+        c.writing_union = outer
+        return kept
     members
+
+/** The values and root of each literal type of the program at hand, by its alias; none with no
+ * declarations known. */
+private known_literals() -> Buf[(Buf[string], &Type)] =
+    if union_program is Some(f) then f.literals elif union_checker is Some(c) then c.literals else buf()
+
+/** The root of `t` where it is a literal type. */
+literal_root(t: &Type) -> Option[&Type]
+    val literals = known_literals()
+    Some(literals[literal_place(literals, t)?].1)
+
+/** `members`, each named once, with the literal types of each root among them made one, where the first
+ * of them stands. With no declarations known, all of them as they are. */
+literals_together(members: Buf[&Type]) -> Buf[&Type]
+    val literals = known_literals()
+    if !literals_meet_among(literals, members) then return members
+    var out: Buf[&Type] = buf()
+    for g in literal_groups(literals, members)
+        val t = if !g.several then g.member
+        elif literal_program is Some(p) then literal_type_made(p, &literal_ids, g.root, g.keys)
+        else literal_type_joined(union_checker.unwrap(), g.root, g.keys)
+        if !contains_type(out, t) then out.push(t)
+    out
 
 private absorbed_by(f: Conformances, members: Buf[&Type]) -> Buf[&Type]
     var kept: Buf[&Type] = buf()
