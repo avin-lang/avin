@@ -1238,7 +1238,8 @@ runEvery(ms: long, @threaded tick: () -> bool)
 
 - **A handle Sysl only lends the callback is lent for the call.** A parameter Sysl gives by a
   pointer, `*Sheet` or `*Pen`, or by a counted reference it does not let the closure keep, as a
-  trait's `&Shape` without `@keeps`, is a handle whose object holds what Sysl gave, for that call.
+  trait's `&Outline` without `@keeps` where a value of the trait may hold a pointer, is a handle
+  whose object holds what Sysl gave, for that call.
   Inside the call it is every other handle, owner-checked: its methods run, and it goes back into
   Sysl as a pointer or a copy where a struct's parameter takes one, and as its counted reference
   where it was lent one. Lent a pointer, it has no counted reference, so a method taking `&self`, or
@@ -1264,9 +1265,9 @@ runEvery(ms: long, @threaded tick: () -> bool)
 
   Several parameters are lent at once, each call lends afresh, and calls nest: what an outer call
   lent stays lent through the inner ones. Closing a lent handle, or collecting it, gives nothing
-  back. A parameter the closure's type marks `@keeps`, and a struct's counted reference, which Sysl
-  lets a closure keep, is a counted handle like a binding's result, valid after the call; a `shared`
-  handle is always one.
+  back. A parameter the closure's type marks `@keeps`, and any counted reference Sysl lets a closure
+  keep, as a struct's or that of a trait none of whose values holds a pointer, is a counted handle
+  like a binding's result, valid after the call; a `shared` handle is always one.
 
 - **A callback's integer answer goes into whatever integer the closure answers**, converted with
   the same check. Avin has no unsigned integers, so a Sysl closure answering a `u32`, a `u64` or a
