@@ -299,6 +299,7 @@ val a: Option[int | string] = Some(1)
 val b: Iterable[int | string] = ints.map(x -> x)          // `map` makes a `Vector[int | string]`
 val c: Vector[int | string] = ints.flatMap(x -> [x, x])   // each vector is one of `int | string`
 val d = mixed ++ ints.map(x -> x)                         // for `mixed: Vector[int | string]`
+val e = mixed ++ [n, "b"]                                 // so are named values, for `val n = 1`
 ```
 
 One already made is built again by hand, and the error gives the expression: `xs.map(x -> x)`,
