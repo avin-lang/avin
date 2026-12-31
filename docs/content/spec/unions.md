@@ -158,7 +158,11 @@ None
   `real` is not one, since equal reals need not be one value.
 - **The literals of one root in a union are one type**, whatever their order and wherever they come
   from: `Method | "DELETE"` holds four strings. `true | false` is `bool`. Beside other types the set is
-  one member: `"auto" | int` has two.
+  one member: `"auto" | int` has two. A type argument brings them together too: `A | B` at `1 | 2` and
+  `2 | 3` is `1 | 2 | 3`, and at `true` and `false` is `bool`, so with `data Two[A, B](v: A | B)` the
+  field of a `Two[1 | 2, 2 | 3]` is given where a `1 | 2 | 3` is expected. The values of a set are told
+  in the order the program first writes the set in; a set it writes nowhere, which only type arguments
+  make, has them from the least: numbers by value, a `char` by its code, strings by their bytes.
 - **A literal type is a subtype of its root** (`string`, `int`, `long`, `char` or `bool`) and of every
   literal type that holds its values. It is laid out as its root, so a union of string literals costs
   what a string does, a `Vector[Method]` is a `Vector[string]` with no conversion, and `"GET" | string`
