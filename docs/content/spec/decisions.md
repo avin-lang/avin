@@ -22819,6 +22819,15 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   order, and what a walk makes stays the same whatever the rest of the program names. ALTERNATIVES: the
   order of the spelling the program reaches first.
 
+- Proposed 2026-12-30 (built on branch `union-impl-crash`; [normal form](/spec/unions/#normal-form)):
+  **a member of a union converts to another only where that is shown without assuming it, and an impl whose
+  union asks the same of ever larger types is an error.** WHY: an impl's trait argument may be a union
+  that names the type it is for, so the question may come back to itself; the least answer is the only
+  one that is the same whichever question is asked first, and a question that grows has none.
+  ALTERNATIVES: take a returning question as yes, which makes conversions no value has; refuse every impl
+  whose union names its own type, which refuses programs with a plain meaning; answer no to a question
+  that grows, which hides that the union is never settled.
+
 - Settled on the user's delegation 2026-12-30 (built on branch `union-one-type`; [which instance](/spec/derivation/#which-instance-typeof)):
   **`typeOf` and a field's shape list a union's members in the order `walkMembers` calls in, that of
   their qualified names.** WHY: a union is one type whatever order it is written in, so an instance

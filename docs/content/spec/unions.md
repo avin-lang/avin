@@ -105,6 +105,16 @@ silently, since nothing written was wrong: `T | int` at `T = int` is `int`, `T |
 written out, wherever a value of it goes: with `back[A](a: A) -> A | Display = a`, `back[int](4)` is
 a `Display`, and a `Vector[A | Display]` made at `A = int` is a `Vector[Display]`.
 
+Whether a member converts may depend on an impl whose trait argument is such a union itself, as
+`impl[A] Same[Loop[A] | Same[int]] for Loop[A]` does. A member converts only where that can be shown
+without assuming it, so here a `Loop[int]` is a `Same[Loop[int] | Same[int]]` and no `Same[int]`. An impl
+whose union asks the same of ever larger types is an error:
+
+```avin
+impl[A] Same[Loop[Loop[A]] | Same[int]] for Loop[A] // error: whether `Loop[Loop[A]]` converts to
+// `Same[int]` asks the same of ever larger types
+```
+
 Two members that are both supertypes of some third type stay apart: `Named | Pet`, for unrelated
 traits `Named` and `Pet`, is a union of two members, even though a `Parrot` may be both (see
 [making a union value](#making-a-union-value)). Instances of one generic type at different

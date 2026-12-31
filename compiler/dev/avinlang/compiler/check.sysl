@@ -1974,6 +1974,9 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     val outer_checker = union_checker
     union_checker = Some(&c)
     defer union_checker = outer_checker
+    val outer_growing = growing_conversion
+    growing_conversion = None
+    defer growing_conversion = outer_growing
     // The core library's impls for tuples are a file made for the program, after the program's own:
     // see `tuples.sysl`.
     val given = c.units.len()
@@ -2185,6 +2188,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         None -> if !testing then c.note(main_unit, Span(0, 0), "a program needs a `main` function")
     report_derived(&c)
     val tests = check_tests(&c)
+    refuse_growing_conversion(&c)
     warn_lost_functions(&c)
     warn_unread_results(&c)
     warn_sure_tests(&c)
@@ -6048,12 +6052,29 @@ private is_trait_class(f: Conformances, t: &Type) -> bool = *t match
     Class(k, _, _) -> f.classes[k].decl.modifier == "trait"
     _ -> false
 
+// Whether instance `up` of class or trait `k` is seen as its instance `to`, both erased.
+private seen_erased(f: Conformances, k: usize, up: &Type, to: &Type) -> bool = *up match
+    Class(_, name, xs) -> *to match
+        Class(_, _, ys) -> same_type(Class(k, name, vary_args(f, f.classes[k].decl.type_params, f.laid.of_class(k), class_owner(k), xs, ys)), to)
+        _ -> false
+    _ -> false
+
+// Whether `up`, an instance a type states it conforms to, is `bound`: with the reference unions of both
+// erased where the question's are.
+private states(f: Conformances, up: &Type, bound: &Type) -> bool
+    if conforms(up, bound) then return true
+    f.erased && (has_union(up) || has_union(bound)) && conforms(erase_reference_unions(up), erase_reference_unions(bound))
+
 // A trait type's own conformance is no way to see a value: the value is of some type implementing
 // the trait type, and is of the conformance's trait only where that type is.
 private view_as_type(f: Conformances, x: &Type, to: &Type) -> &Type = *to match
     Class(k, name, ys) -> holding_ancestor_from(f, x, k, false) match
         Some(up) -> *up match
-            Class(_, _, xs) -> Class(k, name, vary_args(f, f.classes[k].decl.type_params, f.laid.of_class(k), class_owner(k), xs, ys))
+            Class(_, _, xs) ->
+                val seen = Class(k, name, vary_args(f, f.classes[k].decl.type_params, f.laid.of_class(k), class_owner(k), xs, ys))
+                if f.erased && (has_union(up) || has_union(to)) && !same_type(seen, to)
+                    if seen_erased(f, k, erase_reference_unions(up), erase_reference_unions(to)) then return to
+                seen
             _ -> up
         None -> x
     Data(d, name, ys) -> *x match
@@ -9499,7 +9520,7 @@ private declared_site(c: *Checker, owner: usize, index: usize) -> string
     ""
 
 /** The conformances as a meeting asks of them: of types alone, with no generic scope. */
-private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, c.narrowing, c.literals, conformance_answers())
+private meeting_conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, None, c.lowers, None, buf(), c.laid, c.narrowing, c.literals, conformance_answers(), false)
 
 /** Whether a value of type `x` is one of type `to` with no conversion: the same type, or a reference
  * seen as a supertype of it, as a covariant part is. */
@@ -12164,11 +12185,15 @@ struct Conformances
     /** Each literal type's values and its root, by the same index: see `literal_subset`. */
     literals: Buf[(Buf[string], &Type)]
     /** The answers already worked out from these facts. They hold for these facts alone, so a
-     * `Conformances` with any fact changed starts fresh ones (`without_instances`). */
+     * `Conformances` with any fact changed starts fresh ones (`without_instances`), and one that rests
+     * on a conversion still being worked out is not kept (`unsettled_reads`). */
     answers: ConformanceAnswers
+    /** Whether the types asked of have their reference unions erased to `Any`, as lowering's do, while the
+     * conformances are stated with theirs: a `Same[Dog | string]` is then a `Same[Any]`. */
+    erased: bool
 
     /** These conformances without the instance impls, which answer from scratch. */
-    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, self.literals, conformance_answers())
+    without_instances(self) -> Conformances = Conformances(self.classes, self.data, self.builtins, self.conditional, buf(), self.core, self.bounds, self.generic, self.lowers, self.own, self.gained, self.laid, self.narrowing, self.literals, conformance_answers(), self.erased)
 
 /** What `holding_ancestors` answered of a closed type and a target, by `answer_key`, worked out from
  * one `Conformances`'s facts. Whether a type meets an impl's bounds asks the same of each of its type
@@ -12290,7 +12315,7 @@ private rebuilt(t: &Type, parts: Buf[&Type]) -> &Type = *t match
     _ -> t
 
 /** The conformances as the code being checked sees them. */
-private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, c.narrowing, c.literals, conformance_answers())
+private conformances(c: *Checker) -> Conformances = Conformances(c.classes, c.data, c.builtins, c.conditional, c.instances, c.core, c.bounds, c.generic, c.lowers, own_bounds_in_scope(c), gained_bounds(c), c.laid, c.narrowing, c.literals, conformance_answers(), false)
 
 // In an arm of a refined variant, a type parameter of the enclosing code that an equality in scope
 // equates with a bounded parameter of the variant has that parameter's bounds there: the value was
@@ -12335,8 +12360,9 @@ meets_bound(f: Conformances, x: &Type, bound: &Type) -> bool
             None -> return bound_met(f, x, bound, k)
         None -> return bound_met(f, x, bound, k)
     if f.answers.met.get(key) is Some(known) then return known
+    val unsettled = unsettled_reads
     val answer = bound_met(f, x, bound, k)
-    f.answers.met.put(key, answer)
+    if unsettled_reads == unsettled then f.answers.met.put(key, answer)
     answer
 
 /** `meets_bound` of `x` and the trait or class `k` that `bound` is an instance of, worked out. */
@@ -12370,7 +12396,7 @@ private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
                     val modifier = f.classes[bj].decl.modifier
                     if modifier == "open" || modifier == "abstract" || inherited_self_conformance(f, b, k) is Some(_) then continue
                 if bound_ancestor(f, b, k) is Some(up)
-                    if conforms(up, bound) then return true
+                    if states(f, up, bound) then return true
             false
         _ ->
             if names_core_trait(f.core, k, "Eq") || names_core_trait(f.core, k, "Hash") then return true
@@ -12382,14 +12408,14 @@ private bound_met(f: Conformances, x: &Type, bound: &Type, k: usize) -> bool
                 if *x is Int(_)
                     if f.core.trait_named("Integer") is Some(integer)
                         if ancestor_type(f.classes, f.data, own_class_type(f.classes[integer], integer), k) is Some(up)
-                            if conforms(up, bound) then return true
+                            if states(f, up, bound) then return true
                 for b in f.builtins
                     if builtin_covers(b.ty, x) && tuple_parts_hold(f, b.owner, b.params, x)
                         if ancestor_type(f.classes, f.data, stated_trait(b, x), k) is Some(up)
-                            if conforms(up, bound) then return true
+                            if states(f, up, bound) then return true
                 return false
             for up in holding_ancestors(f, x, k)
-                if conforms(up, bound) then return true
+                if states(f, up, bound) then return true
             false
 
 /** The root of `t` where it is a ranged or predicate type, by `narrowing`, over a data type or a class,
@@ -15707,8 +15733,9 @@ private holding_ancestor_from(f: Conformances, t: &Type, target: usize, own: boo
         Some(k) -> s"${if own then "o" else "i"} ${answer_key(k, target)}"
         None -> return holding_ancestor_worked(f, t, target, own)
     if f.answers.held.get(k) is Some(known) then return known
+    val unsettled = unsettled_reads
     val answer = holding_ancestor_worked(f, t, target, own)
-    f.answers.held.put(k, answer)
+    if unsettled_reads == unsettled then f.answers.held.put(k, answer)
     answer
 
 /** `holding_ancestor_from`, worked out. */
@@ -15748,8 +15775,9 @@ holding_ancestors(f: Conformances, t: &Type, target: usize) -> Buf[&Type]
     if key is Some(k)
         if f.answers.ancestors.get(answer_key(k, target)) is Some(known) then return copied_types(known)
     var out: Buf[&Type] = buf()
+    val unsettled = unsettled_reads
     collect_ancestors(f, t, target, &out, 0, true)
-    if key is Some(k) then f.answers.ancestors.put(answer_key(k, target), copied_types(out))
+    if key is Some(k) && unsettled_reads == unsettled then f.answers.ancestors.put(answer_key(k, target), copied_types(out))
     out
 
 // The key of the answer about the type keyed `of` and the target `target`.
@@ -21419,22 +21447,134 @@ private member_converts(c: *Checker, m: &Type, other: &Type) -> bool = converts_
 /** Whether a value of member `m` converts to member `other` of the same union: by subtyping, by boxing
  * into a trait `m` conforms to, or as a ranged, predicate or literal type converts to every type its
  * base converts to. A type still to be inferred converts to none: the union is brought to its normal
- * form again once it is known. */
+ * form again once it is known.
+ *
+ * Deciding it may make a union, an impl's trait argument, that asks another such question, or this one
+ * again. A conversion is one only where it is shown without itself, so the answers are the least ones
+ * that agree: every question met is first taken as no, and all are worked out again until none that was
+ * read as no turns out yes. That is the same answer whichever is asked first. */
 private converts_into(f: Conformances, m: &Type, other: &Type) -> bool
     if has_unknowns(m) || has_unknowns(other) || holds_error(m) || holds_error(other) then return false
-    // Deciding a conformance may make the union being decided. What is still being asked is not so by
-    // way of itself.
-    for q in converting
-        if same_type(q.0, m) && same_type(q.1, other) then return false
-    converting.push((m, other))
-    defer _ = converting.pop()
-    if into_member(f, m, other) || literal_subset(f.literals, m, other) then return true
-    *m match
-        Opaque(id, _, _, base) -> id < f.narrowing.len() && f.narrowing[id] && converts_into(f, base, other)
-        _ -> false
+    if conversions_asked > 0 then return conversion(f, m, other)
+    val unsettled = unsettled_reads
+    var answer = false
+    loop
+        conversion_round += 1
+        conversions_changed = false
+        answer = conversion(f, m, other)
+        if answer || !conversions_changed then break
+    conversions = buf()
+    unsettled_reads = unsettled
+    answer
 
-/** The questions `converts_into` is answering. */
-private var converting: Buf[(&Type, &Type)] = buf()
+/** `converts_into` in the round under way: the answer the round has, or worked out where it has none. */
+private conversion(f: Conformances, m: &Type, other: &Type) -> bool
+    var at = conversions.len()
+    for i in 0..<conversions.len()
+        if at == conversions.len() && same_type(conversions[i].from, m) && same_type(conversions[i].to, other) then at = i
+    if at == conversions.len()
+        val size = type_size(m, ConversionSize) + type_size(other, ConversionSize)
+        var growth = 0usize
+        for q in conversions
+            if q.open && q.size < size && q.growth >= growth && same_head(q.from, m) && same_head(q.to, other) then growth = q.growth + 1
+        if growth >= ConversionGrowth || conversions_asked >= ConversionDepth || at >= ConversionLimit
+            // The checker refuses a program that leads here, so lowering is never asked.
+            if f.erased then panic(s"whether `${type_name(m)}` converts to `${type_name(other)}` asks the same of ever larger types")
+            if growing_conversion is None then growing_conversion = Some((conversions[0].from, conversions[0].to, m))
+            unsettled_reads += 1
+            return false
+        conversions.push(Conversion(m, other, false, false, false, 0, false, size, growth))
+    elif conversions[at].settled then return conversions[at].answer
+    elif conversions[at].round == conversion_round
+        conversions[at].read = true
+        unsettled_reads += 1
+        return false
+    conversions[at].round = conversion_round
+    conversions[at].read = false
+    val before = unsettled_reads
+    conversions_asked += 1
+    conversions[at].open = true
+    val answer = into_member(f, m, other) || literal_subset(f.literals, m, other) || base_converts(f, m, other)
+    conversions_asked -= 1
+    conversions[at].open = false
+    // A yes shown while others are taken as no holds whatever they turn out to be.
+    if answer && conversions[at].read then conversions_changed = true
+    conversions[at].answer = answer
+    conversions[at].settled = answer || unsettled_reads == before
+    answer
+
+/** Whether `m` is a ranged or predicate type whose base converts to `other`. */
+private base_converts(f: Conformances, m: &Type, other: &Type) -> bool = *m match
+    Opaque(id, _, _, base) -> id < f.narrowing.len() && f.narrowing[id] && converts_into(f, base, other)
+    _ -> false
+
+/** A question of `converts_into` met while one is answered: its answer so far, whether that is final,
+ * whether it was read as no in the round it was last worked out in, and that round. `open` is whether it
+ * is being worked out, `size` how many types its two are made of, and `growth` how many smaller questions
+ * of the same two declarations, each larger than the one before, it was asked on the way to. */
+private struct Conversion
+    from: &Type
+    to: &Type
+    answer: bool
+    settled: bool
+    read: bool
+    round: usize
+    open: bool
+    size: usize
+    growth: usize
+
+/** How many times one question may lead to a larger one of the same two declarations. There are finitely
+ * many declarations and types of a size, so questions that never end grow so without end, and past this
+ * they are taken to: `growing_conversion`. The other three are how deep one question may lead to another,
+ * how many it may lead to, and up to where a type's size is counted. */
+private const ConversionGrowth: usize = 3
+private const ConversionDepth: usize = 64
+private const ConversionLimit: usize = 1024
+private const ConversionSize: usize = 5000
+
+/** The questions met on the way to the answer `converts_into` is working out. */
+private var conversions: Buf[Conversion] = buf()
+
+/** How many of them are being worked out, each on the way to the one before it. */
+private var conversions_asked: usize = 0
+
+/** The number of the round under way. */
+private var conversion_round: usize = 0
+
+/** Whether a question read as no in this round turned out yes. */
+private var conversions_changed: bool = false
+
+/** How many times an answer that was not final was read. What is worked out while this rises rests on
+ * such an answer, and is not remembered. */
+private var unsettled_reads: usize = 0
+
+/** The types of the first question of the check under way that led to ones of ever larger types, and the
+ * type that was too large. */
+private var growing_conversion: Option[(&Type, &Type, &Type)] = None
+
+/** Reports a union whose normal form is never settled, since whether one member converts to another asks
+ * the same of ever larger types, at the impl or class that states the conformance leading there. */
+private refuse_growing_conversion(c: *Checker)
+    val (from, to, grown) = growing_conversion match
+        Some(g) -> g
+        None -> return
+    val message = s"whether ${type_name_quoted(from)} converts to ${type_name_quoted(to)} asks the same of ever larger types, through the union in the trait's type arguments here, so the union is never settled; name a type there that does not grow"
+    for block in c.impls
+        if block.trait_type is Some(t)
+            if has_union(t) && same_head(block.target, grown)
+                c.note(block.unit, block.decl.target.span, message)
+                return
+    for x in c.instances
+        if has_union(x.trait_type) && same_head(x.ty, grown)
+            c.note(x.unit, x.span, message)
+            return
+    if *grown is Class(k, _, _)
+        c.note(c.classes[k].unit, c.classes[k].decl.name_span, message)
+        return
+    if *grown is Data(d, _, _)
+        c.note(c.data[d].unit, c.data[d].decl.span, message)
+        return
+    c.note(c.units.len() - 1, Span(0, 0), message)
 
 /** The check under way, whose declarations say which members of a union convert to others. */
 private var union_checker: Option[*Checker] = None
@@ -21444,7 +21584,7 @@ private var union_program: Option[Conformances] = None
 
 /** Has unions read the conformances of `program`, a finished one, until `forget_union_program`. */
 read_union_program(program: TProgram)
-    union_program = Some(Conformances(program.classes, program.data, program.builtins, program.conditional, program.instances, program.core, program.bounds, None, map(), None, buf(), program.laid, program.narrowing, program.literals, conformance_answers()))
+    union_program = Some(Conformances(program.classes, program.data, program.builtins, program.conditional, program.instances, program.core, program.bounds, None, map(), None, buf(), program.laid, program.narrowing, program.literals, conformance_answers(), true))
 
 /** Ends what `read_union_program` began. */
 forget_union_program()
