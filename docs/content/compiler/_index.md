@@ -888,7 +888,8 @@ four steps:
   to (slots whose address is only loaded and stored), the values loaded back from them, and both
   operands of a `select`. A group is kept as its fields when every reference in it comes from an
   `Alloc` in the function and every use reaches a field (an `Offset` used only as the address of a
-  load or store, or the object's own address for its first field), reads the descriptor, or
+  load or store or as the start of another such `Offset`, as each word of a union in a field is, or
+  the object's own address for its first field), reads the descriptor, or
   compares with null, and its `Alloc` is not of a handle, Sysl or C: a handle's finalizer gives
   back the reference it holds, and runs only when the collector frees the object, so a handle made
   and used up in one expression (`consume(newShared(1))`, `newObject(2)` discarded) stays an
@@ -914,14 +915,17 @@ four steps:
   that makes the lambda often calls it too. Where everything the called value can be was allocated in
   the function with one descriptor, the call becomes a direct call of the lambda's code, which LLVM
   can inline. The lambda itself stays an object.
-- **Fences.** A `fence release` is needed only where a store another thread could see has been
+- **Fences.** The `Publish` that ends the making of an object names the object, and goes when the
+  object is kept as its fields, since no thread can read a reference to it. It stays, though the
+  object goes, where a field of the object holds an array the function got from the runtime: the
+  library fills such an array and lets the fence of the object it wraps it in end the filling. Any
+  other `fence release` is needed only where a store another thread could see has been
   made since the last fence. A forward pass over each function's blocks drops every fence before
   which, since the function started or the last fence, there has been no store other than to a
   local slot or the context's caller site, no allocation, no atomic operation, no call through a
   table or a function value, no runtime entry point other than the quiet ones that store nothing,
   and no call of a function that may return with such a store unfenced (found for the whole program
-  at once). So the fence that ended the making of an object kept as its fields goes, and a fence
-  after a heap store that may be part of another object's making stays.
+  at once). So the fence of an object that stays in the heap always follows its last field.
 
 So `for x in xs` over a `Vector`, a `List`, an `ArraySeq` or a `Range` value keeps its iterator in
 slots, `val (q, r) = divmod(a, b)` makes no tuple once `divmod` is inlined, and a derived method's
@@ -1504,7 +1508,8 @@ a new array after `avin_rt_new_array` returns are published by the library: the 
 `array_publish`, which only the core library may declare, lowers to the same `fence release` and
 ends the fill in `Array.fill`, `Array.tabulate`, `Deque.toArray` and the growth of a buffer's or a
 deque's array. An array filled and then wrapped in a `Vector` is covered by the vector's
-constructor. A function that fills a new array and lets it escape ends the fill with `publish`.
+constructor, whose fence stays even where the vector itself is kept as its fields. A function that
+fills a new array and lets it escape ends the fill with `publish`.
 
 **Atomics.** `avin.threads.Atomic[T]` holds its value as its first field and declares `load`,
 `store`, `swap` and `compareAndSet` as the intrinsics `atomic_load`, `atomic_store`, `atomic_swap`

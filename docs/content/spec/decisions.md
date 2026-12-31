@@ -3935,7 +3935,8 @@ spelling is better, as each entry says.
   `Time(microsOfDay)`, `DateTime(date, time)`, `Zoned(dateTime, offset, zone)`,
   `Period(months, days)`); the makers check and the constructors take fields as given. A `Duration`
   and an `Instant` span a whole `long`, a `Date` a whole `int` of days, and what leaves a range traps.
-  *Why*: data types are unboxed values, and every field value of `Duration`, `Instant`, `Date` and
+  *Why*: a `data` value makes no object where it is used up in the code that makes it (one stored is
+  a reference to an object), and every field value of `Duration`, `Instant`, `Date` and
   `Period` is meaningful, so those constructors are total. *Alternatives*: one common range for every
   type (±290,000 years), cleaner to state, but enforceable only with constructors the module keeps
   to itself, which Avin does not have; classes with private state, boxed and with identity. A
@@ -22907,6 +22908,13 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   fits there, one that is a tuple breaking inside its parentheses. WHY: one layout for every union over lines, and the rule
   bindings have for the rest. ALTERNATIVES: join a union that would fit one line, which undoes a layout chosen for
   reading, as no other declaration's lines are joined; a break after each `|`.
+- **Proposed** (branch `data-inline`; [compiler](/compiler/)): **the fence that ends an object names the object and goes when the
+  object is kept as its fields, unless a field holds an array the function got from the runtime.** WHY: no thread can
+  read a reference to an object that is never in the heap, so its fence orders nothing, and each one kept is a barrier
+  in a loop's body. The exception is for the library, which fills a new array and lets the fence of the `ArraySeq` or
+  `Vector` it wraps it in end the filling: the array may still reach the heap when its wrapper does not. ALTERNATIVES:
+  the library ending every filling with `publish`, a second fence for every wrapper that does stay an object; working
+  out from the stores between them which object a fence ends, which leaves many in place.
 
 ## Open
 

@@ -2060,23 +2060,14 @@ private load_at(l: *Lowering, address: Operand, t: MirType) -> Operand
 private word_addresses(l: *Lowering, address: Operand, refs: bool) -> Buf[Operand]
     var out: Buf[Operand] = buf()
     out.push(address)
-    // A field's address is an offset of its object, and so is each word's: scalar replacement follows
-    // the offsets of an object, and none of another offset.
-    var base = address
-    var at = 0usize
-    if address is Value(v) && l.insts.len() > 0
-        if l.insts[l.insts.len() - 1] is Offset(d, object, bytes)
-            if d == v
-                base = object
-                at = bytes
     val bits = fresh(l, MPtr)
-    l.insts.push(Offset(bits, base, at + CellBitsOffset))
+    l.insts.push(Offset(bits, address, CellBitsOffset))
     out.push(Value(bits))
     if refs
         if address is GlobalAddress(g) then out.push(GlobalAddress(reference_word(l, g)))
         else
             val reference = fresh(l, MPtr)
-            l.insts.push(Offset(reference, base, at + CellReferenceOffset))
+            l.insts.push(Offset(reference, address, CellReferenceOffset))
             out.push(Value(reference))
     out
 
@@ -2095,7 +2086,7 @@ private cell_of_words(l: *Lowering, refs: bool, tag: Operand, bits: Operand, ref
     l.insts.push(Store(field_address(l, Value(cell), cell_tag()), tag))
     l.insts.push(Store(field_address(l, Value(cell), cell_bits()), bits))
     if reference is Some(r) then l.insts.push(Store(field_address(l, Value(cell), cell_reference()), r))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(cell)))
     Value(cell)
 
 // The fields are evaluated in order before the object is allocated, so a collection while
@@ -2118,7 +2109,7 @@ private construct(l: *Lowering, e: &TExpr, variant: usize, args: Buf[&TExpr], hi
     for i in 0..<values.len()
         if shape.fields[i] is Some(field)
             if values[i] is Some(v) then store_field(l, Value(object), field, v)
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Some(Value(object))
 
 /** The layout of the value `e` makes with variant `variant`: at the pack of the types it hides,
@@ -3225,7 +3216,7 @@ private box_value(l: *Lowering, given: &Type, value: Option[Operand]) -> Option[
     val object = fresh(l, MRef)
     l.insts.push(Alloc(object, value_box(l, t)))
     l.insts.push(Store(field_address(l, Value(object), FieldSlot(0, m)), v))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Some(Value(object))
 
 // A union with a scalar member is a tag and a payload. In the code lowering writes, such a value is a
@@ -3275,7 +3266,7 @@ private make_cell(l: *Lowering, t: &Type, tag: Operand, bits: Option[Operand], r
     if bits is Some(b) then l.insts.push(Store(field_address(l, Value(cell), cell_bits()), b))
     if refs
         if reference is Some(r) then l.insts.push(Store(field_address(l, Value(cell), cell_reference()), r))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(cell)))
     Value(cell)
 
 /** The 64 bits a value of the scalar type `m` is kept as in a union's cell. */
@@ -3706,7 +3697,7 @@ private option_object(l: *Lowering, t: &Type, pointer: Operand) -> Operand
     val object = fresh(l, MRef)
     l.insts.push(Alloc(object, variant.descriptor))
     if variant.fields[0] is Some(field) then l.insts.push(Store(field_address(l, Value(object), field), pointer))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     store(l, slot, Some(Value(object)))
     finish_into(l, Jump(join), join)
     load(l, slot).unwrap()
@@ -4076,7 +4067,7 @@ private generic_function_value(l: *Lowering, function: usize, class_id: usize) -
     l.insts.push(Alloc(object, shape.descriptor))
     for i in 0..<values.len()
         store_field(l, Value(object), shape.fields[i], values[i])
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Value(object)
 
 /** Where a closure of `function` keeps each value it captures, and its size in bytes; the places of
@@ -4168,7 +4159,7 @@ private function_value(l: *Lowering, function: usize, type_args: Buf[&Type]) -> 
     l.insts.push(Alloc(object, shape.descriptor))
     for i in 0..<values.len()
         store_field(l, Value(object), shape.fields[i], values[i])
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Value(object)
 
 // What a closure of `symbol` holds, read where it is made: each captured local's value, or its box,
@@ -5107,7 +5098,7 @@ private bind_local(l: *Lowering, x: usize, value: Option[Operand])
     val box = fresh(l, MRef)
     l.insts.push(Alloc(box, box_descriptor(l, t)))
     store_field(l, Value(box), FieldSlot(0, t), v)
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(box)))
     store(l, l.local_slots[x], Some(Value(box)))
 
 /** A type of the code being lowered, with the instance's type arguments substituted: the type a value
@@ -5451,8 +5442,10 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
             val result = lower_at(l, body, true)
             l.tail_calls = false
             if answering then l.insts.push(Store(CheckingWord, Value(checking)))
-            // A class's object is made by its constructor and complete when the constructor is.
-            if is_class_constructor(l.program, f.symbol) then l.insts.push(Publish)
+            // A class's object is made by its constructor and complete when the constructor is. One
+            // that never finishes answers no object, and its code ends before here.
+            if is_class_constructor(l.program, f.symbol)
+                if result is Some(object) then l.insts.push(Publish(object))
             l.exit_span = last_part(body).span
             finish(l, returning(l, result))
             if guaranteed then check_guarantees(l, f.contract)
@@ -6453,7 +6446,7 @@ private c_binding_body(l: *Lowering, symbol: FunctionSymbol, n: usize, p: CProto
         val object = fresh(l, MRef)
         l.insts.push(Alloc(object, layout(l, answered).variants[0].descriptor))
         c_call(l, Call(None, CFunction(callee, c_first_scalar(scalars), None), c_first_operand(Value(object), passed)), blocking, arrays, objects)
-        l.insts.push(Publish)
+        l.insts.push(Publish(Value(object)))
         first = Some(Value(object))
     elif *answered is Unit
         c_call(l, Call(None, CFunction(callee, scalars, None), passed), blocking, arrays, objects)
@@ -6998,7 +6991,7 @@ private c_struct_read_at(l: *Lowering, d: usize, base: Operand, offset: usize, w
     for j in 0..<values.len()
         if shape.fields[j] is Some(field)
             if values[j] is Some(v) then l.insts.push(Store(field_address(l, Value(object), field), v))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Value(object)
 
 /** A loop over the indices from zero up to a count, a `long`: the slot holding the index, the block
@@ -7178,7 +7171,7 @@ private c_array_copy_out(l: *Lowering, symbol: usize, j: usize, array: &Type, el
         l.insts.push(Load(x, c_element_address(l, pointer, each.index, size)))
         l.insts.push(Store(c_element_address(l, Value(elements), each.index, size), Value(x)))
     c_loop_end(l, each)
-    l.insts.push(Publish)
+    l.insts.push(Publish(made))
     var params: Buf[CScalar] = buf()
     params.push(CAddress)
     var args: Buf[Operand] = buf()
@@ -7249,9 +7242,9 @@ private c_view_made(l: *Lowering, lent: CViewLender, m: CMemoryForm, pointer: Op
     lent.lender match
         Some(lender) ->
             l.insts.push(Store(field_address(l, v, FieldSlot(CMemoryLender, MRef)), lender))
-            l.insts.push(Publish)
+            l.insts.push(Publish(v))
             l.insts.push(Store(field_address(l, lender, FieldSlot(CHandleLent, MRef)), v))
-        None -> l.insts.push(Publish)
+        None -> l.insts.push(Publish(v))
     v
 
 // Closes the view `view`, unless it is null: what lent it has ended, and C may free the memory. One
@@ -7298,7 +7291,7 @@ private c_assemble(l: *Lowering, t: &Type, values: Buf[Option[Operand]]) -> Opti
     for i in 0..<values.len()
         if shape.fields[i] is Some(field)
             if values[i] is Some(v) then store_field(l, Value(object), field, v)
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Some(Value(object))
 
 /** A handle C answered: the Avin value, perhaps an `Option`, and the object, null for `None`. */
@@ -7752,7 +7745,7 @@ private c_handle_object(l: *Lowering, pointer: Operand, k: usize) -> Operand
     val mine = fresh(l, MInt(64))
     l.insts.push(Load(mine, OwnerWord))
     l.insts.push(Store(field_address(l, Value(object), FieldSlot(CHandleOwner, MInt(64))), Value(mine)))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Value(object)
 
 // The parameter of the call `keeps:` or `consumes:` names `name`: `self`, the receiver, or one of
@@ -8165,7 +8158,7 @@ private c_keep_object(l: *Lowering, holder: Operand, kept: Operand)
     l.insts.push(Alloc(cell, shape.descriptor))
     l.insts.push(Store(field_address(l, Value(cell), shape.fields[0].unwrap()), kept))
     l.insts.push(Store(field_address(l, Value(cell), shape.fields[1].unwrap()), Value(rest)))
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(cell)))
     l.insts.push(Store(field_address(l, holder, FieldSlot(CHandleKept, MRef)), Value(cell)))
 
 // Starts code that runs only where `object` is not null, which only an `optional` handle may be: the
@@ -8197,7 +8190,7 @@ private variant_object(l: *Lowering, t: &Type, name: string, value: Option[Opera
     if value is Some(x)
         if shape.fields.len() > 0
             if shape.fields[0] is Some(field) then store_field(l, Value(object), field, x)
-    l.insts.push(Publish)
+    l.insts.push(Publish(Value(object)))
     Value(object)
 
 // The name of a binding's parameter `i` as a trap names it: the name it was declared with, or its
@@ -8874,7 +8867,7 @@ private array_operation(l: *Lowering, name: string, array: &Type, args: Buf[Oper
     // The end of filling an array the library made: every element store before it is visible to
     // another thread no later than any store that hands the array over.
     if name == "array_publish"
-        l.insts.push(Publish)
+        l.insts.push(Publish(a))
         return None
     // Every other operation reads or writes the array, so it checks that the array was not moved
     // away: an element's bounds check does it in passing (below), and the rest read the length word
@@ -11303,7 +11296,7 @@ private lower_invariant(l: *Lowering, receiver: &TExpr, left: string)
     var site: Operand = NullAddress
     if left == ""
         // The object is complete, and a clause may hand it to another thread.
-        l.insts.push(Publish)
+        l.insts.push(Publish(object))
         site = load(l, l.contract_caller).unwrap_or(NullAddress)
     else site = TrapSiteAddress(trap_site(l, left, l.here))
     val check = generated(l, kind, if kind == AnyInvariants then AnyType else t)
@@ -12482,7 +12475,9 @@ private write_inst(l: *Lowering, w: *EntryWriter, inst: Inst) -> bool
         Keep(values) ->
             w.word("kp")
             return write_operands(l, w, values)
-        Publish -> w.word("pu")
+        Publish(object) ->
+            w.word("pu")
+            return write_operand(l, w, object)
         Rare -> w.word("ra")
         Locate(at, _, _) ->
             // Kept counted from the start of the declaration the instance belongs to, as a trap
@@ -12569,7 +12564,7 @@ private read_inst(l: *Lowering, r: *EntryReader) -> Option[Inst]
             val result = if has == "+" then Some(read_scalar(r)?) else None
             callee = Some(CFunction(symbol, params, result))
         return Some(Call(dest, callee?, read_operands(l, r)?))
-    if tag == "pu" then return Some(Publish)
+    if tag == "pu" then return Some(Publish(read_operand(l, r, true)?))
     if tag == "ra" then return Some(Rare)
     if tag == "kp" then return Some(Keep(read_operands(l, r)?))
     if tag == "lo"

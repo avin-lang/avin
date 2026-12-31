@@ -30,9 +30,11 @@ import sysl.buf.{Buf, buf}
 // - Closures. A call of a lambda the function makes is by now often in the function too, reading the
 //   lambda from a slot that held a field; it becomes a direct call of the lambda's code (see
 //   `direct_closure_calls`).
-// - Fences. A fence that ends the making of an object is needed only if a store another thread could
-//   see was made since the last fence. Where the object it ended is now fields, and nothing else was
-//   stored to shared memory since, the fence goes.
+// - Fences. A fence that ends the making of an object names it, and goes with an object kept as its
+//   fields, which no other thread can ever read. One case keeps it: a field holds an array the
+//   function got from the runtime, which it may have filled since, leaving the fence that ends the
+//   object to end the filling too. Any other fence is needed only if a store another thread could see
+//   was made since the last fence, and goes where none was.
 
 /** The most instructions, terminators included, a function may have and still be inlined. */
 const MaxInlineSize: usize = 80
@@ -72,6 +74,9 @@ private const Described: u32 = 512
  * each returning the visitor, is inlined call by call, and where the chains of several branches meet
  * in one result, the branch finished first does not stop the others. */
 private const Passing: u32 = 1024
+/** A reference of the group is an array the runtime made for this function, whose elements the
+ * function may have stored since. */
+private const Filled: u32 = 2048
 
 /** What the whole program shows of each function: whether it may be inlined, whether what it
  * returns is always an object it made, whether it returns only parameters it is handed, and for each
@@ -138,7 +143,7 @@ private read_summaries(before: Buf[MirFunction], after: Buf[MirFunction], i: usi
     var fences = false
     for block in after[i].blocks
         for inst in block.insts
-            if inst is Publish then fences = true
+            if inst is Publish(_) then fences = true
     var out = ""
     for g in read
         var row = ""
@@ -378,6 +383,11 @@ private analyze(f: MirFunction, s: Summary) -> Analysis
                     if grouped(value_group, base) is Some(g)
                         field_group[d] = Some(g)
                         field_offset[d] = bytes
+                    // A union in a field has each of its words at an offset of the field's address.
+                    elif grouped(field_group, base) is Some(g)
+                        if base is Value(b)
+                            field_group[d] = Some(g)
+                            field_offset[d] = field_offset[b] + bytes
                 Store(SlotAddress(x), v) ->
                     if slot_group[x] is Some(g)
                         if grouped(value_group, v) is None then mark(&flags, Some(g), Foreign)
@@ -398,6 +408,9 @@ private analyze(f: MirFunction, s: Summary) -> Analysis
                     if slot_group[x] is None then mark(&flags, Some(g), Foreign)
                 Select(_, _, yes, no) ->
                     if grouped(value_group, yes) is None || grouped(value_group, no) is None then mark(&flags, Some(g), Foreign)
+                Call(_, Runtime(symbol, _), _) ->
+                    mark(&flags, Some(g), Foreign)
+                    if symbol == "avin_rt_new_array" || symbol == "avin_rt_array_slice" then mark(&flags, Some(g), Filled)
                 _ -> mark(&flags, Some(g), Foreign)
     // How each group's references are used.
     var accesses: Buf[Access] = buf()
@@ -409,8 +422,8 @@ private analyze(f: MirFunction, s: Summary) -> Analysis
                 Load(_, SlotAddress(_)) -> ()
                 Select(d, _, _, _) ->
                     if value_group[d] is None then escape_operands(&flags, value_group, field_group, inst)
-                Offset(_, base, _) ->
-                    if grouped(value_group, base) is None then escape_operands(&flags, value_group, field_group, inst)
+                Offset(d, _, _) ->
+                    if field_group[d] is None then escape_operands(&flags, value_group, field_group, inst)
                 Load(d, address) ->
                     if field_of(value_group, field_group, field_offset, address) is Some(at)
                         accesses.push(Access(at.group, at.offset, f.value_types[d]))
@@ -566,7 +579,7 @@ map_inst(r: Remap, inst: Inst) -> Inst
         Alloc(dest, descriptor) -> Alloc(v + dest, descriptor)
         StackObject(dest, descriptor) -> StackObject(v + dest, descriptor)
         Keep(values) -> Keep(map_operands(r, values))
-        Publish -> Publish
+        Publish(object) -> Publish(map_operand(r, object))
         Rare -> Rare
         AtomicLoad(dest, address) -> AtomicLoad(v + dest, map_operand(r, address))
         AtomicStore(address, value) -> AtomicStore(map_operand(r, address), map_operand(r, value))
@@ -791,20 +804,21 @@ private replace_objects(f: MirFunction, descriptors: Buf[Descriptor], finalized:
                     if valid_group(a, valid, left) is Some(_) || valid_group(a, valid, right) is Some(_)
                         subst[dest] = Some(ConstBool(op is CmpNe))
                 _ -> ()
+    // The groups whose fence stays: a field holds an array the function may have filled.
+    var fenced: Buf[bool] = buf()
+    for _ in 0..<groups do fenced.push(false)
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Store(address, value)
+                if grouped(a.value_group, value) is Some(held) && (a.flags[held] & Filled) != 0u32
+                    if field_of(a.value_group, a.field_group, a.field_offset, address) is Some(at) then fenced[at.group] = true
     val r = Remap(0, 0, 0, 0, buf(), subst)
     var blocks: Buf[MirBlock] = buf()
     for block in f.blocks
         var insts: Buf[Inst] = buf()
-        // Whether the next fence of the block ends the making of an object now kept as its fields, and
-        // of nothing else: the object was made in this block, and nothing since stored to the heap.
-        var ends_fields = false
         for inst in block.insts
-            if inst is Publish && ends_fields
-                ends_fields = false
-                continue
             inst match
                 Alloc(d, descriptor) ->
-                    ends_fields = valid_group(a, valid, Value(d)) is Some(_)
                     if valid_group(a, valid, Value(d)) is Some(g)
                         for fs in kept
                             if fs.group == g then insts.push(Store(SlotAddress(fs.slot), zero_of(fs.ty)))
@@ -821,8 +835,11 @@ private replace_objects(f: MirFunction, descriptors: Buf[Descriptor], finalized:
                     if valid_group(a, valid, Value(d)) is Some(_) then continue
                 Select(d, _, _, _) ->
                     if valid_group(a, valid, Value(d)) is Some(_) then continue
-                Offset(_, base, _) ->
-                    if valid_group(a, valid, base) is Some(_) then continue
+                Offset(d, _, _) ->
+                    if a.field_group[d] is Some(g) && valid[g] then continue
+                Publish(object) ->
+                    if valid_group(a, valid, object) is Some(g)
+                        if !fenced[g] then continue
                 Load(d, address) ->
                     if valid_field(a, valid, kept, address) is Some(x)
                         insts.push(Load(d, SlotAddress(x)))
@@ -831,8 +848,6 @@ private replace_objects(f: MirFunction, descriptors: Buf[Descriptor], finalized:
                     if valid_field(a, valid, kept, address) is Some(x)
                         insts.push(Store(SlotAddress(x), map_operand(r, value)))
                         continue
-                    if !(address is SlotAddress(_)) then ends_fields = false
-                Call(_, _, _) -> ends_fields = false
                 DescriptorOf(dest, object) ->
                     if valid_group(a, valid, object) is Some(g)
                         if descriptor_slot[g] is Some(x) then insts.push(Load(dest, SlotAddress(x)))
@@ -1006,7 +1021,7 @@ private runtime_stores(symbol: string) -> bool
 /** Whether, after `inst`, a store another thread could see may have been made since the last fence,
  * given whether one may have been before it. */
 private dirty_after(inst: Inst, before: bool, exits: Buf[bool]) -> bool = inst match
-    Publish -> false
+    Publish(_) -> false
     Store(SlotAddress(_), _) -> before
     Store(CallerSite, _) -> before
     Store(CheckingWord, _) -> before
@@ -1050,7 +1065,7 @@ private remove_fences(functions: Buf[MirFunction], exits: Buf[bool]) -> Buf[MirF
         var fences = false
         for block in f.blocks
             for inst in block.insts
-                if inst is Publish then fences = true
+                if inst is Publish(_) then fences = true
         if !fences
             out.push(f)
             continue
@@ -1060,7 +1075,7 @@ private remove_fences(functions: Buf[MirFunction], exits: Buf[bool]) -> Buf[MirF
             var state = entry[b]
             var insts: Buf[Inst] = buf()
             for inst in f.blocks[b].insts
-                if !(inst is Publish && !state) then insts.push(inst)
+                if !(inst is Publish(_) && !state) then insts.push(inst)
                 state = dirty_after(inst, state, exits)
             blocks.push(MirBlock(insts, f.blocks[b].term))
         out.push(MirFunction(f.symbol, f.signature, f.value_types, f.slots, blocks))

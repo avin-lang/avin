@@ -33,7 +33,7 @@ private made(text: string, name: string) -> Made
         for inst in block.insts
             inst match
                 Alloc(_, _) -> allocations = allocations + 1
-                Publish -> fences = fences + 1
+                Publish(_) -> fences = fences + 1
                 Call(_, Direct(g), _) -> calls = calls + program.functions[g].symbol + ";"
                 _ -> ()
     Made(allocations, fences, calls)
@@ -166,3 +166,144 @@ unknown_function_value_stays_indirect()
     val handed = value_calls("use(f: (int) -> int) -> int = f(1)\n\nmain()\n    println(use(x -> x + 1))\n", "use")
     assert_eq(handed.entries, 1)
     assert_eq(handed.lambdas, "")
+
+// ---- Tuples of unions
+
+/** A union of two scalars and a class, and a class holding a tuple of two of them. */
+private const Unions: string = "class Obj(var n: long)\n\ntype Value = long | real | Obj\n\nclass Pair(var t: (Value, Value))\n\n"
+
+/** Checks that `name` makes `objects` objects, each ended by a fence naming it, and no other fence. */
+private keeps(text: string, name: string, objects: int)
+    val m = made(text, name)
+    assert_eq(m.allocations, objects, name)
+    assert_eq(m.fences, objects, name)
+    assert_eq(own_fences(text, name), objects, name)
+
+/** How many of the allocations left in `name` have a fence that names the object. */
+private own_fences(text: string, name: string) -> int
+    val f = function_of(lowered(text), name)
+    var n = 0
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Alloc(d, _)
+                if fenced_value(f, d) then n = n + 1
+    n
+
+private fenced_value(f: MirFunction, object: usize) -> bool
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Publish(Value(v))
+                if v == object then return true
+    false
+
+@test("a tuple of unions matched where it is made is its fields, whatever is beside a union in it")
+union_tuples_are_fields()
+    val text = Unions + "add(a: Value, b: Value) -> Value = (a, b) match\n    (x: long, y: long) -> x + y\n    (x: real, y: real) -> x + y\n    _ -> a\n\nthree(a: Value, b: Value, c: Value) -> long = (a, b, c) match\n    (x: long, y: long, z: long) -> x + y + z\n    (x: Obj, _, _) -> x.n\n    _ -> 0\n\nbeside(a: Value, o: Obj, s: string) -> long = (a, o, s) match\n    (x: long, k, \"one\") -> x + k.n\n    (_, k, t) -> k.n + long(t.byteLength)\n\nguarded(a: Value, b: Value) -> long = (a, b) match\n    (x: long, y: long) if x > y -> x - y\n    (x: long, y: long) -> y - x\n    _ -> -1\n\nl(n: int) -> Value = long(n)\n\nmain()\n    println(add(l(1), l(2)))\n    println(three(l(1), l(2), l(3)))\n    println(beside(l(1), Obj(2), \"one\"))\n    println(guarded(l(5), l(3)))\n"
+    for name in ["add", "three", "beside", "guarded"] do keeps(text, name, 0)
+
+@test("a tuple of unions of scalars alone, and one of options, is its fields")
+scalar_union_and_option_tuples_are_fields()
+    val text = "type Num = long | real\n\nscalars(a: Num, b: Num) -> long = (a, b) match\n    (x: long, y: long) -> x + y\n    (x: real, y: real) -> long(x + y)\n    _ -> -1\n\noptions(a: Option[int], b: Option[int]) -> int = (a, b) match\n    (Some(x), Some(y)) -> x + y\n    (Some(x), None) -> x\n    _ -> 0\n\nn(k: int) -> Num = long(k)\n\nmain()\n    println(scalars(n(1), n(2)))\n    println(options(Some(1), None))\n"
+    keeps(text, "scalars", 0)
+    keeps(text, "options", 0)
+
+@test("a tuple of unions an arm binds whole and stores is made, with its fence")
+bound_union_tuple_is_made()
+    val text = Unions + "whole(a: Value, b: Value, h: Pair) -> long = (a, b) match\n    (x: long, y: long) -> x + y\n    t ->\n        h.t = t\n        -1\n\nl(n: int) -> Value = long(n)\n\nmain()\n    println(whole(l(1), l(2), Pair((l(3), l(4)))))\n"
+    keeps(text, "whole", 1)
+
+@test("a tuple inside a tuple of unions is stored in it, so the inner one alone is made, with its fence")
+nested_union_tuple_keeps_the_inner()
+    val text = Unions + "nested(a: Value, b: Value, c: Value) -> long = ((a, b), c) match\n    ((x: long, y: long), z: long) -> x + y * z\n    _ -> 0\n\nl(n: int) -> Value = long(n)\n\nmain()\n    println(nested(l(1), l(2), l(3)))\n"
+    keeps(text, "nested", 1)
+
+// ---- Fences
+
+@test("the fence of an object kept as its fields goes though another object was stored to the heap before it")
+fence_goes_after_a_heap_store()
+    val text = Point + "change(h: Holder, k: int) -> int\n    h.p = Pt(k, k)\n    val q = Pt(k, k + 1)\n    q.x + q.y\n\nafter(c: Cell, k: int) -> int\n    c.value = k\n    val q = Pt(k, k + 1)\n    q.x + q.y\n\nmain()\n    println(change(Holder(Pt(0, 0)), 1) + after(Cell(1), 2))\n"
+    keeps(text, "change", 1)
+    keeps(text, "after", 0)
+
+@test("an object that may reach the heap on any path is made on every path, with its fence")
+object_on_some_path_keeps_its_fence()
+    val text = Point + "either(c: bool, h: Holder, k: int) -> int\n    val p = if c then h.p else Pt(k, k)\n    p.x + p.y\n\none(c: bool, h: Holder, k: int) -> int\n    val p = Pt(k, k + 1)\n    if c then h.p = p\n    p.x + p.y\n\nchosen(c: bool, k: int) -> Pt\n    val p = Pt(k, k)\n    val q = Pt(k, k + 1)\n    if c then p else q\n\nmain()\n    val h = Holder(Pt(0, 0))\n    println(either(true, h, 1) + one(true, h, 1) + chosen(true, 1).x)\n"
+    keeps(text, "either", 1)
+    keeps(text, "one", 1)
+    keeps(text, "chosen", 2)
+
+@test("an object stored in one kept as its fields, in an array or in a module-level value keeps its fence")
+stored_objects_keep_their_fences()
+    val text = Point + "inside(k: int) -> int\n    val t = (Pt(k, k), k)\n    t.0.x + t.1\n\nelement(a: Array[Pt], k: int) = a(0) = Pt(k, k)\n\nvar last = Pt(0, 0)\n\nglobal(k: int) = last = Pt(k, k)\n\nmain()\n    println(inside(1))\n    element(Array.fill(1, Pt(0, 0)), 2)\n    global(3)\n"
+    keeps(text, "inside", 1)
+    keeps(text, "element", 1)
+    keeps(text, "global", 1)
+
+@test("an object passed to a call that keeps it, or captured by a lambda, keeps its fence, and so does the lambda")
+passed_and_captured_objects_keep_their_fences()
+    val text = Point + "keep(p: Pt) = sink = p\n\npass(k: int) -> int\n    val p = Pt(k, k)\n    keep(p)\n    p.x\n\ncapture(k: int) -> (int) -> int\n    val p = Pt(k, k)\n    x -> x + p.x\n\nmain()\n    println(pass(1) + capture(1)(2))\n"
+    keeps(text, "pass", 1)
+    keeps(text, "capture", 2)
+
+@test("an object sent to a thread, through a channel or to an actor keeps its fence")
+sent_objects_keep_their_fences()
+    val text = "import avin.threads.{spawn, Channel}\nimport avin.actors.ActorRef\n\ndata Pt(x: int, y: int)\n\nthread(k: int) -> int\n    val p = Pt(k, k)\n    spawn(() -> p.x).join()\n\nchannel(ch: Channel[Pt], k: int) = ch.send(Pt(k, k))\n\npost(to: ActorRef[Pt], k: int) = to.tell(Pt(k, k))\n\nmain()\n    println(thread(1))\n    channel(Channel[Pt](1), 2)\n    val f: (ActorRef[Pt], int) -> unit = post\n"
+    // The value and the lambda the thread runs.
+    keeps(text, "thread", 2)
+    keeps(text, "channel", 1)
+    keeps(text, "post", 1)
+
+/** What scalar replacement makes of a function that stores into `held`, an array it gets as `array`
+ * says, wraps it in an object of one field, reads it back from there and stores it in its parameter's
+ * object: the fences left, and the allocations. */
+private wrapped_array(array: Inst) -> Made
+    var refs: Buf[usize] = buf()
+    refs.push(0)
+    var descriptors: Buf[Descriptor] = buf()
+    descriptors.push(Descriptor("Wrapper", 0, 8, refs, false, buf(), 0, Fields, None))
+    // v0 the object stored into, v1 the array, v2 its first element's address, v3 the wrapper, v4 its
+    // field's address, v5 the array read back, v6 the address it is stored at.
+    var insts: Buf[Inst] = buf()
+    insts.push(array)
+    insts.push(Offset(2, Value(1), 8))
+    insts.push(Store(Value(2), Value(0)))
+    insts.push(Alloc(3, 0))
+    insts.push(Offset(4, Value(3), 0))
+    insts.push(Store(Value(4), Value(1)))
+    insts.push(Publish(Value(3)))
+    insts.push(Load(5, Value(4)))
+    insts.push(Offset(6, Value(0), 0))
+    insts.push(Store(Value(6), Value(5)))
+    var blocks: Buf[MirBlock] = buf()
+    blocks.push(MirBlock(insts, Return(None)))
+    var params: Buf[MirType] = buf()
+    params.push(MRef)
+    var values: Buf[MirType] = buf()
+    for t in [MRef, MRef, MPtr, MRef, MPtr, MRef, MPtr] do values.push(t)
+    var functions: Buf[MirFunction] = buf()
+    functions.push(MirFunction("wrap", mir_signature(params, None), values, buf(), blocks))
+    var finalized: Buf[bool] = buf()
+    finalized.push(false)
+    var facts: Buf[ScalarFacts] = buf()
+    var allocations = 0
+    var fences = 0
+    for block in scalar_replace(functions, descriptors, finalized, &facts)[0].blocks
+        for inst in block.insts
+            if inst is Alloc(_, _) then allocations = allocations + 1
+            if inst is Publish(_) then fences = fences + 1
+    Made(allocations, fences, "")
+
+/** A call of the runtime's `symbol` giving v1. */
+private runtime_array(symbol: string) -> Inst
+    Call(Some(1usize), Runtime(symbol, mir_signature(buf(), Some(MRef))), buf())
+
+@test("an object kept as its fields leaves its fence where it holds an array the function filled")
+filled_array_keeps_the_fence()
+    for symbol in ["avin_rt_new_array", "avin_rt_array_slice"]
+        val m = wrapped_array(runtime_array(symbol))
+        assert_eq(m.allocations, 0)
+        assert_eq(m.fences, 1)
+    // An array read from an object is whole already.
+    val read = wrapped_array(Load(1, Value(0)))
+    assert_eq(read.allocations, 0)
+    assert_eq(read.fences, 0)
