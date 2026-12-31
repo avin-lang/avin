@@ -948,8 +948,14 @@ of its returns reads the parts out of the tuple, which scalar replacement then k
 a call in its tail position of a function yielding a tuple of the same words calls that function's
 copy and hands its words on. A caller that keeps the tuple calls `f`, which still makes it.
 
-**Unions with a scalar member.** `concrete` erases a union of references to `Any`, as which it is
-laid out, and keeps a union with a scalar member, whose words are a 32-bit tag, 64 bits for a scalar
+**Unions of references.** `concrete` gives the type a value is laid out as (`laid_out_as`): `Any` for a
+union of references, and any other type as it is. A union inside a type, a type argument or a tuple's
+part, is kept, so a `Box[Dog | Cat]` has a descriptor, a method table and a type record of its own,
+worked out from what a `Box[Dog | Cat]` conforms to, and an instance of a generic function at the union
+is one of its own too. Its record compares as `Box[Any]`'s (`compared_as`), so two such values are equal
+as two `Any`s by what they hold.
+
+**Unions with a scalar member.** `concrete` keeps a union with a scalar member, whose words are a 32-bit tag, 64 bits for a scalar
 member and, where a member is a reference, the reference (`union_scalars` numbers the scalar members
 from 1 by their type keys; tag 0 is a reference). Lowering keeps such a value as a reference to its
 cell, an object of those words made once and only read, so every operation is written once, on the
@@ -986,7 +992,7 @@ receiver too, keeping it a variable so `dispatch` sees the union and renders it 
 A tuple type pattern is tested by the tuple's record: each record of a type kept as a reference to
 an object lists `Any`'s record first among the ancestors a tuple's part is seen through, so a
 `(string, int)` is an `(Any, int)`, and a tuple type with an `Any` part is never tested by its record
-alone. A part naming a union of references, erased to `Any` in the record, is then tested on the
+alone. A part naming a union of references is tested as an `Any` part, which any object is, and then on the
 object the tuple holds there (`union_part_tests`).
 
 A method with type parameters of its own, a trait's or an overridable class method, holds a

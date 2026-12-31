@@ -143,6 +143,30 @@ union_order_edit_gives_a_clean_text()
     assert_eq(cached(files, cache).llvm, clean(files))
     assert(first.llvm.contains("Holder[int | string]") && !first.llvm.contains("Holder[string | int]"))
 
+private const UnionExtra: string = "module extra\n\ntrait Tag\n  tag() -> string\n\ndata D(a: int)\n\ndata E(a: int)\n\ndata F(a: int)\n\nimpl Tag for D\n  tag() -> string = \"d\"\n\nimpl Tag for E\n  tag() -> string = \"e\"\n\ndata Box[+A](a: A)\n\nimpl[A: Tag] Tag for Box[A]\n  tag() -> string = \"box \" + self.a.tag()\n\ndata Pair[A](a: A)\n\nimpl Tag for Pair[D | E]\n  tag() -> string = \"de\"\n\nimpl Tag for Pair[E | F]\n  tag() -> string = \"ef\"\n"
+
+private const UnionMain: string = "import extra.{D, E, F, Tag, Box, Pair}\n\nshow(t: Tag) = println(t.tag())\n\nmade[T](x: T) -> Box[T] = Box(x)\n\ntested(x: Any) -> bool = x is (_: Pair[D | E])\n\nmain()\n  val e: E | F = E(1)\n  val b: Box[D | E] = Box(E(1))\n  show(b)\n  show(made[D | E](D(1)))\n  println(tested(Pair[E | F](e)))\n  show(Pair[E | F](e))\n  show(Pair[D | E](E(1)))\n"
+
+@test("a type at a union of references has its own table and record: a warm build's text is a clean build's, and an impl moved to another union lowers what makes a value of either")
+union_arguments_cached()
+    val dir = make_temp_dir("avin-ic").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, UnionMain, Geo, UnionExtra)
+    val first = cached(files, dir + "/cache")
+    assert_eq(first.llvm, clean(files))
+    val warm = cached(files, dir + "/cache")
+    assert_eq(lowered_of(warm).fresh.len(), 0)
+    assert_eq(warm.llvm, clean(files))
+    val edits = [
+        (edited(UnionMain, "made[D | E]", "made[E | D]"), UnionExtra),
+        (edited(UnionMain, "Box[D | E] = Box", "Box[E | string | D] = Box").replace_all("show(b)", "println(b)"), UnionExtra),
+        (edited(UnionMain, "_: Pair[D | E]", "_: Pair[E | F]"), UnionExtra),
+        (UnionMain, edited(UnionExtra, "\"ef\"", "\"fe\"")),
+        (edited(UnionMain, "  show(Pair[D | E](E(1)))\n", ""), edited(UnionExtra, "impl Tag for Pair[D | E]", "impl Tag for Pair[D | F]"))]
+    for (main, extra) in edits
+        val changed = program_of(dir, main, Geo, extra)
+        assert_eq(cached(changed, dir + "/cache").llvm, clean(changed))
+
 @test("a default argument changed lowers what reads it and none of the other module's functions")
 default_argument_edit_lowers_callers()
     val fresh = edit_lowers(Main, edited(Geo, "by: int = 2", "by: int = 3"), Extra)

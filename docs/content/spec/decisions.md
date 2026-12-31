@@ -22877,6 +22877,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   program first writes each value in (moved by an edit to unrelated code); always from the least (a
   schema's `enum` would lose the author's order).
 
+- Proposed 2026-12-30 (built on branch `box-union`; [representation](/spec/unions/#representation)): **an object made
+  at a union of references keeps the union in its type**: a `Box[Dog | Cat]` is laid out as a `Box[Any]` and has a
+  descriptor, a method table and a type record of its own, so it does what the impls say of its type and a type
+  pattern tells it from a `Box[Bird]`. Equality and hashing still take the two as one type. WHY: two unions at one
+  type may have impls that answer differently, so no one table is right for both, and an object seen through a trait
+  or an `Any` has only its descriptor to say what it is. Keeping every union leaves nothing to decide, and the
+  instance cache's keys, which name types, need no more. ALTERNATIVES: keep a union only where a conformance depends
+  on it (fewer descriptors, but the choice reads every impl of the program, so an impl added in one module would
+  change the objects another makes, and a type pattern would still not tell the rest apart); fill the one table of
+  `Box[Any]` from the unions laid out as it is (wrong where two disagree).
+
 ## Open
 
 - Whether a `data` type's variant fields are held to the exposure rule. A data type whose field is

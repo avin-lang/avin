@@ -702,6 +702,11 @@ same at `-O0` and `-O2`:
   allocates nothing; neither does passing the union, returning it, matching it, comparing it with
   `==`, hashing it or showing it, each of which reads the tag. Seen as an `Any` or as a trait, a
   scalar member is boxed there, as any scalar is.
+- **A type at a union is a type of its own, however its values are laid out.** A `Box[Dog | Cat]` and a
+  `Box[Any]` hold the same words, and each object keeps the type it was made as: what a value of it does
+  when seen as a trait is what the impls say of a `Box[Dog | Cat]`, a type pattern on an `Any` tells it
+  from a `Box[Bird]` and, where the parameter is invariant, from a `Box[Any]`, and a `Box[Dog]` seen as
+  a `Box[Dog | Cat]` stays a `Box[Dog]`. `==`, the hash and a map's keys compare the two as one type.
 - The tag numbering is fixed by the normal form, not by the order written, so `int | string` and
   `string | int` are one layout. A ranged or predicate member is numbered as its base would be, so
   `Percent | long` and `int | long` are one layout too.
