@@ -1,0 +1,216 @@
+module dev.avinlang.compiler
+
+import sh.sysl.hocon.{Value, parse as parse_hocon}
+import sh.sysl.parsing.{error, source_of}
+import sysl.buf.{Buf, buf}
+import sysl.fs.{cache_dir, canonicalize, read_text}
+import sysl.path.{is_absolute, normalize}
+
+// The C libraries a program's Sysl packages need, linked by the rules its packages' own C libraries
+// are (`linked_flags`): the program's default, its command line, and its `c-linking`, which names one
+// by its `pkg-config` module.
+
+/** The library `name` a Sysl package needs, a `pkg-config` module's or a `-l` name, as a C library
+ * linked as `linking` links it. No package of the program names it, so its `package` is empty. */
+sysl_library(linking: ProgramLinking, name: string) -> CLibrary
+    val way = linked_way(linking, name, "")
+    var library = c_library("", name, Some(name), buf(), buf(), "", way.statically)
+    library.linked_why = way.why
+    library.static_system = linking.chosen.static_system
+    library.system_search = linking.system_search
+    library
+
+/** The linker flags for the libraries `needs`, the text of a `link_needs_file`, lists, as `linking`
+ * links them: what `pkg-config` answers for each module, its libraries' archives in place of their
+ * names where it is linked statically, and `-l` for each library named directly that no module
+ * answers for and the C runtime does not carry. `before` are the flags the program's packages' C
+ * libraries are linked by, which come first: an archive among them is not given again. Each name of
+ * the program's `static-system` met is added to `used`. A library the program would link both from
+ * its archive and dynamically is an error (`linked_both_ways`). */
+sysl_link_flags(tc: Toolchain, needs: string, linking: ProgramLinking, before: Buf[string], used: *Buf[string]) -> Result[Buf[string], string]
+    var flags: Buf[string] = buf()
+    var modules: Buf[string] = buf()
+    var names: Buf[string] = buf()
+    for text in needs.split("\n")
+        if text.starts_with("lib ")
+            names.push(text["lib ".bytes.len..])
+        elif text.starts_with("pkg ")
+            modules.push(text["pkg ".bytes.len..])
+    var answered: Buf[string] = buf()
+    for m in modules
+        val library = sysl_library(linking, m)
+        val question = if library.linked_statically then "--static --libs" else "--libs"
+        val words = words_of(ask_pkg_config(tc, library, m, question)?)
+        for w in words
+            answered.push(w)
+        add_link_flags(&flags, linked_flags(library, words, s"`pkg-config $question $m`", used)?)
+    for name in names
+        // Every program is linked with the C runtime and `-lm` already.
+        if name == "c" || name == "m" || contains_text(answered, "-l" + name) then continue
+        var word: Buf[string] = buf()
+        word.push("-l" + name)
+        add_link_flags(&flags, linked_flags(sysl_library(linking, name), word, "`@link`", used)?)
+    val both = linked_both_ways(tc, modules, linking, before, flags)
+    if both != "" then return Err(both)
+    var out: Buf[string] = buf()
+    for flag in flags
+        if !(flag.ends_with(".a") && holds_file(before, flag)) then out.push(flag)
+    Ok(out)
+
+private holds_file(flags: Buf[string], file: string) -> bool
+    val full = canonicalize(file).unwrap_or(file)
+    for f in flags
+        if f == file || f.ends_with(".a") && canonicalize(f).unwrap_or(f) == full then return true
+    false
+
+// The archive `lib<name>.a` among `flags`.
+private archive_named(flags: Buf[string], name: string) -> Option[string]
+    for f in flags
+        if f.ends_with("/lib" + name + ".a") then return Some(f)
+    None
+
+// The directories `-L` gives in `flags`.
+private given_directories(flags: Buf[string]) -> Buf[string]
+    var dirs: Buf[string] = buf()
+    for f in flags
+        if f.starts_with("-L") && f.bytes.len > 2usize then dirs.push(f[2..])
+    dirs
+
+/** What is wrong with a program that links a library of its Sysl packages from its archive and
+ * dynamically at once, or "". `before` are the flags of its packages' C libraries and `flags` those of
+ * its Sysl packages' `modules`. The program would run two copies of the library, each with its own
+ * state: an error one copy records, the other does not see, and an object one makes is handed to the
+ * other. A module linked dynamically counts with the libraries it is itself linked with, which are
+ * loaded beside it. The system's own libraries are no part of this. */
+private linked_both_ways(tc: Toolchain, modules: Buf[string], linking: ProgramLinking, before: Buf[string], flags: Buf[string]) -> string
+    var archives: Buf[string] = buf()
+    for f in before
+        archives.push(f)
+    for f in flags
+        archives.push(f)
+    var any = false
+    for f in archives
+        if f.ends_with(".a") then any = true
+    if !any then return ""
+    for m in modules
+        val library = sysl_library(linking, m)
+        if library.linked_statically then continue
+        val answer = ask_pkg_config(tc, library, m, "--static --libs") match
+            Ok(a) -> a
+            // What it is itself linked with is not known here; it is linked all the same.
+            Err(_) -> ask_pkg_config(tc, library, m, "--libs").unwrap_or("")
+        val words = words_of(answer)
+        val dirs = given_directories(words)
+        for w in words
+            if !w.starts_with("-l") || w.bytes.len <= 2usize || shared_library_in(dirs, w[2..]) is None then continue
+            if archive_named(archives, w[2..]) is Some(a)
+                return both_ways(w[2..], a, s"with `$m`, which the program's Sysl packages need", s"name `$m` in `c-linking`'s `static` too, or link the library whose archive that is dynamically")
+    val dirs = given_directories(before)
+    for f in before
+        if !f.starts_with("-l") || f.bytes.len <= 2usize || shared_library_in(dirs, f[2..]) is None then continue
+        if archive_named(flags, f[2..]) is Some(a)
+            return both_ways(f[2..], a, "with a C library of its packages", "name that C library in `c-linking`'s `static` too, or link the Sysl packages' dynamically")
+    ""
+
+private both_ways(name: string, archive: string, whose: string, instead: string) -> string = s"error: the program links `lib$name` twice, from its archive `$archive` and dynamically $whose, and would run two copies of it that share nothing: $instead\n"
+
+/** The error for a name of `linking`'s `static-system` that is not in `used`, the names the program's
+ * libraries link, or "". */
+unused_system_name(linking: ProgramLinking, used: Buf[string]) -> string
+    for name in linking.chosen.static_system
+        if !contains_text(used, name) then return s"error: `c-linking`'s `static-system` names `$name`, which none of the program's C libraries links as `-l$name`\n"
+    ""
+
+/** The `pkg-config` modules a program's Sysl packages may need, and whether they are all of them: not
+ * where a package is not on this machine yet. */
+struct SyslModules
+    names: Buf[string]
+    whole: bool
+
+/** The `pkg-config` modules that the Sysl packages `sysl`, those the standard library at `library`
+ * names, and the packages these depend on require, whether the program reaches them or not. */
+sysl_modules(library: string, sysl: Buf[SyslPackage]) -> Result[SyslModules, string]
+    var labels: Buf[string] = buf()
+    if exists_manifest(library)
+        for d in read_manifest_named(library, LibraryManifestName)?.sysl_dependencies
+            labels.push(d.label + ".")
+    var out = SyslModules(buf(), true)
+    var dirs: Buf[string] = buf()
+    for p in with_library_sysl(library, sysl, labels.view())?
+        sysl_directory(p.origin) match
+            Some(d) -> add_text(&dirs, d)
+            None -> out.whole = false
+    var i = 0usize
+    while i < dirs.len()
+        read_requirements(dirs[i], &dirs, &out)
+        i += 1
+    Ok(out)
+
+private exists_manifest(library: string) -> bool = read_text(library + "/" + LibraryManifestName) is Ok(_)
+
+private add_text(xs: *Buf[string], x: string)
+    if !contains_text(*xs, x) then xs.push(x)
+
+// The directory of a Sysl package: its own, or, for a release, the one Sysl keeps it in once fetched.
+private sysl_directory(origin: Origin) -> Option[string] = origin match
+    Local(dir) -> Some(dir)
+    Git(coordinate, version) -> cache_dir() match
+        Some(cache) -> Some(cache + "/sysl/pkg/" + coordinate + "/@v" + version)
+        None -> None
+    _ -> None
+
+// Adds the modules the Sysl package at `dir` requires to `out`, and the directories of the packages it
+// depends on to `dirs`.
+private read_requirements(dir: string, dirs: *Buf[string], out: *SyslModules)
+    val file = dir + "/" + SyslManifestName
+    val text = read_text(file) match
+        Ok(t) -> t
+        Err(_) ->
+            out.whole = false
+            return
+    val root = parse_hocon(source_of(file, text)) match
+        Ok(d) -> d.root
+        Err(_) ->
+            out.whole = false
+            return
+    for f in root.fields()
+        if f.key == "requires" && f.value.is_obj()
+            for g in f.value.fields()
+                if g.key != "pkg_config" then continue
+                for module_named in g.value.fields()
+                    add_text(&out.names, module_named.key)
+        elif f.key == "dependencies" && f.value.is_obj()
+            for d in f.value.fields()
+                var coordinate = ""
+                var version = ""
+                var at = ""
+                for g in d.value.fields()
+                    val said = g.value.as_text().unwrap_or("")
+                    if g.key == "git" then coordinate = said
+                    elif g.key == "version" then version = said
+                    elif g.key == "path" then at = said
+                val place = if at != "" then Some(if is_absolute(at) then at else normalize(dir + "/" + at)) elif coordinate != "" && version != "" then sysl_directory(Git(coordinate, version)) else None
+                place match
+                    Some(p) -> add_text(dirs, p)
+                    None -> out.whole = false
+
+/** Checks the names of `static` and `dynamic` that name no C library of the program's packages: each
+ * is a `pkg-config` module that a Sysl package the program may reach requires, the standard library's
+ * at `library` and `sysl`, reached at the moment or not, or an error at the name. Where one of those
+ * packages is not on this machine yet, a name nothing here requires is let through. */
+check_sysl_modules(linking: ProgramLinking, library: string, sysl: Buf[SyslPackage]) -> Result[unit, string]
+    if linking.unmatched.len() == 0 then return Ok(())
+    val modules = sysl_modules(library, sysl).map_err(message -> message + "\n")?
+    if !modules.whole then return Ok(())
+    for i in 0..<linking.unmatched.len()
+        val name = linking.unmatched[i]
+        if contains_text(modules.names, name) then continue
+        var named = ""
+        for m in modules.names
+            named = named + (if named == "" then "" else ", ") + "`" + m + "`"
+        val rest = if named == "" then "" else s"; and its Sysl packages need $named"
+        val message = s"`$name` names no C library of the program: ${linking.known}$rest"
+        return linking.src match
+            Some(s) -> Err(error(linking.unmatched_spans[i], message).render(s))
+            None -> Err(s"error: $message\n")
+    Ok(())

@@ -22907,6 +22907,29 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   fits there, one that is a tuple breaking inside its parentheses. WHY: one layout for every union over lines, and the rule
   bindings have for the rest. ALTERNATIVES: join a union that would fit one line, which undoes a layout chosen for
   reading, as no other declaration's lines are joined; a break after each `|`.
+- **Proposed** (branch `static-sysl-libs`; [C bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)):
+  **the C libraries a program's Sysl packages need are linked by the program's `default`, `c-linking`
+  and command line, as its packages' own are, and are named in `static` and `dynamic` by their
+  `pkg-config` module**, `static = ["libssl", "libcrypto"]`. WHY: a program that says it is static is
+  promised a machine with none of its libraries installed, and OpenSSL reached through `avin.net.http`
+  broke that silently. The module is what the Sysl package requires, what `pkg-config` answers to and
+  what an error names. A module is known from the manifests of the Sysl packages the program and the
+  standard library name, not from what the program reaches, so a manifest does not turn wrong when a
+  use of TLS is taken out; where one of them has not been fetched, an unknown name passes until it is.
+  ALTERNATIVES: the Sysl package's name, `openssl`, one name for both libraries, but a package may need
+  several, and `pkg-config` knows none of it; a form qualified by the Sysl package, left out because
+  the report of what an archive needs does not say which package asked; an unreached name an error, or
+  any unknown name accepted, which would let a misspelt one ship a dynamic program.
+- **Proposed** (branch `static-sysl-libs`; [C bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)):
+  **a library linked from its archive and dynamically in one program is an error, where one of the two
+  is for a Sysl package**. WHY: the linker takes it without a word. With libcrypto's archive beside a
+  dynamic libssl, the program's own calls reach the archive's copy and libssl its shared one: a refused
+  certificate was answered as `HandshakeFailed` with no reason, since the error was in the other copy's
+  queue, and certificates and buffers one copy made were read by the other. Where the archives cover
+  everything, the shared library is still loaded, and the program does not start without it.
+  ALTERNATIVES: a warning, which a release ships past; linking the second statically too, which
+  overrules a `dynamic` and cannot be done for a shared library's own dependencies. Two libraries of
+  the program's packages linked both ways are not looked at.
 
 ## Open
 

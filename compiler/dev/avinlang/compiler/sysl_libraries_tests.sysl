@@ -1,0 +1,219 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.{Span, source_of}
+import sysl.{MacOS, os}
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_dir_all, make_temp_dir, remove_dir_all, remove_file, set_permissions, write_text}
+import sysl.process.capture
+
+// The C libraries a program's Sysl packages need, linked as its `c-linking` says: the flags they become,
+// the names `static` and `dynamic` take for them, and a program over a Sysl package of a C library
+// installed both as archives and as shared libraries.
+
+private write_in(dir: string, name: string, text: string)
+    make_dir_all(dir).unwrap()
+    write_text(dir + "/" + name, text).unwrap()
+
+private ran(program: string, args: []const string) -> string
+    val r = capture(program, args, stderr = true, timeout = 120000).unwrap()
+    if !r.status.ok() then panic(program + " failed: " + r.err.unwrap_or("") + r.text)
+    r.text
+
+/** Two C libraries in `dir/lib`, each an archive and a shared library: `libtopfix` calls `libbasefix`
+ * as libssl does libcrypto. The Sysl package at `dir/fixture` requires the modules `libtop` and
+ * `libbase` of both. Answers the repository's toolchain whose `pkg-config` knows them, and whose
+ * builds are kept in `dir`. */
+private fixture(dir: string) -> Toolchain
+    val tc = repository_toolchain()
+    make_dir_all(dir + "/lib").unwrap()
+    write_in(dir, "base.c", "static int count;\nint base_next(void) { return ++count; }\n")
+    write_in(dir, "top.c", "int base_next(void);\nint top_next(void) { return 10 * base_next(); }\n")
+    write_in(dir, "fix.h", "int base_next(void);\nint top_next(void);\n")
+    for name in ["base", "top"]
+        _ = ran(tc.clang, ["-c", dir + "/" + name + ".c", "-o", dir + "/" + name + ".o"])
+        _ = ran("ar", ["rcs", dir + "/lib/lib" + name + "fix.a", dir + "/" + name + ".o"])
+    _ = ran(tc.clang, ["-dynamiclib", dir + "/base.o", "-install_name", dir + "/lib/libbasefix.dylib", "-o", dir + "/lib/libbasefix.dylib"])
+    _ = ran(tc.clang, ["-dynamiclib", dir + "/top.o", "-L" + dir + "/lib", "-lbasefix", "-install_name", dir + "/lib/libtopfix.dylib", "-o", dir + "/lib/libtopfix.dylib"])
+    write_in(dir + "/pc", "libbase.pc", s"Name: libbase\nDescription: base\nVersion: 1.0\nCflags: -I$dir\nLibs: -L$dir/lib -lbasefix\n")
+    write_in(dir + "/pc", "libtop.pc", s"Name: libtop\nDescription: top\nVersion: 1.0\nRequires.private: libbase\nLibs: -L$dir/lib -ltopfix\n")
+    write_in(dir, "pkg-config", "#!/bin/sh\nPKG_CONFIG_PATH=\"" + dir + "/pc\" exec pkg-config \"$@\"\n")
+    set_permissions(dir + "/pkg-config", 493u32).unwrap()
+    // Sysl asks for the modules of the packages it builds itself.
+    write_in(dir, "sysl", "#!/bin/sh\nPKG_CONFIG_PATH=\"" + dir + "/pc\" exec " + tc.sysl + " \"$@\"\n")
+    set_permissions(dir + "/sysl", 493u32).unwrap()
+    Toolchain(tc.root, dir + "/cache", tc.clang, dir + "/sysl", dir + "/pkg-config", dir + "/builds", tc.target)
+
+private named(statically: []const string, dynamically: []const string, by_default: bool = false) -> ProgramLinking
+    var linking = plain_linking()
+    linking.by_default = by_default
+    if by_default then linking.why_default = StaticByDefault
+    for n in statically
+        linking.chosen.statically.push(n)
+    for n in dynamically
+        linking.chosen.dynamically.push(n)
+    linking
+
+private const Needs: string = "lib topfix\nlib basefix\npkg libtop\npkg libbase\n"
+
+private flags_of(tc: Toolchain, linking: ProgramLinking, before: []const string = []) -> string
+    var given: Buf[string] = buf()
+    for f in before
+        given.push(f)
+    var used: Buf[string] = buf()
+    sysl_link_flags(tc, Needs, linking, given, &used) match
+        Ok(flags) ->
+            assert_eq(given.len(), before.len)
+            var out = ""
+            for f in flags
+                out = out + (if out == "" then "" else " ") + f
+            out
+        Err(message) -> message
+
+@test("the modules of a Sysl package are linked from their archives by name, by the default, and dynamically otherwise")
+modules_follow_the_rules()
+    val dir = make_temp_dir("avin-sysl-libraries").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = fixture(dir)
+    val both = s"$dir/lib/libtopfix.a $dir/lib/libbasefix.a"
+    assert_eq(flags_of(tc, plain_linking()), s"-L$dir/lib -ltopfix -lbasefix")
+    assert_eq(flags_of(tc, named(["libtop", "libbase"], [])), both)
+    assert_eq(flags_of(tc, named([], [], true)), both)
+    assert_eq(flags_of(tc, named([], ["libtop", "libbase"], true)), s"-L$dir/lib -ltopfix -lbasefix")
+    // An archive the program's own C libraries gave is not given twice, by whichever path it was named.
+    assert_eq(flags_of(tc, named(["libtop", "libbase"], []), [s"$dir/pc/../lib/libbasefix.a"]), s"$dir/lib/libtopfix.a")
+    // No archive is the same error a package's own C library gives, naming what asked for it.
+    remove_file(dir + "/lib/libbasefix.a").unwrap()
+    val missing = flags_of(tc, named([], [], true))
+    assert(missing.contains("error: the C library `libtop` of the program's Sysl packages is linked statically (`static-c-libraries = true`), but `-lbasefix`, which `pkg-config --static --libs libtop` names, has no static archive"), missing)
+
+@test("a library linked from its archive and dynamically in one program is an error, whichever side is which")
+one_copy_of_a_library()
+    val dir = make_temp_dir("avin-sysl-libraries").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = fixture(dir)
+    val twice = "error: the program links `libbasefix` twice, from its archive"
+    // The archive of a package's C library beside the dynamic module.
+    val mixed = flags_of(tc, plain_linking(), [s"$dir/lib/libbasefix.a"])
+    assert(mixed.contains(twice), mixed)
+    assert(mixed.contains("name `libtop` in `c-linking`'s `static` too"), mixed)
+    // The module static, and the package's C library dynamic.
+    val back = flags_of(tc, named(["libtop", "libbase"], []), [s"-L$dir/lib", "-lbasefix"])
+    assert(back.contains(twice), back)
+    // One module of two: the other brings the shared library with it, though it does not name it.
+    val base_only = flags_of(tc, named(["libbase"], []))
+    assert(base_only.contains(twice), base_only)
+    assert(base_only.contains("name `libtop`"), base_only)
+    val top_only = flags_of(tc, named(["libtop"], []))
+    assert(top_only.contains("name `libbase`"), top_only)
+    // The system's library is no second copy, and an archive of another library is no matter.
+    assert_eq(flags_of(tc, named(["libtop", "libbase"], []), ["-lz", s"$dir/other.a"]), s"$dir/lib/libtopfix.a $dir/lib/libbasefix.a")
+
+@test("static-system reaches the libraries of the program's Sysl packages")
+system_names_of_sysl_packages()
+    val dir = make_temp_dir("avin-sysl-libraries").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_in(dir + "/found", "libz.a", "")
+    var linking = plain_linking()
+    linking.chosen.static_system.push("z")
+    linking.system_search.push(dir + "/found")
+    var used: Buf[string] = buf()
+    val flags = sysl_link_flags(repository_toolchain(), "lib m\nlib z\n", linking, buf(), &used).unwrap()
+    assert_eq(flags.len(), 1)
+    assert_eq(flags[0], dir + "/found/libz.a")
+    assert_eq(unused_system_name(linking, used), "")
+    assert(unused_system_name(linking, buf()).contains("`static-system` names `z`"))
+
+@test("the modules a program may name are those its Sysl packages and the library's require, reached or not")
+known_modules()
+    val dir = make_temp_dir("avin-sysl-libraries").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_in(dir + "/library", LibraryManifestName, "package { name = \"avin-library\", version = \"0.1.0\" }\nsysl-dependencies {\n  one { path = \"../one\" }\n}\n")
+    write_in(dir + "/one", SyslManifestName, "package { name = \"one\", version = \"0.1.0\" }\nrequires { pkg_config { libone = \"one\", \"yaml-0.1\" = \"yaml\" } }\ndependencies { two { path = \"../two\" } }\n")
+    write_in(dir + "/two", SyslManifestName, "package { name = \"two\", version = \"0.1.0\" }\nrequires { pkg_config { libtwo = \"two\" } }\n")
+    write_in(dir + "/own", SyslManifestName, "package { name = \"own\", version = \"0.1.0\" }\nrequires { pkg_config { libown = \"own\" } }\n")
+    var sysl: Buf[SyslPackage] = buf()
+    sysl.push(SyslPackage("own", Local(dir + "/own")))
+    val modules = sysl_modules(dir + "/library", sysl).unwrap()
+    assert(modules.whole)
+    for name in ["libone", "yaml-0.1", "libtwo", "libown"]
+        assert(contains_text(modules.names, name), name)
+    assert_eq(modules.names.len(), 4)
+    // What it was given is as it was: a program does not come to reach the library's packages.
+    assert_eq(sysl.len(), 1)
+    var linking = plain_linking()
+    linking.unmatched.push("libtwo")
+    linking.unmatched_spans.push(Span(0, 0))
+    assert(check_sysl_modules(linking, dir + "/library", sysl).is_ok())
+    linking.unmatched.push("libtoo")
+    linking.unmatched_spans.push(Span(0, 0))
+    val refused = check_sysl_modules(linking, dir + "/library", sysl).unwrap_err()
+    assert(refused.contains("`libtoo` names no C library of the program: it has none; and its Sysl packages need "), refused)
+    // A release Sysl has not fetched may require any module.
+    sysl.push(SyslPackage("far", Git("example.invalid/none/far", "9.9.9")))
+    assert(check_sysl_modules(linking, dir + "/library", sysl).is_ok())
+
+private const TwoPrints: string = "@sysl(\"fixture.calls.top\")\ntop() -> int\n\n@sysl(\"fixture.calls.base\")\nbase() -> int\n\nmain()\n  println(top())\n  println(base())\n"
+
+private built_as(tc: Toolchain, dir: string, linking: string, program: string, text: string = TwoPrints) -> string
+    write_in(dir + "/app", "avin.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" + linking + "sysl-dependencies {\n  fixture { path = \"../fixture\" }\n}\n")
+    write_in(dir + "/app", "main.avin", text)
+    var noted = ""
+    val done = run_cli(["avin", "build", dir + "/app", "-o", program], Some(tc), s -> (), s -> noted = noted + s + "\n")
+    if done == 0 then "" else unwrapped(noted)
+
+private fixture_package(dir: string)
+    write_in(dir + "/fixture", SyslManifestName, "package { name = \"fixture\", version = \"0.1.0\", sysl = \"0.13.5\" }\nrequires { pkg_config { libtop = \"top\", libbase = \"base\" } }\n")
+    write_in(dir + "/fixture/fixture/calls", "calls.sysl", "module fixture.calls\n@link(\"topfix\")\n@link(\"basefix\")\n\nextern \"top_next\" top_next() -> int\n\nextern \"base_next\" base_next() -> int\n\ntop() -> int = top_next()\n\nbase() -> int = base_next()\n")
+
+@test("a program over a Sysl package's C library is built from its archives when c-linking names them, runs with the shared libraries gone, and is refused half way")
+program_over_a_sysl_package()
+    if os() != MacOS then return
+    val dir = make_temp_dir("avin-sysl-libraries").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = fixture(dir)
+    fixture_package(dir)
+    val dynamic = dir + "/dynamic"
+    assert_eq(built_as(tc, dir, "", dynamic), "")
+    assert(ran("otool", ["-L", dynamic]).contains("libtopfix.dylib"))
+    // One copy of the library counts both calls.
+    assert_eq(ran(dynamic, []), "10\n2\n")
+    val half = built_as(tc, dir, "c-linking { static = [\"libbase\"] }\n", dir + "/half")
+    assert(half.contains("the program links `libbasefix` twice"), half)
+    assert(!exists(dir + "/half"))
+    val wrong = built_as(tc, dir, "c-linking { static = [\"libbass\"] }\n", dir + "/wrong")
+    assert(wrong.contains("`libbass` names no C library of the program: it has none; and its Sysl packages need"), wrong)
+    // A program that reaches none of them at the moment keeps its manifest.
+    assert_eq(built_as(tc, dir, "c-linking { static = [\"libtop\", \"libbase\"] }\n", dir + "/plain", "main() = println(1)\n"), "")
+    for says in ["c-linking { static = [\"libtop\", \"libbase\"] }\n", "static-c-libraries = true\n"]
+        val program = dir + "/static"
+        assert_eq(built_as(tc, dir, says, program), "")
+        val libraries = ran("otool", ["-L", program])
+        assert(!libraries.contains("fix.dylib"), libraries)
+        assert_eq(ran(program, []), "10\n2\n")
+    remove_file(dir + "/lib/libtopfix.dylib").unwrap()
+    remove_file(dir + "/lib/libbasefix.dylib").unwrap()
+    assert_eq(ran(dir + "/static", []), "10\n2\n")
+
+@test("an executable avin run keeps is kept apart for each way its Sysl packages' libraries are linked")
+cached_for_each_way()
+    if os() != MacOS then return
+    val dir = make_temp_dir("avin-sysl-libraries").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = fixture(dir)
+    fixture_package(dir)
+    val files: Buf[ProgramFile] = single_file(source_of("main.avin", TwoPrints))
+    var sysl: Buf[SyslPackage] = buf()
+    sysl.push(SyslPackage("fixture", Local(dir + "/fixture")))
+    write_in(dir + "/app", "main.avin", TwoPrints)
+    val at = dir + "/app/main.avin"
+    for step in 0..<4
+        val statically = step % 2 == 1
+        val linking = if statically then named(["libtop", "libbase"], []) else plain_linking()
+        var built = cached_build(tc, at, files, false, "-O0", sysl, buf(), linking = linking).unwrap()
+        assert_eq(ran("otool", ["-L", built.program]).contains("libtopfix.dylib"), !statically)
+        // Asked for again the same way, it is found.
+        built.release()
+        var again = cached_build(tc, at, files, false, "-O0", sysl, buf(), linking = linking).unwrap()
+        assert(!again.built)
+        again.release()

@@ -224,6 +224,8 @@ struct CUnit
     measures: Map[string, CMeasure]
     values: Map[string, CValue]
     link: Buf[string]
+    /** The names of the program's `static-system` its C libraries link. */
+    system_used: Buf[string] = buf()
 
 /** The enum mirrors of a checked program, in the order of its data types. */
 c_unit_enums(program: TProgram, files: Buf[ProgramFile], library: usize) -> Buf[CUnitEnum]
@@ -606,10 +608,7 @@ ensure_c_unit_of(tc: Toolchain, parts: CUnitParts, libraries: Buf[CLibrary], sou
             add_link_flags(&link, pair)
         for flag in library.flags
             link.push(flag)
-    if libraries.len() > 0
-        for name in libraries[0].static_system
-            if !contains_text(system_used, name) then return Err(s"error: `c-linking`'s `static-system` names `$name`, which none of the program's C libraries links as `-l$name`\n")
-    if bindings.len() == 0 && handles.len() == 0 && parts.enums.len() == 0 && parts.constants.len() == 0 && parts.structs.len() == 0 && parts.values.len() == 0 then return Ok(CUnit(None, false, map(), map(), link))
+    if bindings.len() == 0 && handles.len() == 0 && parts.enums.len() == 0 && parts.constants.len() == 0 && parts.structs.len() == 0 && parts.values.len() == 0 then return Ok(CUnit(None, false, map(), map(), link, system_used))
     val unit = c_unit_source_of(parts, libraries)
     val version = clang_identity(tc.clang).map_err(message -> "avin: " + message + "\n")?
     var flags_text = ""
@@ -630,7 +629,7 @@ ensure_c_unit_of(tc: Toolchain, parts: CUnitParts, libraries: Buf[CLibrary], sou
         None -> return Err(s"avin: the C unit $object holds no values\n")
     val troubles = c_constant_troubles(parts.constants, values, sources)
     if troubles != "" then return Err(troubles)
-    Ok(CUnit(Some(object), built, measures, values, link))
+    Ok(CUnit(Some(object), built, measures, values, link, system_used))
 
 private package_headers(libraries: Buf[CLibrary], package: string) -> usize
     var headers = 0usize
@@ -669,7 +668,8 @@ private add_flag(flags: *Buf[string], flag: string)
         if f == flag then return
     flags.push(flag)
 
-private words_of(text: string) -> Buf[string]
+/** The words of `text`, which spaces and line ends separate. */
+words_of(text: string) -> Buf[string]
     var out: Buf[string] = buf()
     for w in text.fields()
         out.push(w)
@@ -746,7 +746,7 @@ linked_flags(library: CLibrary, words: Buf[string], source: string, used: *Buf[s
                 out.push(a)
                 continue
         if library.linked_statically && shared_library_in(dirs, name) is Some(shared)
-            return Err(s"error: the C library `${library.label}` of package `${library.package}` is linked statically (${library.linked_why}), but `$flag`, which $source names, has no static archive: `$shared` has no `lib$name.a` beside it\n")
+            return Err(s"error: the C library ${library_owner(library)} is linked statically (${library.linked_why}), but `$flag`, which $source names, has no static archive: `$shared` has no `lib$name.a` beside it\n")
         if system
             if archive_in(library.system_search, "lib" + name + ".a") is Some(a)
                 out.push(a)
@@ -757,7 +757,7 @@ linked_flags(library: CLibrary, words: Buf[string], source: string, used: *Buf[s
             for d in library.system_search
                 searched = searched + (if searched == "" then "" else ", ") + "`" + d + "`"
             if searched == "" then searched = "none: give `c-linking` a `search` directory holding it"
-            return Err(s"error: `c-linking`'s `static-system` links `$flag` of the C library `${library.label}` of package `${library.package}` from its archive, but no `lib$name.a` is in the directories searched: $searched\n")
+            return Err(s"error: `c-linking`'s `static-system` links `$flag` of the C library ${library_owner(library)} from its archive, but no `lib$name.a` is in the directories searched: $searched\n")
         out.push(flag)
     Ok(out)
 
@@ -789,17 +789,21 @@ private archive_in(dirs: Buf[string], file: string) -> Option[string]
         if exists(d + "/" + file) then return Some(d + "/" + file)
     None
 
-// The shared library the linker would take for `-l<name>` from one of `dirs`, if one holds it.
-private shared_library_in(dirs: Buf[string], name: string) -> Option[string]
+/** The shared library the linker would take for `-l<name>` from one of `dirs`, if one holds it. */
+shared_library_in(dirs: Buf[string], name: string) -> Option[string]
     for d in dirs
         for suffix in [".dylib", ".tbd", ".so"]
             val file = d + "/lib" + name + suffix
             if exists(file) then return Some(file)
     None
 
-// What `pkg-config <question> <module>` prints, or the error a build that cannot find the library
-// gives, with what the manifest says to do. `question` is one flag or several, separated by spaces.
-private ask_pkg_config(tc: Toolchain, library: CLibrary, module_name: string, question: string) -> Result[string, string]
+/** `library` as an error names it, with the package that names it; one no package of the program
+ * names is needed by its Sysl packages. */
+library_owner(library: CLibrary) -> string = if library.package == "" then s"`${library.label}` of the program's Sysl packages" else s"`${library.label}` of package `${library.package}`"
+
+/** What `pkg-config <question> <module>` prints, or the error a build that cannot find the library
+ * gives, with what the manifest says to do. `question` is one flag or several, separated by spaces. */
+ask_pkg_config(tc: Toolchain, library: CLibrary, module_name: string, question: string) -> Result[string, string]
     val tail = if library.install == "" then "" else " " + library.install
     val asked = s"`pkg-config $question $module_name`"
     var args: Buf[string] = buf()
@@ -808,8 +812,8 @@ private ask_pkg_config(tc: Toolchain, library: CLibrary, module_name: string, qu
     args.push(module_name)
     val result = capture(tc.pkg_config, args.view(), stderr = true, timeout = 60000) match
         Ok(r) -> r
-        Err(e) -> return Err(s"error: the C library `${library.label}` of package `${library.package}` was not found: $asked could not run (${e.to_string()}).$tail\n")
-    if !result.status.ok() then return Err(s"error: the C library `${library.label}` of package `${library.package}` was not found: $asked failed.$tail\n")
+        Err(e) -> return Err(s"error: the C library ${library_owner(library)} was not found: $asked could not run (${e.to_string()}).$tail\n")
+    if !result.status.ok() then return Err(s"error: the C library ${library_owner(library)} was not found: $asked failed.$tail\n")
     Ok(result.text.trim())
 
 /** What one line of the C unit is for, which places a diagnostic clang gives at it. */
@@ -1878,7 +1882,8 @@ private element_text(element: &Type) -> string = *element match
     Real -> "a floating-point type eight bytes wide"
     _ -> s"a signed integer type ${c_array_element_size(element)} bytes wide"
 
-private contains_text(xs: Buf[string], x: string) -> bool
+/** Whether `x` is one of `xs`. */
+contains_text(xs: Buf[string], x: string) -> bool
     for y in xs
         if y == x then return true
     false

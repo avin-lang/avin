@@ -271,8 +271,8 @@ c-libraries {
 A program links the C libraries of every package in it, asking `pkg-config` at every build. They are
 the machine's, not fetched, unless a package vendors one by its path: they get no line in
 `avin.sum`. A program whose manifest says `static-c-libraries = true` links them from their static
-archives, so the machine it runs on needs none of them, and its `c-linking` block chooses library by
-library; only the root package's keys are read ([C
+archives, those its Sysl packages need included, so the machine it runs on needs none of them, and
+its `c-linking` block chooses library by library; only the root package's keys are read ([C
 bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)).
 
 ### What a dependency brings in

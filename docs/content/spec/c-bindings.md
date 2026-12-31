@@ -297,6 +297,10 @@ dependencies {
   (`.dylib`, `.tbd`, `.so`) of a library linked statically is replaced by the archive of the same
   name beside it, and is an error without one.
 
+- **The libraries a Sysl package needs are linked the same way**, the standard library's among them:
+  OpenSSL for `avin.net.tls`, `avin.net.http` and `avin.crypto`, SQLite for `avin.sqlite`, zlib for
+  `avin.compress`. macOS's own SQLite and zlib stay dynamic, as the system's do.
+
 `otool -L` is the check: a program binding libssh2 and built this way lists only
 `/usr/lib/libSystem.B.dylib` and `/usr/lib/libz.1.dylib`.
 
@@ -319,6 +323,26 @@ c-linking {
   `ssh/libssh2`, where two packages name libraries alike; a bare name names each library of that
   name. A name that is no C library of the program is an error at the name, listing the program's
   libraries, and so is one name in both lists.
+- **A library a Sysl package needs is named by its `pkg-config` module**, `libssl`, `libcrypto`,
+  `sqlite3`: no package's `c-libraries` names it, and the module is the name its Sysl package requires
+  it by ([proposed](/spec/decisions/#proposed)). A name that is both a C library's and a module's names
+  both. A module any Sysl package of the program or of the standard library requires may be named,
+  whether the program reaches it at the moment or not, so removing the last use of TLS does not break
+  the manifest; any other name is an error, once every one of those packages is on the machine to say
+  what it requires.
+- **One program links a library one way.** A library linked from its archive for one part of the
+  program and dynamically for a Sysl package, or the reverse, would be there twice, each copy with its
+  own state: an error OpenSSL records in one copy is not found in the other. It is an error naming what
+  to change. libssh2 linked statically brings OpenSSL's archives, so a program that uses it beside
+  `https` names all of them:
+
+  ```hocon
+  c-linking { static = ["ssh/libssh2", "libssl", "libcrypto"] }
+  ```
+
+  ```text
+  error: the program links `libssl` twice, from its archive `/opt/homebrew/opt/openssl@4/lib/libssl.a` and dynamically with `libssl`, which the program's Sysl packages need, and would run two copies of it that share nothing: name `libssl` in `c-linking`'s `static` too, or link the library whose archive that is dynamically
+  ```
 - **`default` is how every library neither list names is linked.** `static-c-libraries = true` is
   `default = "static"`, kept as its shorthand; a manifest saying both is refused, so there is never
   a question which wins.
@@ -357,8 +381,9 @@ provides them**, an opt-in; without it the system's libraries stay dynamic. Each
 as `lib<name>.a` in the search directories of the library that links it, then in `c-linking`'s
 `search`, each absolute or relative to the root package's directory (the program's own machine is
 its business, so absolute paths are allowed here and nowhere else). It applies however the library
-is linked. A name found in none of them is an error listing the directories searched, and a name no
-library of the program links is an error too.
+is linked, and to the libraries of the program's Sysl packages. A name found in none of them is an
+error listing the directories searched, and a name no library of the program links is an error too,
+which a build reports where the name may be a Sysl package's.
 
 #### On Linux
 

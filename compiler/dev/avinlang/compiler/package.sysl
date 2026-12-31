@@ -159,6 +159,25 @@ struct CLinking
 /** A program's linking that names nothing. */
 no_linking() -> CLinking = CLinking(buf(), buf(), buf(), buf(), buf(), buf(), buf(), Span(0, 0))
 
+/** How a program links its C libraries, those its packages name and those its Sysl packages need: its
+ * root package's `c-linking`, with the way it links a library no name of it covers, and what in the
+ * program decided that (`by_default` is whether statically); the directories of `search`, made
+ * absolute; and each name of `static` and `dynamic` that names no C library of a package of the
+ * program, which is an error unless it is a `pkg-config` module of a Sysl package
+ * (`check_sysl_modules`), with `known`, the C libraries the program has, as that error lists them. */
+struct ProgramLinking
+    chosen: CLinking
+    by_default: bool
+    why_default: string
+    system_search: Buf[string]
+    unmatched: Buf[string]
+    unmatched_spans: Buf[Span]
+    known: string
+    src: Option[Source]
+
+/** The linking of a program that says nothing: every library dynamically. */
+plain_linking() -> ProgramLinking = ProgramLinking(no_linking(), false, "", buf(), buf(), buf(), "it has none", None)
+
 /** A C library a package's manifest names under `c-libraries`: its name there; the `pkg-config`
  * module that finds it, or the libraries `link` names directly; the headers the package's bindings
  * are checked against, as written; and what a build that cannot find it says to do. `package` is the
@@ -662,7 +681,7 @@ private read_c_linking(m: *Manifest, f: Field, said_static: bool) -> Result[unit
             else return Err(wrong)
         elif g.key == "static" || g.key == "dynamic"
             val static_list = g.key == "static"
-            val wrong = s"`${g.key}` is a list of C libraries, each `<library>` or `<package>/<library>` as the packages' `c-libraries` name them, `${g.key} = [\"zlib\", \"ssh/libssh2\"]`"
+            val wrong = s"`${g.key}` is a list of C libraries, each `<library>` or `<package>/<library>` as the packages' `c-libraries` name them, or the `pkg-config` module of one a Sysl package needs, `${g.key} = [\"zlib\", \"ssh/libssh2\", \"libssl\"]`"
             if !g.value.is_arr() then return Err(error(g.value.span, wrong))
             for v in g.value.items()
                 val name = v.as_text() match
@@ -699,10 +718,11 @@ private read_c_linking(m: *Manifest, f: Field, said_static: bool) -> Result[unit
         else return Err(error(g.key_span, s"`${g.key}` is not a key of `c-linking`, which holds `default`, `static`, `dynamic`, `static-system` and `search`"))
     Ok(())
 
-// Whether `name` names a C library as `c-linking` does: `<library>` or `<package>/<library>`.
+// Whether `name` names a C library as `c-linking` does: `<library>`, `<package>/<library>`, or a
+// `pkg-config` module, whose name may hold a `.` or a `+` (`yaml-0.1`, `gtk+-3.0`).
 private valid_library_reference(name: string) -> bool
     val parts = name.split("/")
-    if parts.len == 1 then return valid_package_name(parts[0])
+    if parts.len == 1 then return valid_package_name(name.replace_all(".", "-").replace_all("+", "-"))
     parts.len == 2 && valid_package_name(parts[0]) && valid_package_name(parts[1])
 
 // A list of strings none of which is empty or holds a space, or `wrong` at the list.
@@ -2059,6 +2079,8 @@ struct LoadedProgram
     /** The imports no file of the program's own package may make, of packages its manifest does not
      * name (`undeclared_fences`). Each file carries them too. */
     undeclared: Buf[Fence] = buf()
+    /** How it links its C libraries, which decides for those its Sysl packages need too. */
+    linking: ProgramLinking = plain_linking()
 
 /** The files a compilation of `program` reads: the modules written for its packages, then its files. */
 program_sources(program: LoadedProgram) -> Buf[ProgramFile]
@@ -2145,7 +2167,10 @@ const LibraryManifestName: string = "library.hocon"
 with_library_sysl(library: string, sysl: Buf[SyslPackage], targets: []const string) -> Result[Buf[SyslPackage], string]
     if !exists(library + "/" + LibraryManifestName) then return Ok(sysl)
     val m = read_manifest_named(library, LibraryManifestName)?
-    var out = sysl
+    // A list of its own: `sysl` is the caller's, and names what the program's manifests do.
+    var out: Buf[SyslPackage] = buf()
+    for p in sysl
+        out.push(p)
     for d in m.sysl_dependencies
         if !reaches_package(targets, d.label) then continue
         val origin = d.origin match
@@ -2362,7 +2387,8 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
     val res = resolve_with(root, fetching, false, choice)?
     record_sums(res)?
     val here = assembled(root, res, None, tests)?
-    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked_c_libraries(res, linking)?, res.target, buf(), program_resources(res), here.about, here.undeclared)
+    val linked = linked_c_libraries(res, linking)?
+    var program = LoadedProgram(root, here.files, Some(res.packages[0].name), sysl_packages(res)?, linked.c, res.target, buf(), program_resources(res), here.about, here.undeclared, linked.linking)
     // Where anything differs by machine, the package is read for each of its targets too: an import
     // is checked against every machine its file is read on, and `avin check` checks each.
     if here.varies
@@ -2389,8 +2415,8 @@ load_package_with(root: string, fetching: Fetching, choice: FeatureChoice, linki
 private assemble(root: string, res: Resolution, own: Option[Buf[ProgramFile]], linking: Option[bool] = None) -> Result[LoadedProgram, string]
     val here = assembled(root, res, own, true)?
     val sysl = sysl_packages(res)?
-    val c = linked_c_libraries(res, linking)?
-    Ok(LoadedProgram(root, here.files, if own is Some(_) then None else Some(res.packages[0].name), sysl, c, res.target, buf(), program_resources(res), here.about))
+    val linked = linked_c_libraries(res, linking)?
+    Ok(LoadedProgram(root, here.files, if own is Some(_) then None else Some(res.packages[0].name), sysl, linked.c, res.target, buf(), program_resources(res), here.about, linking = linked.linking))
 
 /** The files a resolution reads on its machine, the module written for each of its packages, and
  * whether anything in it differs by machine: a file read only on some machines, or a manifest taking
@@ -2558,14 +2584,46 @@ private path_between(from: string, to: string) -> string
         out = out + (if out == "" then b[k] else "/" + b[k])
     if out == "" then "." else out
 
+/** How a program links one of its C libraries: whether statically, and what in the program says so;
+ * and which of the names of its `static` and of its `dynamic` cover the library. */
+struct LinkedWay
+    statically: bool
+    why: string
+    static_names: Buf[usize]
+    dynamic_names: Buf[usize]
+
+/** How `linking` links the library `label`, or `qualified` with its package (`<package>/<library>`,
+ * or empty for a library no package of the program names). */
+linked_way(linking: ProgramLinking, label: string, qualified: string) -> LinkedWay
+    val chosen = linking.chosen
+    var way = LinkedWay(linking.by_default, if linking.by_default then linking.why_default else "", buf(), buf())
+    for i in 0..<chosen.statically.len()
+        if chosen.statically[i] == label || chosen.statically[i] == qualified
+            way.static_names.push(i)
+            way.statically = true
+            way.why = s"`c-linking`'s `static = [\"${chosen.statically[i]}\"]`"
+    for i in 0..<chosen.dynamically.len()
+        if chosen.dynamically[i] == label || chosen.dynamically[i] == qualified
+            way.dynamic_names.push(i)
+            way.statically = false
+            way.why = ""
+    way
+
+/** The C libraries of a program's packages, and how the program links them and any other. */
+struct LinkedLibraries
+    c: Buf[CLibrary]
+    linking: ProgramLinking
+
 /** Every package's C libraries in the resolution `res`, the program's own first, each with how the
  * program links it. The root package, the program, decides for all of them: a library its
  * `c-linking` names in `static` or `dynamic` is linked that way; any other by `linking`, the command
  * line's word, when given, and otherwise by the manifest's default (`static-c-libraries` or
  * `c-linking`'s `default`), dynamically when it says none. A library whose package says it is
  * `dynamic-only` and that would be linked statically is an error naming the package's reason, and so
- * is a name in `static` or `dynamic` that names no C library of the program. */
-linked_c_libraries(res: Resolution, linking: Option[bool]) -> Result[Buf[CLibrary], string]
+ * is a name `<package>/<library>` in `static` or `dynamic` that names no C library of the program. A
+ * bare name that names none may be a `pkg-config` module of a Sysl package, and is kept in the
+ * linking's `unmatched`. */
+linked_c_libraries(res: Resolution, linking: Option[bool]) -> Result[LinkedLibraries, string]
     val program = res.packages[0].manifest
     val chosen = program.linking
     val by_default = linking.unwrap_or(program.static_c_libraries)
@@ -2582,6 +2640,7 @@ linked_c_libraries(res: Resolution, linking: Option[bool]) -> Result[Buf[CLibrar
     var named_dynamic: Buf[bool] = buf()
     for i in 0..<chosen.dynamically.len()
         named_dynamic.push(false)
+    var how = ProgramLinking(chosen, by_default, why_default, system_search, buf(), buf(), "", Some(program.src))
     var c: Buf[CLibrary] = buf()
     for p in res.packages
         for library in p.manifest.c_libraries
@@ -2590,21 +2649,15 @@ linked_c_libraries(res: Resolution, linking: Option[bool]) -> Result[Buf[CLibrar
             linked.src = Some(p.manifest.src)
             linked.static_system = chosen.static_system
             linked.system_search = system_search
-            val qualified = library.package + "/" + library.label
+            val way = linked_way(how, library.label, library.package + "/" + library.label)
             var explicit: Option[Span] = None
-            linked.linked_statically = by_default
-            linked.linked_why = if by_default then why_default else ""
-            for i in 0..<chosen.statically.len()
-                if chosen.statically[i] == library.label || chosen.statically[i] == qualified
-                    named_static[i] = true
-                    linked.linked_statically = true
-                    linked.linked_why = s"`c-linking`'s `static = [\"${chosen.statically[i]}\"]`"
-                    explicit = Some(chosen.static_spans[i])
-            for i in 0..<chosen.dynamically.len()
-                if chosen.dynamically[i] == library.label || chosen.dynamically[i] == qualified
-                    named_dynamic[i] = true
-                    linked.linked_statically = false
-                    linked.linked_why = ""
+            linked.linked_statically = way.statically
+            linked.linked_why = way.why
+            for i in way.static_names
+                named_static[i] = true
+                explicit = Some(chosen.static_spans[i])
+            for i in way.dynamic_names
+                named_dynamic[i] = true
             if linked.linked_statically && library.dynamic_only != ""
                 val message = s"the C library `${library.label}` of package `${library.package}` is never linked statically, as its package says (`dynamic-only`): ${library.dynamic_only}; the program links it statically by ${linked.linked_why}"
                 return explicit match
@@ -2612,13 +2665,24 @@ linked_c_libraries(res: Resolution, linking: Option[bool]) -> Result[Buf[CLibrar
                     None -> Err(s"error: $message: name it in `c-linking { dynamic = [\"${library.label}\"] }` to link it dynamically\n")
             c.push(linked)
     // A name of a C library this machine leaves out does nothing here, and is no error.
+    how.known = library_names(c)
     for i in 0..<chosen.statically.len()
-        if !named_static[i] && !absent_here(res, chosen.statically[i]) then return Err(error(chosen.static_spans[i], s"`${chosen.statically[i]}` names no C library of the program: ${library_names(c)}").render(program.src))
+        if !named_static[i] && !absent_here(res, chosen.statically[i]) then unmatched_name(&how, chosen.statically[i], chosen.static_spans[i])?
     for i in 0..<chosen.dynamically.len()
-        if !named_dynamic[i] && !absent_here(res, chosen.dynamically[i]) then return Err(error(chosen.dynamic_spans[i], s"`${chosen.dynamically[i]}` names no C library of the program: ${library_names(c)}").render(program.src))
-    if c.len() == 0 && chosen.static_system.len() > 0
-        return Err(error(chosen.system_spans[0], s"`${chosen.static_system[0]}` is linked by none of the program's C libraries: it has none").render(program.src))
-    Ok(c)
+        if !named_dynamic[i] && !absent_here(res, chosen.dynamically[i]) then unmatched_name(&how, chosen.dynamically[i], chosen.dynamic_spans[i])?
+    Ok(LinkedLibraries(c, how))
+
+// Takes the name `name` of `c-linking`, at `span`, that names no C library of a package: an error for
+// one written with its package, and otherwise kept as what may name a Sysl package's.
+private unmatched_name(how: *ProgramLinking, name: string, span: Span) -> Result[unit, string]
+    if name.contains("/")
+        val e = error(span, s"`$name` names no C library of the program: ${how.known}")
+        return how.src match
+            Some(s) -> Err(e.render(s))
+            None -> Err(s"error: ${e.message}\n")
+    how.unmatched.push(name)
+    how.unmatched_spans.push(span)
+    Ok(())
 
 // Whether `name`, as `c-linking` names a C library, names one the machine `res` is resolved for leaves
 // out: a library of a package in the build whose `if` does not hold there, or, written
