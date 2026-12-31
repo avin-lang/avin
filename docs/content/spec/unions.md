@@ -126,8 +126,9 @@ the union back: `data Node(kids: Vector[Node | string])`.
 
 Compiler messages print a union with its aliases expanded and its members flattened, in the order
 they were written: `int | long | string`. [`typeOf`](/spec/derivation/#which-instance-typeof), a
-field's shape and [`walkMembers`](#what-a-union-value-can-do) have the members in one order, that of their
-qualified names, however the union is written.
+field's shape and [`walkMembers`](#what-a-union-value-can-do) have the members in one order, however the
+union is written: that of their qualified names, with each ranged, predicate or literal type placed as
+if its name began with `opaque`. So `real | "auto" | int` is `int`, `"auto"`, `real`.
 
 ## Literal types
 
