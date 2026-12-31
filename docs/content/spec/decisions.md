@@ -22842,7 +22842,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   not equal); the values of a literal type sorted too (a schema's `enum` would lose the author's
   order).
 
-- Proposed (branch `literal-join`; [literal types](/spec/unions/#literal-types)):
+- Settled on the user's delegation 2026-12-30 (built on branch `literal-join`; [literal types](/spec/unions/#literal-types)):
   **literal types a type argument brings together are one literal type, whose values are in the order the
   program first writes the set in, and from the least where it writes it nowhere.** WHY: the union is the
   type it is written out, so it has that type's order; for a set no place writes, any order taken from
