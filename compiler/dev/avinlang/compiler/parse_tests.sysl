@@ -2367,3 +2367,119 @@ bracket_index_refused()
     for body in ["m[_, int]", "f[(int, int)](p)", "f[[]int](p)", "f[Vector[int]](p)", "g[int -> int](p)", "g[@sendable () -> unit]()", "g[int, @sendable (int) -> int](p)"]
         assert_eq(tree("p -> " + body), "(fn (p) " + tree(body) + ")")
     assert(parses("main()\n  val f = (p: Vector[int]) -> first[int](p)\n  val g = (p: Vector[int]) ->\n    val q = first[int](p)\n    q\n"))
+
+// ---- a `type` over lines ----
+
+@test("a `type` declaration's body begins on the line of its `=` or on the lines indented under it, in every form")
+type_body_on_next_line()
+    for (over, on_one) in [
+        ("type A =\n  int\n", "type A = int\n"),
+        ("type A[T] =\n      Map[string, T]\n", "type A[T] = Map[string, T]\n"),
+        ("private type A =\n  (int) -> int\n", "private type A = (int) -> int\n"),
+        ("opaque type A =\n  int\n", "opaque type A = int\n"),
+        ("distinct type A =\n  real\n", "distinct type A = real\n"),
+        ("type A =\n  int within 1..9 where self != 4\n", "type A = int within 1..9 where self != 4\n"),
+        ("type A =\n  int where self > 1\n    and self < 9\n", "type A = int where self > 1 and self < 9\n"),
+        ("type A =\n  int within 1..\n    9\n", "type A = int within 1..9\n"),
+        ("type A = // why\n\n  // what\n\n  int // which\n", "type A = int\n"),
+        ("type A =\n  B |\n    C\n", "type A = B | C\n"),
+        ("type A = B |\n  C |\n  D\n", "type A = B | C | D\n"),
+        ("type A =\n  -1\n", "type A = -1\n"),
+        ("type A =\n  int", "type A = int\n")
+    ]
+        assert_eq(shown_file(over), shown_file(on_one))
+        // The declaration after it is a declaration of its own.
+        assert_eq(shown_file(over.trim_end() + "\nmain() = 1\n"), shown_file(on_one + "main() = 1\n"))
+
+@test("a line of a `type` declaration's body may begin with `|`, and so may the body where it begins on a line of its own")
+type_lines_begin_with_bar()
+    for (over, on_one) in [
+        ("type A =\n  | B\n  | C\n", "type A = B | C\n"),
+        ("type A = B\n  | C\n  | D\n", "type A = B | C | D\n"),
+        ("type A =\n  B\n  | C\n", "type A = B | C\n"),
+        ("type A =\n  B\n    | C\n    | D\n", "type A = B | C | D\n"),
+        ("type A =\n  B\n    | C\n  | D\n", "type A = B | C | D\n"),
+        ("type A = B |\n  C\n  | D\n", "type A = B | C | D\n"),
+        ("type A =\n  | B | C\n  | D\n", "type A = B | C | D\n"),
+        ("type A =\n  | (B | C)\n  | D\n", "type A = (B | C) | D\n"),
+        ("type A =\n  | B\n", "type A = B\n"),
+        ("type A =\n  | ((int) -> int)\n  | string\n", "type A = ((int) -> int) | string\n"),
+        ("type A[T] =\n  | Option[T]\n  | (T, T)\n  | []T\n", "type A[T] = Option[T] | (T, T) | []T\n"),
+        ("type A =\n  | \"a\"\n  | -1\n  | 'c'\n  | true\n", "type A = \"a\" | -1 | 'c' | true\n"),
+        ("type A =\n  // the first\n  | B // one\n\n  // the second\n  | C // two\n", "type A = B | C\n"),
+        ("type A =\n  | Map[\n    int,\n    int,\n  ]\n  | C\n", "type A = Map[int, int] | C\n"),
+        ("opaque type A =\n  | int\n  | string where self != 3\n", "opaque type A = int | string where self != 3\n"),
+        ("private type A = int\n  | string within 1..2\n", "private type A = int | string within 1..2\n"),
+        ("distinct type A =\n  | int\n  | string\n", "distinct type A = int | string\n"),
+        ("type A =\n  | B\n  | C", "type A = B | C\n")
+    ]
+        assert_eq(shown_file(over), shown_file(on_one))
+        assert_eq(shown_file(over.trim_end() + "\nmain() = 1\n"), shown_file(on_one + "main() = 1\n"))
+
+@test("a `type` over lines spans its name to its last member, and its union its first member to its last")
+type_over_lines_spans()
+    val text = "type A =\n  | int\n  | string\nmain() = 1\n"
+    val parsed = parse(source_of("test.avin", text))
+    assert(!parsed.report.has_errors())
+    parsed.file.items[0] match
+        AliasItem(d) ->
+            assert_eq(text[d.span.start..<d.span.end], "type A =\n  | int\n  | string")
+            assert_eq(text[d.body.span.start..<d.body.span.end], "int\n  | string")
+        _ -> panic("no alias")
+
+@test("a `|` that begins a line is a guard's everywhere but in a `type` declaration's body")
+bar_lines_elsewhere()
+    val guards = "f(n: int) -> int | string\nf(n)\n  | n > 0 = 1\n  | _ = 0\n"
+    val read = shown_file(guards)["(module )".bytes.len..]
+    for alias in ["type A = int\n", "type A = int | string\n", "type A =\n  | int\n  | string\n", "type A =\n  int\n"]
+        assert_eq(shown_file(alias + guards), shown_file(alias) + read)
+    // A result, a parameter and a `val`'s type take no such line.
+    for text in ["f() -> int\n  | string = 1\n", "f(n: int) -> int\n  | string\n", "val x: int\n  | string = 1\n"]
+        assert(parse(source_of("test.avin", text)).report.has_errors(), text)
+
+@test("a `type` whose type is missing or misplaced is one error, and the declaration after it is read")
+type_over_lines_mistakes()
+    for (text, message) in [
+        ("type A =\n", "expected a type after `=`, on the same line or indented on the next"),
+        ("type A =\n\n// why\n\n", "expected a type after `=`, on the same line or indented on the next"),
+        ("type A =\nint\n", "expected a type after `=`, on the same line or indented on the next"),
+        ("type A =\nMap[int, int]\n", "expected a type after `=`, on the same line or indented on the next"),
+        ("type A =\n(int, int)\n", "expected a type after `=`, on the same line or indented on the next"),
+        ("type A =\nint | string\n| bool\n", "expected a type after `=`, on the same line or indented on the next"),
+        ("type A = | int\n", "a `|` before the first member is written only where the type begins on a line of its own, indented under the `type` line; on the line of the `=`, leave it out"),
+        ("type A =\n| int\n| string\n", "a line beginning with `|` goes on with the type above it only where it is indented deeper than the line `type` is on"),
+        ("type A = int\n| string\n", "a line beginning with `|` goes on with the type above it only where it is indented deeper than the line `type` is on"),
+        ("type A =\n  int\n| string\n| bool\n", "a line beginning with `|` goes on with the type above it only where it is indented deeper than the line `type` is on"),
+        ("type A =\n  | int\n| string\n", "a line beginning with `|` goes on with the type above it only where it is indented deeper than the line `type` is on"),
+        ("type A = int |\n", "`|` ends its line with no type after it: the next line goes on with the union only where it is indented deeper than the line it began on"),
+        ("type A =\n  int |\n  string\n", "`|` ends its line with no type after it: the next line goes on with the union only where it is indented deeper than the line it began on"),
+        ("type A =\n  int\n  string\n", "expected the end of the declaration: a `type` has one type after its `=`"),
+        ("type A =\n  int string\n", "expected the end of the declaration: a `type` has one type after its `=`"),
+        ("type A =\n  int\n    string\n", "expected the end of the declaration: a `type` has one type after its `=`"),
+        ("type A =\n  int\n  where self > 0\n", "`where` stands on the line the type ends on, after its last member"),
+        ("type A =\n  | int where self > 1\n  | string\n", "`within` and `where` come after the last member of a union"),
+        ("type A =\n  | (int) -> int\n  | string\n", "a function type is written in parentheses where a line of the union begins with `|`, as in `| ((int) -> int)`"),
+        ("type A = (int) -> int\n  | string\n", "a function type is written in parentheses where a line of the union begins with `|`, as in `| ((int) -> int)`"),
+        ("type A =\n  | int\n  | string -> int\n", "a function type is written in parentheses where a line of the union begins with `|`, as in `| ((int) -> int)`"),
+        ("type A =\n  | int\n  |\n  | string\n", "expected a type"),
+        ("type A = int |\n  | string\n", "expected a type"),
+        ("type A = int\n  foo\n", "expected a new line after a declaration")
+    ]
+        val src = source_of("test.avin", text + "main() = 1\n")
+        val parsed = parse(src)
+        val shown = unwrapped(parsed.report.render(src))
+        if parsed.report.len() != 1 || !shown.contains(message) then panic(s"$text\n$shown")
+        assert_eq(parsed.file.items.len(), 2)
+        // Nothing after it is needed.
+        assert_eq(parse(source_of("test.avin", text)).report.len(), 1)
+    // A declaration on the next line is read as one, whatever its word.
+    for next in ["f(int) -> int = 1", "f[T](x: T) -> T = x", "type B = int", "val x = 1", "data D(x: int)", "@tailrec\nf() -> int = 1", "def g -> int = 1"]
+        val parsed = parse(source_of("test.avin", "type A =\n" + next + "\n"))
+        assert_eq(parsed.file.items.len(), 2)
+        assert(parsed.report.at(0).message.starts_with("expected a type after `=`"))
+
+private shown_file(text: string) -> string
+    val src = source_of("test.avin", text)
+    val parsed = parse(src)
+    if parsed.report.has_errors() then panic(text + "\n" + parsed.report.render(src))
+    show_file(parsed.file)

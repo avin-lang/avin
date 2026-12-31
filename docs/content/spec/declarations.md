@@ -2127,6 +2127,47 @@ name an alias declared after it.
   through its module (`geometry.Point`) as any type is; a private one is seen only in its module, its
   expansion reaching others through the signatures that use it.
 
+The type may begin on the next line, indented deeper than the line `type` is on, and in that body a
+line may begin with `|`, the next member of a [union](/spec/unions/). A long union is written one
+member per line, a `|` before the first as before the others, with room for a comment on each:
+
+```avin
+data Circle(radius: real)
+data Rectangle(width: real, height: real)
+
+type Shape =
+  | Circle // centred on the origin
+  | Rectangle
+  // A path, by its name.
+  | string
+
+type Handlers =
+  Map[string, (Shape) -> unit]
+
+type Port =
+  int within 1..65535 where self != 0
+```
+
+- Every `type` declaration takes it: a plain one, `private`, `opaque` or `distinct`, with type
+  parameters or without. Comments and blank lines may stand anywhere between the lines.
+- The first member may stand on the line of the `=` with the others under it, or without a `|` on the
+  line under the `=`. A `|` before the first member is an error on the line of the `=`. A type of one
+  member, `| Circle` alone, is `Circle`.
+- A line that ends with `|` goes on with the next, where that is indented deeper than the line it
+  began on, as after any operator.
+- `within` and `where` stand on the line the type ends on, after a union's last member.
+- `->` binds more loosely than `|`, so where a line begins with `|` a member that is a function type is
+  written in parentheses: `| ((int) -> int)`.
+- A line at the depth of `type` or shallower is no part of the declaration, and one that begins with
+  `|` there is an error.
+
+Only a `type` declaration's body reads such lines: in a result, a parameter or a `val`'s type no line
+begins with a union's `|`, and under a function's clause it begins a [guard](#clauses).
+
+`avin fmt` leaves a union that fits on one line there, and lays out any other, and one the source
+spread over lines, one member per line in the form above. Another type too long for its line goes on
+the line under the `=` where it fits there.
+
 `type` declares an alias only where a name follows it; anywhere else it is an ordinary name, so a
 function, a parameter, a field or a local may be called `type`.
 

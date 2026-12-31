@@ -69,8 +69,19 @@ alternatives, and in a clause head after the arguments it begins a
 [guard](/spec/declarations/#clauses). Everywhere else it is the
 [bitwise or](/spec/operators-and-control-flow/#operators), or the method `|` of a type that has one.
 The positions never overlap: an expression never stands where a type does, and an explicit type
-argument list `f[int | string](x)` holds types. A union breaks across lines only inside brackets or
-parentheses, after a `|`.
+argument list `f[int | string](x)` holds types.
+
+A union goes on with the next line inside brackets or parentheses, and after a `|` that ends a line. In
+the body of a [`type` declaration](/spec/declarations/#type) a line may also begin with `|`, the first
+member's included, which is how a long union is written:
+
+```avin
+type JsonScalar =
+  | string
+  | int
+  | real
+  | bool // `true` and `false`
+```
 
 ## Normal form
 

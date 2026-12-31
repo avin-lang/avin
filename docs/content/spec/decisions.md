@@ -22887,6 +22887,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   on it (fewer descriptors, but the choice reads every impl of the program, so an impl added in one module would
   change the objects another makes, and a type pattern would still not tell the rest apart); fill the one table of
   `Box[Any]` from the unions laid out as it is (wrong where two disagree).
+- Settled by the user 2026-12-31 (built on branch `type-over-lines`; [type](/spec/declarations/#type)): **the type of a `type`
+  declaration may begin on the line after its `=`**, indented deeper than the line `type` is on, **and in that body a line
+  may begin with `|`**, the first member's included where the body begins on a line of its own. It holds for every
+  `type` declaration, `opaque`, `distinct` and `private` ones too, and nowhere else. WHY: a long union could be split
+  only after a `|`, and its members read best one below the other, each line alike and each with its comment.
+  ALTERNATIVES: a `|` only at the end of a line, which leaves the first and last lines unlike the others; lines
+  beginning with `|` wherever a type is written, which would take a clause's guards for members.
+- **Proposed** (branch `type-over-lines`; [type](/spec/declarations/#type)): **a union of one member, `| A` on a line of its own, is
+  `A`**, and **a function type is written in parentheses in a union whose lines begin with `|`**. WHY: the first lets a union
+  grow or shrink a line at a time. `->` binds more loosely than `|`, so `| (int) -> A` over `| B` would be a function
+  returning `A | B` while it reads as two members; refused, it says neither by accident. ALTERNATIVES: refuse the lone
+  `|`, one more error that prevents nothing; read a function type to the end of its line as a member, which would make
+  the same words mean another type on one line than on two.
+- **Proposed** (branch `type-over-lines`; [type](/spec/declarations/#type)): **`avin fmt` lays a union out one member per line, each
+  after a `|`, under `type X =`**, where it is too wide for one line or the source spread its members over several, a `|`
+  at the end of a line moved to the start of the next. A union on one line that fits stays there, on the line of the
+  `=` or under it, as a `val`'s value does. Another type too wide for its line goes on the line under the `=` where it
+  fits there, one that is a tuple breaking inside its parentheses. WHY: one layout for every union over lines, and the rule
+  bindings have for the rest. ALTERNATIVES: join a union that would fit one line, which undoes a layout chosen for
+  reading, as no other declaration's lines are joined; a break after each `|`.
 
 ## Open
 

@@ -208,6 +208,12 @@ private stray_statement(p: *Parser, items: Buf[Item], call: Span) -> Diagnostic
 // Recovery: after a malformed declaration, resume at the next line that starts at the left margin,
 // so one mistake is reported once rather than once per remaining token.
 private skip_to_next_declaration(p: *Parser)
+    // The blocks open here, counted from the start of the file: the line after the last of them closes
+    // begins a declaration, with no line break before it.
+    var open = 0
+    for i in 0..<p.toks.position
+        if p.toks.items[i].value == Indent then open += 1
+        if p.toks.items[i].value == Dedent then open -= 1
     var depth = 0
     loop
         val t = p.toks.peek() match
@@ -217,6 +223,10 @@ private skip_to_next_declaration(p: *Parser)
         if t.value == Indent then depth += 1
         if t.value == Dedent && depth > 0 then depth -= 1
         p.toks.advance()
+        if t.value == Indent then open += 1
+        if t.value == Dedent
+            open -= 1
+            if open == 0 then return
 
 required_name(p: *Parser) -> string
     p.toks.advance() match
@@ -478,6 +488,145 @@ private trailing_within(e: &Expr) -> Option[Span] = e.kind match
     Compare(operands, _) -> trailing_within(operands[operands.len() - 1])
     _ -> None
 
+// The body of a `type` declaration, just past its `=`, and the blocks of layout its lines open.
+private struct AliasBody
+    ty: &TypeExpr
+    /** How many blocks are open after it, which the declaration's end closes. */
+    opened: usize
+
+private missing_alias_body() -> string = "expected a type after `=`, on the same line or indented on the next"
+
+private unindented_bar() -> string = "a line beginning with `|` goes on with the type above it only where it is indented deeper than the line `type` is on"
+
+/** The body of a `type` declaration: a type on the line of the `=` or on the lines indented under it.
+ * A line of the body may begin with `|`, the next member of a union, and so may the body itself where
+ * it begins on a line of its own. */
+private parse_alias_body(p: *Parser, equals: Span) -> AliasBody
+    var opened = 0usize
+    if p.accept_kind(Indent) then opened = 1
+    if p.toks.at_end() || p.at_kind(Newline) || p.at_kind(Dedent)
+        if p.at_kind(Newline) && p.ahead(1) == "|"
+            p.report.add(error(p.toks.peek_at(1).unwrap().span, unindented_bar()))
+            skip_bar_lines(p)
+        else
+            p.report.add(error(equals, missing_alias_body()))
+            // A type left at the declaration's own depth is what was meant, and no declaration.
+            if margin_type(p)
+                p.toks.advance()
+                skip_to_next_declaration(p)
+                skip_bar_lines(p)
+        return AliasBody(TypeExpr(equals, InvalidType), opened)
+    val start = p.toks.here()
+    var barred = false
+    if p.at("|")
+        if opened == 0 then p.report.add(error(start, "a `|` before the first member is written only where the type begins on a line of its own, indented under the `type` line; on the line of the `=`, leave it out"))
+        p.toks.advance()
+        barred = true
+    var members: Buf[&TypeExpr] = buf()
+    val first_at = p.toks.here()
+    val first = parse_type(p)
+    if !barred && !bar_line_ahead(p, opened) then return AliasBody(first, opened)
+    alias_members(p, first, first_at, &members)
+    while bar_line_ahead(p, opened)
+        while !p.at("|")
+            if p.at_kind(Indent) then opened += 1
+            if p.at_kind(Dedent) then opened -= 1
+            p.toks.advance()
+        p.toks.advance()
+        val at = p.toks.here()
+        alias_members(p, parse_type(p), at, &members)
+    if members.len() == 1 then return AliasBody(members[0], opened)
+    AliasBody(TypeExpr(first_at.to(p.ended()), Union(members)), opened)
+
+// Whether the next line begins with `|` and goes on with the body of a `type` declaration that has
+// `opened` blocks open: it is indented under the declaration, whichever line of it came before.
+private bar_line_ahead(p: *Parser, opened: usize) -> bool
+    if p.at_kind(Indent) then return p.ahead(1) == "|"
+    if p.at_kind(Newline) then return opened > 0 && p.ahead(1) == "|"
+    var closed = 0usize
+    while p.toks.peek_at(closed) is Some(t) && t.value == Dedent do closed += 1
+    closed > 0 && closed < opened && p.ahead(closed) == "|"
+
+// Adds the members one line of a union written over lines holds, `ty` read from `at`: several where the
+// line holds a `|` of its own. A function type there reads as one member while its `->` would take the
+// whole union, so it is written in parentheses.
+private alias_members(p: *Parser, ty: &TypeExpr, at: Span, members: *Buf[&TypeExpr])
+    // A type in parentheses begins past the `(`, and is one member whatever it is.
+    val bare = ty.span.start == at.start
+    ty.kind match
+        Union(parts) ->
+            if bare
+                for part in parts
+                    members.push(part)
+                return
+        Function(_, _, _) | Generic(_, _) ->
+            if bare
+                p.report.add(error(ty.span, "a function type is written in parentheses where a line of the union begins with `|`, as in `| ((int) -> int)`"))
+                members.push(TypeExpr(ty.span, InvalidType))
+                return
+        _ -> ()
+    members.push(ty)
+
+// Whether the next line, at the declaration's own depth, is a type and begins no declaration: a name
+// with or without type arguments that ends its line or stands before a `|`, a literal or a bracket.
+private margin_type(p: *Parser) -> bool
+    if !p.at_kind(Newline) then return false
+    val first = p.toks.peek_at(1) match
+        Some(t) -> t
+        None -> return false
+    if first.value != Word then return first.value != Unclosed && p.ahead(1) != "@"
+    if reserved(p.ahead(1)) then return false
+    var after = 2usize
+    if p.ahead(after) == "["
+        var depth = 0
+        loop
+            val t = p.toks.peek_at(after) match
+                Some(t) -> t
+                None -> return true
+            if t.value == Newline then return false
+            val text = p.spelling(t)
+            if text == "[" then depth += 1
+            if text == "]" then depth -= 1
+            after += 1
+            if depth == 0 then break
+    p.toks.peek_at(after) match
+        Some(t) -> t.value == Newline || p.spelling(t) == "|"
+        None -> true
+
+// Whether the next line, at the declaration's own depth, begins with `|`.
+private margin_bar(p: *Parser) -> bool = p.at_kind(Newline) && p.ahead(1) == "|" || p.toks.position > 0 && p.toks.items[p.toks.position - 1].value == Dedent && p.at("|")
+
+// Skips the lines at the declaration's own depth that begin with `|`, refused once as a group.
+private skip_bar_lines(p: *Parser)
+    while margin_bar(p)
+        p.toks.advance()
+        skip_to_next_declaration(p)
+
+/** Leaves the `opened` blocks a `type` declaration's body stands in, reporting what the last of its
+ * lines leaves unread unless something of the declaration was reported since `reported`. */
+private end_alias(p: *Parser, opened: usize, reported: usize)
+    var depth = opened
+    while depth > 0 && p.accept_kind(Dedent) do depth -= 1
+    if depth > 0 && !p.toks.at_end()
+        if p.report.len() == reported
+            val at = if p.at_kind(Newline) || p.at_kind(Indent) then 1usize else 0usize
+            val word = p.ahead(at)
+            val span = p.toks.peek_at(at) match
+                Some(t) -> t.span
+                None -> p.toks.here()
+            val message = if word == "within" || word == "where" then s"`$word` stands on the line the type ends on, after its last member"
+            elif word == "|" then "`within` and `where` come after the last member of a union"
+            else "expected the end of the declaration: a `type` has one type after its `=`"
+            p.report.add(error(span, message))
+        while depth > 0 && !p.toks.at_end()
+            if p.at_kind(Indent) then depth += 1
+            if p.at_kind(Dedent) then depth -= 1
+            p.toks.advance()
+    if margin_bar(p)
+        val bar = p.toks.peek_at(if p.at("|") then 0usize else 1usize).unwrap()
+        if p.report.len() == reported then p.report.add(error(bar.span, unindented_bar()))
+        skip_bar_lines(p)
+
 /** `type Name[T] = Body`: a type alias, another name for its body; or, with `opaque` (already read)
  * before it, an opaque type, a new type laid out as its body; or, with `distinct` before it, a
  * distinct type, an opaque type whose representation every module sees and which keeps its base's
@@ -498,8 +647,11 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
         val parent = parse_type(p)
         val why = if distinct then "it is a type of its own with its base's traits, and an `impl` adds methods to it" else "it is a type of its own, and an `impl` makes it conform to a trait"
         p.report.add(error(at.to(parent.span), s"$kind has no supertype: $why"))
+    val reported = p.report.len()
+    val equals = p.toks.here()
     p.expect("=")
-    val body = parse_type(p)
+    val written = parse_alias_body(p, equals)
+    val body = written.ty
     if distinct && (p.at("within") || p.at("where"))
         val at = p.toks.here()
         var last = at
@@ -539,6 +691,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
     if narrowing
         for a in annotations
             p.report.add(error(a.span, "a ranged or predicate type takes no annotations"))
+        end_alias(p, written.opened, reported)
         return AliasDecl(start.to(p.ended()), name_span, name, type_params, body, true, false, true, within, predicate)
     if opaque && p.at("derives")
         val at = p.toks.here()
@@ -548,6 +701,7 @@ private parse_alias(p: *Parser, start: Span, annotations: Buf[Annotation], opaqu
             p.toks.advance()
         val why = if distinct then "what it has, it has from its base, and an `impl` adds methods to it" else "an `impl` gives it a trait, written in its module against its representation"
         p.report.add(error(at.to(last), s"$kind derives nothing: $why"))
+    end_alias(p, written.opened, reported)
     AliasDecl(start.to(p.ended()), name_span, name, type_params, body, opaque, distinct, false, within, predicate)
 
 /** Reports `lazy var`: a lazy value is computed once and never assigned. */
@@ -703,7 +857,8 @@ private parse_type_operand(p: *Parser) -> &TypeExpr
     if literal_type(p) is Some(t) then return type_tail(p, start, t)
     if !p.at("[") && !p.at_kind(Word)
         p.report.add(expected(start, "a type", found_at(p.src, start)))
-        p.toks.advance()
+        // A line break is left to what the type stands in, whose next line it begins.
+        if !p.at_kind(Newline) && !p.at_kind(Indent) && !p.at_kind(Dedent) then p.toks.advance()
         return TypeExpr(start, InvalidType)
     type_tail(p, start, if p.at("[") then slice_type(p, start) else named_type(p, start))
 end parse_type_operand
@@ -761,7 +916,11 @@ private type_tail(p: *Parser, start: Span, head: &TypeExpr) -> &TypeExpr
         var members: Buf[&TypeExpr] = buf()
         members.push(head)
         while p.at("|") && !guard_ahead(p)
+            val bar = p.toks.here()
             p.toks.advance()
+            if p.toks.at_end() || p.at_kind(Newline) || p.at_kind(Indent) || p.at_kind(Dedent)
+                p.report.add(error(bar, "`|` ends its line with no type after it: the next line goes on with the union only where it is indented deeper than the line it began on"))
+                break
             members.push(parse_pattern_type(p))
         t = TypeExpr(start.to(p.ended()), Union(members))
     if !p.accept("->") then return t

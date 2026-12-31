@@ -57,6 +57,12 @@ import sysl.text.{StrBuilder, chars_of, from_utf8_unchecked, str_builder}
 // arm's body goes on the lines under its `=` or `->` before any list on the line is broken, in block
 // form where it is an `if` still too wide there (`fmt_render_body_below`).
 //
+// **A union is laid out one member per line where it does not fit one line**, or where the source
+// spread its members over lines: under `type X =`, every line beginning with `|`, the first included,
+// with the comments and blank lines between the members where they stood (see `fmt_union`). The body of
+// any other `type` declaration too long for the line goes on the line under its `=` where it fits
+// there, as a binding's value does (see `fmt_render_alias_below`).
+//
 // **The result is checked before it is given back.** The new text is parsed, and its syntax tree,
 // without positions, and its tokens must be the old one's; where re-breaking lines would change
 // either, the file is formatted again keeping every line break, and where even that would, the file
@@ -336,6 +342,10 @@ private fmt_shape(file: SourceFile, program: Source) -> string
         if texts[i] == "(" && i + 1 < texts.len() && texts[i + 1] == ")" && fmt_record_head(texts, starts, i)
             dropped[i] = true
             dropped[i + 1] = true
+    // A `|` before a union's first member adds nothing the tree does not show, and the formatter puts
+    // one where it lays the members out one per line.
+    for i in 1..<texts.len()
+        if texts[i] == "|" && texts[i - 1] == "=" then dropped[i] = true
     // `then` and `do` separate a one-line form's header from its body, and the block form the
     // formatter writes a one-line form too wide for its line in has neither: the tree shows the form.
     for i in 0..<texts.len()
@@ -2585,6 +2595,162 @@ private fmt_step_goes_on(f: Fmt, l: usize) -> bool
         k = if is_opener(t) then f.partner[k] + 1 else k + 1
     false
 
+// The index just past the `=` of the `type` declaration, plain, `opaque` or `distinct`, that the head
+// line `l` begins, or 0 where it begins none.
+private fmt_alias_body(f: Fmt, l: usize) -> usize
+    val ln = f.lines[l]
+    if ln.level > 0 || ln.continues || ln.brackets > 0 || ln.statement > 0 then return 0
+    var k = ln.first
+    if f.toks[k].text == "private" then k += 1
+    if k < ln.end && (f.toks[k].text == "opaque" || f.toks[k].text == "distinct") then k += 1
+    if k + 2 >= ln.end || f.toks[k].text != "type" || f.toks[k + 1].kind != Word then return 0
+    k += 2
+    if f.toks[k].text == "[" then k = f.partner[k] + 1
+    if k < ln.end && f.toks[k].text == "=" then k + 1 else 0
+
+// A `type` declaration's union to lay out one member per line.
+private struct FmtUnion
+    /** The index just past its `=`. */
+    body: usize
+    /** Each member's first token and the index just past its last; the last member holds the `within`
+     * and `where` after it. */
+    starts: Buf[usize]
+    ends: Buf[usize]
+    /** The comment at the end of each member's line, and of the line of the `=`. */
+    comments: Buf[string]
+    head: string
+    /** For each member, the first of the comment and blank lines above it, and the line past them. */
+    above: Buf[usize]
+    below: Buf[usize]
+    /** The declaration's last line. */
+    last: usize
+
+/** The union of the `type` declaration the head line `l` begins where it is laid out one member per
+ * line: it is too wide for one line, or the source spread its members over several. `None` for any
+ * other line, for a type whose `->` takes the whole union, and where a comment stands inside a member or
+ * a line break inside a `where`, which keep their lines. */
+private fmt_union(f: Fmt, l: usize) -> Option[FmtUnion]
+    val body = fmt_alias_body(f, l)
+    if body == 0 then return None
+    // The declaration ends before the next line at its own depth that does not go on with it.
+    var end = f.lines[l].end
+    while end < f.toks.len()
+        val ln = f.lines[f.toks[end].line]
+        if ln.level == 0 && ln.statement == 0 && !ln.continues then break
+        end = ln.end
+    if body >= end then return None
+    val last = f.toks[end - 1].line
+    for i in l..last
+        if f.lines[i].prose || f.lines[i].covered || f.lines[i].keeps || f.lines[i].through > i then return None
+    val barred = f.toks[body].text == "|"
+    var starts: Buf[usize] = buf()
+    var ends: Buf[usize] = buf()
+    starts.push(if barred then body + 1 else body)
+    var spread = barred
+    var narrowed = false
+    var k = starts[0]
+    while k < end
+        val t = f.toks[k]
+        if narrowed && t.line != f.toks[k - 1].line then return None
+        if is_opener(t.text)
+            k = f.partner[k] + 1
+            continue
+        if !narrowed && t.text == "->" then return None
+        if !narrowed && t.text == "|" && k + 1 < end
+            ends.push(k)
+            starts.push(k + 1)
+            if f.toks[k - 1].line != f.toks[k + 1].line then spread = true
+        if t.text == "within" || t.text == "where" then narrowed = true
+        k += 1
+    ends.push(end)
+    if starts.len() == 1 && !barred then return None
+    if !spread
+        val from = if f.toks[body].line == f.toks[body - 1].line then f.lines[l].first else body
+        val indent = if from == body then FormatIndent else 0usize
+        if indent + fmt_width(fmt_flat(f, from, end)) <= f.width then return None
+    var u = FmtUnion(body, starts, ends, buf(), "", buf(), buf(), last)
+    for i in 0..<starts.len()
+        u.comments.push("")
+        u.above.push(0)
+        u.below.push(0)
+    var i = l
+    while i <= last
+        val ln = f.lines[i]
+        if ln.count == 0
+            // The comment and blank lines up to the next line of code stand above the member it begins.
+            var next = i
+            var said = false
+            while f.lines[next].count == 0
+                if f.lines[next].comment != "" then said = true
+                next += 1
+            fmt_member_begun(u, f.lines[next].first) match
+                Some(m) ->
+                    if u.above[m] > 0 then return None
+                    u.above[m] = i
+                    u.below[m] = next
+                None -> if said then return None
+            i = next
+            continue
+        if ln.comment != ""
+            val at = ln.first + ln.count
+            if at <= starts[0] then u.head = ln.comment
+            else
+                var owner: Option[usize] = None
+                for m in 0..<starts.len()
+                    if at == ends[m] || at == ends[m] + 1 then owner = Some(m)
+                val m = owner?
+                if u.comments[m] != "" then return None
+                u.comments[m] = ln.comment
+        i += 1
+    Some(u)
+
+// The member of `u` a line that starts with token `at` begins: its first token, or the `|` before it.
+private fmt_member_begun(u: FmtUnion, at: usize) -> Option[usize]
+    for m in 0..<u.starts.len()
+        if at == u.starts[m] || at + 1 == u.starts[m] then return Some(m)
+    None
+
+/** The `type` declaration of the head line `l` with its union `u` one member per line, each after a `|`
+ * a block level in, a member too wide for its line broken inside its brackets. */
+private fmt_render_union(f: Fmt, l: usize, u: FmtUnion, pad: string, item: u8, out: *FmtOut)
+    val ln = f.lines[l]
+    val margin = pad + fmt_spaces(ln.indent + FormatIndent)
+    out.code(fmt_with_comment(pad + fmt_spaces(ln.indent) + fmt_flat(f, ln.first, u.body), u.head), item)
+    for m in 0..<u.starts.len()
+        for i in u.above[m]..<u.below[m]
+            if f.lines[i].comment == "" then out.blank() else out.comment(margin + f.lines[i].comment, true)
+        val indent = ln.indent + FormatIndent + 2
+        var laid: Buf[string] = buf()
+        fmt_render(f, u.starts[m], u.ends[m], indent, false, 0, &laid)
+        for i in 0..<laid.len()
+            val text = if i == 0 then margin + "| " + laid[0][indent..] else pad + laid[i]
+            out.code(if i + 1 == laid.len() then fmt_with_comment(text, u.comments[m]) else text, 0)
+
+/** The `type` declaration of the head line `l` with its type on the line under it, where the
+ * declaration is too wide for one line and the type fits there, or holds a `where` to break before the
+ * operators of. False, writing nothing, for any other line, and for a type that is one tuple or list,
+ * which breaks inside its brackets. */
+private fmt_render_alias_below(f: Fmt, l: usize, out: *Buf[string]) -> bool
+    val ln = f.lines[l]
+    val s = fmt_alias_body(f, l)
+    if s == 0 || s >= ln.end || ln.next_level > ln.level then return false
+    if ln.indent + fmt_width(fmt_flat(f, ln.first, ln.end)) <= f.width then return false
+    if is_opener(f.toks[s].text) && f.partner[s] + 1 == ln.end then return false
+    val head = fmt_flat(f, ln.first, s)
+    if ln.indent + fmt_width(head) > f.width then return false
+    val indent = ln.indent + FormatIndent
+    if indent + fmt_width(fmt_flat(f, s, ln.end)) <= f.width
+        out.push(fmt_spaces(ln.indent) + head)
+        out.push(fmt_spaces(indent) + fmt_flat(f, s, ln.end))
+        return true
+    var k = s
+    while k < ln.end && f.toks[k].text != "where"
+        k = if is_opener(f.toks[k].text) then f.partner[k] + 1 else k + 1
+    if k >= ln.end then return false
+    out.push(fmt_spaces(ln.indent) + head)
+    fmt_render_statement(f, s, ln.end, indent, out)
+    true
+
 /** The statement of the head line `l`, laid out afresh. */
 private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
     val ln = f.lines[l]
@@ -2599,7 +2765,7 @@ private fmt_render_head(f: Fmt, l: usize, clause: bool, out: *Buf[string])
         fmt_render(f, ln.first, ln.end, ln.indent, false, 0, out)
     elif fmt_block_form_line(f, l)
         fmt_render_statement(f, ln.first, ln.end, ln.indent, out)
-    elif !fmt_render_body_below(f, l, clause, out) && !fmt_render_arm(f, l, out) && !fmt_render_clause(f, l, out)
+    elif !fmt_render_alias_below(f, l, out) && !fmt_render_body_below(f, l, clause, out) && !fmt_render_arm(f, l, out) && !fmt_render_clause(f, l, out)
         // Deeper lines that start with an operator, `+` say, go on with the value and are no block.
         // So do lines that start with a `.`; a lambda's body before them stays off the lines under it.
         if ln.next_level > ln.level && f.toks[ln.end].text == "."
@@ -2681,6 +2847,10 @@ private fmt_layout(doc: Source, program: Source, documented: Buf[usize], reflow:
             val word = f.toks[ln.first].text
             item = if after_annotation || clause || word == "else" || word == "elif" || word == "end" || word == "yield" then 2u8 else 1u8
             after_annotation = fmt_annotations_only(f, ln.first, ln.end)
+        if ln.head && reflow && fmt_union(f, l) is Some(u)
+            fmt_render_union(f, l, u, pad, item, &out)
+            l = u.last + 1
+            continue
         if ln.head && reflow && fmt_reflowable(f, l) is Some(last)
             var rendered: Buf[string] = buf()
             fmt_render_head(f, l, clause, &rendered)
