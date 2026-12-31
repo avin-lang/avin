@@ -155,7 +155,7 @@ struct Compilation
     /** The program's tests, in the order they are declared. */
     tests: Buf[TestEntry]
     /** What the link adds for the program's C libraries: its C unit's object, when it has C
-     * bindings, then the libraries' link flags. */
+     * bindings, then the libraries' link flags, and those of the libraries its Sysl packages need. */
     c_link: Buf[string]
     /** The warnings of the program's own files, rendered, for a compilation that succeeded; a
      * compilation that failed renders its warnings among its diagnostics. */
@@ -290,13 +290,13 @@ compile_files(tc: Toolchain, files: Buf[ProgramFile]) -> Compilation = compile_p
 // With the instance cache open (`open_incremental`), the build reads and writes it; in its `verify`
 // mode the program is then built again without it, and the two texts must be the same. A program built
 // with a profile numbers its functions across the whole program, so it neither reads nor writes it.
-compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Compilation
-    if profile != NotProfiled then return compile_with(tc, files, testing, sysl, c, false, debug, resources, root, profile)
+compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], debug: bool = false, resources: Buf[PackageResources] = buf(), root: string = "", profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None, linking: ProgramLinking = plain_linking()) -> Compilation
+    if profile != NotProfiled then return compile_with(tc, files, testing, sysl, c, false, debug, resources, root, profile, linking = linking)
     val mode = incremental_now()
-    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root, wanted = wanted)
-    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root, wanted = wanted)
+    if mode != IncrementalVerify then return compile_with(tc, files, testing, sysl, c, mode == IncrementalOn, debug, resources, root, wanted = wanted, linking = linking)
+    val cached = compile_with(tc, files, testing, sysl, c, true, debug, resources, root, wanted = wanted, linking = linking)
     if cached.diagnostics != "" then return cached
-    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root, wanted = wanted)
+    val clean = compile_with(tc, files, testing, sysl, c, false, debug, resources, root, wanted = wanted, linking = linking)
     if clean.diagnostics != "" then return clean
     val differs = first_difference(cached.llvm.unwrap_or(""), clean.llvm.unwrap_or(""))
     if differs != "" then return Compilation(differs, None, None, buf(), buf())
@@ -308,7 +308,8 @@ compile_program(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf
 // Each phase lets go of what no later phase reads, so its memory is free for the next: the parsed
 // units once the shims are built, and once the text is written, the MIR but for what the cache
 // stores of it, and the cache's text entries.
-private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string, profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Compilation
+private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl: Buf[SyslPackage], c: Buf[CLibrary], caching: bool, debug: bool, resources: Buf[PackageResources], root: string, profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None, linking: ProgramLinking = plain_linking()) -> Compilation
+    if check_sysl_modules(linking, tc.library_dir(), sysl) is Err(message) then return Compilation(message, None, None, buf(), buf())
     var lowered = lower_units(tc, files, testing, c, caching, debug, resources, root, profile, wanted) match
         Ok(l) -> l
         Err(diagnostics) -> return Compilation(diagnostics, None, None, buf(), buf())
@@ -326,6 +327,21 @@ private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl
         ensure_shims(tc, lowered.program.bindings, lowered.program.handles, lowered.units, reached) match
             Ok(a) -> archive = Some(a)
             Err(diagnostics) -> return Compilation(diagnostics, None, None, buf(), buf())
+    // The names of its `c-linking` are checked again where a Sysl package had not been fetched before
+    // the shims were built.
+    if check_sysl_modules(linking, tc.library_dir(), sysl) is Err(message) then return Compilation(message, None, None, buf(), buf())
+    // An archive gone since it was found is noticed by the link, which has the program compiled again.
+    val needs = if archive is Some(a) then read_text(link_needs_file(a)).unwrap_or("") else ""
+    var system_used: Buf[string] = buf()
+    for name in lowered.system_used
+        system_used.push(name)
+    sysl_link_flags(tc, needs, linking, lowered.c_link, &system_used) match
+        Ok(flags) ->
+            for flag in flags
+                lowered.c_link.push(flag)
+        Err(message) -> return Compilation(message, None, None, buf(), buf())
+    val unused = unused_system_name(linking, system_used)
+    if unused != "" then return Compilation(unused, None, None, buf(), buf())
     lowered.units = buf()
     began = phase_done("shims", began, s"bindings=${lowered.program.bindings.len()} handles=${lowered.program.handles.len()}")
     val emitted = emit_llvm_cached(lowered.program, lowered.store.texts, caching)
@@ -405,6 +421,8 @@ private struct Lowered
     units: Buf[SourceUnit]
     tests: Buf[TestEntry]
     c_link: Buf[string]
+    /** The names of the program's `static-system` its packages' C libraries link. */
+    system_used: Buf[string]
     /** The instance cache as the build read it, and the module each function's entries are kept in,
      * by the function's index. */
     store: InstanceStore
@@ -865,7 +883,7 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
     var modules: Buf[string] = buf()
     for inst in mir.key_inputs.instances
         modules.push(if inst.generated == Written then module_prefix(program.symbols[inst.function].module_name) else "<generated>")
-    Ok(Lowered(mir, front.units, tests, c_link, store, modules, front.warnings))
+    Ok(Lowered(mir, front.units, tests, c_link, c_unit.system_used, store, modules, front.warnings))
 
 /** A program through checking and its C unit: the diagnostics of a program that is wrong, or "" for a
  * program that checks. The C unit is built, as a build builds it, so a binding its headers refuse is
@@ -914,16 +932,34 @@ end MachineReport
 
 /** A program through checking for the machine `target`, with the standard library's files read there,
  * as `check_only` checks it for the machine the compiler runs on. The C unit is built only for that
- * machine: checking for another reads and type-checks, and needs no other machine's tools. */
-check_for(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], target: string, resources: Buf[PackageResources] = buf()) -> MachineReport
+ * machine: checking for another reads and type-checks, and needs no other machine's tools. The names of
+ * `linking`, how the program links its C libraries, are checked against those of its packages and of
+ * the Sysl packages `sysl` and the library's; a name of its `static-system` that may be linked by a
+ * Sysl package the program reaches is left to a build, which has the package's libraries. */
+check_for(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Buf[CLibrary], target: string, resources: Buf[PackageResources] = buf(), sysl: Buf[SyslPackage] = buf(), linking: ProgramLinking = plain_linking()) -> MachineReport
+    if check_sysl_modules(linking, tc.library_dir(), sysl) is Err(message) then return MachineReport(buf(), message)
     val front = check_units_for(tc, files, testing, target) match
         Ok(f) -> f
         Err(r) -> return r
     if check_resources(resources, testing) is Err(message) then return MachineReport(buf(), message)
     if target != host_target() then return MachineReport(buf(), "", front.warnings)
     ensure_c_unit_of(tc, c_parts(front.program, files, front.loaded.library), c, front.program.sources) match
-        Ok(_) -> MachineReport(buf(), "", front.warnings)
+        Ok(unit) ->
+            val unused = unused_system_name(linking, unit.system_used)
+            if unused != "" && !may_reach_sysl_package(tc, front.program, sysl) then return MachineReport(buf(), unused)
+            MachineReport(buf(), "", front.warnings)
         Err(diagnostics) -> MachineReport(buf(), diagnostics)
+
+// Whether a binding of `program`, or of a library module it reads, is of a Sysl package beyond Sysl's
+// standard library and the runtime.
+private may_reach_sysl_package(tc: Toolchain, program: TProgram, sysl: Buf[SyslPackage]) -> bool
+    if sysl.len() > 0 then return true
+    var targets: Buf[string] = buf()
+    for s in program.symbols
+        if binding_target(s.decl) is Some(t) then targets.push(t)
+    with_library_sysl(tc.library_dir(), sysl, targets.view()) match
+        Ok(reached) -> reached.len() > 0
+        Err(_) -> true
 
 // A program loaded, checked, and with the tests of its dependencies and of the core library taken
 // out, since they are theirs.
@@ -1037,9 +1073,8 @@ runtime_key(tc: Toolchain) -> string = content_key("avin " + Version + "\n" + tc
 runtime_archive_name(target: string, key: string) -> string = "libavinrt-" + target + "-" + key + ".a"
 
 /** Links LLVM IR with the runtime into an executable at `output`: with `shims`, the runtime with a
- * program's binding shims, when there is one, together with the C libraries its Sysl packages need,
- * and otherwise the runtime's own archive; then `c_link`, the program's C unit and the flags of its
- * C libraries. The IR is compiled as `units` codegen units at once (`codegen_units.sysl`), or as many
+ * program's binding shims, when there is one, and otherwise the runtime's own archive; then `c_link`,
+ * the program's C unit and the flags of its C libraries and of those its Sysl packages need. The IR is compiled as `units` codegen units at once (`codegen_units.sysl`), or as many
  * as `codegen_units` answers where `units` is 0, each unit's object kept in the toolchain's cache
  * unless `keep_units` is false: a program built once, as a test corpus builds each of its programs,
  * gains nothing from keeping them. The executable is written under a temporary name and
@@ -1051,7 +1086,6 @@ runtime_archive_name(target: string, key: string) -> string = "libavinrt-" + tar
  * again, which builds the entry anew (`link_compiled`). A shim archive without the record of the
  * libraries it needs beside it is not whole, and is answered the same way. */
 link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimization: string, c_link: Buf[string], units: int = 0, keep_units: bool = true, debug: bool = false) -> Result[unit, string]
-    var libraries: Buf[string] = buf()
     var cached: Buf[string] = buf()
     val archive = shims match
         Some(a) ->
@@ -1059,8 +1093,6 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
             if !touch_entry(a) || !touch_entry(needs) then return Err(VanishedEntry + a)
             cached.push(a)
             cached.push(needs)
-            val listed = read_text(needs).map_err(e -> if exists(needs) then s"$needs: ${e.to_string()}" else VanishedEntry + needs)?
-            libraries = link_flags(listed)?
             a
         None -> ensure_runtime(tc)?
     if archive.starts_with(tc.cache + "/") then cached.push(archive)
@@ -1093,8 +1125,6 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
                 args.push(a)
     args.push(archive)
     for flag in c_link
-        args.push(flag)
-    for flag in libraries
         args.push(flag)
     for a in ["-lm", "-o", pending]
         args.push(a)

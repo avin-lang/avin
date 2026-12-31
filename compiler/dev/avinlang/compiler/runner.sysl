@@ -96,7 +96,7 @@ private path_key(full: string, target: string) -> string
  * every test, where the cache has it, or else one of some of them (`SomeDir`), kept from an earlier
  * call or built now. One built where the cache keeps one of the same inputs without a test wanted
  * holds that one's tests too, so filters used in turn on the same sources come to need no build. */
-cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None) -> Result[Built, string]
+cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], resources: Buf[PackageResources] = buf(), warn: string -> unit = _ -> (), profile: int = NotProfiled, wanted: Option[&Fn(TestEntry) -> bool] = None, linking: ProgramLinking = plain_linking()) -> Result[Built, string]
     val cache = build_cache_for(tc.builds, program, tc.target)
     // Held and touched before anything in it is read, so a sweep of the cache leaves it (`cache.sysl`).
     // One that is not there yet is made, and held, once the program has compiled. A directory beside
@@ -109,7 +109,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     val whole = cache + "/" + name + kind + optimization
     val part = cache + "/" + SomeDir + "/" + name + kind + optimization
     // A program's resources are part of what it is built from: each one's file, size and time.
-    val plain = build_key(tc, files, testing, optimization, sysl, c)
+    val plain = build_key(tc, files, testing, optimization, sysl, c, linking)
     val built_from = if profile == NotProfiled then plain else content_key(plain + s"\nprofile $profile")
     val key = if resources.len() == 0 then built_from else content_key(built_from + "\n" + resource_stamps(resources, testing))
     // The tests an executable of some of them, built from the same inputs, holds.
@@ -140,7 +140,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
         Some(handed) ->
             told = true
             handed
-        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken)
+        None -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken, linking = linking)
     if compiled.diagnostics != "" then return Err(compiled.diagnostics)
     if compiled.warnings != "" && !told then warn(compiled.warnings)
     val binary = if holds_wanted(compiled.tests, None) then whole else part
@@ -152,7 +152,7 @@ cached_build(tc: Toolchain, program: string, files: Buf[ProgramFile], testing: b
     // Linked under a name of this build's own, so its stamp is this executable's and no other's.
     val linked = pending_name(binary)
     defer _ = remove_file(linked)
-    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken), linked, optimization).map_err(message -> "avin: " + message)?
+    link_compiled(tc, compiled, () -> compile_program(tc, files, testing, sysl, c, resources = resources, root = program, profile = profile, wanted = taken, linking = linking), linked, optimization).map_err(message -> "avin: " + message)?
     val stamp = executable_stamp(linked)
     var made = run_as_own(linked, binary, cache)
     made.tests = compiled.tests
@@ -206,9 +206,9 @@ private executable_stamp(file: string) -> string = metadata(file) match
 // Everything an executable is built from: the compiler, which a version names and the compiler's own
 // executable stamps, the Sysl and the clang that build what it links, which their files stamp with
 // nothing run, the kind of executable and its optimization, the runtime's sources, the standard
-// library's, the Sysl packages its bindings reach, the C libraries its C bindings call, and the
-// program's.
-private build_key(tc: Toolchain, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary]) -> string
+// library's, the Sysl packages its bindings reach, the C libraries its C bindings call, how it links
+// those and the ones its Sysl packages need, and the program's.
+private build_key(tc: Toolchain, files: Buf[ProgramFile], testing: bool, optimization: string, sysl: Buf[SyslPackage], c: Buf[CLibrary], linking: ProgramLinking) -> string
     var text = str_builder()
     text.push("avin " + Version + "\n")
     text.push("target " + tc.target + "\n")
@@ -240,6 +240,12 @@ private build_key(tc: Toolchain, files: Buf[ProgramFile], testing: bool, optimiz
         push_words(&text, "system-search", library.system_search)
         push_words(&text, "sources", library.sources)
         text.push(c_source_stamps(tc, library))
+    // What links the libraries its Sysl packages need.
+    text.push(if linking.by_default then "libraries static\n" else "libraries dynamic\n")
+    push_words(&text, "static", linking.chosen.statically)
+    push_words(&text, "dynamic", linking.chosen.dynamically)
+    push_words(&text, "static-system", linking.chosen.static_system)
+    push_words(&text, "system-search", linking.system_search)
     library_files(tc.library_dir()) match
         Ok(library) -> push_files(&text, library)
         Err(message) -> text.push(message + "\n")
