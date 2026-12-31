@@ -22877,7 +22877,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   program first writes each value in (moved by an edit to unrelated code); always from the least (a
   schema's `enum` would lose the author's order).
 
-- Proposed 2026-12-30 (built on branch `box-union`; [representation](/spec/unions/#representation)): **an object made
+- Settled on the user's delegation 2026-12-30 (built on branch `box-union`; review with the user; [representation](/spec/unions/#representation)): **an object made
   at a union of references keeps the union in its type**: a `Box[Dog | Cat]` is laid out as a `Box[Any]` and has a
   descriptor, a method table and a type record of its own, so it does what the impls say of its type and a type
   pattern tells it from a `Box[Bird]`. Equality and hashing still take the two as one type. WHY: two unions at one
