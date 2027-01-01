@@ -104,7 +104,7 @@ enum Scalar
     Held(text: string)
 
 /** What a piece of running code yields: an atom, or nothing, since control never leaves it. */
-enum Emitted
+enum WhyYield
     Atom(text: string)
     Gone
 
@@ -136,6 +136,8 @@ struct WhyWriter
     declared: Buf[string]
     /** Whether `say` is asked about running code, where a variable is worth what it holds now. */
     reading: bool
+    /** The ranges held in names the compiler made, by the local. */
+    ranges: Map[usize, &TExpr]
 
 /** The name each function has in WhyML, given when it is first asked for. */
 struct WhyNames
@@ -172,7 +174,7 @@ why_word(text: string) -> string
     if first >= 'a' && first <= 'z' then out else "x" + out
 
 private why_writer(program: TProgram, names: *WhyNames, f: usize) -> WhyWriter =
-    WhyWriter(program, names, f, program.symbols[f].unit, buf(), map(), buf(), 0, false, buf(), buf(), buf(), buf(), buf(), false)
+    WhyWriter(program, names, f, program.symbols[f].unit, buf(), map(), buf(), 0, false, buf(), buf(), buf(), buf(), buf(), false, map())
 
 /** The type `t` as the checker solved it. */
 solved(program: TProgram, t: &Type) -> &Type = unlabeled(solve(program.vars, t))
@@ -302,7 +304,7 @@ known_of(w: *WhyWriter, c: ContractCall) -> string
 // --- code that runs -----------------------------------------------------------------------------
 
 /** Translates `e`, writing its steps. Where `e` yields unit, whatever its last step yielded is dropped. */
-emit(w: *WhyWriter, e: &TExpr) -> Result[Emitted, Untranslated]
+emit(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
     val kind = scalar_of(w.program, e.ty)
     val out = emit_kind(w, e)?
     kind match
@@ -314,7 +316,7 @@ emit(w: *WhyWriter, e: &TExpr) -> Result[Emitted, Untranslated]
             Ok(out)
         _ -> Ok(out)
 
-private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[Emitted, Untranslated]
+private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
     e.kind match
         IntConst(digits) ->
             val bits = whole_at(w, e.span, e.ty)?
@@ -341,6 +343,7 @@ private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[Emitted, Untranslated]
                 // Nothing after code that control never leaves can run.
                 if last is Gone then return Ok(Gone)
             Ok(last)
+        Let(_, _) if holds_range(w, e) -> Ok(Atom("()"))
         Let(i, value) ->
             val v = atom_of(emit(w, value)?) match
                 Some(v) -> v
@@ -509,6 +512,8 @@ construct_name(w: *WhyWriter, kind: TExprKind, ty: &Type) -> string = kind match
     Break(_, _) -> "a `break`"
     Continue(_) -> "a `continue`"
     Defer(_) -> "a `defer`"
+    Return(_) -> "a `return` inside a clause, a quantifier or a function written in place"
+    Store(_, _, _) | Step(_, _, _, _) | MultiStore(_, _) -> "an assignment inside a clause, a quantifier or a function written in place"
     Global(i) -> s"the module's value `${w.program.globals[i].name}`"
     LazyGlobal(_, _, name) -> s"the lazy value `$name`"
     StoreGlobal(i, _, _) -> s"an assignment to the module's variable `${w.program.globals[i].name}`"
@@ -520,7 +525,7 @@ construct_name(w: *WhyWriter, kind: TExprKind, ty: &Type) -> string = kind match
     Field(value, _) -> s"a part of a value of type `${type_name(solved(w.program, value.ty))}`"
     _ -> s"a value of type `${type_name(solved(w.program, ty))}`"
 
-atom_of(e: Emitted) -> Option[string] = e match
+atom_of(e: WhyYield) -> Option[string] = e match
     Atom(t) -> Some(t)
     Gone -> None
 
@@ -584,7 +589,7 @@ private branch_as(w: *WhyWriter, e: &TExpr, ty: &Type) -> Result[(string, bool),
     Ok((out, value is Gone))
 
 /** The lines written so far and the value after them, as one expression. */
-closed(w: *WhyWriter, value: Emitted) -> string
+closed(w: *WhyWriter, value: WhyYield) -> string
     var out = ""
     for line in w.lines
         out = out + "\n" + indented(line)
@@ -595,7 +600,7 @@ closed(w: *WhyWriter, value: Emitted) -> string
 private indented(text: string) -> string = "  " + text.replace_all("\n", "\n  ")
 
 /** What control joining after a choice, `text`, yields, of type `ty`. */
-private joined(w: *WhyWriter, ty: &Type, text: string, gone: bool) -> Emitted
+private joined(w: *WhyWriter, ty: &Type, text: string, gone: bool) -> WhyYield
     if gone
         w.lines.push(text)
         return Gone
@@ -604,7 +609,7 @@ private joined(w: *WhyWriter, ty: &Type, text: string, gone: bool) -> Emitted
         return Atom("()")
     Atom(named(w, text))
 
-private emit_arith(w: *WhyWriter, e: &TExpr, op: BinaryOp, left: &TExpr, right: &TExpr) -> Result[Emitted, Untranslated]
+private emit_arith(w: *WhyWriter, e: &TExpr, op: BinaryOp, left: &TExpr, right: &TExpr) -> Result[WhyYield, Untranslated]
     val bits = whole_at(w, e.span, e.ty)?
     _ = whole_at(w, left.span, left.ty)?
     _ = whole_at(w, right.span, right.ty)?
@@ -735,7 +740,7 @@ link_kind(w: *WhyWriter, e: &TExpr, a: &TExpr, b: &TExpr, method: Option[LinkMet
     if method is Some(_) || !alike then return unsupported(w, e.span, s"a comparison of values of type `${type_name(solved(w.program, a.ty))}` by a method")
     Ok(x)
 
-private emit_compare(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]]) -> Result[Emitted, Untranslated]
+private emit_compare(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]]) -> Result[WhyYield, Untranslated]
     val first = atom_of(emit(w, operands[0])?) match
         Some(v) -> v
         None -> return Ok(Gone)
@@ -743,7 +748,7 @@ private emit_compare(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[C
 
 // The links from the `i`th on, whose left operand is already worth `a`: each operand is evaluated once,
 // and only where every link before it held.
-private emit_links(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]], i: usize, a: string) -> Result[Emitted, Untranslated]
+private emit_links(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]], i: usize, a: string) -> Result[WhyYield, Untranslated]
     val kind = link_kind(w, e, operands[i], operands[i + 1], methods[i])?
     val b = atom_of(emit(w, operands[i + 1])?) match
         Some(v) -> v
@@ -780,7 +785,7 @@ private one_text(t: string) -> Buf[string]
     out.push(t)
     out
 
-private emit_cases(w: *WhyWriter, e: &TExpr, values: Buf[string], cases: Buf[WhyCase]) -> Result[Emitted, Untranslated]
+private emit_cases(w: *WhyWriter, e: &TExpr, values: Buf[string], cases: Buf[WhyCase]) -> Result[WhyYield, Untranslated]
     val (text, gone) = cases_from(w, e, values, cases, 0)?
     Ok(joined(w, e.ty, text, gone))
 
@@ -951,7 +956,7 @@ private bind_where(w: *WhyWriter, p: &TPattern, test: string, value: string) -> 
 
 // --- calls --------------------------------------------------------------------------------------
 
-private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_args: Buf[&Type]) -> Result[Emitted, Untranslated]
+private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_args: Buf[&Type]) -> Result[WhyYield, Untranslated]
     val symbol = w.program.symbols[f]
     val core = symbol.module_name == "avin"
     // What never yields either traps or runs for ever, and a proof shows it is never reached.
@@ -1026,7 +1031,7 @@ private abs_of(v: string) -> string = s"if $v < 0 then - $v else $v"
 
 /** The value of a parameter's default: its expression, read where the call is made, with the arguments
  * before it as its parameters. */
-private emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Emitted, Untranslated]
+private emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[WhyYield, Untranslated]
     var given: Buf[string] = buf()
     for a in args
         val v = atom_of(emit(w, a)?) match
@@ -1052,6 +1057,9 @@ private emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> R
 
 /** `e` as WhyML logic: a formula where it is a `bool`, and a term otherwise. */
 say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
+    e.kind match
+        Return(_) | Store(_, _, _) | Step(_, _, _, _) | MultiStore(_, _) -> return unsupported(w, e.span, construct_name(w, e.kind, e.ty))
+        _ -> ()
     val kind = scalar_at(w, e.span, e.ty)?
     e.kind match
         IntConst(digits) -> Ok(integer(digits))
@@ -1076,6 +1084,7 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
             for k in 0..<items.len()
                 if k + 1 == items.len() then return Ok(if open == "" then say(w, items[k])? else s"($open${say(w, items[k])?})")
                 items[k].kind match
+                    Let(_, _) if holds_range(w, items[k]) -> ()
                     Let(i, value) -> open = open + bind_said(w, i, value.ty, say(w, value)?)
                     LetPattern(pattern, value) ->
                         _ = held_at(w, value.span, value.ty)?
@@ -1345,7 +1354,7 @@ translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyF
         w.lines.push(line)
     val steps = closed(&w, Atom(out))
     val text = s"  let ${name}_proof${listed(params)} : $kind =${steps[1..<steps.bytes.len - 1]}\n"
-    val contradiction = if !narrowed then "" else s"  goal ${name}_contradiction : ${if symbol.params.len() == 0 then "" else ss"forall ${bound_by_forall(params)}. "}${premises}false\n"
+    val contradiction = if !narrowed then "" else s"  goal ${name}_contradiction : ${if symbol.params.len() == 0 then "" else s"forall ${bound_by_forall(params)}. "}${premises}false\n"
     Ok(WhyFunction(f, name + "_proof", text, w.conditions, w.shown, w.calls, contradiction, w.types))
 
 // The list as a `forall` has it.

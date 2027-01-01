@@ -44,6 +44,10 @@ private whyml(text: string) -> string
     val (program, proofs) = translated(text)
     module_text(program, proofs, proofs[0].module_name)[WhyPrelude.bytes.len..]
 
+private module_of(text: string) -> string
+    val (program, proofs) = translated(text)
+    module_text(program, proofs, proofs[0].module_name)
+
 private proof_of(proofs: Buf[FunctionProof], label: string) -> FunctionProof
     for p in proofs
         if p.label == label then return p
@@ -113,6 +117,57 @@ named_refusals()
     assert_eq(refusal("f[T](x: T) -> T = x\n", "f"), "type parameters at 1:1")
     assert(refusal("g(n: int) -> bool = n > 0\nf(n: int) -> int\n  require g(n)\n  n\n", "f").starts_with("a call of `g` in a clause"))
     assert(refusal("f(x: real) -> real = x\n", "f").starts_with("a value of type `real`"))
+
+@test("a compound value is covered where its type is plain and its parts are covered, and no further")
+compound_refusals()
+    val own = "data Loose(n: int)\nimpl Eq for Loose\n  equals(other: Loose) -> bool = true\nimpl Hash for Loose\n  hash -> long = 1\ndata Kept(n: int)\n  invariant n > 0\ndata Tree\n  Leaf\n  Node(kids: Vector[Tree])\ndata A\n  AB(b: B)\n  AE\ndata B\n  BA(a: A)\n  BE\ndata Forever(f: Forever)\ndata Nest[T]\n  End\n  More(x: T, rest: Nest[(T, T)])\ndata Chain\n  Last\n  Link(n: int, rest: Chain)\ndata Pair[A, B](a: A, b: B)\n"
+    // A type with an equality or an invariant of its own, or that no finite tree is, is more than its parts.
+    for t in ["Loose", "Vector[Loose]", "Option[Loose]", "(int, Loose)", "Kept", "Tree", "A", "Forever", "Nest[int]", "Pair[int, Loose]", "Option[real]", "Vector[string]", "(int, char)", "List[int]", "Array[int]", "Buffer[int]", "Range", "Map[int, int]", "Vector[int] | int"]
+        assert(refusal(own + s"f(x: $t) -> int = 1\n", "f").starts_with("a value of type `"), t)
+    for t in ["Chain", "Pair[int, bool]", "Pair[Chain, Option[Pair[int, int]]]", "Option[Option[int]]", "Vector[Vector[(int, Chain)]]", "(int, (bool, long))", "Option[unit]"]
+        assert_eq(refusal(own + s"f(x: $t) -> int = 1\n", "f"), "supported")
+
+@test("a member, a quantifier or a function value the theory does not cover is named with its place")
+member_refusals()
+    assert(refusal("f(xs: Vector[int]) -> Vector[int] = xs.sorted\n", "f").contains("sorted"))
+    assert(refusal("f(xs: Vector[int]) -> Vector[int] = xs.reverse\n", "f").contains("reverse"))
+    assert(refusal("f(o: Option[int]) -> int = o.fold(0, x -> x)\n", "f").contains("fold"))
+    assert_eq(refusal("f(xs: Vector[int]) -> bool = xs.forall(g)\ng(n: int) -> bool = n > 0\n", "f"), "a function value that is not written in place at 1:41")
+    assert_eq(refusal("f(xs: Vector[int]) -> int\n  ensure xs.forall(x -> g(x))\n  1\ng(n: int) -> bool = n > 0\n", "f"), "a call of `g` in a clause at 2:25")
+    // A function written in place may change a variable: its value is then no formula.
+    assert(refusal("f(xs: Vector[int]) -> bool\n  var n = 0\n  xs.forall(x -> n++ < x)\n", "f").starts_with("an assignment inside a clause, a quantifier or a function written in place at 3:"))
+    // A range kept in a name is made of what its bounds were then.
+    assert(refusal("f(n: int) -> bool\n  var k = n\n  val r = 0..<k\n  k = 0\n  for all i in r: i > 0\n", "f") != "supported")
+    assert(refusal("f(s: string) -> bool = true\ng(n: int) -> bool = for all c in \"ab\": n > 0\n", "g").starts_with("a quantifier over a value of type `string`"))
+
+@test("a module is given the theories it uses and no other")
+theories_given()
+    val none = module_of("f(o: Option[int]) -> int = o.getOrElse(1)\n")
+    for t in ["AvinVector", "AvinDistinct", "AvinFilter", "AvinTotal", "seq.Seq"]
+        assert(!none.contains(t), t)
+    val some = module_of("f(xs: Vector[int]) -> int = xs.length\n")
+    assert(some.contains("module AvinVector") && some.contains("  use AvinVector\n"))
+    for t in ["AvinDistinct", "AvinFilter", "AvinTotal"]
+        assert(!some.contains(t), t)
+    val all = module_of("f(xs: Vector[int]) -> bool = xs.distinct == xs.filter(x -> x > 0) and xs.sum > 0\n")
+    for t in ["AvinDistinct", "AvinFilter", "AvinTotal"]
+        assert(all.contains(s"module $t") && all.contains(s"  use $t\n"), t)
+
+@test("what an element of a domain needs is shown on a path that ends, so an empty domain proves nothing")
+passes_end()
+    val out = whyml("f(xs: Vector[int], n: int) -> bool = for all i in 0..<n: xs(i) > 0\n")
+    assert(out.contains("[@expl:index in range]"), out)
+    assert(out.contains("(if (some_value () : bool) then ("), out)
+    assert(out.contains("assume { false };"), out)
+    // With nothing to show of an element, no path is taken.
+    assert(!whyml("f(xs: Vector[int]) -> bool = for all x in xs: x > 0\n").contains("assume { false };"))
+
+@test("a data type is declared once in a module, after the types of its parts")
+types_declared()
+    val out = whyml("data Chain\n  Last\n  Link(p: (int, bool), rest: Chain)\nf(c: Chain) -> int = 1\ng(c: Option[Chain]) -> int = 1\n")
+    val (a, b, c) = (out.split("  type tuple2_int_bool =").len(), out.split("Chain = V0_").len(), out.split("  type ").len())
+    assert(a == 2 && b == 2 && c == 4, out)
+    assert(out.split("  type tuple2_int_bool =")[1].contains("Chain = V0_"), out)
 
 @test("a call of a function whose contract cannot be said is refused, never taken as saying nothing")
 unsayable_contract()
@@ -334,6 +389,57 @@ private pairs(why3: string, right: string, wrong: string)
 proofs_of_each_construct()
     with_why3(why3 -> pairs(why3, "half(n: int) -> int\n  require n >= 0\n  ensure result * 2 <= n\n  ensure n - 1 <= result * 2\n  n / 2\nmid(lo: int, hi: int) -> int\n  require 0 <= lo < hi\n  ensure lo <= result < hi\n  lo + (hi - lo) / 2\nearly(n: int) -> int\n  ensure result >= 0\n  if n < 0 then return 0\n  n\nsign(n: int) -> int\n  ensure (result == 0) == (n == 0)\n  n match\n    0 -> 0\n    k if k < 0 -> -1\n    _ -> 1\nclause(n: int) -> int\n  ensure result > 0\nclause(0) = 1\nclause(n < 0) = 2\nclause(n) = n\nsucc(n: int) -> int\n  require n >= 0\n  ensure result <= n\n  n match\n    0 -> 0\n    k + 1 -> k\n    _ -> 0\ninc(n: int) -> int\n  require n < 100\n  ensure result == old(n) + 1\n  var x = n\n  x += 1\n  x\nstep(n: int) -> int\n  require 0 <= n < 100\n  ensure result == n + n + 1\n  var x = n\n  val a = x++\n  a + x\norder(n: int) -> int\n  ensure result == 1\n  var x = 0\n  x++ * 10 + x\nboth(a: bool, b: bool) -> bool\n  ensure result == (a and not b)\n  if a then not b else false\nguarded(a: int, b: int) -> bool = b > 0 and a / b > 2\nsome(n: int)\n  require n > 3\n  assert(n > 2)\n  if n < 0 then fail(\"never\")\nnarrow(n: long) -> int\n  require -5 <= n <= 5\n  ensure long(result) == n\n  int(n)\nsize(n: int) -> int\n  require n > int.MinValue\n  ensure result >= 0\n  n.abs\ncall(n: int) -> int\n  require 0 <= n <= 10\n  ensure result == n + 2\n  inc(inc(n))\n", "half(n: int) -> int\n  require n >= 0\n  ensure result * 2 == n\n  n / 2\nmid(lo: int, hi: int) -> int\n  require 0 <= lo < hi\n  (lo + hi) / 2\nearly(n: int) -> int\n  ensure result >= 0\n  if n < 0 then return -1\n  n\nsign(n: int) -> int\n  ensure (result == 0) == (n == 0)\n  n match\n    0 -> 0\n    k if k < 2 -> 0\n    _ -> 1\nclause(n: int) -> int\n  ensure result > 0\nclause(0) = 1\nclause(n < -1) = 2\nclause(n) = n\nsucc(n: int) -> int\n  require n >= 0\n  ensure result < n\n  n match\n    0 -> 0\n    k + 1 -> k\n    _ -> 0\ninc(n: int) -> int\n  ensure result == old(n) + 1\n  var x = n\n  x += 1\n  x\nstep(n: int) -> int\n  require 0 <= n < 100\n  ensure result == n + n\n  var x = n\n  val a = x++\n  a + x\norder(n: int) -> int\n  ensure result == 0\n  var x = 0\n  x++ * 10 + x\nboth(a: bool, b: bool) -> bool\n  ensure result == (a and not b)\n  if a then b else false\nguarded(a: int, b: int) -> bool = a / b > 2 and b > 0\nsome(n: int)\n  assert(n > 2)\nreached(n: int)\n  if n < 0 then fail(\"sometimes\")\nnarrow(n: long) -> int = int(n)\nsize(n: int) -> int = n.abs\nneeds(n: int) -> int\n  require n > 0\n  if n == 0 then 1 / 0 else n + 2147483647\ncall(n: int) -> int = needs(n)\n"))
 
+/** `pairs`, of the programs `tests/prove/<name>_right.avin` and `tests/prove/<name>_wrong.avin`. */
+private pairs_written(name: string)
+    with_why3(why3 -> pairs(why3, read_text(s"tests/prove/${name}_right.avin").unwrap(), read_text(s"tests/prove/${name}_wrong.avin").unwrap()))
+
+@test("whole proofs: quantifiers over ranges and vectors, in clauses and in running code")
+proofs_of_quantifiers()
+    pairs_written("quantifiers")
+
+@test("whole proofs: tuples, options and data types, and the patterns that take them apart")
+proofs_of_data()
+    pairs_written("data")
+
+@test("whole proofs: every member of a vector the theory covers")
+proofs_of_vectors()
+    pairs_written("vectors")
+
+/** Functions defined as the library defines `distinct` and `filter`. The theories are taken here with
+ * them in place of the functions they speak of, and every axiom becomes a goal: once each is proved, the
+ * theories say nothing that functions do not have, so they cannot contradict themselves. */
+private const TheoryModel: string = "\nmodule AvinModel\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  let rec ghost function distinct_model (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { all_different result }\n    ensures { forall x. has result x <-> has s x }\n    ensures { length result <= length s }\n    ensures { all_different s -> result = s }\n    ensures { length result = length s -> all_different s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = distinct_model front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      if pure { has front x } then (assert { not (all_different s) }; r)\n      else (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; snoc r x)\n\n  lemma front_of_added: forall s: seq 'a, x. (snoc s x)[0..length s] = s\n\n  let rec ghost function filter_model (p: 'a -> bool) (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { forall x. has result x <-> has s x /\\ p x }\n    ensures { forall i. 0 <= i < length result -> p result[i] }\n    ensures { length result <= length s }\n    ensures { (forall i. 0 <= i < length s -> p s[i]) -> result = s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = filter_model p front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      assert { forall i. 0 <= i < n -> front[i] = s[i] };\n      if p x then (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; assert { (forall i. 0 <= i < length s -> p s[i]) -> r = front }; snoc r x) else (assert { not (p s[n]) }; r)\nend\n\nmodule AvinDistinctHolds\n  use AvinModel\n  clone AvinDistinct with function distinct_of = distinct_model, goal .\nend\n\nmodule AvinFilterHolds\n  use AvinModel\n  clone AvinFilter with function filter_of = filter_model, goal .\nend\n\nmodule AvinAbsurd\n  use AvinVector\n  use AvinDistinct\n  use AvinFilter\n  use AvinTotal\n  goal nothing: false\nend\n"
+
+/** The goals of module `name` of `file`, and how many of them no prover proves. */
+private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> (usize, usize)
+    var shown: Buf[bool] = buf()
+    for prover in why3.provers
+        val args = why3_arguments(file, name, buf(), prover, false, seconds)
+        val ran = capture(why3.program, args.view()).unwrap()
+        val answers = goal_answers(ran) match
+            Ok(a) -> a
+            Err(e) -> panic(e)
+        for i in 0..<answers.len()
+            if i == shown.len() then shown.push(false)
+            if answers[i].verdict is Proved then shown[i] = true
+    var open = 0usize
+    for s in shown
+        if !s then open += 1
+    (shown.len(), open)
+
+@test("the theories state nothing of `distinct` and `filter` that functions defined as the library's do not have")
+theories_hold()
+    with_why3(program ->
+        val why3 = find_why3(Some(program), buf()).unwrap()
+        in_directory("model.mlw", WhyPrelude + WhyVectorTheory + WhyDistinctTheory + WhyFilterTheory + WhyTotalTheory + TheoryModel, dir ->
+            val file = dir + "/model.mlw"
+            for name in ["AvinVector", "AvinModel", "AvinDistinctHolds", "AvinFilterHolds"]
+                val (all, open) = unproved_goals(why3, file, name, 20)
+                assert(all >= 4 && open == 0, s"$name: $open of $all not proved")
+            // And no prover finds a contradiction in them.
+            val (all, open) = unproved_goals(why3, file, "AvinAbsurd", 10)
+            assert(all == 1 && open == 1, "the theories prove false")))
+
 @test("whole proofs: preconditions that contradict each other and clauses that can trap prove nothing")
 proofs_of_bad_contracts()
     with_why3(why3 ->
@@ -348,13 +454,17 @@ proofs_of_bad_contracts()
 @test("whole proofs: what rests on a contract not proved says so and never exits with 0")
 proofs_resting_on_others()
     with_why3(why3 ->
-        val unsupported = report_on(why3, "text(n: int) -> int\n  ensure result == 7\n  val s = [n]\n  7\nuse(n: int) -> int\n  ensure result == 7\n  text(n)\n", "5")
+        val unsupported = report_on(why3, "text(n: int) -> int\n  ensure result == 7\n  val s = \"$n\"\n  7\nuse(n: int) -> int\n  ensure result == 7\n  text(n)\n", "5")
         assert_eq(unsupported.status, 1)
-        assert(line_of(unsupported.said, "text").contains("not supported: a value of type `Vector[int]`, at a.avin:3:"), unsupported.said)
+        assert(line_of(unsupported.said, "text").contains("not supported: a value of type `string`, at a.avin:3:"), unsupported.said)
         assert(line_of(unsupported.said, "use").ends_with("assuming the contract of `text`, which is not supported"), unsupported.said)
         val wrong = report_on(why3, "text(n: int) -> int\n  ensure result == 7\n  n\nuse(n: int) -> int\n  ensure result == 7\n  text(n)\n", "5")
         assert_eq(wrong.status, 1)
         assert(line_of(wrong.said, "use").ends_with("assuming the contract of `text`, which is not proved"), wrong.said)
+        // What a called function's own proof rests on, its caller's rests on too.
+        val far = report_on(why3, "low(n: int) -> int\n  ensure result == 7\n  n\nmid(n: int) -> int\n  ensure result == 7\n  low(n)\ntop(n: int) -> int\n  ensure result == 7\n  mid(n)\n", "5")
+        assert(line_of(far.said, "mid").ends_with("assuming the contract of `low`, which is not proved"), far.said)
+        assert(line_of(far.said, "top").ends_with("assuming the contract of `low`, which a function it calls rests on and which is not proved"), far.said)
         // A call the contract alone does not answer for is not proved, whatever the body does.
         val silent = report_on(why3, "seven(n: int) -> int = 7\nuse(n: int) -> int\n  ensure result == 7\n  seven(n)\n", "5")
         assert(line_of(silent.said, "use").contains("not proved, 1 of 1"), silent.said)
