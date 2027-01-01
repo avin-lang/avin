@@ -93,11 +93,14 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             p.report.add(error(start.to(p.ended()), "an impl has no name, so it cannot be private: mark its methods `private`"))
         // A `@sysl` trait's values that Sysl made are handles of a private class of its own, after it.
         var made: Option[&ClassDecl] = None
-        // `def` comes after `private` and begins a function, with or without a parameter list.
+        val pure = accept_pure(&p, true)
+        // `def` comes after the modifiers and begins a function, with or without a parameter list.
         if accept_def(&p)
             if is_operator_spelling(p.ahead(0))
                 p.report.add(error(p.toks.here(), s"`${p.ahead(0)}` names a function, but only a method can be named by a symbol: declare it in a class, trait, object or impl"))
-            file.items.push(FunctionItem(parse_def_function(&p, annotations)))
+            val f = parse_def_function(&p, annotations)
+            f.pure = pure
+            file.items.push(FunctionItem(f))
         elif declares_ahead(&p, "data", 0)
             p.expect("data")
             file.items.push(DataItem(parse_data(&p, start, annotations)))
@@ -155,6 +158,7 @@ parse_declared(src: Source, declared: Buf[DeclaredLevel]) -> Parsed
             if is_operator_spelling(p.ahead(0))
                 p.report.add(error(p.toks.here(), s"`${p.ahead(0)}` names a function, but only a method can be named by a symbol: declare it in a class, trait, object or impl"))
             val f = parse_function(&p, annotations)
+            f.pure = pure
             if f.parameterless then p.report.add(error(f.name_span, s"a function at the top level declared without a parameter list is written with `def`, as in `def ${f.name} -> body`, and runs again at every read; for a value computed once, declare `val ${f.name} = value`; or give it a parameter list, `${f.name}() -> body`"))
             file.items.push(FunctionItem(f))
         file.private_items.push(hidden)
@@ -768,7 +772,7 @@ private operator_trait(name: string) -> string = if name == "==" || name == "!="
 
 /** Whether the member ahead declares a method named by a symbol or by a word operator: the name, then
  * its type parameters or its parameters. */
-private symbol_method_ahead(p: *Parser) -> bool = operator_method_name(p.ahead(0)) && (p.ahead(1) == "(" || p.ahead(1) == "[")
+symbol_method_ahead(p: *Parser) -> bool = operator_method_name(p.ahead(0)) && (p.ahead(1) == "(" || p.ahead(1) == "[")
 
 /** Whether `name` names an operator method: a run of operator characters, or `not`, `mod`, `rem` or `div`. */
 private operator_method_name(name: string) -> bool = is_operator_spelling(name) || operator_method_word(name)
@@ -1714,10 +1718,10 @@ accept_def(p: *Parser) -> bool
         p.report.add(error(p.toks.here(), "`def` is written once before a declaration"))
         loop
             if !p.accept("def") then break
-    if p.at("private") || p.at("static") || p.at("override")
+    if p.at("private") || p.at("static") || p.at("override") || pure_named_ahead(p)
         p.report.add(error(p.toks.here(), s"`def` comes after the modifiers, as in `${p.ahead(0)} def ${p.ahead(1)}`"))
         loop
-            if !(p.accept("private") || p.accept("static") || p.accept("override")) then break
+            if !(p.accept("private") || p.accept("static") || p.accept("override") || (pure_named_ahead(p) && p.accept("pure"))) then break
     if p.at("val") || p.at("var") || lazy_ahead(p)
         p.report.add(error(p.toks.here(), s"`def` declares a function or a method, and a value is declared with `${p.ahead(0)}` alone: remove `def`"))
         return false
@@ -2550,6 +2554,7 @@ parse_class_member(p: *Parser) -> ClassMember
     val overrides = p.accept("override")
     if !static_member then static_member = p.accept("static")
     skip_member_modifiers(p)
+    val pure = accept_pure(p, false)
     // A statement the constructor runs is no declaration; a method with no modifier says so itself.
     if p.toks.here().start != start.start || p.at("def") || p.at("val") || p.at("var") || lazy_ahead(p) || given_ahead(p) || member_export_ahead(p)
         p.documented.push(start.start)
@@ -2559,7 +2564,10 @@ parse_class_member(p: *Parser) -> ClassMember
         if static_member then p.report.add(error(start, "an export presents the members of a value the type holds, so it cannot be `static`"))
         return ExportMember(parse_member_export(p, start, !hidden))
     // `def` follows the modifiers and begins a method, with or without a parameter list.
-    if p.at("def") && accept_def(p) then return MethodMember(parse_def_function(p, annotations), !hidden, overrides, static_member)
+    if p.at("def") && accept_def(p)
+        val f = parse_def_function(p, annotations)
+        f.pure = pure
+        return MethodMember(f, !hidden, overrides, static_member)
     // A given in an object's body; the checker refuses one in any other body.
     if given_ahead(p)
         if annotations.len() > 0 then p.report.add(error(annotations[0].span, "a given takes no annotations"))
@@ -2570,7 +2578,10 @@ parse_class_member(p: *Parser) -> ClassMember
     if lazy then p.toks.advance()
     if annotations.len() > 0
         if p.at("val") || p.at("var") then p.report.add(error(annotations[0].span, "a field takes no annotations"))
-        else return MethodMember(parse_function(p, annotations), !hidden, overrides, static_member)
+        else
+            val f = parse_function(p, annotations)
+            f.pure = pure
+            return MethodMember(f, !hidden, overrides, static_member)
     if p.at("val") || p.at("var")
         val mutable = p.at("var")
         p.toks.advance()
@@ -2597,7 +2608,10 @@ parse_class_member(p: *Parser) -> ClassMember
             _ ->
                 p.report.add(error(binding.span, "a field declaration names one field"))
                 return StatementMember(Expr(binding.span, Invalid))
-    if hidden || overrides || static_member || symbol_method_ahead(p) || local_function_ahead(p) || signature_ahead(p) || parameterless_ahead(p) then return MethodMember(parse_function(p, buf()), !hidden, overrides, static_member)
+    if pure || hidden || overrides || static_member || symbol_method_ahead(p) || local_function_ahead(p) || signature_ahead(p) || parameterless_ahead(p)
+        val f = parse_function(p, buf())
+        f.pure = pure
+        return MethodMember(f, !hidden, overrides, static_member)
     val keyword = contract_keyword_ahead(p)
     if keyword != ""
         // A class body runs as its constructor, which has nothing to return from.
@@ -2665,7 +2679,7 @@ private parameter_colon(p: *Parser, i: usize) -> bool
 // A member that is a name, type parameters perhaps, and a parameter list with a typed parameter,
 // ending its line, is the signature of an abstract method yielding `unit`: a call has a `:` among its
 // arguments only inside an expression.
-private signature_ahead(p: *Parser) -> bool
+signature_ahead(p: *Parser) -> bool
     if !p.at_kind(Word) then return false
     val next = p.ahead(1)
     if next != "(" && next != "[" then return false

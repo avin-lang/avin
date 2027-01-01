@@ -23194,3 +23194,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   of an `old` names no variable of its own clause, a lambda's parameter as much as a quantifier's.** WHY:
   neither has a value on entry. ALTERNATIVES: refuse only a quantifier's, leaving a lambda's read before
   it is set.
+- Proposed 2027-01-01 (branch `pure`; [verification](/spec/verification/#pure-functions)): **what a
+  function writes is worked out from its body, and a pure function may write only objects it made
+  itself.** An object whose maker is in doubt is not the function's own, and what is read out of a
+  collection is whatever was put in. WHY: filling a `Buffer` is how a result is made, and no caller can
+  see it. ALTERNATIVES: no writes at all, which leaves recursion the only way to build a value.
+- Proposed 2027-01-01 (branch `pure`; same section): **a constructor, a parameter's default and what the
+  compiler writes are pure where their bodies are; a binding, an intrinsic and an abstract member
+  declared pure are trusted, the last holding its overrides, which need not repeat the word.** WHY: the
+  first have no declaration to write `pure` on, and the second no body. ALTERNATIVES: `pure` on a class.
+- Proposed 2027-01-01 (branch `pure`; same section): **the members operators, hashing and interpolation
+  are written with (`Eq`, `Ord`, `Hash`, `Display` and the arithmetic traits) are not declared pure; a
+  generic pure function using one is pure at the types whose own is.** WHY: it is the rule for function
+  values, and declaring them pure would refuse every `equals` that loops or calls a helper.
+  ALTERNATIVES: declare them pure and hold every implementation.
+- Proposed 2027-01-01 (branch `pure`; same section): **a `for` over a collection of the core library is
+  pure; over a program's own, the iterator's methods must be seen to write only the iterator.** WHY: a
+  walk changes only the iterator the loop made. ALTERNATIVES: trust every `Iterable`, whose iterator may
+  do anything.

@@ -1,0 +1,55 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.fs.read_text
+
+// The word `pure`: where it is a modifier, how it is laid out, and that it changes no code. What a pure
+// function may and may not do is in `tests/run/pure_*.avin` and `tests/reject/pure_*.avin`.
+
+private pure_shown(text: string) -> string
+    val src = source_of("probe.avin", text)
+    val parsed = parse(src)
+    if parsed.report.has_errors() then panic(parsed.report.render(src))
+    show_file(parsed.file)
+
+private pure_ir(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(p) -> emit_llvm(p)
+    Err(d) -> panic(d)
+
+private pure_laid_out(given: string) -> string = format_reflowed_at(source_of("probe.avin", given), 60) match
+    Ok(t) -> t
+    Err(why) -> panic(s"not formatted: $why")
+
+@test("`pure` is a modifier before a function, a method, a `def` and a local function")
+pure_word_reads()
+    assert(pure_shown("pure f(n: int) -> int = n\n").contains("pure f"))
+    assert(pure_shown("private pure def f -> int = 1\n").contains("pure f"))
+    assert(pure_shown("class C\n  override pure def f -> int = 1\n").contains("pure f"))
+    assert(pure_shown("class C\n  static pure f(n: int) -> int = 1\n").contains("pure f"))
+    assert(pure_shown("trait T\n  pure f(n: int) -> int\n").contains("pure f"))
+    assert(pure_shown("g() -> int\n  pure f(n: int) -> int = n\n  f(1)\n").contains("pure f"))
+    assert(pure_shown("g() -> int\n  pure def f -> int = 1\n  f\n").contains("pure f"))
+
+@test("`pure` is a name where no declaration follows it")
+pure_word_is_a_name()
+    for text in ["pure(n: int) -> int = n\n", "f(pure: int) -> int = pure\n", "f(pure: int) -> int\n  pure + 1\n", "f(pure: int)\n  g(pure)\n  pure = 2\n  pure(1)\n", "class C\n  pure(n: int) -> int = n\n", "class C(pure: int)\n  val n = pure\n"]
+        assert(!pure_shown(text).contains("(def pure "), text)
+
+@test("fmt: `pure` is laid out as the other modifiers are")
+pure_word_formats()
+    for text in ["pure f(n: int) -> int = n\n", "private pure def f -> int = 1\n", "class C\n  override pure def f -> int = 1\n\n  pure g(n: int) -> int = n\n", "g() -> int\n  pure f(n: int) -> int = n\n  f(1)\n"]
+        assert_eq(pure_laid_out(text), text)
+    assert_eq(pure_laid_out("pure   f(n:int)->int=n\n"), "pure f(n: int) -> int = n\n")
+    // A body too long for its line goes under the signature, as any function's does.
+    val long = "f(first: int, second: int) -> int = first * second + first * second\n"
+    assert_eq(pure_laid_out("pure " + long), "pure " + pure_laid_out(long))
+
+@test("a program makes the same code with `pure` and without it")
+pure_word_makes_no_code()
+    val body = "PUREadd(a: int, b: int) -> int\n  a + b\n\nclass C(n: int)\n  PUREdef twice -> int\n    add(n, n)\n\nPUREtotal(xs: Vector[int]) -> int\n  val out = Buffer[int]()\n  for x in xs do out.addOne(x)\n  out(0)\n\nmain() = println(C(total([4, 5])).twice)\n"
+    assert_eq(pure_ir(body.replace("PURE", "pure ")), pure_ir(body.replace("PURE", "")))
+
+@test("functions that call each other and put objects ever deeper are followed to an end")
+pure_following_ends()
+    _ = pure_ir(read_text("tests/run/pure_recursion.avin").unwrap())

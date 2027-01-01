@@ -52,7 +52,8 @@ such array and no test that builds one.
 [Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else, and
 `avin prove` proves [functions over integers and `bool`](#what-avin-prove-covers), without quantifiers
 so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and `avin prove` reports a
-declaration that has or relies on one as not supported. The other forms on this page are the design of what the compiler will accept, and do not run
+declaration that has or relies on one as not supported. [Pure functions](#pure-functions) are declared and checked, and the core library declares none of its own yet.
+The other forms on this page are the design of what the compiler will accept, and do not run
 until it does.
 
 ## One meaning, checked or proved
@@ -316,6 +317,42 @@ function. A pure function:
 - may declare and assign its own `var`s, loop with a variant, allocate and return new values, and
   trap where its preconditions or its operations say it does;
 - stops: every loop but a `for` and every recursion has a variant.
+
+```avin run
+class Tally(private var n: int)
+  add(k: int) = n += k
+  pure def value -> int = n
+
+pure total(xs: Vector[int]) -> int
+  val t = Tally(0)
+  for x in xs do t.add(x)
+  t.value
+
+pure applied(f: (int) -> int, n: int) -> int = f(n) + 1
+
+main()
+  println(total([1, 2, 3]))
+  println(applied(n -> n * n, 3))
+```
+
+```text output
+6
+10
+```
+
+`Tally.add` is not pure, and `total` may call it: **an object a pure function made is its own**, and a
+method that writes only its receiver may be called on it. What the object holds is not made so: an
+element read back out of a `Buffer` is whatever was put in. Where the compiler cannot tell that an
+object is the function's own, it is not. What a function writes is worked out from its body, so a
+constructor and a parameter's default, which no declaration calls pure, are judged by what they do.
+
+A `for` over a collection of the core library is pure. A binding, an intrinsic and an abstract member
+have no body to check: declared pure, a binding's word is trusted as the rest of its contract is, and
+an abstract member holds every override.
+
+A generic pure function that compares, hashes or renders a value of a type parameter is pure at the
+types whose own `equals`, `hash` or `display` is; a `display` is, for this, when it writes its writer
+alone.
 
 A pure function taking a function value is pure at a call where the argument is pure: a lambda whose
 body is a contract expression calling pure functions, or a pure function named. `count` above is pure
@@ -752,6 +789,10 @@ is proved, the check is gone anyway.
 | A call of an ordinary function in ghost code | `` ghost code calls only pure and ghost functions, and `log` is neither `` |
 | A pure function writing a field | `` `size` is pure and cannot assign `count` `` |
 | A pure function calling one that is not | `` `size` is pure and cannot call `refresh`, which is not `` |
+| A pure function changing an object it was given | `` `fills` is pure and cannot call `addOne` on an object it did not make: that changes the object `` |
+| A pure function given a function that is not | `` `passes` is pure and cannot give `applied` `noisy`, which is not `` |
+| A recursion with no variant in a pure function | `` `fact` is pure, so it must stop: it calls itself here and needs a `variant` `` |
+| `pure` before what is no function | `` `pure` marks a function, a method or a `def`, and a value takes no `pure`: remove it `` |
 | A loop with no variant in a pure or ghost function | `` `count` is pure, so it must stop: this `while` needs a `variant` `` |
 | A variant that is not an integer or a tuple of integers | `` a variant is an integer, or a tuple of integers compared in order; found `string` `` |
 | Variants of different shapes around a recursion | `` `even` and `odd` call each other, so their variants must have the same shape: one integer, or tuples of one length `` |

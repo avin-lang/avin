@@ -1,0 +1,992 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8_lossy
+
+// What a function writes, worked out from its typed body, and the check of `pure` that rests on it.
+//
+// The effects of a function (`Effects`) say which of its parameters it may write, and whether it may
+// write anything else: a module `var`, the world outside the program, or what a call of code that is
+// not seen reaches. They are what a caller needs to know, whatever it is checking, and they err on
+// one side: a function may write less than they say and never more.
+//
+// Every value is followed to the objects it may be (`Places`). An object is a parameter, an object
+// reached from one, or a new one made at a call or by `New`, each such expression being one site.
+// Two ways lead on from an object: through its own parts, the fields its class declares with a type of
+// their own, and to what it holds for others, a field or a result whose declared type is a type
+// parameter. Filling a collection writes its parts and never the elements, which code generic in them
+// cannot write, so a `Buffer` a function made stays its own whatever is put into it, while an object
+// read back out of it is whatever was put in. A value put into an object is recorded at the object's
+// site, for the whole function at once: the order of statements is not followed, which only adds
+// places. Anything not followed is `elsewhere`, which no function made.
+//
+// The body of a lambda or a local function is taken as run by the function it is written in. Functions
+// that call each other are followed again until what is known of them stops growing.
+//
+// `check_pure` then goes over the body of each pure function once more and reports what it may not do.
+
+/** The objects a value may be. Parameters and sites are one bit each; those past the last bit are
+ * `elsewhere`, or share the last site. */
+struct Places
+    /** The parameter itself. */
+    params: u64 = 0u64
+    /** A part of the parameter. */
+    parts: u64 = 0u64
+    /** Something the parameter holds for others. */
+    held: u64 = 0u64
+    /** An object made in the function. */
+    sites: u64 = 0u64
+    /** An object from anywhere else. */
+    elsewhere: bool = false
+
+/** What calling a function does. */
+struct Effects
+    /** What it writes of its parameters; `elsewhere` for anything else there is to write. */
+    writes: Places
+    /** What its result may be; no place at all is a new object, which holds `result_parts` as its own
+     * parts and `result_held` for others. */
+    result: Places
+    result_parts: Places
+    result_held: Places
+    /** For each parameter, what is put into it: as its parts, and held for others. */
+    into_parts: Buf[Places]
+    into_held: Buf[Places]
+    /** The function parameters it calls, one bit each. */
+    calls: u64
+    /** The methods it calls through the bounds of its type parameters, which are those of the types
+     * it is called at. */
+    bounds: Buf[usize]
+
+private const LastBit: usize = 62
+
+private struct Site
+    parts: Places
+    held: Places
+
+/** One function being followed, with the lambdas and local functions written in it. */
+private struct Following
+    function: usize
+    root: usize
+    /** The functions whose bodies are the function's own. */
+    inside: Map[usize, bool]
+    locals: Map[usize, Places]
+    /** What each `val` was given, to find the function a function value is. */
+    given: Map[usize, &TExpr]
+    /** The iterators of the `for` loops over collections of the core library. */
+    walks: Map[usize, bool]
+    sites: Buf[Site]
+    next_site: usize
+    /** What each function inside returns. */
+    results: Map[usize, Places]
+    breaks: Places
+    /** The function inside whose body is being followed. */
+    current: usize
+    effects: Effects
+    grew: bool
+    /** Whether what a pure function may not do is reported. */
+    telling: bool
+    unit: usize
+    subject: string
+
+private struct EffectTable
+    known: Map[usize, Effects]
+    /** The functions to follow, or to follow again. */
+    waiting: Buf[usize]
+    /** The functions whose effects rest on each, while `settling`, and the one being followed. */
+    askers: Map[usize, Buf[usize]]
+    settling: bool
+    asking: usize
+    /** The methods overriding or implementing each, directly. */
+    overrides: Map[usize, Buf[usize]]
+    callees: Map[usize, Buf[usize]]
+    /** Whether calls lead from each function back to it. */
+    recursive: Map[usize, bool]
+
+private nowhere() -> Places = Places()
+private somewhere() -> Places = Places(0u64, 0u64, 0u64, 0u64, true)
+private no_effects(params: usize) -> Effects
+    var a: Buf[Places] = buf()
+    var b: Buf[Places] = buf()
+    for _ in 0..<params
+        a.push(nowhere())
+        b.push(nowhere())
+    Effects(nowhere(), nowhere(), nowhere(), nowhere(), a, b, 0u64, buf())
+
+private joined(a: Places, b: Places) -> Places = Places(a.params | b.params, a.parts | b.parts, a.held | b.held, a.sites | b.sites, a.elsewhere || b.elsewhere)
+private same_places(a: Places, b: Places) -> bool = a.params == b.params && a.parts == b.parts && a.held == b.held && a.sites == b.sites && a.elsewhere == b.elsewhere
+private is_nowhere(a: Places) -> bool = same_places(a, nowhere())
+/** Whether every object `a` may be was made by the function following it. */
+private is_own(a: Places) -> bool = a.params == 0u64 && a.parts == 0u64 && a.held == 0u64 && !a.elsewhere
+private without_sites(a: Places) -> Places = Places(a.params, a.parts, a.held, 0u64, a.elsewhere)
+private bit(i: usize) -> u64 = 1u64 << u64(if i < LastBit then i else LastBit)
+private param_places(i: usize) -> Places = if i < LastBit then Places(bit(i), 0u64, 0u64, 0u64, false) else somewhere()
+
+/** Whether a value of type `t` may be an object some code can write. */
+private can_be_written(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Nothing -> false
+    Unit -> false
+    Bool -> false
+    Char -> false
+    Real -> false
+    Str -> false
+    Byte -> false
+    Int(_) -> false
+    _ -> true
+
+private is_function_type(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Function(_, _, _) -> true
+    ByName(_) -> true
+    _ -> false
+
+/** Whether function `f` is pure: declared so, or overriding or implementing what is. */
+is_pure(c: *Checker, f: usize) -> bool = pure_declaration(c, f, 0) is Some(_)
+
+/** The declaration that makes `f` pure: itself, or the nearest one it overrides or implements. */
+private pure_declaration(c: *Checker, f: usize, depth: usize) -> Option[usize]
+    if c.symbols[f].decl.pure then return Some(f)
+    if depth > 64 then return None
+    for b in contract_bases_of(c, f)
+        if pure_declaration(c, b, depth + 1) is Some(d) then return Some(d)
+    None
+
+/** Whether the compiler wrote function `f`, or it is one no declaration can call pure: a constructor,
+ * the default of a parameter, a value's initializer. What its body does is what counts. */
+private judged_by_body(c: *Checker, f: usize) -> bool
+    val s = c.symbols[f]
+    s.constructor || s.lambda || s.value || s.default_param is Some(_) || s.name.ends_with(".<init>") || is_class_initializer(c, f) || is_value_initializer(c, f) || is_written_by_compiler(c, f) || is_library_builder(c, f)
+
+/** Whether `f` is a library collection's `newBuilder`, which a literal and a repeated parameter's
+ * arguments are collected with. */
+private is_library_builder(c: *Checker, f: usize) -> bool
+    val s = c.symbols[f]
+    s.static_member && s.decl.name == "newBuilder" && is_library(s.module_name)
+
+private is_class_initializer(c: *Checker, f: usize) -> bool = c.symbols[f].owner_class match
+    Some(k) -> c.classes[k].initializer == f || c.classes[k].constructor == f
+    None -> false
+
+private is_value_initializer(c: *Checker, f: usize) -> bool
+    for g in c.globals
+        if g.init == f then return true
+    false
+
+/** Whether the declaration of `f` is not in the text of a file: what a derivation writes has the span
+ * of the type it is for, and a name that is not written there. */
+private is_written_by_compiler(c: *Checker, f: usize) -> bool
+    val s = c.symbols[f]
+    val at = s.decl.name_span
+    at.end > c.units[s.unit].src.bytes.len || from_utf8_lossy(c.units[s.unit].src.text(at)) != s.decl.name
+
+/** What an intrinsic does that its declaration does not say: a library function with no body writes
+ * anything unless it is here or declared pure. */
+private intrinsic_effects(c: *Checker, f: usize) -> Option[Effects]
+    val name = c.symbols[f].intrinsic?
+    val n = c.symbols[f].params.len()
+    var e = no_effects(n)
+    if name == "trap" || name == "missing_key" || name == "field_unset" || name == "array_new" || name == "array_length" || name == "array_all_written" || name == "format_real" then return Some(e)
+    for family in ["string_", "text_", "render_", "quote_"]
+        if name.starts_with(family) then return Some(e)
+    if name == "array_apply" || name == "array_written"
+        e.result = Places(0u64, 0u64, 1u64, 0u64, false)
+        return Some(e)
+    if name == "array_update"
+        e.writes = param_places(0)
+        e.into_held[0] = param_places(2)
+        return Some(e)
+    if name == "array_clear" || name == "array_spread" || name == "array_publish"
+        e.writes = param_places(0)
+        return Some(e)
+    if name == "array_slice"
+        e.result_held = Places(0u64, 0u64, 1u64, 0u64, false)
+        return Some(e)
+    if name == "array_freeze"
+        e.writes = param_places(0)
+        e.result = param_places(0)
+        return Some(e)
+    if name == "array_copy"
+        e.writes = param_places(2)
+        e.into_held[2] = Places(0u64, 0u64, 1u64, 0u64, false)
+        return Some(e)
+    None
+
+/** The effects of calling `f`, whose body is seen; `None` where nothing is known of it. */
+private effects_of(c: *Checker, t: *EffectTable, f: usize) -> Option[Effects]
+    if t.known.get(f) is Some(e)
+        if t.settling then note_asker(t, f)
+        return Some(e)
+    if c.bodies[f] is None && is_writer_member(c, f) then return Some(writer_effects(c, f))
+    if c.bodies[f] is None || c.symbols[f].root is Some(_) then return intrinsic_effects(c, f)
+    val e = no_effects(c.symbols[f].params.len())
+    t.known.put(f, e)
+    t.waiting.push(f)
+    note_asker(t, f)
+    Some(e)
+
+private note_asker(t: *EffectTable, f: usize)
+    if !t.settling then return
+    t.askers.get(f) match
+        Some(known) -> if !contains_id(known, t.asking) then known.push(t.asking)
+        None ->
+            var first: Buf[usize] = buf()
+            first.push(t.asking)
+            t.askers.put(f, first)
+
+/** The effects of calling `f` with everything they rest on followed to the end. What is known of a
+ * function only ever grows, and there are finitely many places it can name, so this ends: a function
+ * is followed when it is first asked for, and again only when what it rests on has grown. */
+private settled_effects(c: *Checker, t: *EffectTable, f: usize) -> Option[Effects]
+    _ = effects_of(c, t, f)
+    settle(c, t)
+    t.known.get(f) match
+        Some(e) -> Some(e)
+        None -> effects_of(c, t, f)
+
+private settle(c: *Checker, t: *EffectTable)
+    if t.waiting.len() == 0 then return
+    t.settling = true
+    while t.waiting.pop() is Some(g)
+        t.asking = g
+        val before = t.known.get(g).unwrap()
+        var m = following(c, g, copied_effects(before))
+        follow(c, t, &m)
+        if same_effects(before, m.effects) then continue
+        t.known.put(g, m.effects)
+        for h in t.askers.get(g).unwrap_or(buf())
+            if !contains_id(t.waiting, h) then t.waiting.push(h)
+    t.settling = false
+    t.askers = map()
+
+private copied_effects(e: Effects) -> Effects
+    var out = no_effects(e.into_parts.len())
+    for i in 0..<e.into_parts.len()
+        out.into_parts[i] = e.into_parts[i]
+        out.into_held[i] = e.into_held[i]
+    for b in e.bounds do out.bounds.push(b)
+    out.writes = e.writes
+    out.result = e.result
+    out.result_parts = e.result_parts
+    out.result_held = e.result_held
+    out.calls = e.calls
+    out
+
+private same_effects(a: Effects, b: Effects) -> bool
+    for i in 0..<a.into_parts.len()
+        if !same_places(a.into_parts[i], b.into_parts[i]) || !same_places(a.into_held[i], b.into_held[i]) then return false
+    same_places(a.writes, b.writes) && same_places(a.result, b.result) && same_places(a.result_parts, b.result_parts) && same_places(a.result_held, b.result_held) && a.calls == b.calls && a.bounds.len() == b.bounds.len()
+
+private following(c: *Checker, f: usize, effects: Effects) -> Following
+    val root = c.symbols[f].root.unwrap_or(f)
+    var inside: Map[usize, bool] = map()
+    inside.put(f, true)
+    for g in local_functions_of(c, root)
+        if f == root || nested_in(c, g, f) then inside.put(g, true)
+    var m = Following(f, root, inside, map(), map(), map(), buf(), 0, map(), nowhere(), f, effects, false, false, c.symbols[f].unit, "")
+    if f != root
+        for i in 0..<c.symbols[f].param_locals.len() do m.locals.put(c.symbols[f].param_locals[i], param_places(i))
+    m
+
+/** Follows the function until nothing more is found. */
+private follow(c: *Checker, t: *EffectTable, m: *Following)
+    loop
+        m.grew = false
+        pass(c, t, m)
+        if !m.grew then break
+
+private pass(c: *Checker, t: *EffectTable, m: *Following)
+    m.next_site = 0
+    pass_function(c, t, m, m.function)
+    for g in local_functions_of(c, m.root)
+        if g != m.function && m.inside.get(g) is Some(_) then pass_function(c, t, m, g)
+    val result = m.results.get(m.function).unwrap_or(nowhere())
+    grow(m, &m.effects.result, without_sites(result))
+    grow(m, &m.effects.result_parts, without_sites(parts_of(m, Places(0u64, 0u64, 0u64, result.sites, false))))
+    grow(m, &m.effects.result_held, without_sites(held_by(m, Places(0u64, 0u64, 0u64, result.sites, false))))
+
+private pass_function(c: *Checker, t: *EffectTable, m: *Following, g: usize)
+    m.current = g
+    if c.bodies[g] is Some(body) then returned(m, value(c, t, m, body))
+    if c.contracts.get(g) is Some(contract)
+        for old in contract.olds do put_local(m, old.local, value(c, t, m, old.value))
+        for clauses in [contract.requires, contract.ensures]
+            for clause in clauses
+                _ = value(c, t, m, clause.condition)
+                if clause.message is Some(text) then _ = value(c, t, m, text)
+
+private grow(m: *Following, into: *Places, more: Places)
+    val sum = joined(*into, more)
+    if same_places(sum, *into) then return
+    *into = sum
+    m.grew = true
+
+private returned(m: *Following, v: Places)
+    val before = m.results.get(m.current).unwrap_or(nowhere())
+    val sum = joined(before, v)
+    if same_places(sum, before) then return
+    m.results.put(m.current, sum)
+    m.grew = true
+
+private put_local(m: *Following, x: usize, v: Places)
+    val before = m.locals.get(x).unwrap_or(nowhere())
+    val sum = joined(before, v)
+    if same_places(sum, before) then return
+    m.locals.put(x, sum)
+    m.grew = true
+
+private local_in(c: *Checker, m: *Following, x: usize) -> bool = m.inside.get(c.locals[m.root][x].owner) is Some(_)
+
+/** A new object made here. */
+private new_site(m: *Following) -> Places
+    val i = if m.next_site < LastBit then m.next_site else LastBit
+    m.next_site += 1
+    while m.sites.len() <= i do m.sites.push(Site(nowhere(), nowhere()))
+    Places(0u64, 0u64, 0u64, bit(i), false)
+
+/** What is reached from `v` through the parts of each object, `v` itself among it. */
+private parts_of(m: *Following, v: Places) -> Places
+    var all = Places(v.params, v.parts | v.params, v.held, v.sites, v.elsewhere)
+    loop
+        var more = all
+        for i in 0..<m.sites.len()
+            if (all.sites & bit(i)) != 0u64
+                val p = m.sites[i].parts
+                more = joined(more, Places(p.params, p.parts | p.params, p.held, p.sites, p.elsewhere))
+        if same_places(more, all) then break
+        all = more
+    all
+
+/** What the objects of `v` and their parts hold for others; a new object made elsewhere may have new
+ * ones in it. */
+private held_by(m: *Following, v: Places) -> Places
+    val all = parts_of(m, v)
+    var out = Places(0u64, 0u64, all.params | all.parts | all.held, all.sites, all.elsewhere)
+    for i in 0..<m.sites.len()
+        if (all.sites & bit(i)) != 0u64 then out = joined(out, m.sites[i].held)
+    out
+
+private everything_in(m: *Following, v: Places) -> Places
+    var all = joined(parts_of(m, v), held_by(m, v))
+    loop
+        val more = joined(joined(all, parts_of(m, all)), held_by(m, all))
+        if same_places(more, all) then break
+        all = more
+    all
+
+/** Records that `v` was put into each object of `into`. */
+private put_into(m: *Following, into: Places, v: Places, held: bool)
+    if is_nowhere(v) then return
+    for i in 0..<m.sites.len()
+        if (into.sites & bit(i)) != 0u64
+            if held then grow(m, &m.sites[i].held, v) else grow(m, &m.sites[i].parts, v)
+    // Seen from outside, a new object is what it holds: its parts where it went, and what it holds for
+    // others held there too.
+    val own = without_sites(if v.sites != 0u64 then joined(v, parts_of(m, Places(0u64, 0u64, 0u64, v.sites, false))) else v)
+    val others = if v.sites != 0u64 then without_sites(held_by(m, Places(0u64, 0u64, 0u64, v.sites, false))) else nowhere()
+    val reached = into.params | into.parts | into.held
+    for i in 0..<m.effects.into_parts.len()
+        if (reached & bit(i)) != 0u64
+            if held then grow(m, &m.effects.into_held[i], own) else grow(m, &m.effects.into_parts[i], own)
+            grow(m, &m.effects.into_held[i], others)
+
+private written(m: *Following, v: Places)
+    grow(m, &m.effects.writes, without_sites(v))
+
+/** What `p`, said of a callee's parameters, is among the caller's own objects. */
+private at_call(m: *Following, p: Places, args: Buf[Places]) -> Places
+    var out = if p.elsewhere then somewhere() else nowhere()
+    for i in 0..<args.len()
+        if (p.params & bit(i)) != 0u64 then out = joined(out, args[i])
+        if (p.parts & bit(i)) != 0u64 then out = joined(out, parts_of(m, args[i]))
+        if (p.held & bit(i)) != 0u64 then out = joined(out, held_by(m, args[i]))
+    out
+
+private declared_type_parameter(c: *Checker, k: usize, index: usize) -> bool
+    if index >= c.classes[k].fields.len() then return false
+    c.classes[k].fields[index].ty match
+        Some(t) -> *zonk(c, t) is TypeVar(_, _, _)
+        None -> false
+
+/** Follows `e`, and answers the objects its value may be. */
+private value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Places
+    val v = followed(c, t, m, e)
+    if can_be_written(c, e.ty) then v else nowhere()
+
+private followed(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Places
+    e.kind match
+        Param(i) -> if m.function == m.root then param_places(i) else somewhere()
+        Local(x) -> if local_in(c, m, x) then m.locals.get(x).unwrap_or(nowhere()) else somewhere()
+        Global(_) -> somewhere()
+        LazyGlobal(_, initialize, _) ->
+            _ = value(c, t, m, initialize)
+            somewhere()
+        LazyField(object, _, initialize, _) ->
+            _ = value(c, t, m, object)
+            _ = value(c, t, m, initialize)
+            somewhere()
+        LazyLocal(cell, _, _, _) ->
+            _ = value(c, t, m, cell)
+            somewhere()
+        TypeLazy(initialize, _) ->
+            _ = value(c, t, m, initialize)
+            somewhere()
+        Call(f, args, type_args) -> called(c, t, m, e, f, args, type_args, true)
+        Dispatch(f, _, args, type_args) -> called(c, t, m, e, f, args, type_args, false)
+        BoundCall(f, _, args, _) ->
+            for a in args do _ = value(c, t, m, a)
+            if !is_pure(c, f) && !is_walk_step(c, m, f, args)
+                if is_operator_member(c, f) then note_bound(m, f) else unseen(c, m, e, f)
+            somewhere()
+        CallValue(callee, args) ->
+            _ = value(c, t, m, callee)
+            for a in args do _ = value(c, t, m, a)
+            if !pure_function_value(c, t, m, callee)
+                written(m, somewhere())
+                if m.telling then tell(c, m, e.span, "cannot call a function value it was not given as a parameter, which may change anything")
+            somewhere()
+        Construct(_, args, _) ->
+            val made = new_site(m)
+            for a in args do put_into(m, made, value(c, t, m, a), true)
+            made
+        New -> new_site(m)
+        Collection(elements, built) ->
+            // A literal of the library's is a new collection of its elements; another type's builder is
+            // code of its own.
+            val of_library = *zonk(c, e.ty) match
+                Class(k, _, _) -> is_library(c.classes[k].module_name)
+                _ -> false
+            if !of_library then return value(c, t, m, built)
+            val made = new_site(m)
+            for x in elements do put_into(m, made, value(c, t, m, x), true)
+            made
+        Field(object, index) ->
+            val v = value(c, t, m, object)
+            *zonk(c, object.ty) match
+                Class(k, _, _) -> if declared_type_parameter(c, k, index) then held_by(m, v) else parts_of(m, v)
+                _ -> held_by(m, v)
+        StoreField(object, index, stored, _) ->
+            val into = value(c, t, m, object)
+            val v = value(c, t, m, stored)
+            var name = "a field"
+            var held = false
+            if *zonk(c, object.ty) is Class(k, _, _)
+                held = declared_type_parameter(c, k, index)
+                if index < c.classes[k].fields.len() then name = s"`${c.classes[k].fields[index].name}`"
+            put_into(m, into, v, held)
+            written(m, into)
+            if m.telling && !is_own(into) then tell(c, m, e.span, s"cannot assign $name")
+            v
+        StoreGlobal(g, stored, _) ->
+            _ = value(c, t, m, stored)
+            written(m, somewhere())
+            if m.telling then tell(c, m, e.span, s"cannot assign `${c.globals[g].name}`")
+            somewhere()
+        Compare(operands, ops, methods) ->
+            for x in operands do _ = value(c, t, m, x)
+            for i in 0..<ops.len()
+                if i < methods.len() && methods[i] is Some(link) then _ = value(c, t, m, link.call)
+                elif (ops[i] is Equal || ops[i] is NotEqual) && i < operands.len() then equated(c, t, m, e, operands[i].ty)
+            nowhere()
+        Block(items) ->
+            var last = nowhere()
+            for x in items do last = value(c, t, m, x)
+            last
+        Let(x, stored) ->
+            if !c.locals[m.root][x].mutable then m.given.put(x, stored)
+            stores(c, t, m, e, x, value(c, t, m, stored), false)
+            nowhere()
+        Store(x, stored, _) ->
+            val v = value(c, t, m, stored)
+            stores(c, t, m, e, x, v, true)
+            v
+        Step(x, _, _, _) ->
+            stores(c, t, m, e, x, nowhere(), true)
+            nowhere()
+        MultiStore(locals, stored) ->
+            val v = everything_in(m, value(c, t, m, stored))
+            for x in locals
+                if x is Some(l) then stores(c, t, m, e, l, v, true)
+            nowhere()
+        LetPattern(p, stored) ->
+            bind_pattern(c, t, m, p, value(c, t, m, stored))
+            nowhere()
+        Match(subject, arms) ->
+            val v = value(c, t, m, subject)
+            var out = nowhere()
+            for arm in arms
+                bind_pattern(c, t, m, arm.pattern, v)
+                if arm.guard is Some(g) then _ = value(c, t, m, g)
+                out = joined(out, value(c, t, m, arm.body))
+            out
+        Is(subject, p, _) ->
+            bind_pattern(c, t, m, p, value(c, t, m, subject))
+            nowhere()
+        Clauses(subjects, clauses) ->
+            var out = nowhere()
+            var vs: Buf[Places] = buf()
+            for s in subjects do vs.push(value(c, t, m, s))
+            for clause in clauses
+                for i in 0..<clause.patterns.len() do bind_pattern(c, t, m, clause.patterns[i], if i < vs.len() then vs[i] else somewhere())
+                for b in clause.bodies
+                    if b.guard is Some(g) then _ = value(c, t, m, g)
+                    out = joined(out, value(c, t, m, b.body))
+            out
+        Return(result) ->
+            if result is Some(x) then returned(m, value(c, t, m, x))
+            nowhere()
+        Break(_, result) ->
+            if result is Some(x) then grow(m, &m.breaks, value(c, t, m, x))
+            nowhere()
+        While(_, condition, body, otherwise) ->
+            _ = value(c, t, m, condition)
+            _ = value(c, t, m, body)
+            if m.telling && !is_for_loop(c, m, condition) && !states_variant(c, m.current, Some(e))
+                tell_stop(c, m, e.span, s"this `${loop_word(c, m, e)}` needs a `variant`")
+            if otherwise is Some(x) then joined(m.breaks, value(c, t, m, x)) else m.breaks
+        _ ->
+            var out = nowhere()
+            for x in texpr_children(e) do out = joined(out, value(c, t, m, x))
+            out
+
+/** A local is given `v`. One of a function around the one followed is not its own. */
+private stores(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, x: usize, v: Places, assigned: bool)
+    if local_in(c, m, x)
+        put_local(m, x, v)
+        return
+    written(m, somewhere())
+    if assigned && m.telling then tell(c, m, e.span, s"cannot assign `${c.locals[m.root][x].name}`")
+
+private bind_pattern(c: *Checker, t: *EffectTable, m: *Following, p: &TPattern, v: Places)
+    val inner = if is_nowhere(v) then v else everything_in(m, v)
+    var bound: Buf[usize] = buf()
+    pattern_binds(p, &bound)
+    for x in bound
+        if can_be_written(c, c.locals[m.root][x].ty) then put_local(m, x, inner)
+    for test in pattern_tests(p) do _ = value(c, t, m, test)
+
+/** The expressions pattern `p` evaluates. */
+private pattern_tests(p: &TPattern) -> Buf[&TExpr]
+    var out: Buf[&TExpr] = buf()
+    add_pattern_tests(p, &out)
+    out
+
+private add_pattern_tests(p: &TPattern, out: *Buf[&TExpr])
+    p.kind match
+        PAlternatives(options) ->
+            for x in options do add_pattern_tests(x, out)
+        PNamed(_, inner) -> add_pattern_tests(inner, out)
+        PVariant(_, fields, _) ->
+            for x in fields do add_pattern_tests(x, out)
+        PSequence(_, test, elements, items, _) ->
+            out.push(test)
+            for x in elements do out.push(x)
+            for x in items do add_pattern_tests(x, out)
+        PView(_, view, inner) ->
+            out.push(view)
+            add_pattern_tests(inner, out)
+        PAdmits(inner, test) ->
+            add_pattern_tests(inner, out)
+            out.push(test)
+        PUnion(parts) ->
+            for x in parts do add_pattern_tests(x, out)
+        _ -> ()
+
+// ---- calls ----
+
+private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, args: Buf[&TExpr], type_args: Buf[&Type], named: bool) -> Places
+    var vs: Buf[Places] = buf()
+    for a in args do vs.push(value(c, t, m, a))
+    if m.inside.get(f) is Some(_)
+        val s = c.symbols[f]
+        for i in 0..<vs.len()
+            if f != m.root && i < s.param_locals.len() then put_local(m, s.param_locals[i], vs[i])
+            elif f == m.root then put_into(m, param_places(i), vs[i], true)
+        if m.telling then check_recursive_call(c, t, m, e, f, named)
+        return m.results.get(f).unwrap_or(nowhere())
+    if walks_collection(c, m, f, args) || is_walk_step(c, m, f, args) then return held_by(m, vs[0])
+    val seen = if !named then (if is_writer_member(c, f) then Some(writer_effects(c, f)) else None) elif m.telling then settled_effects(c, t, f) else effects_of(c, t, f)
+    val pure = is_pure(c, f)
+    if m.telling then check_recursive_call(c, t, m, e, f, named)
+    var allowed = pure
+    if !pure && operators_settled(c, t, f, type_args, args)
+        // Rendering a value writes the writer it is given, and no more.
+        allowed = !is_rendering(c, f) || vs.len() < 2 || is_own(vs[1]) && is_string_writer(c, args[1].ty)
+        if !allowed then written(m, if vs.len() > 1 && is_string_writer(c, args[1].ty) then vs[1] else somewhere())
+    elif seen is Some(known)
+        for b in known.bounds do meet_bound(c, t, m, e, f, b, type_args)
+        for i in 0..<vs.len()
+            put_into(m, vs[i], at_call(m, known.into_parts[i], vs), false)
+            put_into(m, vs[i], at_call(m, known.into_held[i], vs), true)
+        if !pure
+            val all = at_call(m, known.writes, vs)
+            written(m, all)
+            val own_receiver = is_method(c, f) && is_own(vs[0]) && !is_nowhere(vs[0]) && writes_only_receiver(known.writes)
+            allowed = is_own(all) && (judged_by_body(c, f) || own_receiver)
+    elif !pure then written(m, somewhere())
+    if m.telling && !allowed
+        if seen is Some(known) && is_method(c, f) && writes_only_receiver(known.writes) && !is_nowhere(known.writes)
+            tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` on an object it did not make: that changes the object")
+        else tell(c, m, e.span, s"cannot call `${shown_function(c, f)}`, which is not")
+        return somewhere()
+    // What a pure function does is settled by the functions it is given; so is what one does whose
+    // body calls them.
+    for i in 0..<args.len()
+        val runs = if pure then is_function_type(c, args[i].ty) else seen match
+            Some(known) -> (known.calls & bit(i)) != 0u64
+            None -> false
+        if runs && !pure_function_value(c, t, m, args[i])
+            written(m, somewhere())
+            if m.telling then tell(c, m, args[i].span, s"cannot give `${shown_function(c, f)}` ${impure_value(c, m, args[i])}")
+    if !can_be_written(c, e.ty) then return nowhere()
+    seen match
+        Some(known) ->
+            val made = new_site(m)
+            put_into(m, made, at_call(m, known.result_parts, vs), false)
+            put_into(m, made, at_call(m, known.result_held, vs), true)
+            joined(made, at_call(m, known.result, vs))
+        None -> somewhere()
+
+private unseen(c: *Checker, m: *Following, e: &TExpr, f: usize)
+    written(m, somewhere())
+    if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, f)}`, which is not")
+
+private is_method(c: *Checker, f: usize) -> bool
+    val s = c.symbols[f]
+    (s.owner_class is Some(_) || s.receiver is Some(_)) && !s.static_member && !s.constructor && s.params.len() > 0
+
+private writes_only_receiver(w: Places) -> bool = !w.elsewhere && ((w.params | w.parts | w.held) & ~bit(0)) == 0u64
+
+/** Whether the function value `e` is one a pure function may run: one written in the function itself,
+ * whose body is checked with it, a pure function, or one the function was given, which is as pure as
+ * its caller's argument. */
+private pure_function_value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> bool = e.kind match
+    FunctionValue(f, _) ->
+        if m.inside.get(f) is Some(_) || is_pure(c, f) then return true
+        if !judged_by_body(c, f) then return false
+        val seen = if m.telling then settled_effects(c, t, f) else effects_of(c, t, f)
+        seen match
+            Some(known) -> is_nowhere(known.writes) && known.calls == 0u64
+            None -> false
+    Param(i) ->
+        if m.function != m.root || i >= LastBit then return false
+        note_called(m, i)
+        true
+    Local(x) ->
+        val own = c.symbols[m.function].param_locals
+        if m.function != m.root
+            for i in 0..<own.len()
+                if own[i] == x
+                    note_called(m, i)
+                    return true
+        // A local function's parameter is what the calls of it in this function give it.
+        for g in local_functions_of(c, m.root)
+            if g != m.function && m.inside.get(g) is Some(_) && contains_id(c.symbols[g].param_locals, x) then return !c.symbols[g].value
+        if !local_in(c, m, x) then return false
+        m.given.get(x) match
+            Some(given) -> pure_function_value(c, t, m, given)
+            None -> false
+    Block(items) -> items.len() > 0 && pure_function_value(c, t, m, items[items.len() - 1])
+    If(_, yes, Some(no)) -> pure_function_value(c, t, m, yes) && pure_function_value(c, t, m, no)
+    _ -> false
+
+private note_called(m: *Following, i: usize)
+    if (m.effects.calls & bit(i)) != 0u64 then return
+    m.effects.calls = m.effects.calls | bit(i)
+    m.grew = true
+
+private impure_value(c: *Checker, m: *Following, e: &TExpr) -> string = e.kind match
+    FunctionValue(f, _) -> s"`${shown_function(c, f)}`, which is not"
+    _ -> "a function value it was not given as a parameter, which may change anything"
+
+// ---- operators of types ----
+
+/** The member of a core trait an operator, a key or an interpolation is written with that `f` is or
+ * implements. A type's own may or may not be pure, so a generic pure function that uses one is pure at
+ * the types whose own are. */
+private operator_member(c: *Checker, f: usize, depth: usize) -> Option[usize]
+    for name in ["Eq", "Ord", "Hash", "Display", "Debug", "Add", "Sub", "Mul", "Div", "Rem", "Mod", "Quotient", "Neg"]
+        if c.core.trait_named(name) is Some(k) && c.symbols[f].owner_class == Some(k) then return Some(f)
+    if depth > 16 then return None
+    for b in contract_bases_of(c, f)
+        if operator_member(c, b, depth + 1) is Some(found) then return Some(found)
+    None
+
+private is_operator_member(c: *Checker, f: usize) -> bool = operator_member(c, f, 0) is Some(_)
+
+/** Whether `f` renders its value into the writer it is given: a `display` or a `debug`. */
+private is_rendering(c: *Checker, f: usize) -> bool = operator_member(c, f, 0) match
+    Some(b) -> c.symbols[b].owner_class match
+        Some(k) -> names_rendering_trait(c.core, k)
+        None -> false
+    None -> false
+
+private is_core_class(c: *Checker, k: usize, name: string) -> bool = c.classes[k].module_name == "avin" && c.classes[k].name == name
+
+/** A member of the core library's `Writer`, which writes the writer: who makes one sees whether that
+ * is all it does, and only a `StringWriter` is known to. */
+private is_writer_member(c: *Checker, f: usize) -> bool = c.symbols[f].owner_class match
+    Some(k) -> is_core_class(c, k, "Writer")
+    None -> false
+
+private writer_effects(c: *Checker, f: usize) -> Effects
+    var e = no_effects(c.symbols[f].params.len())
+    e.writes = param_places(0)
+    e
+
+private is_string_writer(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Class(k, _, _) -> is_core_class(c, k, "StringWriter")
+    _ -> false
+
+private note_bound(m: *Following, f: usize)
+    if contains_id(m.effects.bounds, f) then return
+    m.effects.bounds.push(f)
+    m.grew = true
+
+/** Two values of type `a` are compared by `==`, which calls their type's own `equals` where it has one. */
+private equated(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, a: &Type)
+    val equals = c.core.method_named("equals") match
+        Some(f) -> f
+        None -> return
+    if *zonk(c, a) is TypeVar(_, _, _)
+        note_bound(m, equals)
+        return
+    var found = impure_operator(c, t, equals, a, 0)
+    if found is None && may_have_subtypes(c, a)
+        // The value may be of any type below this one.
+        for g in t.overrides.get(equals).unwrap_or(buf())
+            if !is_harmless_operator(c, t, g) then found = Some(g)
+    if found is Some(g)
+        written(m, somewhere())
+        if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, g)}`, which is not")
+
+/** What a type parameter's method `b`, which the callee `f` calls, is at the types of this call. */
+private meet_bound(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, b: usize, type_args: Buf[&Type])
+    for a in type_args
+        if *zonk(c, a) is TypeVar(_, _, _)
+            note_bound(m, b)
+            continue
+        if impure_operator(c, t, b, a, 0) is Some(g)
+            written(m, somewhere())
+            if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` here: it calls `${shown_function(c, g)}`, which is not")
+
+/** Whether `f` is an operator of a type, and changes nothing at the types of its arguments. */
+private operators_settled(c: *Checker, t: *EffectTable, f: usize, type_args: Buf[&Type], args: Buf[&TExpr]) -> bool
+    val base = operator_member(c, f, 0) match
+        Some(b) -> b
+        None -> return false
+    if args.len() == 0 || may_have_subtypes(c, args[0].ty) then return false
+    if f != base && !is_harmless_operator(c, t, f) then return false
+    for a in type_args
+        if impure_operator(c, t, base, a, 0) is Some(_) then return false
+    impure_operator(c, t, base, args[0].ty, 0) is None
+
+/** Whether `g`, a type's own operator, changes nothing: declared pure, the library's or the
+ * compiler's, or one that renders and writes its writer alone. */
+private is_harmless_operator(c: *Checker, t: *EffectTable, g: usize) -> bool
+    if is_pure(c, g) || judged_by_body(c, g) || is_library(c.symbols[g].module_name) then return true
+    if !is_rendering(c, g) then return false
+    effects_of(c, t, g) match
+        Some(e) -> !e.writes.elsewhere && ((e.writes.params | e.writes.parts | e.writes.held) & ~bit(1)) == 0u64
+        None -> false
+
+private is_library(name: string) -> bool = name == "avin" || name.starts_with("avin.")
+
+private may_have_subtypes(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Class(k, _, _) -> !is_library(c.classes[k].module_name) && (c.classes[k].decl.modifier == "open" || is_abstract_class(c, k))
+    AnyType -> true
+    _ -> false
+
+/** The method by which type `a`, or a type it is made of, has operator member `b`, where a program
+ * wrote it and did not declare it pure. */
+private impure_operator(c: *Checker, t: *EffectTable, b: usize, a: &Type, depth: usize) -> Option[usize]
+    if depth > 8 then return None
+    var parts: Buf[&Type] = buf()
+    val ty = zonk(c, a)
+    *ty match
+        Class(_, _, args) -> parts = args
+        Data(_, _, args) -> parts = args
+        Tuple(items) -> parts = items
+        _ -> ()
+    for g in t.overrides.get(b).unwrap_or(buf())
+        val s = c.symbols[g]
+        if receives(s, ty) && !is_harmless_operator(c, t, g) then return Some(g)
+    for p in parts
+        if impure_operator(c, t, b, p, depth + 1) is Some(g) then return Some(g)
+    None
+
+/** Whether the receiver of method `s` is of the class or data type `t` is. */
+private receives(s: FunctionSymbol, t: &Type) -> bool = *t match
+    Class(x, _, _) -> s.owner_class == Some(x)
+    Data(x, _, _) -> s.receiver match
+        Some(r) -> *r match
+            Data(y, _, _) -> x == y
+            _ -> false
+        None -> false
+    _ -> false
+
+// ---- loops and recursion ----
+
+/** Whether `e` reads a local whose name starts with `prefix`, which only the compiler gives one. */
+private reads_named(c: *Checker, m: *Following, e: &TExpr, prefix: string) -> bool = e.kind match
+    Local(x) -> c.locals[m.root][x].name.starts_with(prefix)
+    _ -> false
+
+/** Whether the loop testing `condition` is a `for`, or a quantifier's: each keeps its place in a local
+ * of a name no program can write. */
+private is_for_loop(c: *Checker, m: *Following, condition: &TExpr) -> bool
+    if reads_named(c, m, condition, "for ") then return true
+    for x in texpr_children(condition)
+        if is_for_loop(c, m, x) then return true
+    false
+
+private loop_word(c: *Checker, m: *Following, e: &TExpr) -> string
+    if from_utf8_lossy(c.units[m.unit].src.text(e.span)).starts_with("loop") then "loop" else "while"
+
+/** Whether `f` is the core library's `iterator`, called by a `for` on a collection of the library's:
+ * its iterator is the loop's own, and walking it runs no code but the library's. */
+private walks_collection(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]) -> bool
+    if args.len() != 1 || c.symbols[f].decl.name != "iterator" then return false
+    if !reads_named(c, m, args[0], "for source") then return false
+    is_library_collection(c, args[0].ty)
+
+private is_library_collection(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Class(k, _, _) ->
+        val name = c.classes[k].name
+        val home = c.classes[k].module_name
+        (home == "avin" || home.starts_with("avin.collections")) && !name.ends_with("Iterable") && !name.ends_with("Iterator") && !name.ends_with("View") && !name.ends_with("LazyList")
+    _ -> false
+
+/** Whether this is a step of a `for` over such a collection. */
+private is_walk_step(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]) -> bool
+    if args.len() != 1 then return false
+    val name = c.symbols[f].decl.name
+    if name != "next" && name != "hasNext" then return false
+    if !reads_named(c, m, args[0], "for iterator") then return false
+    val x = args[0].kind match
+        Local(l) -> l
+        _ -> return false
+    if m.walks.get(x) is Some(known) then return known
+    // The iterator is given to its local before the loop it is for.
+    val made = m.given.get(x) match
+        Some(given) -> given.kind match
+            Call(g, own, _) -> walks_collection(c, m, g, own)
+            Dispatch(g, _, own, _) -> walks_collection(c, m, g, own)
+            BoundCall(g, _, own, _) -> walks_collection(c, m, g, own)
+            _ -> false
+        None -> false
+    m.walks.put(x, made)
+    made
+
+/** Whether a `variant` measures `loop_expr`, a loop in function `f`, or `f` itself where there is no
+ * loop: the one place that says what stops a pure function. */
+private states_variant(c: *Checker, f: usize, loop_expr: Option[&TExpr]) -> bool = false
+
+/** Reports the call `e` of `f` where it can come back to the function making it and nothing measures
+ * the recursion. */
+private check_recursive_call(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, named: bool)
+    val home = if m.inside.get(f) is Some(_) && f != m.function then f else m.function
+    if !is_recursive(c, t, home) || states_variant(c, home, None) then return
+    if !(leads_back(c, t, f, home, named) && (home == m.function || nested_in(c, m.current, home) || m.current == home)) then return
+    val who = shown_function(c, home)
+    if f == home then tell_stop(c, m, e.span, s"it calls itself here and needs a `variant`")
+    else tell_stop(c, m, e.span, s"this call of `${shown_function(c, f)}` comes back to `$who`, which needs a `variant`")
+
+/** Whether a call `f` makes can lead to a call of `f`. */
+private is_recursive(c: *Checker, t: *EffectTable, f: usize) -> bool
+    if t.recursive.get(f) is Some(known) then return known
+    var found = false
+    for g in callees_of(c, t, f)
+        if leads_back(c, t, g, f, true)
+            found = true
+            break
+    t.recursive.put(f, found)
+    found
+
+/** Whether a call of `f` can lead to a call of `home`. */
+private leads_back(c: *Checker, t: *EffectTable, f: usize, home: usize, named: bool) -> bool
+    var seen: Map[usize, bool] = map()
+    var waiting: Buf[usize] = buf()
+    waiting.push(f)
+    if !named then add_overrides(t, &waiting, f)
+    while waiting.pop() is Some(g)
+        if g == home then return true
+        if seen.get(g) is Some(_) then continue
+        seen.put(g, true)
+        for h in callees_of(c, t, g) do waiting.push(h)
+    false
+
+private add_overrides(t: *EffectTable, out: *Buf[usize], f: usize)
+    for g in t.overrides.get(f).unwrap_or(buf())
+        if contains_id(*out, g) then continue
+        out.push(g)
+        add_overrides(t, out, g)
+
+private callees_of(c: *Checker, t: *EffectTable, f: usize) -> Buf[usize]
+    if t.callees.get(f) is Some(known) then return known
+    var out: Buf[usize] = buf()
+    if c.bodies[f] is Some(body) then add_callees(c, t, body, &out)
+    t.callees.put(f, out)
+    out
+
+private add_callees(c: *Checker, t: *EffectTable, e: &TExpr, out: *Buf[usize])
+    e.kind match
+        Call(f, _, _) -> if !contains_id(*out, f) then out.push(f)
+        Dispatch(f, _, _, _) ->
+            if !contains_id(*out, f)
+                out.push(f)
+                add_overrides(t, out, f)
+        // A lambda's calls are made by the function it is written in.
+        FunctionValue(f, _) -> if c.symbols[f].root is Some(_) && !contains_id(*out, f) then out.push(f)
+        _ -> ()
+    for x in texpr_children(e) do add_callees(c, t, x, out)
+
+// ---- the check ----
+
+private tell(c: *Checker, m: *Following, at: Span, what: string)
+    c.note(m.unit, at, s"${m.subject} and $what")
+
+private tell_stop(c: *Checker, m: *Following, at: Span, what: string)
+    c.note(m.unit, at, s"${m.subject}, so it must stop: $what")
+
+private shown_function(c: *Checker, f: usize) -> string
+    val s = c.symbols[f]
+    if s.constructor && s.owner_class is Some(k) then c.classes[k].name else s.decl.name
+
+private pure_subject(c: *Checker, f: usize) -> string
+    val s = c.symbols[f]
+    if s.decl.pure then return s"`${s.decl.name}` is pure"
+    val base = pure_declaration(c, f, 0).unwrap_or(f)
+    val owner = c.symbols[base].owner_class match
+        Some(k) -> c.classes[k].name + "."
+        None -> ""
+    s"`${s.decl.name}` is pure, as `$owner${c.symbols[base].decl.name}` is,"
+
+/** Holds each function that is pure, by its own declaration or one it overrides or implements, to
+ * changing nothing and to stopping. */
+check_pure(c: *Checker)
+    var any = false
+    for s in c.symbols
+        if s.decl.pure then any = true
+    if !any then return
+    for u in c.units
+        if u.report.has_errors() then return
+    var t = EffectTable(map(), buf(), map(), false, 0, map(), map(), map())
+    for id in 0..<c.symbols.len()
+        for b in contract_bases_of(c, id)
+            t.overrides.get(b) match
+                Some(known) -> known.push(id)
+                None ->
+                    var first: Buf[usize] = buf()
+                    first.push(id)
+                    t.overrides.put(b, first)
+    for id in 0..<c.symbols.len()
+        if c.bodies[id] is None || c.symbols[id].lambda || !is_pure(c, id) then continue
+        // What a function calls is settled before it, as far as it can be.
+        var m = following(c, id, no_effects(c.symbols[id].params.len()))
+        loop
+            follow(c, &t, &m)
+            if t.waiting.len() == 0 then break
+            settle(c, &t)
+        m.subject = pure_subject(c, id)
+        m.telling = true
+        pass(c, &t, &m)
