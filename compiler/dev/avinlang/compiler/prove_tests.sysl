@@ -1,0 +1,406 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.env.get
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.{Exited, Output, capture}
+
+// `avin prove`: the WhyML a function becomes, the answers of Why3 read back, and the report, each
+// without Why3; then whole proofs, which run where Why3 and a prover are installed. Every construct is
+// proved in a program that is right and refused in one that differs from it by little and is wrong: a
+// wrong program reported as proved is the one mistake `avin prove` must never make.
+
+private struct Proving
+    status: int
+    said: string
+    noted: string
+
+private prove(args: []const string) -> Proving
+    var said = ""
+    var noted = ""
+    var full: Buf[string] = buf()
+    full.push("avin")
+    full.push("prove")
+    for a in args
+        full.push(a)
+    val status = run_cli(full.view(), Some(repository_toolchain()), s -> said = said + s + "\n", s -> noted = noted + s + "\n")
+    Proving(status, said, noted)
+
+/** The functions of `text`, a program of one file, translated, with the WhyML of its module. */
+private translated(text: string) -> (TProgram, Buf[FunctionProof])
+    val files = single_file(source_of("probe.avin", text))
+    val checked = check_typed(repository_toolchain(), files) match
+        Ok(c) -> c
+        Err(d) -> panic(d)
+    var asked: Buf[(usize, string)] = buf()
+    for f in 0..<checked.program.symbols.len()
+        val s = checked.program.symbols[f]
+        if s.unit >= checked.library && s.unit - checked.library < files.len() && !s.lambda && s.root is None then asked.push((f, s.name))
+    (checked.program, translated_functions(checked.program, asked))
+
+private whyml(text: string) -> string
+    val (program, proofs) = translated(text)
+    module_text(program, proofs, proofs[0].module_name)[WhyPrelude.bytes.len..]
+
+private proof_of(proofs: Buf[FunctionProof], label: string) -> FunctionProof
+    for p in proofs
+        if p.label == label then return p
+    panic("no proof of " + label)
+
+/** What is said to be unsupported in function `f` of `text`, with its line and column. */
+private refusal(text: string, f: string) -> string
+    val (program, proofs) = translated(text)
+    proof_of(proofs, f).state match
+        NotCovered(u) -> s"${u.what} at ${program.sources[u.unit].locate(u.span.start)}"
+        _ -> "supported"
+
+// --- the translation ----------------------------------------------------------------------------
+
+@test("a function is a contract that callers see and a proof that runs as a call does")
+contract_and_proof_text()
+    val out = whyml("half(n: int) -> int\n  require n >= 0\n  ensure result * 2 <= n\n  n / 2\n\nuse(n: int) -> int\n  require n > 4\n  half(n)\n")
+    assert(out.contains("  val half_contract (n_1 : Int32.int32) : Int32.int32\n    requires { [@expl:require 1] (((Int32.to_int n_1) >= 0)) }\n    ensures { ((((Int32.to_int result) * 2) <= (Int32.to_int n_1))) }\n"), out)
+    assert(out.contains("  let half_proof (n_1 [@model_trace:avin 0 n]: Int32.int32) : Int32.int32 =\n  assert { [@expl:read] true };\n"), out)
+    assert(out.contains("  assume { (((Int32.to_int n_1) >= 0)) };\n"), out)
+    assert(out.contains("= ([#\"probe.avin\" 4 2 4 7] Int32.(/) n_1 (2 : Int32.int32)) in"), out)
+    assert(out.contains("assert { [#\"probe.avin\" 3 2 3 24] [@expl:ensure] "), out)
+    assert(out.contains("  goal half_contradiction : forall n_1 [@model_trace:avin 0 n]: Int32.int32. ((((Int32.to_int n_1) >= 0))) -> false\n"), out)
+    // The call is of the contract, never of the body.
+    assert(out.contains("= ([#\"probe.avin\" 8 2 8 9] half_contract n_1) in"), out)
+
+@test("an operation that can trap is one whose condition Why3 or the theory gives, placed in the source")
+trapping_operations()
+    val text = "f(a: int, b: int) -> int = a + b\ng(a: int, b: int) -> int = a +% b\nh(a: int, b: int) -> int = a +| b\nr(a: long, b: long) -> long = a rem b\nd(a: int, b: int) -> int = a div b\n"
+    val out = whyml(text)
+    assert(out.contains("([#\"probe.avin\" 1 27 1 32] Int32.(+) a_1 b_2)"), out)
+    assert(out.contains("= (wrapped 2147483648 ((Int32.to_int a_1) + (Int32.to_int b_2))) };"), out)
+    assert(out.contains("= (saturated 2147483648 ((Int32.to_int a_1) + (Int32.to_int b_2))) };"), out)
+    assert(out.contains("Int64.(%) a_1 b_2)"), out)
+    assert(out.contains("div32 a_1 b_2)"), out)
+    val (_, proofs) = translated(text)
+    for (f, n) in [("f", 1usize), ("g", 0usize), ("h", 0usize), ("r", 2usize), ("d", 2usize)]
+        assert_eq(proof_of(proofs, f).why.unwrap().conditions.len(), n)
+
+@test("an integer is the machine's of its width, and a ranged type's interval is a fact beside it")
+bounds_of_types()
+    val out = whyml("type Percent = int within 0..100\nf(a: long, p: Percent) -> long = a\n")
+    assert(out.contains("let f_proof (a_1 [@model_trace:avin 0 a]: Int64.int64) (p_2 [@model_trace:avin 1 p]: Int32.int32) : Int64.int64 ="), out)
+    assert(out.contains("assume { 0 <= (Int32.to_int p_2) <= 100 };"), out)
+
+@test("two functions of one name, and names WhyML keeps, have names of their own")
+distinct_names()
+    val out = whyml("f(a: int) -> int = a\nf(a: bool) -> bool = a\ngoal(axiom: int, theory: int) -> int = axiom\n")
+    assert(out.contains("let f_proof "), out)
+    assert(out.contains("let f_2_proof "), out)
+    assert(out.contains("let goal_proof (axiom_1 "), out)
+    assert_eq(why_word("Größe"), "xGr____e")
+    assert_eq(why_word(""), "x")
+    assert_eq(why_word("9a"), "x9a")
+
+@test("code after what never yields is not translated, and its constructs refuse nothing")
+after_a_return()
+    assert_eq(refusal("f(n: int) -> int\n  return n\n  val s = \"text\"\n  n\n", "f"), "supported")
+
+@test("the first construct not covered is named with its place")
+named_refusals()
+    assert_eq(refusal("f(n: int) -> int\n  var x = n\n  while x > 0 do x -= 1\n  x\n", "f"), "a loop at 3:3")
+    assert_eq(refusal("f(s: string) -> int = 1\n", "f"), "a value of type `string` at 1:3")
+    assert_eq(refusal("f(n: int) -> string = \"a\"\n", "f"), "a value of type `string` at 1:1")
+    assert_eq(refusal("var total = 0\nf(n: int) -> int = n + total\n", "f"), "the module's value `total` at 2:24")
+    assert_eq(refusal("f(n: int) -> int\n  g(k: int) -> int = k + n\n  g(1)\n", "f"), "a call of the local function `g` at 3:3")
+    assert_eq(refusal("f[T](x: T) -> T = x\n", "f"), "type parameters at 1:1")
+    assert(refusal("g(n: int) -> bool = n > 0\nf(n: int) -> int\n  require g(n)\n  n\n", "f").starts_with("a call of `g` in a clause"))
+    assert(refusal("f(x: real) -> real = x\n", "f").starts_with("a value of type `real`"))
+
+@test("a call of a function whose contract cannot be said is refused, never taken as saying nothing")
+unsayable_contract()
+    val text = "g(n: int) -> bool = n > 0\nf(n: int) -> int\n  require g(n)\n  n\nuse(n: int) -> int = f(n)\n"
+    assert(refusal(text, "use").starts_with("a call of `f`, whose contract has a call of `g` in a clause"), refusal(text, "use"))
+
+// --- reading Why3 -------------------------------------------------------------------------------
+
+private answer_json(answer: string, line: int, explanation: string) -> string =
+    s"{\"prover-result\":\n  {\"answer\": \"$answer\",\n   \"ce-models\": [],\n   \"status\": \"exited with status 0\",\n   \"step\": 10,\n   \"time\": 0.01},\n \"term\":\n  {\"explanations\": [\"$explanation\"],\n   \"goal_name\": \"f_proof'vc\",\n   \"loc\":\n    {\"end-char\": 9,\n     \"end-line\": $line,\n     \"file-name\": \"./a.avin\",\n     \"start-char\": 2,\n     \"start-line\": $line}}}\n"
+
+private is_proved(v: Verdict) -> bool = v is Proved
+
+@test("only the word `Valid` proves a goal")
+only_valid_proves()
+    for answer in ["Invalid", "Timeout", "OutOfMemory", "StepLimitExceeded", "Unknown\\n(sat)", "Unknown\\n(unknown)", "Failure\\n(Valid)", "HighFailure", "valid", "Valid ", ""]
+        val a = read_answers(answer_json(answer, 3, "k")).unwrap()
+        assert_eq(a.len(), 1)
+        assert(!is_proved(a[0].verdict), answer)
+    val good = read_answers(answer_json("Valid", 3, "k") + answer_json("Timeout", 4, "m")).unwrap()
+    assert(is_proved(good[0].verdict))
+    assert_eq(good[0].key, goal_key(3, 2, 3, 9, "k"))
+    assert(good[1].verdict is OutOfTime)
+    assert_eq(good[1].goal, "f_proof'vc")
+
+@test("output that is not Why3's answers is an error, not an empty proof")
+unreadable_answers()
+    assert(read_answers("File \"a.mlw\", line 1: syntax error\n").is_err())
+    assert(read_answers("{\"prover-result\": {\"answer\": \"Valid\"").is_err())
+    assert(read_answers("{\"other\": 1}\n").is_err())
+    assert_eq(read_answers("").unwrap().len(), 0)
+
+@test("a counterexample's integers and bools are read with the numbers they were traced by")
+example_values()
+    val element = (attrs: string, value: string) -> s"{\"attrs\": [$attrs], \"kind\": \"other\", \"value\": {\"value_concrete_term\": $value}}"
+    val elements = element("\"introduced\", \"model_trace:avin 0 n\"", "{\"type\": \"Proj\", \"val\": {\"proj_name\": \"int32'int\", \"proj_value\": {\"type\": \"Integer\", \"val\": {\"int_value\": \"(- 5)\", \"int_verbatim\": \"(- 5)\"}}}}") + ", " + element("\"model_trace:avin 2 b\"", "{\"type\": \"Boolean\", \"val\": true}") + ", " + element("\"model_trace:result\"", "{\"type\": \"Integer\", \"val\": {\"int_value\": \"7\"}}")
+    val text = answer_json("Unknown\\n(sat)", 3, "k").replace_all("\"ce-models\": []", s"\"ce-models\": [{\"answer\": \"x\", \"model\": [{\"filename\": \"a\", \"model\": [{\"line\": \"1\", \"model_elements\": [$elements]}]}]}]")
+    val a = read_answers(text).unwrap()[0]
+    assert_eq(a.example.len(), 2)
+    assert_eq(a.example[0].1, "-5")
+    assert_eq(a.example[1].0, 2)
+    assert_eq(a.example[1].1, "true")
+    // A model of a goal the prover did not decide is no example.
+    assert_eq(read_answers(text.replace_all("(sat)", "(unknown)")).unwrap()[0].example.len(), 0)
+
+@test("Why3's version and its provers are read from what it prints, and the provers taken in order")
+versions_and_provers()
+    assert_eq(why3_version("Why3 platform, version 1.8.2\n"), "1.8.2")
+    assert_eq(why3_version("something else 1.8.2\n"), "")
+    for v in ["1.7.0", "1.7", "1.10.1", "2.0", "1.8.2+git"] do assert(version_is_enough(v), v)
+    for v in ["", "1.6.9", "0.88", "1", "x.9"] do assert(!version_is_enough(v), v)
+    val listed = listed_provers("Alt-Ergo 2.6.3\nAlt-Ergo 2.6.3 (BV)\nAlt-Ergo 2.6.3 (counterexamples)\nZ3 4.8.1\nZ3 4.15.4\nZ3 4.15.4 (counterexamples)\nOdd One 1.0\n")
+    assert_eq(listed.len(), 4)
+    val chosen = chosen_provers(listed, buf()).unwrap()
+    assert_eq(chosen.len(), 2)
+    assert_eq(chosen[0].name + " " + chosen[0].version, "Z3 4.15.4")
+    assert(chosen[0].examples)
+    assert_eq(chosen[1].name, "Alt-Ergo")
+    var wanted: Buf[string] = buf()
+    wanted.push("odd one")
+    assert_eq(chosen_provers(listed, wanted).unwrap()[0].version, "1.0")
+    wanted.push("CVC5")
+    chosen_provers(listed, wanted) match
+        Ok(_) -> panic("CVC5 is not configured")
+        Err(m) -> assert_eq(m, "avin: Why3 has no prover `CVC5` configured; it has Alt-Ergo, Z3 and Odd One")
+    assert(chosen_provers(buf(), buf()).is_err())
+
+// --- the verdict --------------------------------------------------------------------------------
+
+private answers(list: []const (string, Verdict)) -> Result[Buf[GoalAnswer], string]
+    var out: Buf[GoalAnswer] = buf()
+    for a in list
+        out.push(GoalAnswer("g", a.0, a.1, buf()))
+    Ok(out)
+
+private const ReadKey: string = "1:0-1:4 read"
+
+@test("a function is proved only when every goal is, each by some prover, and the whole of it was read")
+function_verdicts()
+    val (_, proofs) = translated("f(a: int, b: int) -> int = a + b\n")
+    val p = proofs[0]
+    assert(with_answers(p, "Z3", answers([(ReadKey, Proved), ("k", Proved)])).state is Shown)
+    assert(with_answers(p, "Z3", answers([(ReadKey, Proved), ("k", Unknown)])).state is Open)
+    assert(with_answers(p, "Z3", answers([(ReadKey, Proved), ("k", Proved), ("k", OutOfTime)])).state is Open)
+    assert(with_answers(p, "Z3", answers([("k", Proved)])).state is Unanswered(_))
+    assert(with_answers(p, "Z3", answers([])).state is Unanswered(_))
+    assert(with_answers(p, "Z3", Err("broken")).state is Unanswered(_))
+    // Two provers each proving a part prove the whole, and a run that answers otherwise is refused.
+    val once = with_answers(p, "Z3", answers([(ReadKey, Proved), ("k", Proved), ("m", Unknown)]))
+    assert(with_answers(once, "Alt-Ergo", answers([(ReadKey, Proved), ("k", Unknown), ("m", Proved)])).state is Shown)
+    assert(with_answers(once, "Alt-Ergo", answers([(ReadKey, Proved), ("k", Proved)])).state is Unanswered(_))
+    assert(with_answers(once, "Alt-Ergo", answers([(ReadKey, Proved), ("m", Proved), ("k", Proved)])).state is Unanswered(_))
+
+@test("the report gives the place, the condition, the example and the counts, and exits with 1")
+report_text()
+    val (program, proofs) = translated("sum(lo: int, hi: int) -> int = lo + hi\n")
+    val key = goal_key(1, 31, 1, 38, "integer overflow")
+    var example: Buf[(int, string)] = buf()
+    example.push((1, "1"))
+    example.push((0, "2147483647"))
+    var list: Buf[GoalAnswer] = buf()
+    list.push(GoalAnswer("g", ReadKey, Proved, buf()))
+    list.push(GoalAnswer("g", key, Unknown, example))
+    var p = with_answers(proofs[0], "Z3", Ok(list))
+    p.goals[1].example = example
+    p.goals[1].example_from = "Z3"
+    var all: Buf[FunctionProof] = buf()
+    all.push(p)
+    val (text, code) = proof_report(program, all, 5, ".")
+    assert_eq(text, "sum: not proved, 1 of 1 condition\nprobe.avin:1:32: cannot prove that `lo + hi` stays within int\n  for example: lo = 2147483647, hi = 1\n  (Z3: unknown; Z3 gave the example)\n0 conditions proved, 1 not proved, 0 timed out")
+    assert_eq(code, 1)
+
+@test("a name, a qualified name or a pattern selects a declaration, and nothing else does")
+selecting_names()
+    assert(name_selects("deposit", "app.bank", "Account.deposit", "deposit"))
+    assert(name_selects("Account.*", "app.bank", "Account.deposit", "deposit"))
+    assert(name_selects("app.bank.Account.deposit", "app.bank", "Account.deposit", "deposit"))
+    assert(name_selects("app.*", "app.bank", "Account.deposit", "deposit"))
+    assert(!name_selects("dep", "app.bank", "Account.deposit", "deposit"))
+    assert(!name_selects("Savings.*", "app.bank", "Account.deposit", "deposit"))
+
+// --- the command, with no Why3 or a false one ---------------------------------------------------
+
+private in_directory(name: string, text: string, run: string -> unit)
+    val dir = make_temp_dir("avin-prove-test").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/" + name, text).unwrap()
+    run(dir)
+
+/** A `why3` that says it is `version`, lists `provers`, and answers a proof with `script`. */
+private false_why3(dir: string, version: string, provers: string, script: string) -> string
+    val file = dir + "/why3"
+    write_text(file, s"#!/bin/sh\ncase \"$$1\" in\n--version) echo 'Why3 platform, version $version';;\nconfig) printf '$provers';;\n*) $script;;\nesac\n").unwrap()
+    _ = capture("chmod", ["+x", file]).unwrap()
+    file
+
+@test("a usage mistake, a missing or old Why3, no prover, and a program that does not compile all exit with 2")
+could_not_start()
+    for args in [["--timeout", "0"], ["--timeout", "x"], ["--jobs", "0"], ["--prover", ","], ["--status", "x"], ["--why3", ""], ["--emit", ""]]
+        val run = prove(args)
+        assert_eq(run.status, 2)
+        assert_eq(run.noted, ProveUsage + "\n")
+        assert_eq(run.said, "")
+    in_directory("a.avin", "f(n: int) -> int = n\n", dir ->
+        val file = dir + "/a.avin"
+        val missing = prove([file, "--why3", dir + "/none"])
+        assert_eq(missing.status, 2)
+        assert(missing.noted.contains(s"proving needs Why3 1.7 or later, and cannot run `$dir/none`: install it"), missing.noted)
+        assert(missing.noted.contains("why3 config detect"), missing.noted)
+        val old = prove([file, "--why3", false_why3(dir, "1.6.0", "Z3 4.1\\n", "exit 0")])
+        assert_eq(old.status, 2)
+        assert(old.noted.contains("is Why3 1.6.0"), old.noted)
+        val bare = prove([file, "--why3", false_why3(dir, "1.8.2", "", "exit 0")])
+        assert_eq(bare.status, 2)
+        assert(bare.noted.contains("Why3 has no prover configured"), bare.noted)
+        val why3 = false_why3(dir, "1.8.2", "Z3 4.1\\n", "exit 0")
+        val unnamed = prove([file, "nothing", "--why3", why3])
+        assert_eq(unnamed.status, 2)
+        assert(unnamed.noted.contains("no declaration here is named `nothing`"), unnamed.noted)
+        write_text(file, "f(n: int) -> int = m\n").unwrap()
+        val wrong = prove([file, "--why3", why3])
+        assert_eq(wrong.status, 2)
+        assert(wrong.noted.contains("error"), wrong.noted))
+
+@test("a flag with no value is a usage mistake")
+flag_without_value()
+    for flag in ["--prover", "--timeout", "--jobs", "--why3", "--emit", "--status"]
+        val run = prove([flag])
+        assert_eq(run.status, 2)
+        assert_eq(run.noted, ProveUsage + "\n")
+
+@test("a Why3 that fails, says nothing, or answers for less than it was given proves nothing")
+false_answers_prove_nothing()
+    in_directory("a.avin", "f(a: int, b: int) -> int = a + b\n", dir ->
+        val one = answer_json("Valid", 1, "integer overflow")
+        write_text(dir + "/one.json", one).unwrap()
+        for script in ["exit 0", "exit 1", "echo nonsense", s"cat $dir/one.json", s"cat $dir/one.json; exit 3", "kill -9 $$$$"]
+            val run = prove([dir + "/a.avin", "--why3", false_why3(dir, "1.8.2", "Z3 4.1\\n", script)])
+            assert_eq(run.status, 1)
+            assert(run.said.contains("f: not proved"), script + "\n" + run.said))
+
+// --- whole proofs -------------------------------------------------------------------------------
+
+/** The `why3` whole proofs run: the one `avin prove` finds, or the one opam installs. */
+private installed_why3() -> Option[string]
+    if find_why3(None, buf()) is Ok(w) then return Some(w.program)
+    val opam = get("HOME").unwrap_or("") + "/.opam/default/bin/why3"
+    if exists(opam) && find_why3(Some(opam), buf()).is_ok() then Some(opam) else None
+
+private with_why3(run: string -> unit) = installed_why3() match
+    Some(w) -> run(w)
+    None -> println("skipped: no Why3 with a prover is installed, so no whole proof was run")
+
+/** The report on `text`, with each prover given `seconds`. */
+private report_on(why3: string, text: string, seconds: string) -> Proving
+    var out = Proving(0, "", "")
+    in_directory("a.avin", text, dir -> out = prove([dir + "/a.avin", "--why3", why3, "--timeout", seconds]))
+    if out.noted != "" then panic(out.noted)
+    out
+
+/** The line of a report saying what became of `f`. */
+private line_of(report: string, f: string) -> string
+    for line in report.split("\n")
+        if line.starts_with(f + ": ") then return line
+    panic(s"no line for $f in\n$report")
+
+/** Every function of `right` must be proved, and none of `wrong`. */
+private pairs(why3: string, right: string, wrong: string)
+    val good = report_on(why3, right, "20")
+    for line in good.said.split("\n")
+        if line.contains("not proved:") || line.contains(": not ") then panic(good.said)
+    assert_eq(good.status, 0)
+    val bad = report_on(why3, wrong, "2")
+    assert_eq(bad.status, 1)
+    for line in bad.said.split("\n")
+        if line.contains(": proved") then panic(s"a wrong program was proved: $line\n${bad.said}")
+
+@test("whole proofs: every construct is proved where it is right and refused where it is nearly right")
+proofs_of_each_construct()
+    with_why3(why3 -> pairs(why3, "half(n: int) -> int\n  require n >= 0\n  ensure result * 2 <= n\n  ensure n - 1 <= result * 2\n  n / 2\nmid(lo: int, hi: int) -> int\n  require 0 <= lo < hi\n  ensure lo <= result < hi\n  lo + (hi - lo) / 2\nearly(n: int) -> int\n  ensure result >= 0\n  if n < 0 then return 0\n  n\nsign(n: int) -> int\n  ensure (result == 0) == (n == 0)\n  n match\n    0 -> 0\n    k if k < 0 -> -1\n    _ -> 1\nclause(n: int) -> int\n  ensure result > 0\nclause(0) = 1\nclause(n < 0) = 2\nclause(n) = n\nsucc(n: int) -> int\n  require n >= 0\n  ensure result <= n\n  n match\n    0 -> 0\n    k + 1 -> k\n    _ -> 0\ninc(n: int) -> int\n  require n < 100\n  ensure result == old(n) + 1\n  var x = n\n  x += 1\n  x\nstep(n: int) -> int\n  require 0 <= n < 100\n  ensure result == n + n + 1\n  var x = n\n  val a = x++\n  a + x\norder(n: int) -> int\n  ensure result == 1\n  var x = 0\n  x++ * 10 + x\nboth(a: bool, b: bool) -> bool\n  ensure result == (a and not b)\n  if a then not b else false\nguarded(a: int, b: int) -> bool = b > 0 and a / b > 2\nsome(n: int)\n  require n > 3\n  assert(n > 2)\n  if n < 0 then fail(\"never\")\nnarrow(n: long) -> int\n  require -5 <= n <= 5\n  ensure long(result) == n\n  int(n)\nsize(n: int) -> int\n  require n > int.MinValue\n  ensure result >= 0\n  n.abs\ncall(n: int) -> int\n  require 0 <= n <= 10\n  ensure result == n + 2\n  inc(inc(n))\n", "half(n: int) -> int\n  require n >= 0\n  ensure result * 2 == n\n  n / 2\nmid(lo: int, hi: int) -> int\n  require 0 <= lo < hi\n  (lo + hi) / 2\nearly(n: int) -> int\n  ensure result >= 0\n  if n < 0 then return -1\n  n\nsign(n: int) -> int\n  ensure (result == 0) == (n == 0)\n  n match\n    0 -> 0\n    k if k < 2 -> 0\n    _ -> 1\nclause(n: int) -> int\n  ensure result > 0\nclause(0) = 1\nclause(n < -1) = 2\nclause(n) = n\nsucc(n: int) -> int\n  require n >= 0\n  ensure result < n\n  n match\n    0 -> 0\n    k + 1 -> k\n    _ -> 0\ninc(n: int) -> int\n  ensure result == old(n) + 1\n  var x = n\n  x += 1\n  x\nstep(n: int) -> int\n  require 0 <= n < 100\n  ensure result == n + n\n  var x = n\n  val a = x++\n  a + x\norder(n: int) -> int\n  ensure result == 0\n  var x = 0\n  x++ * 10 + x\nboth(a: bool, b: bool) -> bool\n  ensure result == (a and not b)\n  if a then b else false\nguarded(a: int, b: int) -> bool = a / b > 2 and b > 0\nsome(n: int)\n  assert(n > 2)\nreached(n: int)\n  if n < 0 then fail(\"sometimes\")\nnarrow(n: long) -> int = int(n)\nsize(n: int) -> int = n.abs\nneeds(n: int) -> int\n  require n > 0\n  if n == 0 then 1 / 0 else n + 2147483647\ncall(n: int) -> int = needs(n)\n"))
+
+@test("whole proofs: preconditions that contradict each other and clauses that can trap prove nothing")
+proofs_of_bad_contracts()
+    with_why3(why3 ->
+        val run = report_on(why3, "never(n: int) -> int\n  require n > 3\n  require n < 2\n  ensure result == 99\n  1 / 0\ntraps(n: int) -> int\n  require 10 / n > 0\n  n\nlater(n: int) -> int\n  require n != 0\n  require 10 / n > 0\n  n\nafter(n: int) -> int\n  ensure 10 / result > -11\n  n\nwide(a: int, b: int) -> int\n  require a + b > 0\n  a\n", "5")
+        assert(line_of(run.said, "never").contains("its `require` clauses cannot all hold"), run.said)
+        assert(line_of(run.said, "traps").contains("not proved"), run.said)
+        assert(line_of(run.said, "later").contains(": proved"), run.said)
+        assert(line_of(run.said, "after").contains("not proved"), run.said)
+        assert(line_of(run.said, "wide").contains("not proved"), run.said)
+        assert(run.said.contains("a.avin:7:11: cannot prove that `n`, the divisor of `10 / n`, is not 0"), run.said))
+
+@test("whole proofs: what rests on a contract not proved says so and never exits with 0")
+proofs_resting_on_others()
+    with_why3(why3 ->
+        val unsupported = report_on(why3, "text(n: int) -> int\n  ensure result == 7\n  val s = [n]\n  7\nuse(n: int) -> int\n  ensure result == 7\n  text(n)\n", "5")
+        assert_eq(unsupported.status, 1)
+        assert(line_of(unsupported.said, "text").contains("not supported: a value of type `Vector[int]`, at a.avin:3:"), unsupported.said)
+        assert(line_of(unsupported.said, "use").ends_with("assuming the contract of `text`, which is not supported"), unsupported.said)
+        val wrong = report_on(why3, "text(n: int) -> int\n  ensure result == 7\n  n\nuse(n: int) -> int\n  ensure result == 7\n  text(n)\n", "5")
+        assert_eq(wrong.status, 1)
+        assert(line_of(wrong.said, "use").ends_with("assuming the contract of `text`, which is not proved"), wrong.said)
+        // A call the contract alone does not answer for is not proved, whatever the body does.
+        val silent = report_on(why3, "seven(n: int) -> int = 7\nuse(n: int) -> int\n  ensure result == 7\n  seven(n)\n", "5")
+        assert(line_of(silent.said, "use").contains("not proved, 1 of 1"), silent.said)
+        assert(silent.said.contains("known of `seven(n)`: nothing, since `seven` has no `ensure`"), silent.said))
+
+@test("whole proofs: a recursion is proved by its contract and said not to be shown to stop")
+proofs_of_recursion()
+    with_why3(why3 ->
+        val run = report_on(why3, "sum(n: int) -> int\n  require 0 <= n <= 1000\n  ensure 0 <= result <= n * 1000\n  if n == 0 then 0 else n + sum(n - 1)\neven(n: int) -> bool\n  require n >= 0\n  if n == 0 then true else odd(n - 1)\nodd(n: int) -> bool\n  require n >= 0\n  if n == 0 then false else even(n - 1)\nuse(n: int) -> int = sum(3)\n", "20")
+        assert_eq(run.status, 0)
+        for f in ["sum", "even", "odd"]
+            assert(line_of(run.said, f).ends_with("termination not proved: it calls itself and has no variant"), run.said)
+        assert(line_of(run.said, "use").ends_with("termination not proved: it calls `sum`, which has no variant"), run.said)
+        assert(run.said.contains("; 3 recursive functions without a variant"), run.said)
+        val wrong = report_on(why3, "sum(n: int) -> int\n  require 0 <= n\n  ensure 0 <= result\n  if n == 0 then 0 else n + sum(n - 1)\n", "2")
+        assert_eq(wrong.status, 1)
+        val example = report_on(why3, "factorial(n: int) -> long\n  require 0 <= n <= 20\n  ensure result >= 1\n  if n == 0 then 1 else long(n) * factorial(n - 1)\n", "5")
+        assert(example.said.contains("a.avin:4:25: cannot prove that `long(n) * factorial(n - 1)` stays within long\n  known of `factorial(n - 1)`: result >= 1 (its ensure on line 3)\n"), example.said))
+
+@test("whole proofs: ranged types, defaults, module-level values, and the functions a selection calls")
+proofs_of_declarations()
+    with_why3(why3 ->
+        pairs(why3, "type Percent = int within 0..100\ntype Small = Percent within 0..9\nval Limit = 10 / 2\ndouble(p: Percent) -> int\n  ensure 0 <= result <= 200\n  p * 2\nclip(n: int) -> Percent = if n < 0 then 0 elif n > 100 then 100 else n\nwiden(s: Small) -> Percent\n  ensure result < 10\n  s\nshare(n: int, by: int = 5) -> int\n  require by > 0\n  ensure result == n / by\n  n / by\nuse(n: int) -> int\n  ensure result == n / 5\n  share(n)\n", "type Percent = int within 0..100\nval Limit = 10 / (3 - 3)\ndouble(p: Percent) -> int\n  ensure 0 <= result <= 199\n  p * 2\nclip(n: int) -> Percent = if n < 0 then 0 else n\nlow(n: int, by: int = 5 / 0) -> int\n  ensure result == n + 1\n  n\nuse(n: int) -> int = low(n)\n")
+        in_directory("a.avin", "one(n: int) -> int\n  ensure result == 1\n  1\ntwo(n: int) -> int\n  ensure result == 1\n  one(n)\nbad(n: int) -> int = 1 / n\n", dir ->
+            val run = prove([dir + "/a.avin", "two", "--why3", why3, "--emit", dir + "/out"])
+            assert_eq(run.status, 0)
+            assert(line_of(run.said, "one (called)").contains(": proved"), run.said)
+            assert(!run.said.contains("bad"), run.said)
+            assert(read_text(dir + "/out/program.mlw").unwrap().contains("let two_proof"))))
+
+// Each operator on operands of each sign and at the ends of its type, said as an assertion that the
+// running program checks and a proof shows, so the two cannot mean different things.
+private const Operators: string = "assert(-7 / 2 == -3)\nassert(7 / -2 == -3)\nassert(-7 / -2 == 3)\nassert(-7 rem 2 == -1)\nassert(7 rem -2 == 1)\nassert(-7 div 2 == -4)\nassert(7 div -2 == -4)\nassert(-7 div -2 == 3)\nassert(-8 div 2 == -4)\nassert(-7 mod 2 == 1)\nassert(7 mod -2 == -1)\nassert(-7 mod -2 == -1)\nassert(-8 mod 2 == 0)\nassert(least rem -1 == 0)\nassert(least mod -1 == 0)\nassert(least / 3 == -715827882)\nassert(least div 3 == -715827883)\nassert(least +% -1 == int.MaxValue)\nassert(int.MaxValue *% 2 == -2)\nassert(least -| 1 == least)\nassert(int.MaxValue +| 1 == int.MaxValue)\nassert(least *| 2 == least)\nassert(-5 & 3 == 3)\nassert(-5 | 3 == -5)\nassert(-5 ^ 3 == -8)\nassert(~5 == -6)\nassert(1 << 31 == least)\nassert(1 << 32 == 0)\nassert(5 << -1 == 0)\nassert(-8 >> 1 == -4)\nassert(-7 >> 1 == -4)\nassert(-8 >> 40 == -1)\nassert(-8 >>> 1 == 2147483644)\nassert(-8 >>> 32 == 0)\nassert(-8 >>> 0 == -8)\nassert(int.wrap(big + 1) == 1)\nassert(int.wrap(big / 2) == least)\nassert(long(least) - 1 == -2147483649)"
+
+@test("whole proofs: every operator means in a proof what it does when it runs")
+proofs_of_operators()
+    val least = "  val least = int.MinValue\n  val big: long = 4294967296\n"
+    var right = "ops()\n" + least
+    var wrong = ""
+    var k = 0
+    for line in Operators.split("\n")
+        right = right + "  " + line + "\n"
+        wrong = wrong + s"wrong$k()\n" + least + "  " + line.replace_all(" == ", " != ") + "\n"
+        k += 1
+    in_directory("a.avin", right + "main()\n  ops()\n", dir ->
+        var noted = ""
+        val status = run_cli(["avin", "run", dir + "/a.avin"], Some(repository_toolchain()), s -> (), s -> noted = noted + s)
+        assert(status == 0, noted))
+    with_why3(why3 -> pairs(why3, right, wrong))
