@@ -45,7 +45,7 @@ place that assumes macOS, and each Linux branch the items below have to prove on
 | **Standard library** | | |
 | `library/avin/process/process.avin` | `os()` is Sysl's `os()` | Answers `Linux`; the tests already branch on it |
 | `library/avin/time/zone.avin` | The tz database at `TZDIR` or `/usr/share/zoneinfo`, the host's zone at `/etc/localtime` | The same paths; a minimal container has no tz database, so the Linux image installs `tzdata` |
-| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`; the certificate store is the distribution's |
+| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`, of OpenSSL 3.5 or newer for TLS, whose names Sysl's `openssl` package binds: Debian 13 has it, Ubuntu 24.04 (3.0) does not. The certificate store is the distribution's |
 | `library/avin/signal/signal.avin` | Eight signals by number | The eight are the same numbers on Linux |
 | **Tests** | | |
 | `static_link_tests.sysl`, `sysl_libraries_tests.sysl`, `c_sources_tests.sysl`, `linked_twice_tests.sysl` | `.dylib`, `-dynamiclib`, `-install_name`, `otool -L`; the end-to-end cases return early off macOS | The same cases on Linux with `.so`, `-shared`, `-Wl,-soname` and `readelf -d` |
@@ -81,7 +81,16 @@ machine**, not only at release. What it asks of Sysl:
 4. **Sysl's Homebrew formula on Linux** (`on_linux` with the two tarballs), for Avin's formula to
    depend on, once item 1 exists.
 
-Sysl's item 3 holds only Avin's item 12 below, cross builds, and its item 4 the formula of item 11.
+5. **The `openssl` package on OpenSSL 3.0.** It binds the constants of OpenSSL 3.5's QUIC callbacks
+   without asking for the version, so a program with TLS does not build on Ubuntu 24.04, the CI's
+   runner.
+6. **Memory over glibc's allocator.** Building the compiler takes about 8 GB on Linux and 3 GB on
+   macOS, or on Linux over jemalloc.
+7. **`llvm-ar` beside a clang named by `--cc`.** Where a distribution has only `clang-18` and
+   `llvm-ar-18`, `sysl build-c --cc clang-18` finds no `llvm-ar`.
+
+Sysl's item 5 holds the TLS programs of Avin's item 10 below on Ubuntu 24.04's runners, its item 3
+only item 12, cross builds, and its item 4 the formula of item 11.
 
 ## How Linux is built, tested and shipped
 
@@ -138,7 +147,9 @@ Each is one agent's, in its own worktree, in this order; an item lists what it w
    given machine files, every Linux difference found fixed. Test: the whole gate in the image, through
    marshal. Waits for 3 and 6.
 8. **`linux-native-tests`**: the macOS-only cases given Linux twins: static linking (`.so`, `-shared`,
-   `readelf -d`), `-g` (DWARF in the executable, a gdb backtrace naming the Avin source), the XDG
+   `readelf -d`), and a library of the distribution's own packages, for
+   which `pkg-config` names no directory, linked from its archive where `c-linking` has it `static`,
+   while glibc's own never are; `-g` (DWARF in the executable, a gdb backtrace naming the Avin source), the XDG
    cache. Test: they are the tests. Waits for 5.
 9. **`target-keys`**: the target in every cache key (runtime archive, shims, C unit, codegen units,
    the run cache) and a shipped archive under `share/avin/lib/<target>/`. Test: `toolchain_tests`

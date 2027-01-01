@@ -86,9 +86,12 @@ a docker volume (`avin-linux-cache`) where the caches of Sysl and Avin are, so t
 no cache and nothing is left in the worktree:
 
 ```sh
-scripts/linux/run.zsh sysl build compiler -O2 -o /cache/compiler
+scripts/linux/run.zsh env LD_PRELOAD=libjemalloc.so.2 sysl build compiler -O2 -o /cache/compiler
 scripts/linux/run.zsh zsh -c 'AVIN_ROOT=$PWD /cache/compiler run examples/collatz.avin'
 ```
+
+Sysl's largest builds, the compiler and its tests, take about 8 GB over glibc's allocator and 3 GB
+over jemalloc, which the image carries for them to be run with; over glibc's they swap.
 
 The work runs in the virtual machine, out of marshal's sight, so each command is a job whose memory,
 all of the machine's, and deadline are said:
