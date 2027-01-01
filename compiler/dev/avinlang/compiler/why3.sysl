@@ -1,0 +1,306 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.{Json, parse as parse_json}
+import sysl.env.get
+import sysl.process.{Exited, Output, capture}
+import sysl.text.parse_int
+
+// Why3, run as a separate program: finding it and its provers, giving it WhyML, and reading the answers
+// it prints as JSON. Nothing here trusts an answer that is not word for word `Valid`, and a run that did
+// not read everything it was given proves nothing (`goal_answers`).
+
+/** The environment variable naming the `why3` executable. */
+const Why3Variable: string = "AVIN_WHY3"
+
+/** The provers tried when none is named, in order. */
+private val DefaultProvers: [3]string = ["CVC5", "Z3", "Alt-Ergo"]
+
+/** A prover Why3 has configured. */
+struct WhyProver
+    name: string
+    version: string
+    /** Whether Why3 has it set up to give counterexamples too. */
+    examples: bool
+
+/** Why3 as found, with the provers to try, in order. */
+struct Why3
+    program: string
+    version: string
+    provers: Buf[WhyProver]
+
+/** The `why3` to run: the one named on the command line, by `AVIN_WHY3`, or on the `PATH`. */
+why3_program(named: Option[string], variable: Option[string]) -> string = named match
+    Some(p) -> p
+    None -> variable match
+        Some(v) if v != "" -> v
+        _ -> "why3"
+
+/** Finds Why3 and the provers to try, or says what is missing. */
+find_why3(named: Option[string], wanted: Buf[string]) -> Result[Why3, string]
+    val program = why3_program(named, get(Why3Variable))
+    val version = why3_says(program, ["--version"]) match
+        Some(text) -> why3_version(text)
+        None -> return Err(no_why3(program, named is Some(_) || get(Why3Variable).unwrap_or("") != ""))
+    if !version_is_enough(version) then return Err(s"avin: proving needs Why3 1.7 or later, and `$program` is ${if version == "" then "not Why3, or does not say its version" else "Why3 " + version}")
+    val listed = listed_provers(why3_says(program, ["config", "list-provers"]).unwrap_or(""))
+    val provers = chosen_provers(listed, wanted)?
+    Ok(Why3(program, version, provers))
+
+private no_why3(program: string, given: bool) -> string
+    val what = if given then s"cannot run `$program`" else "there is no `why3` on the PATH"
+    s"avin: proving needs Why3 1.7 or later, and $what: install it (`opam install why3`, or see https://www.why3.org) with a prover, such as Z3, CVC5 or Alt-Ergo, and run `why3 config detect`; `--why3 <path>` and $Why3Variable name one that is not on the PATH"
+
+/** What `program` prints when it runs and succeeds. */
+private why3_says(program: string, args: []const string) -> Option[string] = capture(program, args, stderr = true, timeout = 60000) match
+    Ok(out) -> if out.status.ok() then Some(out.text) else None
+    Err(_) -> None
+
+/** The version in what `why3 --version` prints, or "". */
+why3_version(text: string) -> string
+    val marker = "Why3 platform, version "
+    if !text.starts_with(marker) then return ""
+    var out = ""
+    for b in text[marker.bytes.len..].bytes
+        if b <= 32 then break
+        out = out + s"${char(b)}"
+    out
+
+/** Whether a Why3 of this version reads what `avin prove` writes. */
+version_is_enough(version: string) -> bool
+    val parts = version_numbers(version)
+    parts.len() >= 2 && (parts[0] > 1 || parts[0] == 1 && parts[1] >= 7)
+
+/** The numbers a version begins with: 1, 8 and 2 in `1.8.2+git`. */
+private version_numbers(version: string) -> Buf[int]
+    var out: Buf[int] = buf()
+    for part in version.split(".")
+        var digits = ""
+        for b in part.bytes
+            if b < u8('0') || b > u8('9') then break
+            digits = digits + s"${char(b)}"
+        if parse_int(digits) is Ok(n) then out.push(n) else break
+    out
+
+private later_version(a: string, b: string) -> bool
+    val (x, y) = (version_numbers(a), version_numbers(b))
+    for i in 0..<x.len()
+        if i >= y.len() || x[i] > y[i] then return true
+        if x[i] < y[i] then return false
+    false
+
+/** The provers in what `why3 config list-provers` prints, one to a line, as in `Z3 4.15.4` and
+ * `Z3 4.15.4 (counterexamples)`. */
+listed_provers(text: string) -> Buf[WhyProver]
+    var out: Buf[WhyProver] = buf()
+    var with_examples: Buf[string] = buf()
+    for raw in text.split("\n")
+        var line = raw.trim()
+        if line == "" then continue
+        var kind = ""
+        if line.index_of(" (") is Some(at)
+            kind = line[at + 2..].replace_all(")", "")
+            line = line[..<at]
+        if kind == "counterexamples" then with_examples.push(line)
+        if kind != "" then continue
+        line.last_index_of(" ") match
+            Some(at) -> out.push(WhyProver(line[..<at], line[at + 1..], false))
+            None -> ()
+    for i in 0..<out.len()
+        for e in with_examples
+            if e == s"${out[i].name} ${out[i].version}" then out[i].examples = true
+    out
+
+/** The provers to try of those `listed`: the ones `wanted`, in that order, or those of the default
+ * order that are configured; of a prover with several versions, the latest. */
+chosen_provers(listed: Buf[WhyProver], wanted: Buf[string]) -> Result[Buf[WhyProver], string]
+    var out: Buf[WhyProver] = buf()
+    if listed.len() == 0
+        return Err("avin: Why3 has no prover configured: install one, such as Z3, CVC5 or Alt-Ergo, and run `why3 config detect`")
+    if wanted.len() == 0
+        for name in DefaultProvers
+            if prover_named(listed, name) is Some(p) then out.push(p)
+        if out.len() == 0 then return Err(s"avin: Why3 has none of CVC5, Z3 and Alt-Ergo configured; it has ${prover_names(listed)}, which `--prover` names")
+        return Ok(out)
+    for name in wanted
+        prover_named(listed, name) match
+            Some(p) -> out.push(p)
+            None -> return Err(s"avin: Why3 has no prover `$name` configured; it has ${prover_names(listed)}")
+    Ok(out)
+
+private prover_named(listed: Buf[WhyProver], name: string) -> Option[WhyProver]
+    var found: Option[WhyProver] = None
+    for p in listed
+        if p.name.to_lower() != name.to_lower() then continue
+        val better = found match
+            Some(f) -> later_version(p.version, f.version)
+            None -> true
+        if better then found = Some(p)
+    found
+
+private prover_names(listed: Buf[WhyProver]) -> string
+    var names: Buf[string] = buf()
+    for p in listed
+        var seen = false
+        for n in names
+            if n == p.name then seen = true
+        if !seen then names.push(p.name)
+    spoken_list(names)
+
+/** `a`, `a and b`, or `a, b and c`. */
+spoken_list(names: Buf[string]) -> string
+    var out = ""
+    for i in 0..<names.len()
+        out = out + (if i == 0 then "" elif i + 1 == names.len() then " and " else ", ") + names[i]
+    out
+
+/** The arguments asking `prover` for the goals `goals` of `module_name` in `file`, each split into one
+ * goal per condition; with `examples`, for counterexamples too. */
+why3_arguments(file: string, module_name: string, goals: Buf[string], prover: WhyProver, examples: bool, timeout: int) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push("prove")
+    out.push("--warn-off=unused_variable")
+    out.push(file)
+    out.push("-T")
+    out.push(module_name)
+    for g in goals
+        out.push("-G")
+        out.push(g)
+    out.push("-P")
+    out.push(s"${prover.name},${prover.version}" + (if examples then ",counterexamples" else ""))
+    out.push("-a")
+    out.push("split_vc")
+    out.push("--json")
+    out.push("-t")
+    out.push(timeout.to_string())
+    out
+
+/** What a prover answered for one goal. */
+enum Verdict
+    Proved
+    OutOfTime
+    /** The prover stopped without an answer, or answered that the goal does not hold. */
+    Unknown
+
+/** One goal's answer. `example` has the value of each Avin expression a counterexample gives, by its
+ * number among the function's `shown`. */
+struct GoalAnswer
+    goal: string
+    key: string
+    verdict: Verdict
+    example: Buf[(int, string)]
+
+/** The answers in what a run printed, or what went wrong. Why3 ends with 0 where every goal is proved
+ * and 2 where one is not; any other end, or text that is not its answers, is a run that proved
+ * nothing. */
+goal_answers(ran: Output) -> Result[Buf[GoalAnswer], string]
+    val said = without_warnings(ran.err.unwrap_or(""))
+    val code = ran.status.to_string()
+    if !ran.status.ok() && !ended_with_two(ran) then return Err(if said == "" then s"Why3 ended with $code" else said)
+    read_answers(ran.text)
+
+/** What Why3 says is wrong, in one line, without the warnings before it. */
+without_warnings(text: string) -> string
+    var out = ""
+    for line in text.split("\n")
+        if line.trim() == "" || line.starts_with("Warning") then continue
+        out = out + (if out == "" then "" else " ") + line.trim()
+    out
+
+private ended_with_two(ran: Output) -> bool = ran.status match
+    Exited(2) -> true
+    _ -> false
+
+/** The answers in `text`: objects one after another, each beginning a line with its brace. */
+read_answers(text: string) -> Result[Buf[GoalAnswer], string]
+    var out: Buf[GoalAnswer] = buf()
+    var object = ""
+    for line in text.split("\n")
+        if line.starts_with("{") && object != ""
+            out.push(read_answer(object)?)
+            object = ""
+        object = object + line + "\n"
+    if object.trim() != "" then out.push(read_answer(object)?)
+    Ok(out)
+
+private read_answer(text: string) -> Result[GoalAnswer, string]
+    val json = parse_json(text) match
+        Ok(j) -> j
+        Err(e) -> return Err(s"Why3's answer could not be read: ${e.to_string()}")
+    val answered = json_at(json, ["prover-result", "answer"])
+    val goal = json_at(json, ["term", "goal_name"])
+    val loc = json_at(json, ["term", "loc"])
+    if !(answered is Some(Str(_))) || !(goal is Some(Str(_))) then return Err("Why3 answered in a form this version of avin does not know")
+    val answer = json_text(answered)
+    var explanation = ""
+    if json_at(json, ["term", "explanations"]) is Some(list)
+        if list.at(0) is Some(Str(s)) then explanation = s
+    val key = loc match
+        Some(l) -> goal_key(json_int(l, "start-line"), json_int(l, "start-char"), json_int(l, "end-line"), json_int(l, "end-char"), explanation)
+        None -> explanation
+    val verdict = if answer == "Valid" then Proved elif answer == "Timeout" then OutOfTime else Unknown
+    // A model of a goal the prover could not decide may satisfy only the part of it that it looked at.
+    val example: Buf[(int, string)] = if answer == "Unknown\n(sat)" || answer == "Invalid" then read_example(json) else buf()
+    Ok(GoalAnswer(json_text(goal), key, verdict, example))
+
+private json_at(json: Json, keys: []const string) -> Option[Json]
+    var at = json
+    for key in keys
+        at = at.get(key) match
+            Some(next) -> next
+            None -> return None
+    Some(at)
+
+private json_text(json: Option[Json]) -> string = json match
+    Some(Str(s)) -> s
+    _ -> ""
+
+private json_int(json: Json, key: string) -> int = json.get(key) match
+    Some(Int(n)) -> int(n)
+    _ -> -1
+
+/** The values the last model of an answer gives the expressions `avin prove` traced. */
+private read_example(json: Json) -> Buf[(int, string)]
+    var out: Buf[(int, string)] = buf()
+    val models = json_at(json, ["prover-result", "ce-models"]) match
+        Some(m) -> m
+        None -> return out
+    if models.len() == 0 then return out
+    val files = models.at(models.len() - 1).unwrap().get("model").unwrap_or(Null)
+    for f in 0..<files.len()
+        val lines = files.at(f).unwrap().get("model").unwrap_or(Null)
+        for l in 0..<lines.len()
+            val elements = lines.at(l).unwrap().get("model_elements").unwrap_or(Null)
+            for k in 0..<elements.len()
+                val element = elements.at(k).unwrap()
+                val value = element_value(element)
+                if value == "" then continue
+                val attributes = element.get("attrs").unwrap_or(Null)
+                for a in 0..<attributes.len()
+                    if traced_number(json_text(attributes.at(a))) is Some(n)
+                        var seen = false
+                        for had in out
+                            if had.0 == n then seen = true
+                        if !seen then out.push((n, value))
+    out
+
+/** An element's value as Avin writes it, or "" for one that is no integer or `bool`. */
+private element_value(element: Json) -> string
+    val given = json_at(element, ["value", "value_concrete_term"]) match
+        Some(c) -> c
+        None -> return ""
+    // A machine integer is given by the mathematical one it stands for.
+    val concrete = if json_text(given.get("type")) == "Proj" then json_at(given, ["val", "proj_value"]).unwrap_or(Null) else given
+    val kind = json_text(concrete.get("type"))
+    if kind == "Integer" then return json_text(json_at(concrete, ["val", "int_value"])).replace_all("(- ", "-").replace_all(")", "")
+    if kind == "Boolean" then return concrete.get("val") match
+        Some(Bool(b)) -> if b then "true" else "false"
+        _ -> ""
+    ""
+
+/** The number in `model_trace:avin 3 n`, the attribute of a value `avin prove` traced. */
+private traced_number(attribute: string) -> Option[int]
+    val marker = "model_trace:avin "
+    if !attribute.starts_with(marker) then return None
+    val rest = attribute[marker.bytes.len..]
+    parse_int(rest[..<rest.index_of(" ").unwrap_or(rest.bytes.len)]).ok()

@@ -1,0 +1,301 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.{canonicalize, exists, read_bytes}
+import sysl.path.parent
+import sysl.text.from_utf8_lossy
+
+// A library two of a program's C libraries bring in, one from its archive and one as a shared library
+// that a shared library loads. The program would run two copies of it, each with its own state.
+//
+// What a shared library loads is read from the file itself, and what the program takes from an archive
+// is what the linker says it took and the program then holds, so nothing is refused for what a `pkg-config` file lists and the
+// program does not use. A program that only links the library both ways itself has one copy at work:
+// its linker takes each name from the first that has it.
+
+/** A library a program may hold two copies of: its archive among the program's link flags, `shared`,
+ * the shared library beside that archive, the shared libraries `users` the program loads that load
+ * `shared` in turn, and the error for a program that runs both. */
+struct SecondCopy
+    archive: string
+    shared: string
+    message: string
+    users: Buf[string]
+
+// The file `file` is, whatever links lead to it.
+private real_file(file: string) -> string = canonicalize(file).unwrap_or(file)
+
+private file_name(file: string) -> string
+    val parts = file.split("/")
+    parts[parts.len - 1]
+
+private is_shared(file: string) -> bool = file.ends_with(".dylib") || file.ends_with(".so") || file_name(file).contains(".so.")
+
+// The shared library the linker takes for `-l<name>` from `dirs`, or None where the first directory
+// with one of the two has only its archive, or none has either.
+private taken_shared(dirs: Buf[string], name: string) -> Option[string]
+    for d in dirs
+        var one: Buf[string] = buf()
+        one.push(d)
+        if shared_library_in(one, name) is Some(file) then return Some(file)
+        if exists(d + "/lib" + name + ".a") then return None
+    None
+
+// The library name of an archive, `ssl` for `<dir>/libssl.a`, or "".
+private archive_name(file: string) -> string
+    val name = file_name(file)
+    if name.starts_with("lib") && name.ends_with(".a") && name.bytes.len > 5usize then name[3..<name.bytes.len - 2] else ""
+
+/** The libraries that the program linking `libraries` by the flags `by_library`, a list for each of
+ * them, may run two copies of: each has an archive among the flags and its shared library beside the
+ * archive, and a shared library the flags name loads that one, itself or through those it loads. An
+ * archive with no shared library beside it, and a name of `static-system`, are no part of this. */
+possible_copies(libraries: Buf[CLibrary], by_library: Buf[Buf[string]]) -> Buf[SecondCopy]
+    var out: Buf[SecondCopy] = buf()
+    var owners: Buf[usize] = buf()
+    for i in 0..<by_library.len()
+        for flag in by_library[i]
+            val name = archive_name(flag)
+            if name == "" || contains_text(libraries[i].static_system, name) then continue
+            var beside: Buf[string] = buf()
+            beside.push(parent(flag).unwrap_or("."))
+            val shared = shared_library_in(beside, name) match
+                Some(s) -> real_file(s)
+                None -> continue
+            var known = false
+            for c in out
+                if c.shared == shared then known = true
+            if known then continue
+            out.push(SecondCopy(flag, shared, "", buf()))
+            owners.push(i)
+    if out.len() == 0 then return out
+    var dirs: Buf[string] = buf()
+    for flags in by_library
+        for flag in flags
+            if flag.starts_with("-L") && flag.bytes.len > 2usize then dirs.push(flag[2..])
+    for i in 0..<by_library.len()
+        // The shared libraries this library has the program load, each once.
+        var loaded: Buf[string] = buf()
+        for flag in by_library[i]
+            if flag.starts_with("-l") && flag.bytes.len > 2usize
+                if taken_shared(dirs, flag[2..]) is Some(file) then add_loaded(&loaded, file)
+            elif is_shared(flag) && !flag.starts_with("-") then add_loaded(&loaded, flag)
+        var k = 0usize
+        while k < loaded.len()
+            val user = loaded[k]
+            k += 1
+            val bytes = read_bytes(user) match
+                Ok(b) -> b
+                Err(_) -> continue
+            for load in loaded_libraries(bytes)
+                val file = loaded_file(load, user, dirs) match
+                    Some(f) -> real_file(f)
+                    None -> continue
+                add_loaded(&loaded, file)
+                for c in 0..<out.len()
+                    if out[c].shared != file || user == file then continue
+                    if !contains_text(out[c].users, user) then out[c].users.push(user)
+                    if out[c].message == "" then out[c].message = twice_message(out[c].archive, libraries[owners[c]], libraries[i], user, file)
+    var found: Buf[SecondCopy] = buf()
+    for c in out
+        if c.users.len() > 0 then found.push(c)
+    found
+
+private add_loaded(files: *Buf[string], file: string)
+    val real = real_file(file)
+    if !contains_text(*files, real) then files.push(real)
+
+// The file that `load`, as the shared library `user` names a library it loads, is on this machine: a
+// name with no directory, or one of a run path, is looked for beside `user` and then in `dirs`.
+private loaded_file(load: string, user: string, dirs: Buf[string]) -> Option[string]
+    if load.starts_with("/") then return if exists(load) then Some(load) else None
+    val here = parent(user).unwrap_or(".")
+    if load.starts_with("@loader_path/")
+        val file = here + load["@loader_path".bytes.len..]
+        return if exists(file) then Some(file) else None
+    val name = if load.starts_with("@rpath/") then load["@rpath/".bytes.len..] else load
+    if name.starts_with("@") then return None
+    if exists(here + "/" + name) then return Some(here + "/" + name)
+    for d in dirs
+        if exists(d + "/" + name) then return Some(d + "/" + name)
+    None
+
+private qualified_label(library: CLibrary) -> string = if library.package == "" then library.label else library.package + "/" + library.label
+
+private twice_message(archive: string, one: CLibrary, other: CLibrary, user: string, shared: string) -> string
+    val name = archive_name(archive)
+    var instead = ""
+    if !other.linked_statically && other.dynamic_only == "" then instead = s"name `${qualified_label(other)}` in `c-linking`'s `static`"
+    if one.linked_statically && qualified_label(one) != qualified_label(other)
+        instead = if instead == "" then s"name `${qualified_label(one)}` in `c-linking`'s `dynamic`" else instead + s", or `${qualified_label(one)}` in its `dynamic`"
+    if instead == "" then instead = s"link `lib$name` the same way in both"
+    s"the program links `lib$name` twice, from its archive `$archive` for the C library ${library_owner(one)} and dynamically for the C library ${library_owner(other)}, whose `${file_name(user)}` loads `$shared`, and would run two copies of it that share nothing: $instead"
+
+/** The error for the program `program`, whose linker said `trace`, each file it took code from on a
+ * line (`-t`), if it runs two copies of one of `copies`. */
+second_copy(copies: Buf[SecondCopy], trace: string, program: string) -> Option[string]
+    for copy in copies
+        if !took_from(trace, copy.archive) then continue
+        val made = read_bytes(program) match
+            Ok(b) -> b
+            Err(_) -> return None
+        val shared = read_bytes(copy.shared) match
+            Ok(b) -> b
+            Err(_) -> continue
+        for user in copy.users
+            if read_bytes(user) is Ok(b)
+                if runs_shared_copy(b, shared, made) then return Some(copy.message)
+    None
+
+/** Whether the linker took a member of `archive`, as `trace` lists the files it took: a line
+ * `<archive>(<member>)`. */
+took_from(trace: string, archive: string) -> bool
+    val name = "/" + file_name(archive) + "("
+    for line in trace.lines()
+        if line.starts_with(archive + "(") then return true
+        if !line.contains(name) then continue
+        for at in 0..<line.bytes.len
+            if line.bytes[at] == '('
+                if line[0..<at].ends_with(".a") && real_file(line[0..<at]) == real_file(archive) then return true
+    false
+
+/** Whether the shared library `user` calls the copy of a library in the shared library `shared` when
+ * the program `program`, whose linker took code from the library's archive, loads it and calls a copy
+ * of its own; each is the bytes of its file. A Mach-O library finds each name in the library it was
+ * linked with, unless it was linked for one flat list of names; a Mach-O program holds a copy where it
+ * defines a name the library does, since its linker may read an archive and then use the shared
+ * library's names. An ELF one takes the program's own, where the program has the name: it
+ * calls the shared copy only for a name the program does not have. */
+runs_shared_copy(user: []const u8, shared: []const u8, program: []const u8) -> bool
+    if !is_elf(user)
+        return macho_start(user) match
+            Some(s) -> number(user, s + 24, 4) & 0x80usize != 0usize && share_a_name(macho_symbols(shared), macho_symbols(program))
+            None -> false
+    val given = elf_symbols(shared, true)
+    val own = elf_symbols(program, true)
+    for (name, _) in elf_symbols(user, false)
+        if given.get(name) is Some(_) && own.get(name) is None then return true
+    false
+
+private share_a_name(some: Map[string, bool], others: Map[string, bool]) -> bool
+    for (name, _) in some
+        if others.get(name) is Some(_) then return true
+    false
+
+// Where `bytes` ends, a number read past it is 0 and a name "", so a damaged file names nothing.
+private number(bytes: []const u8, at: usize, size: usize) -> usize
+    if at >= bytes.len || bytes.len - at < size then return 0usize
+    var n = 0usize
+    for i in 0..<size
+        n = n | usize(bytes[at + i]) << (8 * i)
+    n
+
+private name_at(bytes: []const u8, at: usize) -> string
+    var end = at
+    while end < bytes.len && bytes[end] != 0u8
+        end += 1
+    if end >= bytes.len then "" else from_utf8_lossy(bytes[at..<end])
+
+private is_elf(bytes: []const u8) -> bool = number(bytes, 0, 4) == 0x464c457fusize && number(bytes, 4, 2) == 0x0102usize
+
+// Where the 64-bit Mach-O file of `bytes` begins, the first of a file of several architectures.
+private macho_start(bytes: []const u8) -> Option[usize]
+    var start = 0usize
+    if number(bytes, 0, 4) == 0xbebafecausize
+        for i in 0..<4
+            start = start * 256 + number(bytes, 16 + usize(i), 1)
+    if number(bytes, start, 4) == 0xfeedfacfusize then Some(start) else None
+
+/** The libraries the shared library or program of `bytes` loads, as it names them: the load commands
+ * of a 64-bit Mach-O file, the `NEEDED` entries of a 64-bit ELF one, and none of any other file, such
+ * as a linker script. */
+loaded_libraries(bytes: []const u8) -> Buf[string]
+    var out: Buf[string] = buf()
+    if is_elf(bytes)
+        for table in elf_sections(bytes, 6)
+            var at = table.start
+            while at + 16 <= table.end
+                if number(bytes, at, 8) == 1usize then out.push(name_at(bytes, table.names + number(bytes, at + 8, 8)))
+                at += 16
+        return out
+    val start = macho_start(bytes) match
+        Some(s) -> s
+        None -> return out
+    var at = start + 32
+    for _ in 0..<number(bytes, start + 16, 4)
+        val size = number(bytes, at + 4, 4)
+        if size < 8 then break
+        // LC_LOAD_DYLIB, and those of a weak, a re-exported, a lazy and an upward library.
+        val command = number(bytes, at, 4) & 0x7fffffffusize
+        if command == 0xcusize || command == 0x18usize || command == 0x1fusize || command == 0x20usize || command == 0x23usize
+            out.push(name_at(bytes, at + number(bytes, at + 8, 4)))
+        at += size
+    out
+
+// The names a 64-bit Mach-O file defines for others to call.
+private macho_symbols(bytes: []const u8) -> Map[string, bool]
+    var out: Map[string, bool] = map()
+    val start = macho_start(bytes) match
+        Some(s) -> s
+        None -> return out
+    var at = start + 32
+    for _ in 0..<number(bytes, start + 16, 4)
+        val size = number(bytes, at + 4, 4)
+        if size < 8 then break
+        // LC_SYMTAB.
+        if number(bytes, at, 4) == 2usize
+            val symbols = start + number(bytes, at + 8, 4)
+            val names = start + number(bytes, at + 16, 4)
+            for i in 0..<number(bytes, at + 12, 4)
+                val entry = symbols + 16 * i
+                if entry >= bytes.len then break
+                // External, in a section of the file, and no debugging entry.
+                if number(bytes, entry + 4, 1) & 0xefusize == 0x0fusize then out.put(name_at(bytes, names + number(bytes, entry, 4)), true)
+        at += size
+    out
+
+// A section of an ELF file: where its entries are, and where the names they give are.
+private struct ElfSection
+    start: usize
+    end: usize
+    names: usize
+
+private elf_sections(bytes: []const u8, kind: usize) -> Buf[ElfSection]
+    var out: Buf[ElfSection] = buf()
+    val headers = number(bytes, 0x28, 8)
+    val size = number(bytes, 0x3a, 2)
+    for i in 0..<number(bytes, 0x3c, 2)
+        val at = headers + i * size
+        if number(bytes, at + 4, 4) != kind then continue
+        val start = number(bytes, at + 0x18, 8)
+        val length = number(bytes, at + 0x20, 8)
+        if start > bytes.len || length > bytes.len - start then continue
+        out.push(ElfSection(start, start + length, number(bytes, headers + number(bytes, at + 0x28, 4) * size + 0x18, 8)))
+    out
+
+// The dynamic symbols an ELF file defines, or those it takes from elsewhere.
+private elf_symbols(bytes: []const u8, defined: bool) -> Map[string, bool]
+    var out: Map[string, bool] = map()
+    for table in elf_sections(bytes, 11)
+        var at = table.start
+        while at + 24 <= table.end
+            val name = name_at(bytes, table.names + number(bytes, at, 4))
+            if name != "" && (number(bytes, at + 6, 2) != 0usize) == defined then out.put(name, true)
+            at += 24
+    out
+
+/** `copy` as one line of a handed compilation, and `copy_of_record` reads it back. */
+copy_record(copy: SecondCopy) -> string
+    var line = copy.archive + "\t" + copy.shared + "\t" + copy.message
+    for user in copy.users
+        line = line + "\t" + user
+    line
+
+copy_of_record(line: string) -> Option[SecondCopy]
+    val parts = line.split("\t")
+    if parts.len < 4 then return None
+    var users: Buf[string] = buf()
+    for i in 3..<parts.len
+        users.push(parts[i])
+    Some(SecondCopy(parts[0], parts[1], parts[2], users))

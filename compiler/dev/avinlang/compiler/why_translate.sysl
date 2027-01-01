@@ -1,0 +1,1164 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.{Source, Span}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.exists
+import sysl.text.parse_int
+
+// The translation of checked functions to WhyML, which `avin prove` gives Why3.
+//
+// A function becomes two declarations. Its **contract** is a `val`, with the clauses as `requires` and
+// `ensures`: what every caller, the function itself included, sees of it. Its **proof** is a `let` that
+// runs as a call does: the ranges of the parameters, each `require` evaluated and then assumed, the
+// `old`s, the body, and each `ensure` evaluated and then asserted. A call is always a call of the
+// contract, so the order of declarations does not matter and a recursion is a call like any other.
+//
+// A tree is translated in one of two ways, and a new form is added to each that it may stand in:
+//
+// - `emit` translates code that runs. It writes one WhyML line for each step, in the order the program
+//   takes them, and answers with an atom: a name or a constant standing for the value. An operation
+//   that can trap first writes an `assert` of what keeps it from trapping (`hold`), so the lines after
+//   it know that it did not. What branches is translated into lines of its own (`branch`), and code
+//   that control never leaves answers `Gone`.
+// - `say` translates a clause into a formula or a term, where nothing traps or is evaluated. What a
+//   clause's own operations need is shown by emitting the clause where it is checked.
+//
+// In running code an `int` is Why3's `Int32.int32` and a `long` its `Int64.int64`, whose values are
+// bounded by their type and whose operations bring their overflow condition with them, so neither can
+// be forgotten. In a clause an integer is the mathematical integer such a value stands for (`math`). A
+// type is admitted by `scalar_of`; a type kept another way is given its WhyML type and what is known of
+// its values there and in `why_type` and `facts_of`.
+//
+// Anything else is refused where it stands (`Untranslated`): the function is then reported as not
+// supported, and nothing is claimed of it. Each condition is keyed by its place in the Avin source and
+// by Why3's explanation, which Why3 gives back with each goal, so a goal is matched to what it says.
+
+/** The first construct of a function that the translation does not cover. */
+struct Untranslated
+    unit: usize
+    span: Span
+    /** What it is, as in `` a value of type `string` ``. */
+    what: string
+
+/** One thing a proof must show. */
+struct ProofCondition
+    /** What Why3 gives back with its goals: see `goal_key`. */
+    key: string
+    unit: usize
+    span: Span
+    /** What could not be proved, should it not be: `` `a + b` stays within int ``. */
+    said: string
+    /** What the contracts of the calls in it say of their values. */
+    known: Buf[string]
+
+/** A call of a function by its contract. */
+struct ContractCall
+    callee: usize
+    /** The callee's name in WhyML. */
+    name: string
+    unit: usize
+    span: Span
+
+/** A function in WhyML. */
+struct WhyFunction
+    symbol: usize
+    /** The name of its `let`. */
+    name: string
+    text: string
+    conditions: Buf[ProofCondition]
+    /** The Avin text of each value a counterexample may give, by the number in its `model_trace`. */
+    shown: Buf[string]
+    calls: Buf[ContractCall]
+    /** The goal provable only where the preconditions contradict each other, or "". */
+    contradiction: string
+
+/** The theory every module uses: the integer operators with the meaning Avin gives them, each a total
+ * function of mathematical integers, and as an operation on the machine's where Why3 has none. `half` is 2 to the width less one. */
+const WhyPrelude: string = "module Avin\n  use int.Int\n  use int.EuclideanDivision as E\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n\n  (* `div`: the quotient rounded down; `mod`: what it leaves, with the sign of the divisor *)\n  function floor_quotient (a b: int) : int = if b > 0 then E.div a b else E.div (-a) (-b)\n  function floor_remainder (a b: int) : int = if b > 0 then E.mod a b else - (E.mod (-a) (-b))\n\n  (* an integer cut to a width, and held to its bounds *)\n  function wrapped (half x: int) : int = E.mod (x + half) (2 * half) - half\n  function saturated (half x: int) : int = if x < - half then - half else if x >= half then half - 1 else x\n\n  (* `&`, and `&` with 2 to some power less one *)\n  function bit_and (a b: int) : int\n  function masked (a size: int) : int = E.mod a size\n\n  (* shifts by a count within the width, `size` being 2 to the count *)\n  function shifted_left (half a size: int) : int = wrapped half (a * size)\n  function shifted_right (a size: int) : int = E.div a size\n  function shifted_right_logical (half a size: int) : int = wrapped half (E.div (E.mod a (2 * half)) size)\n\n  val div32 (a b: Int32.int32) : Int32.int32\n    requires { [@expl:division by zero] Int32.to_int b <> 0 }\n    requires { [@expl:integer overflow] Int32.in_bounds (floor_quotient (Int32.to_int a) (Int32.to_int b)) }\n    ensures { Int32.to_int result = floor_quotient (Int32.to_int a) (Int32.to_int b) }\n\n  val mod32 (a b: Int32.int32) : Int32.int32\n    requires { [@expl:division by zero] Int32.to_int b <> 0 }\n    ensures { Int32.to_int result = floor_remainder (Int32.to_int a) (Int32.to_int b) }\n\n  (* a value of which nothing is known, which the line after it says more of *)\n  val some_int32 () : Int32.int32\n\n  val div64 (a b: Int64.int64) : Int64.int64\n    requires { [@expl:division by zero] Int64.to_int b <> 0 }\n    requires { [@expl:integer overflow] Int64.in_bounds (floor_quotient (Int64.to_int a) (Int64.to_int b)) }\n    ensures { Int64.to_int result = floor_quotient (Int64.to_int a) (Int64.to_int b) }\n\n  val mod64 (a b: Int64.int64) : Int64.int64\n    requires { [@expl:division by zero] Int64.to_int b <> 0 }\n    ensures { Int64.to_int result = floor_remainder (Int64.to_int a) (Int64.to_int b) }\n\n  (* a value of which nothing is known, which the line after it says more of *)\n  val some_int64 () : Int64.int64\nend\n"
+
+/** The explanation of the first assertion of every proof, which always holds: a run that does not answer
+ * it did not read the function. */
+const WhyReadExplanation: string = "read"
+
+/** The explanation Why3 gives an `absurd`. */
+const WhyUnreachable: string = "unreachable point"
+
+private const Overflow: string = "integer overflow"
+private const ZeroDivisor: string = "division by zero"
+
+/** How a goal is known to be of a condition: where it is in the Avin source, and its explanation. */
+goal_key(start_line: int, start_char: int, end_line: int, end_char: int, explanation: string) -> string = s"$start_line:$start_char-$end_line:$end_char $explanation"
+
+/** The types whose values the translation covers. */
+enum Scalar
+    Whole(bits: u32)
+    Truth
+    Nil
+    /** No value: the type of what never yields. */
+    Never
+
+/** What a piece of running code yields: an atom, or nothing, since control never leaves it. */
+private enum Emitted
+    Atom(text: string)
+    Gone
+
+private struct WhyLocal
+    name: string
+    mutable: bool
+    /** Whether the name is a clause's own, standing for a mathematical integer. */
+    said: bool = false
+
+/** The translation of one function, as far as it has come. `function` and `unit` are those of the code
+ * being read, which the expression of a default takes elsewhere. */
+private struct WhyWriter
+    program: TProgram
+    names: *WhyNames
+    function: usize
+    unit: usize
+    params: Buf[string]
+    locals: Map[usize, WhyLocal]
+    lines: Buf[string]
+    next: int
+    returns: bool
+    conditions: Buf[ProofCondition]
+    shown: Buf[string]
+    calls: Buf[ContractCall]
+
+/** The name each function has in WhyML, given when it is first asked for. */
+struct WhyNames
+    of: Map[usize, string]
+    taken: Map[string, bool]
+
+why_names() -> WhyNames = WhyNames(map(), map())
+
+/** The WhyML name of function `f`, which a suffix follows wherever it is written, so that none is a
+ * word WhyML keeps. */
+why_name(program: TProgram, names: *WhyNames, f: usize) -> string
+    if names.of.get(f) is Some(n) then return n
+    val base = why_word(program.symbols[f].name)
+    var name = base
+    var k = 2
+    while names.taken.get(name) is Some(_)
+        name = s"${base}_$k"
+        k += 1
+    names.taken.put(name, true)
+    names.of.put(f, name)
+    name
+
+/** `text` with only the letters, digits and underscores WhyML has in a name, a small letter first. */
+why_word(text: string) -> string
+    var out = ""
+    for b in text.bytes
+        val c = char(b)
+        val word = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        out = out + (if word then s"$c" else "_")
+    if out == "" then return "x"
+    val first = char(out.bytes[0])
+    if first >= 'a' && first <= 'z' then out else "x" + out
+
+private why_writer(program: TProgram, names: *WhyNames, f: usize) -> WhyWriter =
+    WhyWriter(program, names, f, program.symbols[f].unit, buf(), map(), buf(), 0, false, buf(), buf(), buf())
+
+/** The type `t` as the checker solved it. */
+private solved(program: TProgram, t: &Type) -> &Type = unlabeled(solve(program.vars, t))
+
+/** What kind of scalar `t` is, or `None` for a type the translation does not cover. */
+scalar_of(program: TProgram, t: &Type) -> Option[Scalar] = *solved(program, t) match
+    Int(bits) -> if bits == 32 || bits == 64 then Some(Whole(bits)) else None
+    Bool -> Some(Truth)
+    Unit -> Some(Nil)
+    Nothing -> Some(Never)
+    // A value of a ranged type is kept as its root's, and its interval is a fact of it.
+    Opaque(id, _, _, repr) -> if ranged_only(program, id) then scalar_of(program, repr) else None
+    _ -> None
+
+/** Whether the alias `id` is a ranged type, whose own rule is an interval and nothing else. */
+private ranged_only(program: TProgram, id: usize) -> bool =
+    id < program.narrowing.len() && program.narrowing[id] && !program.narrow_rules[id].predicated && program.narrow_rules[id].interval is Some(_) && (id >= program.literals.len() || program.literals[id].0.len() == 0)
+
+private why_type(s: Scalar) -> string = s match
+    Whole(bits) -> s"Int$bits.int$bits"
+    Truth -> "bool"
+    _ -> "unit"
+
+/** The machine integer `digits` of a width. */
+private constant(digits: string, bits: u32) -> string = s"($digits : Int$bits.int$bits)"
+
+/** The mathematical integer a machine integer stands for. */
+private math(bits: u32, atom: string) -> string = s"(Int$bits.to_int $atom)"
+
+private integer(digits: string) -> string = if digits.starts_with("-") then s"($digits)" else digits
+
+/** 2 to the width less one. */
+private half_of(bits: u32) -> string = min_digits(bits)[1..]
+
+/** What is known of every value of type `t` beyond the bounds of its machine type, said of the value
+ * `term`; "" where nothing is. */
+private facts_of(program: TProgram, t: &Type, term: string) -> string = *solved(program, t) match
+    // Each ranged type's interval lies inside the one of the type it narrows.
+    Opaque(id, _, _, _) -> scalar_of(program, t) match
+        Some(Whole(bits)) ->
+            val i = program.narrow_rules[id].interval.unwrap()
+            s"${integer(i.low.to_string())} <= ${math(bits, term)} <= ${integer(i.high.to_string())}"
+        _ -> ""
+    _ -> ""
+
+private unsupported[T](w: *WhyWriter, span: Span, what: string) -> Result[T, Untranslated] = Err(Untranslated(w.unit, span, what))
+
+private unsupported_type[T](w: *WhyWriter, span: Span, t: &Type) -> Result[T, Untranslated] =
+    unsupported(w, span, s"a value of type `${type_name(solved(w.program, t))}`")
+
+private scalar_at(w: *WhyWriter, span: Span, t: &Type) -> Result[Scalar, Untranslated] = scalar_of(w.program, t) match
+    Some(s) -> Ok(s)
+    None -> unsupported_type(w, span, t)
+
+private fresh(w: *WhyWriter) -> string
+    w.next += 1
+    s"t${w.next}"
+
+/** A name for the local `name`, in which the Avin name can be read. */
+private local_name(w: *WhyWriter, name: string) -> string
+    w.next += 1
+    s"${why_word(name)}_${w.next}"
+
+/** The source text of `span`, its runs of white space made one space. */
+private written(w: *WhyWriter, span: Span) -> string = collapsed_text(w.program.sources[w.unit], span)
+
+/** The attribute by which a counterexample gives the value of the Avin expression `text`. */
+private traced(w: *WhyWriter, text: string) -> string
+    w.shown.push(text)
+    var clean = ""
+    for b in text.bytes
+        if b >= 32 && b < 127 && b != u8(']') && b != u8('[') && b != u8('"') then clean = clean + s"${char(b)}"
+    s"[@model_trace:avin ${w.shown.len() - 1} $clean]"
+
+/** The attribute placing what follows at `span` in the Avin source, and its key's numbers. */
+private placed(w: *WhyWriter, span: Span, explanation: string) -> (string, string)
+    val src = w.program.sources[w.unit]
+    val from = src.locate(span.start)
+    val to = src.locate(span.end)
+    val (a, b, c, d) = (int(from.line), int(from.col) - 1, int(to.line), int(to.col) - 1)
+    val file = (if exists(src.name) then absolute_path(src.name) else src.name).replace_all("\\", "\\\\").replace_all("\"", "\\\"")
+    (s"[#\"$file\" $a $b $c $d]", goal_key(a, b, c, d, explanation))
+
+/** Records a condition at `span`, once however often its place is translated, and answers with the
+ * attribute that places it. */
+private condition(w: *WhyWriter, span: Span, explanation: string, said: string, known: Buf[string]) -> string
+    val (at, key) = placed(w, span, explanation)
+    for c in w.conditions
+        if c.key == key then return at
+    w.conditions.push(ProofCondition(key, w.unit, span, said, known))
+    at
+
+/** Writes that `formula` must hold here, which the lines after it may rely on. */
+private hold(w: *WhyWriter, span: Span, explanation: string, said: string, formula: string, known: Buf[string])
+    val at = condition(w, span, explanation, said, known)
+    w.lines.push(s"assert { $at [@expl:$explanation] ($formula) };")
+
+/** What the contracts of the calls written inside `span` say of their values. */
+private known_within(w: *WhyWriter, span: Span) -> Buf[string]
+    var out: Buf[string] = buf()
+    for c in w.calls
+        if c.unit != w.unit || c.span.start < span.start || c.span.end > span.end then continue
+        val fact = known_of(w, c)
+        var seen = false
+        for o in out
+            if o == fact then seen = true
+        if !seen then out.push(fact)
+    out
+
+private known_of(w: *WhyWriter, c: ContractCall) -> string
+    var said = ""
+    for e in w.program.functions[c.callee].contract.ensures
+        val src = w.program.sources[e.unit]
+        val line = src.locate(e.span.start).line
+        val place = if e.unit == c.unit then s"line $line" else s"${src.name}:$line"
+        said = said + (if said == "" then "" else ", ") + s"${e.text} (its ensure on $place)"
+    val call = collapsed_text(w.program.sources[c.unit], c.span)
+    if said == "" then s"known of `$call`: nothing, since `${w.program.symbols[c.callee].name}` has no `ensure`" else s"known of `$call`: $said"
+
+// --- code that runs -----------------------------------------------------------------------------
+
+/** Translates `e`, writing its steps. Where `e` yields unit, whatever its last step yielded is dropped. */
+private emit(w: *WhyWriter, e: &TExpr) -> Result[Emitted, Untranslated]
+    val kind = scalar_of(w.program, e.ty)
+    val out = emit_kind(w, e)?
+    kind match
+        // Every construct covered refuses a part it cannot hold; this is the last word on the whole.
+        None -> unsupported_type(w, e.span, e.ty)
+        Some(Nil) -> if out is Gone then Ok(Gone) else Ok(Atom("()"))
+        _ -> Ok(out)
+
+private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[Emitted, Untranslated]
+    e.kind match
+        IntConst(digits) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            Ok(Atom(constant(digits, bits)))
+        IntLimit(greatest) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            Ok(Atom(constant(limit_of(bits, greatest), bits)))
+        BoolConst(value) -> Ok(Atom(if value then "True" else "False"))
+        UnitConst -> Ok(Atom("()"))
+        Param(i) ->
+            _ = scalar_at(w, e.span, e.ty)?
+            Ok(Atom(w.params[i]))
+        Local(i) ->
+            _ = scalar_at(w, e.span, e.ty)?
+            val x = local_at(w, e.span, i)?
+            if !x.mutable then return Ok(Atom(x.name))
+            val now = fresh(w)
+            w.lines.push(s"let $now ${traced(w, local_text(w, i))} = !${x.name} in")
+            Ok(Atom(now))
+        Block(items) ->
+            var last = Atom("()")
+            for item in items
+                last = emit(w, item)?
+                // Nothing after code that control never leaves can run.
+                if last is Gone then return Ok(Gone)
+            Ok(last)
+        Let(i, value) ->
+            val v = atom_of(emit(w, value)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            bind(w, i, v)
+            Ok(Atom("()"))
+        Store(i, value, _) ->
+            val v = atom_of(emit(w, value)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            store_local(w, e.span, i, v)?
+            Ok(Atom(v))
+        Step(i, increment, postfix, _) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            val x = local_at(w, e.span, i)?
+            val before = fresh(w)
+            w.lines.push(s"let $before ${traced(w, local_text(w, i))} = !${x.name} in")
+            val at = condition(w, e.span, Overflow, stays(w, e.span, bits), known_within(w, e.span))
+            val after = named(w, s"($at Int$bits.(${if increment then "+" else "-"}) $before ${constant("1", bits)})")
+            w.lines.push(s"${x.name} := $after;")
+            Ok(Atom(if postfix then before else after))
+        Negate(operand) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            val v = atom_of(emit(w, operand)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            val at = condition(w, e.span, Overflow, stays(w, e.span, bits), known_within(w, e.span))
+            Ok(Atom(named(w, s"($at Int$bits.(-_) $v)")))
+        Not(operand) ->
+            val v = atom_of(emit(w, operand)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            Ok(Atom(named(w, s"not $v")))
+        Complement(operand) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            val v = atom_of(emit(w, operand)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            Ok(Atom(equal_to(w, bits, s"(-1) - ${math(bits, v)}")))
+        Arith(op, left, right, _) -> emit_arith(w, e, op, left, right)
+        Convert(operand, wrap) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            val from = whole_at(w, operand.span, operand.ty)?
+            val v = atom_of(emit(w, operand)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            if from == bits then return Ok(Atom(v))
+            if from < bits then return Ok(Atom(equal_to(w, bits, math(from, v))))
+            if wrap then return Ok(Atom(equal_to(w, bits, s"wrapped ${half_of(bits)} ${math(from, v)}")))
+            val at = condition(w, e.span, Overflow, s"`${written(w, operand.span)}` fits in ${type_name(solved(w.program, e.ty))}", known_within(w, e.span))
+            Ok(Atom(named(w, s"($at Int$bits.of_int ${math(from, v)})")))
+        Logic(and, left, right) ->
+            val l = atom_of(emit(w, left)?) match
+                Some(l) -> l
+                None -> return Ok(Gone)
+            val (r, _) = branch(w, right)?
+            Ok(Atom(named(w, if and then s"if $l then $r else false" else s"if $l then true else $r")))
+        Compare(operands, ops, methods) -> emit_compare(w, e, operands, ops, methods)
+        If(condition, yes, no) ->
+            val c = atom_of(emit(w, condition)?) match
+                Some(c) -> c
+                None -> return Ok(Gone)
+            val (a, a_gone) = branch_as(w, yes, e.ty)?
+            val (b, b_gone) = no match
+                Some(n) -> branch_as(w, n, e.ty)?
+                None -> ("()", false)
+            Ok(joined(w, e.ty, s"if $c then $a else $b", a_gone && b_gone))
+        Match(subject, arms) ->
+            val v = atom_of(emit(w, subject)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            var cases: Buf[WhyCase] = buf()
+            for arm in arms
+                cases.push(WhyCase(one_pattern(arm.pattern), arm.guard, arm.body))
+            emit_cases(w, e, one_text(v), cases)
+        Clauses(subjects, clauses) ->
+            var values: Buf[string] = buf()
+            for s in subjects
+                val v = atom_of(emit(w, s)?) match
+                    Some(v) -> v
+                    None -> return Ok(Gone)
+                values.push(v)
+            var cases: Buf[WhyCase] = buf()
+            for clause in clauses
+                for body in clause.bodies
+                    cases.push(WhyCase(clause.patterns, body.guard, body.body))
+            emit_cases(w, e, values, cases)
+        Is(value, pattern, negated) ->
+            val v = atom_of(emit(w, value)?) match
+                Some(v) -> v
+                None -> return Ok(Gone)
+            if pattern_binds(pattern) then return unsupported(w, pattern.span, "a pattern that binds a name after `is`")
+            val test = pattern_test(w, pattern, v, false)?
+            Ok(Atom(named(w, if negated then s"not $test" else test)))
+        Return(value) ->
+            val v = value match
+                None -> "()"
+                Some(x) -> atom_of(emit(w, x)?) match
+                    Some(v) -> v
+                    None -> return Ok(Gone)
+            w.returns = true
+            w.lines.push(s"raise (Returned $v)")
+            Ok(Gone)
+        Call(f, args, type_args) -> emit_call(w, e, f, args, type_args)
+        Reveal(value) ->
+            // Between a ranged type and its root: what enters the type is checked before this.
+            _ = scalar_at(w, e.span, e.ty)?
+            emit(w, value)
+        kind -> unsupported(w, e.span, construct_name(w, kind, e.ty))
+
+/** What a construct the translation does not cover is called in a report. */
+private construct_name(w: *WhyWriter, kind: TExprKind, ty: &Type) -> string = kind match
+    While(_, _, _, _) -> "a loop"
+    Break(_, _) -> "a `break`"
+    Continue(_) -> "a `continue`"
+    Defer(_) -> "a `defer`"
+    LetPattern(_, _) -> "a declaration that takes a value apart"
+    MultiStore(_, _) -> "an assignment to several names"
+    Global(i) -> s"the module's value `${w.program.globals[i].name}`"
+    LazyGlobal(_, _, name) -> s"the lazy value `$name`"
+    StoreGlobal(i, _, _) -> s"an assignment to the module's variable `${w.program.globals[i].name}`"
+    CallValue(_, _) -> "a call of a function value"
+    FunctionValue(_, _) -> "a function value"
+    Dispatch(f, _, _, _) -> s"a call of the member `${w.program.symbols[f].name}`"
+    BoundCall(f, _, _, _) -> s"a call of the member `${w.program.symbols[f].name}`"
+    StoreField(_, _, _, _) -> "an assignment to a field"
+    Field(value, _) -> s"a part of a value of type `${type_name(solved(w.program, value.ty))}`"
+    _ -> s"a value of type `${type_name(solved(w.program, ty))}`"
+
+private atom_of(e: Emitted) -> Option[string] = e match
+    Atom(t) -> Some(t)
+    Gone -> None
+
+/** A new name for the value of `text`. */
+private named(w: *WhyWriter, text: string) -> string
+    val x = fresh(w)
+    w.lines.push(s"let $x = $text in")
+    x
+
+/** A new name for the machine integer that `term`, a mathematical one always within the width, is. */
+private equal_to(w: *WhyWriter, bits: u32, term: string) -> string
+    val x = named(w, s"some_int$bits ()")
+    w.lines.push(s"assume { ${math(bits, x)} = ($term) };")
+    x
+
+private whole_at(w: *WhyWriter, span: Span, t: &Type) -> Result[u32, Untranslated] = scalar_of(w.program, t) match
+    Some(Whole(bits)) -> Ok(bits)
+    _ -> unsupported_type(w, span, t)
+
+private limit_of(bits: u32, greatest: bool) -> string = if greatest then max_digits(bits) else min_digits(bits)
+
+private local_at(w: *WhyWriter, span: Span, i: usize) -> Result[WhyLocal, Untranslated] = w.locals.get(i) match
+    Some(x) -> Ok(x)
+    None -> unsupported(w, span, s"the name `${local_text(w, i)}` of an enclosing function")
+
+private local_text(w: *WhyWriter, i: usize) -> string = w.program.functions[w.function].locals[i].name
+
+/** Declares local `i` with the value `v`. */
+private bind(w: *WhyWriter, i: usize, v: string)
+    val local = w.program.functions[w.function].locals[i]
+    // One the compiler made to hold a value it reads again is no name of the program's.
+    if !local.mutable && local.name.contains(" ")
+        w.locals.put(i, WhyLocal(v, false))
+        return
+    val name = local_name(w, local.name)
+    val trace = traced(w, local.name)
+    w.lines.push(if local.mutable then s"let $name = ref $v in" else s"let $name $trace = $v in")
+    w.locals.put(i, WhyLocal(name, local.mutable))
+
+private store_local(w: *WhyWriter, span: Span, i: usize, v: string) -> Result[unit, Untranslated]
+    val x = local_at(w, span, i)?
+    // A local stored into without being declared a variable would be a name for an older value.
+    if !x.mutable then return unsupported(w, span, s"an assignment to `${local_text(w, i)}`")
+    w.lines.push(s"${x.name} := $v;")
+    Ok(())
+
+private stays(w: *WhyWriter, span: Span, bits: u32) -> string = s"`${written(w, span)}` stays within ${type_name(Int(bits))}"
+
+/** `e` translated into lines of its own, as one parenthesized expression, and whether control never
+ * leaves it. */
+private branch(w: *WhyWriter, e: &TExpr) -> Result[(string, bool), Untranslated] = branch_as(w, e, e.ty)
+
+/** `branch`, yielding unit where `ty` is unit, whatever `e` yields. */
+private branch_as(w: *WhyWriter, e: &TExpr, ty: &Type) -> Result[(string, bool), Untranslated]
+    val outer = w.lines
+    w.lines = buf()
+    val value = emit(w, e)?
+    val dropped = scalar_of(w.program, ty) is Some(Nil)
+    val out = closed(w, if value is Atom(_) && dropped then Atom("()") else value)
+    w.lines = outer
+    Ok((out, value is Gone))
+
+/** The lines written so far and the value after them, as one expression. */
+private closed(w: *WhyWriter, value: Emitted) -> string
+    var out = ""
+    for line in w.lines
+        out = out + "\n" + indented(line)
+    value match
+        Atom(t) -> if out == "" then t else s"($out\n  $t)"
+        Gone -> s"($out)"
+
+private indented(text: string) -> string = "  " + text.replace_all("\n", "\n  ")
+
+/** What control joining after a choice, `text`, yields, of type `ty`. */
+private joined(w: *WhyWriter, ty: &Type, text: string, gone: bool) -> Emitted
+    if gone
+        w.lines.push(text)
+        return Gone
+    if scalar_of(w.program, ty) is Some(Nil)
+        w.lines.push(s"($text);")
+        return Atom("()")
+    Atom(named(w, text))
+
+private emit_arith(w: *WhyWriter, e: &TExpr, op: BinaryOp, left: &TExpr, right: &TExpr) -> Result[Emitted, Untranslated]
+    val bits = whole_at(w, e.span, e.ty)?
+    _ = whole_at(w, left.span, left.ty)?
+    _ = whole_at(w, right.span, right.ty)?
+    val a = atom_of(emit(w, left)?) match
+        Some(a) -> a
+        None -> return Ok(Gone)
+    val b = atom_of(emit(w, right)?) match
+        Some(b) -> b
+        None -> return Ok(Gone)
+    val known = known_within(w, e.span)
+    // What Why3, or the theory for `div` and `mod`, asks of the operation before it is done.
+    val (operation, divides, overflows) = op match
+        Add -> (s"Int$bits.(+)", false, true)
+        Subtract -> (s"Int$bits.(-)", false, true)
+        Multiply -> (s"Int$bits.( * )", false, true)
+        Divide -> (s"Int$bits.(/)", true, true)
+        Remainder -> (s"Int$bits.(%)", true, true)
+        FloorDivide -> (s"div$bits", true, true)
+        Modulo -> (s"mod$bits", true, false)
+        _ -> ("", false, false)
+    if divides then _ = condition(w, e.span, ZeroDivisor, s"`${written(w, right.span)}`, the divisor of `${written(w, e.span)}`, is not 0", known)
+    if overflows then _ = condition(w, e.span, Overflow, stays(w, e.span, bits), known)
+    if operation != ""
+        val (at, _) = placed(w, e.span, "")
+        return Ok(Atom(named(w, s"($at $operation $a $b)")))
+    val (x, y) = (math(bits, a), math(bits, b))
+    val out = equal_to(w, bits, arith_term(op, bits, x, y, left, right))
+    op match
+        BitAnd | BitOr | BitXor ->
+            // True of every two integers of one width; `&` itself is given no definition.
+            val both = s"(${and_term(x, y, left, right)})"
+            w.lines.push(s"assume { Int$bits.in_bounds $both /\\ ($x >= 0 -> 0 <= $both <= $x) /\\ ($y >= 0 -> 0 <= $both <= $y) };")
+        _ -> ()
+    Ok(Atom(out))
+
+/** The value of an integer operator on the mathematical integers `a` and `b`, where it does not trap. */
+private arith_term(op: BinaryOp, bits: u32, a: string, b: string, left: &TExpr, right: &TExpr) -> string
+    val half = half_of(bits)
+    op match
+        Add -> s"$a + $b"
+        Subtract -> s"$a - $b"
+        Multiply -> s"$a * $b"
+        Divide -> s"C.div $a $b"
+        Remainder -> s"C.mod $a $b"
+        FloorDivide -> s"floor_quotient $a $b"
+        Modulo -> s"floor_remainder $a $b"
+        AddWrapping -> s"wrapped $half ($a + $b)"
+        SubtractWrapping -> s"wrapped $half ($a - $b)"
+        MultiplyWrapping -> s"wrapped $half ($a * $b)"
+        AddSaturating -> s"saturated $half ($a + $b)"
+        SubtractSaturating -> s"saturated $half ($a - $b)"
+        MultiplySaturating -> s"saturated $half ($a * $b)"
+        BitAnd -> and_term(a, b, left, right)
+        // What `&` leaves out of a sum says both of the others, whatever the signs.
+        BitOr -> s"$a + $b - ${and_term(a, b, left, right)}"
+        BitXor -> s"$a + $b - 2 * ${and_term(a, b, left, right)}"
+        // A count outside the width, negative counts among them, shifts every bit out.
+        ShiftLeft -> s"if 0 <= $b < $bits then shifted_left $half $a ${power_of(right, b)} else 0"
+        ShiftRight -> s"if 0 <= $b < $bits then shifted_right $a ${power_of(right, b)} else if $a < 0 then (-1) else 0"
+        ShiftRightLogical -> s"if 0 <= $b < $bits then shifted_right_logical $half $a ${power_of(right, b)} else 0"
+        // `and` and `or` are not arithmetic: the checker makes them `Logic`.
+        And | Or -> "0"
+
+/** `a & b`: with a constant that is 2 to some power less one, a remainder, and otherwise a function of
+ * which only what each use assumes is known. */
+private and_term(a: string, b: string, left: &TExpr, right: &TExpr) -> string
+    if mask_size(right) is Some(size) then return s"masked $a $size"
+    if mask_size(left) is Some(size) then return s"masked $b $size"
+    s"bit_and $a $b"
+
+/** For a constant that is 2 to some power less one, that power. */
+private mask_size(e: &TExpr) -> Option[string] = e.kind match
+    IntConst(digits) ->
+        for k in 1u32..<63u32
+            val size = half_of(k + 1)
+            if digits == predecessor(size) then return Some(size)
+        None
+    _ -> None
+
+/** 2 to the count `b`, which a shift asks only within its width. */
+private power_of(count: &TExpr, b: string) -> string = count.kind match
+    IntConst(digits) -> if parse_int(digits) is Ok(k) && k >= 0 && k < 64 then half_of(u32(k) + 1) else s"(power 2 $b)"
+    _ -> s"(power 2 $b)"
+
+/** A link of a comparison of two values of kind `s`: a `bool` of running code, or with `said`, a formula.
+ * `None` where the operator is not one of the kind's. */
+private link_text(s: Scalar, op: CompareOp, a: string, b: string, said: bool) -> Option[string] = s match
+    Whole(bits) if !said -> op match
+        Equal -> Some(s"(Int$bits.(=) $a $b)")
+        NotEqual -> Some(s"(not (Int$bits.(=) $a $b))")
+        Less -> Some(s"(Int$bits.(<) $a $b)")
+        LessEqual -> Some(s"(Int$bits.(<=) $a $b)")
+        Greater -> Some(s"(Int$bits.(>) $a $b)")
+        GreaterEqual -> Some(s"(Int$bits.(>=) $a $b)")
+        _ -> None
+    Whole(_) -> op match
+        Equal -> Some(s"($a = $b)")
+        NotEqual -> Some(s"(not ($a = $b))")
+        Less -> Some(s"($a < $b)")
+        LessEqual -> Some(s"($a <= $b)")
+        Greater -> Some(s"($a > $b)")
+        GreaterEqual -> Some(s"($a >= $b)")
+        _ -> None
+    Truth -> op match
+        Equal -> Some(if said then s"($a <-> $b)" else s"(if $a then $b else not $b)")
+        NotEqual -> Some(if said then s"(not ($a <-> $b))" else s"(if $a then not $b else $b)")
+        _ -> None
+    Nil -> op match
+        Equal -> Some("true")
+        NotEqual -> Some("false")
+        _ -> None
+    Never -> None
+
+/** The kind the two operands of a link have, or why the link is not covered. */
+private link_kind(w: *WhyWriter, e: &TExpr, a: &TExpr, b: &TExpr, method: Option[LinkMethod]) -> Result[Scalar, Untranslated]
+    val x = scalar_at(w, a.span, a.ty)?
+    val y = scalar_at(w, b.span, b.ty)?
+    val alike = x match
+        Whole(bits) -> y match
+            Whole(other) -> bits == other
+            _ -> false
+        Truth -> y is Truth
+        Nil -> y is Nil
+        Never -> false
+    if method is Some(_) || !alike then return unsupported(w, e.span, s"a comparison of values of type `${type_name(solved(w.program, a.ty))}` by a method")
+    Ok(x)
+
+private emit_compare(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]]) -> Result[Emitted, Untranslated]
+    val first = atom_of(emit(w, operands[0])?) match
+        Some(v) -> v
+        None -> return Ok(Gone)
+    emit_links(w, e, operands, ops, methods, 0, first)
+
+// The links from the `i`th on, whose left operand is already worth `a`: each operand is evaluated once,
+// and only where every link before it held.
+private emit_links(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]], i: usize, a: string) -> Result[Emitted, Untranslated]
+    val kind = link_kind(w, e, operands[i], operands[i + 1], methods[i])?
+    val b = atom_of(emit(w, operands[i + 1])?) match
+        Some(v) -> v
+        None -> return Ok(Gone)
+    val link = link_text(kind, ops[i], a, b, false) match
+        Some(t) -> t
+        None -> return unsupported(w, e.span, s"an ordering of values of type `${type_name(solved(w.program, operands[i].ty))}`")
+    val held = named(w, link)
+    if i + 1 == ops.len() then return Ok(Atom(held))
+    val outer = w.lines
+    w.lines = buf()
+    val rest = closed(w, emit_links(w, e, operands, ops, methods, i + 1, b)?)
+    w.lines = outer
+    Ok(Atom(named(w, s"if $held then $rest else false")))
+
+// --- patterns -----------------------------------------------------------------------------------
+
+/** A case of a `match` or a clause of a function: a pattern for each value, a guard, and a body. */
+private struct WhyCase
+    patterns: Buf[&TPattern]
+    guard: Option[&TExpr]
+    body: &TExpr
+
+private one_pattern(p: &TPattern) -> Buf[&TPattern]
+    var out: Buf[&TPattern] = buf()
+    out.push(p)
+    out
+
+private one_text(t: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push(t)
+    out
+
+private emit_cases(w: *WhyWriter, e: &TExpr, values: Buf[string], cases: Buf[WhyCase]) -> Result[Emitted, Untranslated]
+    val (text, gone) = cases_from(w, e, values, cases, 0)?
+    Ok(joined(w, e.ty, text, gone))
+
+// The cases from the `i`th on, as one expression, and whether control never leaves it.
+private cases_from(w: *WhyWriter, e: &TExpr, values: Buf[string], cases: Buf[WhyCase], i: usize) -> Result[(string, bool), Untranslated]
+    if i == cases.len()
+        val at = condition(w, e.span, WhyUnreachable, "one of the cases takes the value", buf())
+        return Ok((s"($at absurd)", true))
+    val case = cases[i]
+    val test = case_test(w, case, values, false)?
+    val outer = w.lines
+    w.lines = buf()
+    val matched = case.guard match
+        None -> test
+        Some(g) ->
+            // The guard reads the names the patterns bind, and runs only where they match.
+            bind_case(w, case, values)
+            val guard = closed(w, emit(w, g)?)
+            if test == "true" then guard else s"if $test then $guard else false"
+    w.lines = buf()
+    bind_case(w, case, values)
+    val (body, body_gone) = branch_as(w, case.body, e.ty)?
+    val taken = closed(w, Atom(body))
+    w.lines = outer
+    if matched == "true" then return Ok((taken, body_gone))
+    val (rest, rest_gone) = cases_from(w, e, values, cases, i + 1)?
+    Ok((s"(if $matched then $taken else $rest)", body_gone && rest_gone))
+
+/** Whether the patterns of `case` match `values`. */
+private case_test(w: *WhyWriter, case: WhyCase, values: Buf[string], said: bool) -> Result[string, Untranslated]
+    var tests: Buf[string] = buf()
+    for k in 0..<case.patterns.len()
+        tests.push(pattern_test(w, case.patterns[k], values[k], said)?)
+    Ok(all_of(tests))
+
+private all_of(tests: Buf[string]) -> string
+    var out = ""
+    for t in tests
+        if t != "true" then out = if out == "" then t else s"$out && $t"
+    if out == "" then "true" else s"($out)"
+
+/** Whether `value` matches `p`: a `bool` of running code, or with `said`, a formula. The constants of a
+ * pattern cannot trap, so nothing is written. */
+private pattern_test(w: *WhyWriter, p: &TPattern, value: string, said: bool) -> Result[string, Untranslated]
+    val kind = scalar_at(w, p.span, p.ty)?
+    p.kind match
+        PWildcard | PBind(_) -> Ok("true")
+        PNamed(_, inner) -> pattern_test(w, inner, value, said)
+        PLiteral(constant) -> kind match
+            Whole(bits) -> Ok(link_text(kind, Equal, value, constant_of(w, constant, said)?, said).unwrap())
+            Truth ->
+                val yes = constant.kind match
+                    BoolConst(b) -> b
+                    _ -> return unsupported(w, p.span, "this pattern")
+                val held = if said then truth(value) else value
+                Ok(if yes then held else s"(not $held)")
+            Nil -> Ok("true")
+            Never -> unsupported(w, p.span, "this pattern")
+        PBounds(_, lower, upper) ->
+            _ = whole_at(w, p.span, p.ty)?
+            var tests: Buf[string] = buf()
+            if lower is Some(b) then tests.push(link_text(kind, if b.inclusive then GreaterEqual else Greater, value, constant_of(w, b.value, said)?, said).unwrap_or("false"))
+            if upper is Some(b) then tests.push(link_text(kind, if b.inclusive then LessEqual else Less, value, constant_of(w, b.value, said)?, said).unwrap_or("false"))
+            Ok(all_of(tests))
+        PSuccessor(_, amount) ->
+            _ = whole_at(w, p.span, p.ty)?
+            Ok(link_text(kind, GreaterEqual, value, constant_of(w, amount, said)?, said).unwrap_or("false"))
+        PAlternatives(options) ->
+            var out = ""
+            for o in options
+                val t = pattern_test(w, o, value, said)?
+                if t == "true" then return Ok("true")
+                out = if out == "" then t else s"$out || $t"
+            Ok(s"($out)")
+        _ -> unsupported(w, p.span, s"a pattern on a value of type `${type_name(solved(w.program, p.ty))}`")
+
+/** An integer constant: a machine integer, or with `said`, a mathematical one. */
+private constant_of(w: *WhyWriter, e: &TExpr, said: bool) -> Result[string, Untranslated]
+    val bits = whole_at(w, e.span, e.ty)?
+    val digits = e.kind match
+        IntConst(digits) -> digits
+        IntLimit(greatest) -> limit_of(bits, greatest)
+        _ -> return unsupported(w, e.span, "this pattern")
+    Ok(if said then integer(digits) else constant(digits, bits))
+
+private pattern_binds(p: &TPattern) -> bool = p.kind match
+    PBind(_) | PNamed(_, _) -> true
+    PBounds(local, _, _) -> local is Some(_)
+    PSuccessor(local, _) -> local is Some(_)
+    _ -> false
+
+/** The names a pattern gives its value, each with the value and, for `n + k`, the
+ * constant taken from it. */
+private pattern_names(w: *WhyWriter, p: &TPattern, value: string, out: *Buf[(usize, string, Option[&TExpr])])
+    p.kind match
+        PBind(i) -> out.push((i, value, None))
+        PNamed(i, inner) ->
+            pattern_names(w, inner, value, out)
+            out.push((i, value, None))
+        PBounds(Some(i), _, _) -> out.push((i, value, None))
+        PSuccessor(Some(i), amount) -> out.push((i, value, Some(amount)))
+        _ -> ()
+
+/** Binds the names of a case whose patterns match. */
+private bind_case(w: *WhyWriter, case: WhyCase, values: Buf[string])
+    var names: Buf[(usize, string, Option[&TExpr])] = buf()
+    for k in 0..<case.patterns.len()
+        pattern_names(w, case.patterns[k], values[k], &names)
+    for n in names
+        n.2 match
+            None -> bind(w, n.0, n.1)
+            // The value is at least the constant, which is positive, so the difference is in its type.
+            // `pattern_test` has answered for the constant and its width.
+            Some(amount) -> scalar_of(w.program, amount.ty) match
+                Some(Whole(bits)) -> bind(w, n.0, equal_to(w, bits, s"${math(bits, n.1)} - ${constant_of(w, amount, true).unwrap_or("0")}"))
+                _ -> bind(w, n.0, n.1)
+
+// --- calls --------------------------------------------------------------------------------------
+
+private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_args: Buf[&Type]) -> Result[Emitted, Untranslated]
+    val symbol = w.program.symbols[f]
+    val core = symbol.module_name == "avin"
+    // What never yields either traps or runs for ever, and a proof shows it is never reached.
+    val never = symbol.result match
+        Some(r) -> *solved(w.program, r) is Nothing
+        None -> false
+    if never
+        // Entering a ranged type is checked by a call that is not written, and names the type.
+        val entering = core && symbol.name == "rangeFailure" && args.len() == 2
+        val said = if entering && args[1].kind is StrConst(kind) then s"`${written(w, e.span)}` is ${kind_article(kind)} $kind" else s"`${written(w, e.span)}` is never reached"
+        val at = condition(w, e.span, WhyUnreachable, said, if entering then known_within(w, e.span) else buf())
+        w.lines.push(s"($at absurd)")
+        return Ok(Gone)
+    if core && symbol.name == "assert" && symbol.owner_class is None && symbol.receiver is None && args.len() >= 1
+        val c = atom_of(emit(w, args[0])?) match
+            Some(c) -> c
+            None -> return Ok(Gone)
+        if args.len() > 1
+            // The message is built whether or not the assertion holds.
+            if args[1].kind is StrConst(_) then () else return unsupported(w, args[1].span, "an assertion's message that is built when the program runs")
+        hold(w, e.span, "assertion", s"the assertion `${written(w, args[0].span)}` holds", truth(c), known_within(w, e.span))
+        return Ok(Atom("()"))
+    if core && symbol.name == "Integer.abs" && args.len() == 1 && scalar_of(w.program, e.ty) is Some(Whole(bits))
+        _ = whole_at(w, args[0].span, args[0].ty)?
+        val v = atom_of(emit(w, args[0])?) match
+            Some(v) -> v
+            None -> return Ok(Gone)
+        val at = condition(w, e.span, Overflow, stays(w, e.span, bits), known_within(w, e.span))
+        return Ok(Atom(named(w, s"if Int$bits.(<) $v ${constant("0", bits)} then ($at Int$bits.(-_) $v) else $v")))
+    if symbol.default_param is Some(_) then return emit_default(w, e, f, args)
+    if symbol.root is Some(_) then return unsupported(w, e.span, if symbol.lambda then "a call of a function value" else s"a call of the local function `${symbol.name}`")
+    if type_args.len() > 0 || symbol.static_member || symbol.constructor || symbol.owner_class is Some(_) || symbol.intrinsic is Some(_)
+        return unsupported(w, e.span, s"a call of `${symbol.name}`")
+    var given = ""
+    for a in args
+        _ = scalar_at(w, a.span, a.ty)?
+        val v = atom_of(emit(w, a)?) match
+            Some(v) -> v
+            None -> return Ok(Gone)
+        given = given + " " + v
+    val result = scalar_at(w, e.span, e.ty)?
+    // A contract that cannot be said leaves the call with nothing to show or to rely on.
+    if contract_text(w.program, w.names, f) is Err(u)
+        return unsupported(w, e.span, s"a call of `${symbol.name}`, whose contract has ${u.what}")
+    w.calls.push(ContractCall(f, why_name(w.program, w.names, f), w.unit, e.span))
+    val contract = w.program.functions[f].contract
+    for k in 0..<contract.requires.len()
+        val r = contract.requires[k]
+        val src = w.program.sources[r.unit]
+        val line = src.locate(r.span.start).line
+        val place = if r.unit == w.unit then s"line $line" else s"${src.name}:$line"
+        // The call's own value is not known yet; what its arguments call is.
+        var known: Buf[string] = buf()
+        for a in args
+            for fact in known_within(w, a.span)
+                known.push(fact)
+        _ = condition(w, e.span, require_explanation(k), s"`${written(w, e.span)}` meets `${r.text}`, the require of `${symbol.name}` on $place", known)
+    val (at, _) = placed(w, e.span, "")
+    val call = s"($at ${why_name(w.program, w.names, f)}_contract${if given == "" then " ()" else given})"
+    if result is Nil
+        w.lines.push(call + ";")
+        return Ok(Atom("()"))
+    val x = fresh(w)
+    w.lines.push(s"let $x ${traced(w, written(w, e.span))} = $call in")
+    Ok(Atom(x))
+
+private kind_article(kind: string) -> string = if kind.len > 0 && "AEIOUaeiou".contains(kind[..<1]) then "an" else "a"
+
+private require_explanation(k: usize) -> string = s"require ${k + 1}"
+
+private abs_of(v: string) -> string = s"if $v < 0 then - $v else $v"
+
+/** The value of a parameter's default: its expression, read where the call is made, with the arguments
+ * before it as its parameters. */
+private emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Emitted, Untranslated]
+    var given: Buf[string] = buf()
+    for a in args
+        val v = atom_of(emit(w, a)?) match
+            Some(v) -> v
+            None -> return Ok(Gone)
+        given.push(v)
+    val body = w.program.functions[f].body match
+        Some(b) -> b
+        None -> return unsupported(w, e.span, "a default with no body")
+    val (function, unit, params, locals) = (w.function, w.unit, w.params, w.locals)
+    w.function = f
+    w.unit = w.program.symbols[f].unit
+    w.params = given
+    w.locals = map()
+    val out = emit(w, body)
+    w.function = function
+    w.unit = unit
+    w.params = params
+    w.locals = locals
+    out
+
+// --- clauses ------------------------------------------------------------------------------------
+
+/** `e` as WhyML logic: a formula where it is a `bool`, and a term otherwise. */
+private say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
+    val kind = scalar_at(w, e.span, e.ty)?
+    e.kind match
+        IntConst(digits) -> Ok(integer(digits))
+        IntLimit(greatest) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            Ok(integer(limit_of(bits, greatest)))
+        BoolConst(value) -> Ok(if value then "true" else "false")
+        UnitConst -> Ok("()")
+        Param(i) -> Ok(name_said(kind, w.params[i], false))
+        Local(i) ->
+            val x = local_at(w, e.span, i)?
+            if x.mutable then return unsupported(w, e.span, s"the variable `${local_text(w, i)}` in a clause")
+            Ok(name_said(kind, x.name, x.said))
+        Block(items) ->
+            // A value kept as it is read, for the report of a failed comparison, is that value.
+            if items.len() == 2
+                if items[0].kind is Let(i, value)
+                    if items[1].kind is Local(j) && i == j then return say(w, value)
+            var open = ""
+            for k in 0..<items.len()
+                if k + 1 == items.len() then return Ok(if open == "" then say(w, items[k])? else s"($open${say(w, items[k])?})")
+                items[k].kind match
+                    Let(i, value) -> open = open + bind_said(w, i, value.ty, say(w, value)?)
+                    _ -> return unsupported(w, items[k].span, "a statement in a clause")
+            Ok("()")
+        Negate(operand) -> Ok(s"(- ${say(w, operand)?})")
+        Not(operand) -> Ok(s"(not ${say(w, operand)?})")
+        Complement(operand) -> Ok(s"((-1) - ${say(w, operand)?})")
+        Arith(op, left, right, _) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            Ok(s"(${arith_term(op, bits, say(w, left)?, say(w, right)?, left, right)})")
+        Convert(operand, wrap) ->
+            val bits = whole_at(w, e.span, e.ty)?
+            val from = whole_at(w, operand.span, operand.ty)?
+            val v = say(w, operand)?
+            Ok(if wrap && from > bits then s"(wrapped ${half_of(bits)} $v)" else v)
+        Logic(and, left, right) -> Ok(s"(${say(w, left)?} ${if and then "/\\" else "\\/"} ${say(w, right)?})")
+        Compare(operands, ops, methods) ->
+            var out = ""
+            for i in 0..<ops.len()
+                val k = link_kind(w, e, operands[i], operands[i + 1], methods[i])?
+                val link = link_text(k, ops[i], say(w, operands[i])?, say(w, operands[i + 1])?, true) match
+                    Some(t) -> t
+                    None -> return unsupported(w, e.span, s"an ordering of values of type `${type_name(solved(w.program, operands[i].ty))}`")
+                out = if out == "" then link else s"$out /\\ $link"
+            Ok(s"($out)")
+        If(condition, yes, Some(no)) -> Ok(s"(if ${say(w, condition)?} then ${say(w, yes)?} else ${say(w, no)?})")
+        Match(subject, arms) ->
+            var cases: Buf[WhyCase] = buf()
+            for arm in arms
+                cases.push(WhyCase(one_pattern(arm.pattern), arm.guard, arm.body))
+            val x = fresh(w)
+            val subject_kind = scalar_at(w, subject.span, subject.ty)?
+            Ok(s"(let $x = ${term_said(subject_kind, say(w, subject)?)} in ${cases_said(w, kind, one_text(x), cases, 0)?})")
+        Is(value, pattern, negated) ->
+            if pattern_binds(pattern) then return unsupported(w, pattern.span, "a pattern that binds a name after `is`")
+            val value_kind = scalar_at(w, value.span, value.ty)?
+            val x = fresh(w)
+            val test = pattern_test(w, pattern, x, true)?
+            Ok(s"(let $x = ${term_said(value_kind, say(w, value)?)} in ${if negated then s"not $test" else test})")
+        Call(f, args, _) ->
+            val symbol = w.program.symbols[f]
+            if symbol.module_name == "avin" && symbol.name == "Integer.abs" && args.len() == 1 && kind is Whole(_)
+                return Ok(s"(${abs_of(say(w, args[0])?)})")
+            unsupported(w, e.span, s"a call of `${symbol.name}` in a clause")
+        Reveal(value) -> say(w, value)
+        other -> unsupported(w, e.span, construct_name(w, other, e.ty))
+
+/** A name's value, read: a machine integer is the mathematical one it stands for, and a `bool` is kept as a term, and read as a formula, in a form Why3 leaves as it
+ * is: it would put `b = True` in another place than the one it is given. */
+private name_said(s: Scalar, name: string, said: bool) -> string = s match
+    Truth -> truth(name)
+    Whole(bits) -> if said then name else math(bits, name)
+    _ -> name
+
+private truth(name: string) -> string = s"(if $name then true else false)"
+
+/** What `say` answered as the term a name is bound to. */
+private term_said(s: Scalar, text: string) -> string = if s is Truth then s"(if $text then True else False)" else text
+
+/** The start of a term binding local `i` to `text`, what `say` answered for its value. */
+private bind_said(w: *WhyWriter, i: usize, ty: &Type, text: string) -> string
+    val name = local_name(w, local_text(w, i))
+    w.locals.put(i, WhyLocal(name, false, true))
+    s"let $name = ${term_said(scalar_of(w.program, ty).unwrap_or(Nil), text)} in "
+
+private cases_said(w: *WhyWriter, kind: Scalar, values: Buf[string], cases: Buf[WhyCase], i: usize) -> Result[string, Untranslated]
+    // No case taking the value is a trap, shown unreachable where the clause is emitted.
+    if i == cases.len() then return Ok(if kind is Truth then "false" elif kind is Nil then "()" else "0")
+    val case = cases[i]
+    val test = case_test(w, case, values, true)?
+    var names: Buf[(usize, string, Option[&TExpr])] = buf()
+    for k in 0..<case.patterns.len()
+        pattern_names(w, case.patterns[k], values[k], &names)
+    var open = ""
+    for n in names
+        val name = local_name(w, local_text(w, n.0))
+        w.locals.put(n.0, WhyLocal(name, false, true))
+        val taken = n.2 match
+            Some(amount) -> s" - ${constant_of(w, amount, true)?}"
+            None -> ""
+        open = open + s"let $name = ${n.1}$taken in "
+    val body = s"($open${say(w, case.body)?})"
+    val matched = case.guard match
+        None -> test
+        Some(g) -> s"($test /\\ ($open${say(w, g)?}))"
+    if matched == "true" then return Ok(body)
+    Ok(s"(if $matched then $body else ${cases_said(w, kind, values, cases, i + 1)?})")
+
+// --- functions ----------------------------------------------------------------------------------
+
+/** Names for the parameters of `f`, and its `val` and `let`'s list of them; refused where a type is not
+ * covered. */
+private parameter_list(w: *WhyWriter, f: usize, trace: bool) -> Result[string, Untranslated]
+    val symbol = w.program.symbols[f]
+    var out = ""
+    for i in 0..<symbol.params.len()
+        // A parameter's place is its type's, as it is written.
+        val at = parameter_span(symbol, i)
+        val s = scalar_at(w, at, symbol.params[i])?
+        if s is Never then return unsupported_type(w, at, symbol.params[i])
+        val name = local_name(w, symbol.param_names[i])
+        w.params.push(name)
+        out = out + s" ($name ${if trace then traced(w, symbol.param_names[i]) else ""}: ${why_type(s)})"
+    Ok(if out == "" then " ()" else out)
+
+private parameter_span(symbol: FunctionSymbol, i: usize) -> Span
+    // A method's receiver is a parameter that is not written.
+    val (all, listed) = (symbol.params.len(), symbol.decl.params.len())
+    val skipped = if all > listed then all - listed else 0usize
+    if i >= skipped && i - skipped < symbol.decl.params.len() then symbol.decl.params[i - skipped].span else symbol.decl.name_span
+
+private result_scalar(w: *WhyWriter, f: usize) -> Result[Scalar, Untranslated]
+    val symbol = w.program.symbols[f]
+    symbol.result match
+        Some(r) ->
+            val s = scalar_at(w, symbol.decl.name_span, r)?
+            if s is Never then unsupported(w, symbol.decl.name_span, "a result of type `Nothing`") else Ok(s)
+        None -> unsupported(w, symbol.decl.name_span, "a result of no known type")
+
+/** The `val` callers see of function `f`. */
+contract_text(program: TProgram, names: *WhyNames, f: usize) -> Result[string, Untranslated]
+    var w = why_writer(program, names, f)
+    val params = parameter_list(&w, f, false)?
+    val result = result_scalar(&w, f)?
+    val contract = program.functions[f].contract
+    var out = s"  val ${why_name(program, names, f)}_contract$params : ${why_type(result)}\n"
+    for k in 0..<contract.requires.len()
+        out = out + s"    requires { [@expl:${require_explanation(k)}] ${say_clause(&w, contract.requires[k])?} }\n"
+    val facts = program.symbols[f].result match
+        Some(r) -> facts_of(program, r, "result")
+        None -> ""
+    if facts != "" then out = out + s"    ensures { $facts }\n"
+    var open = ""
+    for o in contract.olds
+        open = open + bind_said(&w, o.local, o.value.ty, say(&w, o.value)?)
+    if contract.result_local is Some(x) then w.locals.put(x, WhyLocal("result", false))
+    for c in contract.ensures
+        out = out + s"    ensures { $open${say_clause(&w, c)?} }\n"
+    Ok(out)
+
+/** A clause as a formula, its places read in the unit it was written in. */
+private say_clause(w: *WhyWriter, c: TCondition) -> Result[string, Untranslated]
+    val unit = w.unit
+    w.unit = c.unit
+    val out = say(w, c.condition)
+    w.unit = unit
+    out
+
+/** Writes the steps of a clause being checked: what its own operations need. Its value is not used,
+ * since `say` says what it means. */
+private emit_clause(w: *WhyWriter, c: TCondition) -> Result[unit, Untranslated]
+    val unit = w.unit
+    w.unit = c.unit
+    val out = emit(w, c.condition)
+    w.unit = unit
+    _ = out?
+    Ok(())
+
+/** The `let` that proves function `f`. */
+translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyFunction, Untranslated]
+    var w = why_writer(program, names, f)
+    val symbol = program.symbols[f]
+    if symbol.type_params.len() > 0 then return unsupported(&w, symbol.decl.name_span, "type parameters")
+    val params = parameter_list(&w, f, true)?
+    val result = result_scalar(&w, f)?
+    val body = program.functions[f].body match
+        Some(b) -> b
+        None -> return unsupported(&w, symbol.decl.name_span, "a declaration with no body")
+    val contract = program.functions[f].contract
+    val name = why_name(program, names, f)
+    w.lines.push(s"assert { [@expl:$WhyReadExplanation] true };")
+    var premises = ""
+    var narrowed = false
+    for i in 0..<symbol.params.len()
+        val facts = facts_of(program, symbol.params[i], w.params[i])
+        if facts == "" then continue
+        w.lines.push(s"assume { $facts };")
+        premises = premises + s"($facts) -> "
+    for c in contract.requires
+        emit_clause(&w, c)?
+        val formula = say_clause(&w, c)?
+        w.lines.push(s"assume { $formula };")
+        premises = premises + s"($formula) -> "
+        narrowed = true
+    for o in contract.olds
+        val v = atom_of(emit(&w, o.value)?) match
+            Some(v) -> v
+            None -> return unsupported(&w, o.value.span, "an `old` that yields no value")
+        bind(&w, o.local, v)
+    // The body runs inside what catches its `return`s, so every way out meets the clauses after it.
+    val outer = w.lines
+    w.lines = buf()
+    val value = emit(&w, body)?
+    val whole = closed(&w, if result is Nil && value is Atom(_) then Atom("()") else value)
+    w.lines = outer
+    val out = local_name(&w, "result")
+    val trace = traced(&w, "result")
+    val kind = why_type(result)
+    if w.returns
+        w.lines.push(s"exception Returned $kind in")
+        w.lines.push(s"let $out $trace = (try $whole with Returned r -> r end : $kind) in")
+    else w.lines.push(s"let $out $trace = ($whole : $kind) in")
+    if contract.result_local is Some(x) then w.locals.put(x, WhyLocal(out, false))
+    for c in contract.ensures
+        emit_clause(&w, c)?
+        val formula = say_clause(&w, c)?
+        val unit = w.unit
+        w.unit = c.unit
+        // Any call of the body may be why its value is not known well enough.
+        hold(&w, c.span, "ensure", s"`${c.text}` holds of the result, the ensure of `${symbol.name}`", formula, known_within(&w, body.span))
+        w.unit = unit
+    val steps = closed(&w, Atom(out))
+    val text = s"  let ${name}_proof$params : $kind =${steps[1..<steps.bytes.len - 1]}\n"
+    val contradiction = if !narrowed then "" else s"  goal ${name}_contradiction : ${if symbol.params.len() == 0 then "" else s"forall${parameter_binders(params)}. "}${premises}false\n"
+    Ok(WhyFunction(f, name + "_proof", text, w.conditions, w.shown, w.calls, contradiction))
+
+/** A `let`'s list of parameters as the binders of a `forall`. */
+private parameter_binders(params: string) -> string
+    val listed = params.replace_all("(", "").replace_all(")", ",")
+    listed[..<listed.bytes.len - 1]

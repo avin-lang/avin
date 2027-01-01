@@ -1,0 +1,628 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Source
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.cpu_count
+import sysl.env.get
+import sysl.fs.{IoError, exists, is_dir, make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.Output
+import sysl.text.parse_int
+
+// `avin prove`: the functions of a program proved against their contracts.
+//
+// The functions asked for are translated to WhyML (`why_translate.sysl`), and so is every function they
+// call, since a proof takes a call at its contract's word: the word is proved in the same run, or the
+// report says that it was not. Each module's functions become one WhyML file, and each function is one
+// run of Why3 for each prover still needed, as many at once as `--jobs` says.
+//
+// The report claims only what an answer shows. A function is proved when Why3 read it, every goal of it
+// was answered `Valid`, and its preconditions do not contradict each other; the exit status is 0 only
+// where every function in the report is proved and rests on no contract that is not.
+
+const ProveUsage: string = "usage: avin prove [<program>] [<file> | <name> | <pattern>]... [--prover <names>] [--timeout <seconds>] [--jobs <n>] [--why3 <path>] [--emit <dir>] [<features>]"
+
+private const ProveDone: int = 0
+private const ProveFailed: int = 1
+private const ProveNotStarted: int = 2
+
+/** How long each prover is given to find that preconditions contradict each other. */
+private const ContradictionSeconds: int = 1
+
+private struct ProveOptions
+    /** Every argument that is not a flag, in order. */
+    given: Buf[string]
+    provers: Buf[string]
+    timeout: int
+    jobs: int
+    why3: Option[string]
+    emit: Option[string]
+    flags: FeatureFlags
+
+private prove_options(args: []const string) -> Option[ProveOptions]
+    var o = ProveOptions(buf(), buf(), 5, int(cpu_count()), None, None, FeatureFlags(false, false, false, buf()))
+    var i = 2usize
+    while i < args.len
+        val a = args[i]
+        val took = feature_flag(args, i, &o.flags)
+        if took > 0
+            i += took
+            continue
+        if !a.starts_with("-")
+            if a != "" then o.given.push(a)
+            i += 1
+            continue
+        if i + 1 >= args.len then return None
+        val value = args[i + 1]
+        if a == "--prover"
+            for p in value.split(",")
+                if p.trim() != "" then o.provers.push(p.trim())
+            if o.provers.len() == 0 then return None
+        elif a == "--timeout" || a == "--jobs"
+            val n = parse_int(value).unwrap_or(0)
+            if n < 1 then return None
+            if a == "--timeout" then o.timeout = n else o.jobs = n
+        elif a == "--why3" && o.why3 is None && value != "" then o.why3 = Some(value)
+        elif a == "--emit" && o.emit is None && value != "" then o.emit = Some(value)
+        else return None
+        i += 2
+    Some(o)
+
+/** `avin prove`. */
+prove_command(here: string, args: []const string, tc: Option[Toolchain], say: string -> unit, note: string -> unit) -> int
+    val options = prove_options(args) match
+        Some(o) -> o
+        None ->
+            note(ProveUsage)
+            return ProveNotStarted
+    val toolchain = tc match
+        Some(t) -> t
+        None ->
+            note(NoToolchain)
+            return ProveNotStarted
+    if library_version_error(toolchain) is Some(message)
+        note(message)
+        return ProveNotStarted
+    // The program is the first argument that names a file or directory; an argument that names nothing
+    // on disk names declarations.
+    var at: Option[string] = None
+    var places: Buf[string] = buf()
+    var names: Buf[string] = buf()
+    for g in options.given
+        if exists(g)
+            if at is None then at = Some(g)
+            places.push(g)
+        else names.push(g)
+    val at_path = at.unwrap_or(here)
+    if holds_nothing(at_path)
+        note(no_program_at(at_path))
+        return ProveNotStarted
+    val program = load_program_with(at_path, default_fetching(), options.flags.choice(true), None, false) match
+        Ok(p) -> p
+        Err(message) ->
+            note(message.trim_end())
+            return ProveNotStarted
+    val scopes = proof_scopes(places, program) match
+        Ok(s) -> s
+        Err(message) ->
+            note(message)
+            return ProveNotStarted
+    val why3 = find_why3(options.why3, options.provers) match
+        Ok(w) -> w
+        Err(message) ->
+            note(message)
+            return ProveNotStarted
+    val files = program_sources(program)
+    val checked = check_typed(toolchain, files) match
+        Ok(c) -> c
+        Err(diagnostics) ->
+            note(diagnostics.trim_end())
+            return ProveNotStarted
+    val asked = asked_functions(checked.program, unit -> owned_file(checked, files, unit), scopes, names) match
+        Ok(a) -> a
+        Err(message) ->
+            note(message)
+            return ProveNotStarted
+    if asked.len() == 0
+        note("avin: there is no function here to prove")
+        return ProveNotStarted
+    var proofs = translated_functions(checked.program, asked)
+    val dir = options.emit match
+        Some(d) -> d
+        None -> make_temp_dir("avin-prove") match
+            Ok(d) -> d
+            Err(e) ->
+                note(s"avin: ${e.to_string()}")
+                return ProveNotStarted
+    defer drop_scratch(options.emit is None, dir)
+    write_modules(checked.program, &proofs, dir) match
+        Ok(_) -> ()
+        Err(message) ->
+            note(message)
+            return ProveNotStarted
+    run_provers(why3, &proofs, options.timeout, options.jobs)
+    val (report, code) = proof_report(checked.program, proofs, options.timeout, program.root)
+    say(report)
+    code
+
+private drop_scratch(made: bool, dir: string)
+    if made then _ = remove_dir_all(dir)
+
+/** The name of the program's own file that unit `unit` was read from, or `None` for the library's and
+ * a dependency's. */
+private owned_file(checked: CheckedProgram, files: Buf[ProgramFile], unit: usize) -> Option[string]
+    if unit < checked.library || unit - checked.library >= files.len() then return None
+    val f = files[unit - checked.library]
+    if f.dependency || !exists(f.src.name) then None else Some(absolute_path(f.src.name))
+
+/** The files and directories the paths named select, absolute; none where the whole program is meant. */
+private proof_scopes(places: Buf[string], program: LoadedProgram) -> Result[Buf[string], string]
+    var out: Buf[string] = buf()
+    val root = absolute_path(program.root)
+    for p in places
+        val full = absolute_path(p)
+        if full == root then continue
+        var held = false
+        for f in program.files
+            val file = absolute_path(f.src.name)
+            if !f.dependency && (file == full || is_dir(full) && file.starts_with(full + "/")) then held = true
+        if !held then return Err(s"avin: $p holds no source file of the program at ${program.root}")
+        out.push(full)
+    Ok(out)
+
+// --- what is proved -----------------------------------------------------------------------------
+
+/** What is known of a function when the run ends. */
+enum ProofState
+    /** Nothing has answered for it yet, or something it needs to show was not shown. */
+    Open
+    Shown
+    /** It uses what the translation does not cover. */
+    NotCovered(why: Untranslated)
+    /** A binding: its contract is taken as written. */
+    Trusted
+    /** Why3 could not be run on it, or did not read it. */
+    Unanswered(why: string)
+    /** Its preconditions cannot all hold. */
+    Contradictory
+
+/** One goal Why3 made of a function: the condition it is of, by the key, and what each prover tried
+ * answered, in order. */
+struct ProofGoal
+    key: string
+    shown: bool
+    said: Buf[(string, Verdict)]
+    example: Buf[(int, string)]
+    example_from: string
+
+/** A function being proved. */
+struct FunctionProof
+    symbol: usize
+    /** What the report calls it. */
+    label: string
+    /** Whether it was asked for, rather than called by one that was. */
+    asked: bool
+    why: Option[WhyFunction]
+    state: ProofState
+    goals: Buf[ProofGoal]
+    file: string
+    module_name: string
+
+/** The functions of the program's own files that `scopes` and `names` select, with what the report
+ * calls each: every function, method and module-level value with no name given, and a test only by
+ * name. `file_of` names a unit's file, where it is one of the program's own. */
+private asked_functions(program: TProgram, file_of: &Fn(usize) -> Option[string], scopes: Buf[string], names: Buf[string]) -> Result[Buf[(usize, string)], string]
+    var out: Buf[(usize, string)] = buf()
+    var found: Buf[bool] = buf()
+    for _ in names
+        found.push(false)
+    var values: Map[usize, string] = map()
+    for g in program.globals
+        values.put(g.init, g.name)
+    // The functions that enter and test a ranged type are the compiler's own.
+    var made: Map[usize, bool] = map()
+    for list in [program.narrow_entries, program.narrow_tests]
+        for f in list
+            if f is Some(x) then made.put(x, true)
+    for f in 0..<program.symbols.len()
+        val s = program.symbols[f]
+        if made.get(f) is Some(_) || s.lambda || s.root is Some(_) || s.default_param is Some(_) then continue
+        val file = file_of(s.unit) match
+            Some(n) -> n
+            None -> continue
+        if values.get(f) is None && !is_written(program, f) then continue
+        var inside = scopes.len() == 0
+        for scope in scopes
+            if file == scope || file.starts_with(scope + "/") then inside = true
+        if !inside then continue
+        val label = values.get(f).unwrap_or(function_label(program, f))
+        var tests = false
+        for a in s.decl.annotations
+            if a.name == "test" then tests = true
+        var chosen = names.len() == 0 && !tests
+        for k in 0..<names.len()
+            if name_selects(names[k], s.module_name, label, s.name)
+                found[k] = true
+                chosen = true
+        if chosen then out.push((f, label))
+    for k in 0..<names.len()
+        if !found[k] then return Err(s"avin: no declaration here is named `${names[k]}`, and no file or directory is")
+    Ok(out)
+
+/** Whether function `f` is one the program writes, rather than a member the compiler makes for a type,
+ * which is placed at the type. A predicate type's rule is written, and placed there too. */
+private is_written(program: TProgram, f: usize) -> bool
+    val s = program.symbols[f]
+    if s.constructor || s.name.ends_with(".where") then return true
+    val named = collapsed_text(program.sources[s.unit], s.decl.name_span).replace_all("`", "")
+    s.decl.name == named
+
+/** A function as its declaring type names it: `Account.deposit`. */
+function_label(program: TProgram, f: usize) -> string
+    val s = program.symbols[f]
+    val own = s.owner_class match
+        Some(k) -> if s.constructor then return program.classes[k].name else program.classes[k].name + "."
+        None -> s.receiver match
+            Some(t) -> type_name(t) + "."
+            None -> ""
+    own + s.name + s.overload
+
+/** Whether `pattern`, in which `*` stands for any text, is the name of a declaration: its own, the one
+ * its type gives it, or either after its module's. */
+name_selects(pattern: string, module_name: string, label: string, name: string) -> bool
+    for n in [name, label, module_name + "." + label, module_name + "." + name]
+        if glob_matches(pattern.bytes, 0, n.bytes, 0) then return true
+    false
+
+/** The functions asked for, and every function their proofs rest on, translated. */
+translated_functions(program: TProgram, asked: Buf[(usize, string)]) -> Buf[FunctionProof]
+    var names = why_names()
+    var out: Buf[FunctionProof] = buf()
+    var held: Map[usize, bool] = map()
+    for a in asked
+        if held.get(a.0) is Some(_) then continue
+        held.put(a.0, true)
+        out.push(begun(program, &names, a.0, a.1, true))
+    var i = 0usize
+    while i < out.len()
+        if out[i].why is Some(w)
+            for c in w.calls
+                if held.get(c.callee) is Some(_) then continue
+                held.put(c.callee, true)
+                out.push(begun(program, &names, c.callee, function_label(program, c.callee), false))
+        i += 1
+    out
+
+private begun(program: TProgram, names: *WhyNames, f: usize, label: string, asked: bool) -> FunctionProof
+    val module_name = program.symbols[f].module_name
+    val at = FunctionProof(f, label, asked, None, Open, buf(), "", module_name)
+    if program.functions[f].body is None && program.symbols[f].intrinsic is None then return at.in_state(Trusted)
+    translate_function(program, names, f) match
+        Ok(w) -> FunctionProof(f, label, asked, Some(w), Open, buf(), "", module_name)
+        Err(u) -> at.in_state(NotCovered(u))
+
+impl FunctionProof
+    private in_state(self, state: ProofState) -> FunctionProof = FunctionProof(self.symbol, self.label, self.asked, self.why, state, self.goals, self.file, self.module_name)
+
+/** Writes the functions translated into `dir`, a file for each module, and records which. */
+private write_modules(program: TProgram, proofs: *Buf[FunctionProof], dir: string) -> Result[unit, string]
+    make_dir_all(dir).map_err(e -> s"avin: $dir: ${e.to_string()}")?
+    var done: Map[string, bool] = map()
+    for i in 0..<proofs.len()
+        val module_name = proofs[i].module_name
+        if proofs[i].why is None || done.get(module_name) is Some(_) then continue
+        done.put(module_name, true)
+        val file = dir + "/" + module_file(module_name)
+        write_text(file, module_text(program, *proofs, module_name)).map_err(e -> s"avin: $file: ${e.to_string()}")?
+        for k in 0..<proofs.len()
+            if proofs[k].module_name == module_name then proofs[k].file = file
+    Ok(())
+
+private module_file(module_name: string) -> string = (if module_name == "" || module_name.starts_with("<") then "program" else module_name) + ".mlw"
+
+/** The name of the WhyML module for `module_name`. */
+private why_module(module_name: string) -> string = "Module_" + why_word(if module_name == "" || module_name.starts_with("<") then "program" else module_name)
+
+/** The WhyML for the functions of one module: the contracts they call, then a proof for each. */
+module_text(program: TProgram, proofs: Buf[FunctionProof], module_name: string) -> string
+    var names = why_names()
+    // The proofs were written with these names.
+    for p in proofs
+        if p.why is Some(w)
+            for c in w.calls
+                names.of.put(c.callee, c.name)
+    var contracts = ""
+    var texts = ""
+    var held: Map[usize, bool] = map()
+    for p in proofs
+        if p.module_name != module_name then continue
+        if p.why is Some(w)
+            texts = texts + "\n" + w.text
+            if w.contradiction != "" then texts = texts + "\n  (* proved only where the clauses above cannot all hold *)\n" + w.contradiction
+            for c in w.calls
+                if held.get(c.callee) is Some(_) then continue
+                held.put(c.callee, true)
+                // A call is translated only where its contract is.
+                if contract_text(program, &names, c.callee) is Ok(t) then contracts = contracts + "\n" + t
+    // A theory none of it uses only gives a prover more to look through.
+    WhyPrelude + s"\nmodule ${why_module(module_name)}\n  use int.Int\n  use bool.Bool\n  use ref.Ref\n${if (contracts + texts).contains("(power ") then "  use int.Power\n" else ""}  use int.ComputerDivision as C\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n  use Avin\n" + contracts + texts + "end\n"
+
+// --- running ------------------------------------------------------------------------------------
+
+/** Tries each prover in turn on the functions still open, then asks for examples of what stayed
+ * unproved and looks for contradictory preconditions. */
+private run_provers(why3: Why3, proofs: *Buf[FunctionProof], timeout: int, jobs: int)
+    for prover in why3.provers
+        var which: Buf[usize] = buf()
+        for i in 0..<proofs.len()
+            if proofs[i].state is Open && proofs[i].why is Some(_) then which.push(i)
+        val ran = run_on(why3, *proofs, which, prover, false, timeout, jobs)
+        for k in 0..<which.len()
+            proofs[which[k]] = with_answers(proofs[which[k]], prover.name, ran[k])
+    for prover in why3.provers
+        // Alt-Ergo never says that a goal is false, only that it cannot tell, so no model of its is an
+        // example; and looking for one it runs far past the time it is given.
+        if !prover.examples || prover.name == "Alt-Ergo" then continue
+        var which: Buf[usize] = buf()
+        for i in 0..<proofs.len()
+            if proofs[i].state is Open && lacks_example(proofs[i]) then which.push(i)
+        val ran = run_on(why3, *proofs, which, prover, true, timeout, jobs)
+        for k in 0..<which.len()
+            proofs[which[k]] = with_examples(proofs[which[k]], prover.name, ran[k])
+    for prover in why3.provers
+        var which: Buf[usize] = buf()
+        var commands: Buf[Buf[string]] = buf()
+        for i in 0..<proofs.len()
+            if proofs[i].state is Shown && proofs[i].why is Some(w)
+                if w.contradiction == "" then continue
+                which.push(i)
+                commands.push(why3_arguments(proofs[i].file, why_module(proofs[i].module_name), one_text_of(w.name[..<w.name.bytes.len - "_proof".bytes.len] + "_contradiction"), prover, false, ContradictionSeconds))
+        val ran = run_at_once(why3.program, commands, jobs, false)
+        for k in 0..<which.len()
+            val answers = answers_of(ran[k]) match
+                Ok(a) -> a
+                Err(_) -> continue
+            for a in answers
+                if a.verdict is Proved then proofs[which[k]].state = Contradictory
+
+private one_text_of(t: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    out.push(t)
+    out
+
+private run_on(why3: Why3, proofs: Buf[FunctionProof], which: Buf[usize], prover: WhyProver, examples: bool, timeout: int, jobs: int) -> Buf[Result[Buf[GoalAnswer], string]]
+    var commands: Buf[Buf[string]] = buf()
+    for i in which
+        commands.push(why3_arguments(proofs[i].file, why_module(proofs[i].module_name), one_text_of(proofs[i].why.unwrap().name + "'vc"), prover, examples, timeout))
+    var out: Buf[Result[Buf[GoalAnswer], string]] = buf()
+    for ran in run_at_once(why3.program, commands, jobs, false)
+        out.push(answers_of(ran))
+    out
+
+private answers_of(ran: Option[Result[Output, IoError]]) -> Result[Buf[GoalAnswer], string] = ran match
+    Some(Ok(o)) -> goal_answers(o)
+    Some(Err(e)) -> Err(s"Why3 could not be run: ${e.to_string()}")
+    None -> Err("Why3 was not run")
+
+/** `p` with what one prover answered. The goals are those Why3 makes of the function, the same and in
+ * the same order on every run, so an answer that does not line up with the first run's is refused. */
+with_answers(p: FunctionProof, prover: string, answers: Result[Buf[GoalAnswer], string]) -> FunctionProof
+    val said = answers match
+        Ok(a) -> a
+        Err(why) -> return p.in_state(Unanswered(why))
+    val first = p.goals.len() == 0
+    if said.len() == 0 || !first && said.len() != p.goals.len() then return p.in_state(Unanswered("it did not answer for every goal"))
+    var goals: Buf[ProofGoal] = buf()
+    var read = false
+    var shown = true
+    for i in 0..<said.len()
+        val a = said[i]
+        if !first && p.goals[i].key != a.key then return p.in_state(Unanswered("it did not answer for the same goals twice"))
+        var g = if first then ProofGoal(a.key, false, buf(), buf(), "") else p.goals[i]
+        if a.key.ends_with(" " + WhyReadExplanation) then read = true
+        g.said.push((prover, a.verdict))
+        if a.verdict is Proved then g.shown = true
+        if !g.shown then shown = false
+        goals.push(g)
+    if !read then return p.in_state(Unanswered("it did not read the whole function"))
+    FunctionProof(p.symbol, p.label, p.asked, p.why, if shown then Shown else Open, goals, p.file, p.module_name)
+
+private lacks_example(p: FunctionProof) -> bool
+    for g in p.goals
+        if !g.shown && g.example.len() == 0 then return true
+    false
+
+private with_examples(p: FunctionProof, prover: string, answers: Result[Buf[GoalAnswer], string]) -> FunctionProof
+    val said = answers match
+        Ok(a) -> a
+        Err(_) -> return p
+    if said.len() != p.goals.len() then return p
+    var goals: Buf[ProofGoal] = buf()
+    for i in 0..<said.len()
+        var g = p.goals[i]
+        if g.key == said[i].key && !g.shown && g.example.len() == 0 && said[i].example.len() > 0
+            g.example = said[i].example
+            g.example_from = prover
+        goals.push(g)
+    FunctionProof(p.symbol, p.label, p.asked, p.why, p.state, goals, p.file, p.module_name)
+
+// --- the report ---------------------------------------------------------------------------------
+
+/** The report of a run, and its exit status. */
+proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: string) -> (string, int)
+    var out = ""
+    var (proved, failed, late, uncovered, trusted, looping) = (0, 0, 0, 0, 0, 0)
+    var code = ProveDone
+    for p in proofs
+        val assumed = assumptions(proofs, p)
+        if assumed != "" then code = ProveFailed
+        val loops = calls_itself(proofs, p)
+        if loops then looping += 1
+        val within = if loops then "" else calls_looping(proofs, p)
+        val name = if p.asked then p.label else s"${p.label} (called)"
+        val ending = (if assumed == "" then "" else ", assuming " + assumed) + (if loops then "; termination not proved: it calls itself and has no variant" elif within != "" then s"; termination not proved: it calls `$within`, which has no variant" else "")
+        val total = p.why match
+            Some(w) -> int(w.conditions.len())
+            None -> 0
+        p.state match
+            Shown ->
+                proved += total
+                out = out + s"$name: proved, ${counted(total, "condition")}$ending\n"
+            NotCovered(u) ->
+                uncovered += 1
+                code = ProveFailed
+                val src = program.sources[u.unit]
+                out = out + s"$name: not supported: ${u.what}, at ${shown_file(src.name, root)}:${src.locate(u.span.start)}\n"
+            Trusted ->
+                trusted += 1
+                out = out + s"$name: trusted: a binding, whose contract is taken as written\n"
+            Unanswered(why) ->
+                failed += total
+                code = ProveFailed
+                out = out + s"$name: not proved: Why3 gave no answer: ${why.trim()}\n"
+            Contradictory ->
+                failed += total
+                code = ProveFailed
+                out = out + s"$name: not proved: its `require` clauses cannot all hold, so nothing was shown of it\n"
+            Open ->
+                code = ProveFailed
+                val w = p.why.unwrap()
+                val open = open_conditions(p, w)
+                var details = ""
+                var timed = 0
+                for o in open
+                    if o.late then timed += 1
+                    details = details + condition_report(program, p, w, o, timeout, root)
+                failed += int(open.len()) - timed
+                late += timed
+                // A goal that is no condition's is counted apart, so the two never make a negative.
+                val whole = if total > int(open.len()) then total else int(open.len())
+                proved += whole - int(open.len())
+                out = out + s"$name: not proved, ${int(open.len())} of ${counted(whole, "condition")}$ending\n" + details
+    out = out + s"${counted(proved, "condition")} proved, $failed not proved, $late timed out"
+    if uncovered > 0 then out = out + s"; ${counted(uncovered, "declaration")} not supported"
+    if trusted > 0 then out = out + s"; ${counted(trusted, "binding")} trusted"
+    if looping > 0 then out = out + s"; ${counted(looping, "recursive function")} without a variant"
+    (out, code)
+
+private counted(n: int, what: string) -> string = if n == 1 then s"1 $what" else s"$n ${what}s"
+
+/** The contracts that the proof of `p` takes at their word and this run did not prove, in words. */
+private assumptions(proofs: Buf[FunctionProof], p: FunctionProof) -> string
+    var said: Buf[string] = buf()
+    val w = p.why match
+        Some(w) -> w
+        None -> return ""
+    for q in proofs
+        if q.symbol == p.symbol then continue
+        var called = false
+        for c in w.calls
+            if c.callee == q.symbol then called = true
+        if !called then continue
+        q.state match
+            Shown | Trusted -> ()
+            NotCovered(_) -> said.push(s"the contract of `${q.label}`, which is not supported")
+            _ -> said.push(s"the contract of `${q.label}`, which is not proved")
+    spoken_list(said)
+
+/** Whether a call `p` makes can come back to it. */
+private calls_itself(proofs: Buf[FunctionProof], p: FunctionProof) -> bool
+    for f in reached(proofs, p)
+        if f == p.symbol then return true
+    false
+
+/** The first function `p` reaches by its calls that calls itself, or "". */
+private calls_looping(proofs: Buf[FunctionProof], p: FunctionProof) -> string
+    for f in reached(proofs, p)
+        for q in proofs
+            if q.symbol == f && calls_itself(proofs, q) then return q.label
+    ""
+
+/** Every function the calls of `p` lead to, `p` too where one leads back. */
+private reached(proofs: Buf[FunctionProof], p: FunctionProof) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    var at: Map[usize, usize] = map()
+    for i in 0..<proofs.len()
+        at.put(proofs[i].symbol, i)
+    var seen: Map[usize, bool] = map()
+    var todo: Buf[usize] = buf()
+    todo.push(p.symbol)
+    while todo.pop() is Some(f)
+        val i = at.get(f) match
+            Some(i) -> i
+            None -> continue
+        if proofs[i].why is Some(w)
+            for c in w.calls
+                if seen.get(c.callee) is Some(_) then continue
+                seen.put(c.callee, true)
+                out.push(c.callee)
+                todo.push(c.callee)
+    out
+
+/** A condition not proved: which, or `None` for a goal that is no condition's; whether every prover ran
+ * out of time on it; and the goal that says so. */
+private struct OpenCondition
+    condition: Option[ProofCondition]
+    late: bool
+    goal: ProofGoal
+
+private open_conditions(p: FunctionProof, w: WhyFunction) -> Buf[OpenCondition]
+    var out: Buf[OpenCondition] = buf()
+    for g in p.goals
+        if g.shown then continue
+        var late = true
+        for s in g.said
+            if !(s.1 is OutOfTime) then late = false
+        // A condition met on several paths is one line of the report, with the first path that fails.
+        var seen = false
+        for i in 0..<out.len()
+            if out[i].goal.key == g.key
+                seen = true
+                out[i].late = out[i].late && late
+                if out[i].goal.example.len() == 0 && g.example.len() > 0 then out[i].goal = g
+        if seen then continue
+        var of: Option[ProofCondition] = None
+        for c in w.conditions
+            if c.key == g.key then of = Some(c)
+        out.push(OpenCondition(of, late, g))
+    out
+
+private condition_report(program: TProgram, p: FunctionProof, w: WhyFunction, o: OpenCondition, timeout: int, root: string) -> string
+    var out = o.condition match
+        Some(c) ->
+            val src = program.sources[c.unit]
+            var text = s"${shown_file(src.name, root)}:${src.locate(c.span.start)}: cannot prove that ${c.said}\n"
+            for k in c.known
+                text = text + s"  $k\n"
+            text
+        None -> s"${p.label}: cannot prove a goal of Why3's own, ${o.goal.key}\n"
+    val example = example_text(w, o.goal.example)
+    if example != "" then out = out + s"  for example: $example\n"
+    out + s"  (${tried(o.goal, timeout)}${if example == "" then "" else s"; ${o.goal.example_from} gave the example"})\n"
+
+/** What the provers said of a goal: `Z3: unknown, Alt-Ergo: timed out after 5 s`. */
+private tried(g: ProofGoal, timeout: int) -> string
+    var out = ""
+    for s in g.said
+        out = out + (if out == "" then "" else ", ") + s.0 + (if s.1 is OutOfTime then s": timed out after $timeout s" else ": unknown")
+    out
+
+/** An example's values in the order the function names them; of a name with several, the last. */
+example_text(w: WhyFunction, example: Buf[(int, string)]) -> string
+    var names: Buf[string] = buf()
+    var values: Buf[string] = buf()
+    for i in 0..<w.shown.len()
+        for e in example
+            if e.0 != int(i) then continue
+            var at: Option[usize] = None
+            for k in 0..<names.len()
+                if names[k] == w.shown[i] then at = Some(k)
+            at match
+                Some(k) -> values[k] = e.1
+                None ->
+                    names.push(w.shown[i])
+                    values.push(e.1)
+    var out = ""
+    for k in 0..<names.len()
+        out = out + (if out == "" then "" else ", ") + s"${names[k]} = ${values[k]}"
+    out
