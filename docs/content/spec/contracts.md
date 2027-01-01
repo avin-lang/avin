@@ -222,7 +222,8 @@ it, and the postconditions of the calling function are something left to do. So 
 an `ensure` clause does not loop its self calls**: each call checks its own postconditions with its
 own parameters and its own `old` values, which a loop would overwrite. `@tailrec` on such a function
 is an error naming the clause. Preconditions do not stop a loop, since they are checked at the start
-of every pass. The usual shape keeps the loop in a local function and the guarantee on the function
+of every pass, and nor does a [`variant`](/spec/verification/#recursion), which is checked before the
+call. The usual shape keeps the loop in a local function and the guarantee on the function
 that calls it:
 
 ```avin run
