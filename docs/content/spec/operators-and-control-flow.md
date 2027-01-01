@@ -898,6 +898,9 @@ so every `break` value and the `else` must agree.
 body's scope has ended. A `do` that starts a line always opens this form; the `do` of a one-line
 `while` body follows its header, so the two never meet.
 
+A loop of any kind may state what holds before each of its tests and why it stops, in `invariant` and
+`variant` [clauses](/spec/verification/#loops) at the head of its body.
+
 ## match
 
 `subject match` is followed by indented `pattern -> body` arms and an optional `else`. It is an

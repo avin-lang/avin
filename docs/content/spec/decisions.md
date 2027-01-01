@@ -17231,6 +17231,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   proved and a trusted binding are noted and leave the exit status alone.**
   WHY: a model from a prover that gave up may satisfy the condition; partial correctness and the
   trust in bindings are what the design says a proof rests on. ALTERNATIVES: show every model.
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a value made of others is a term of logic in running code and in clauses alike, its integers
+  mathematical ones known to lie within their types; each instance of a tuple or data type is an
+  algebraic type of its own.**
+  WHY: one meaning for both, and `Some(a + 1)` can be said in a clause. ALTERNATIVES: machine integers
+  inside values (a clause could not build one).
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **what a quantifier, or the function given to `forall`, `exists`, `map` or `filter`, does must be shown
+  not to trap for every element of the domain.**
+  WHY: a clause's meaning does not hang on where a run stops. ALTERNATIVES: only for the elements before
+  the one that decides (`for all i in 0..n: i < n and xs(i) > 0` would then need less, and each condition
+  would carry a second quantifier).
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#trust)):
+  **that a vector would pass 2147483647 elements is no condition; it is left unshown, as running out of
+  memory is.**
+  WHY: nearly every function that builds a vector would need a clause about its length. ALTERNATIVES: a
+  condition at each `:+`, `++` and `map`. Review with the user: a length that overflows is a trap a
+  proof does not rule out.
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a data type with an `invariant`, or with an `Eq` or `Hash` of its own, is not covered.**
+  WHY: its equality is not that of its parts, and its invariant is a condition at every value made.
+  ALTERNATIVES: cover the type and refuse only `==` (`contains` and `distinct` use it unseen).
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a proved function's line names every contract not proved that its proof rests on, through the
+  functions it calls too.**
+  WHY: "proved" with no remark must mean that nothing under it is open. ALTERNATIVES: direct calls only.
 - Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#finding-why3)):
   **Why3 (1.7 or later) is a separate program found through `--why3`, `AVIN_WHY3`, then `PATH`; its
   provers are Why3's configured ones, tried CVC5, Z3, Alt-Ergo; nothing of Why3 is linked or shipped;
@@ -23011,6 +23037,42 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (6) **An array of a type with an invariant keeps objects, and an array of any other holds words**, where an element a race
   reads before it is written is a zero, as a number's is, and not a trap. ALTERNATIVE: objects in every array,
   which would keep the trap and lose what the words gain there.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **a loop's failed clause reports as a contract's
+  does**: ``loop invariant failed: `i < n`; `i` was 2, `n` was 2``, or the clause's message, and for a variant the
+  values of its measure, ``variant failed: `(a, b)` was 4, 0 and is now 4, 3``. WHY: one form for every contract, and the
+  values are what says which way it failed. ALTERNATIVE: the clause's text alone, as the chapter's table had it.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **`old(e)` in a loop's clause is evaluated on entry
+  to the function declared around the loop, a lambda not being one, and `e` may name nothing the body declares.** WHY: a
+  lambda takes no contract, and an argument passed by name or a `lazy val` is run as one without looking like one, so
+  a loop moved into it keeps its meaning. A name the body declares is an error even where a parameter or a field has the
+  same name, since the clause around it means the local. A loop in a class body or a module-level value has no entry and no `old`.
+  ALTERNATIVES: entry to the lambda (two meanings that differ by a compiler's choice); the outer value of a hidden
+  name (silently another variable).
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **after the last pass of `a..b` the variable
+  reads `b + 1`, and traps with a message of its own where `b` is its type's largest value.** WHY: the invariant of `a..b`
+  is that of `a..<b + 1`, so a clause reads the same over either. ALTERNATIVES: `b` (the clause would have to hold
+  twice for one value); not checking the last time at the edge (the one check the code after the loop rests on).
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **after the last pass of a range with a step the
+  variable reads the limit, or one past it in the step's direction where the range includes it.** WHY: the end is then known from
+  the range as written, whether or not the steps land on it. ALTERNATIVE: the next value the step would take, which
+  may overflow and which a reader must work out.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **where a range starts past its end, the
+  invariants that name its variable are not checked.** WHY: no value of the variable makes `a <= i <= b` true there, and the loop
+  does nothing. The other invariants are checked as ever. ALTERNATIVE: the range's end, which fails a right clause over an empty range.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **a `do … while` checks its invariants before its
+  first pass and once at each test.** WHY: `continue` goes to the test, so that is where a pass ends. ALTERNATIVE: again at
+  the head of each later pass, where nothing has changed but what the condition did.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **the clauses of a `for` with several generators
+  belong to the innermost loop, outside its guards.** WHY: they stand at the head of the body that loop runs, and a `break` there
+  leaves that loop. ALTERNATIVE: every loop, whose outer ones would read a variable that has no value.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **a `variant` on a `for` and a second `variant` on a
+  loop are errors**, the second naming the tuple to write. WHY: the first says nothing a `for` does not, and two measures
+  with no order between them prove nothing. ALTERNATIVE: two variants taken as a tuple in the order written.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **an invariant naming a collection's element is
+  pointed at `xs.indices` only where `xs` has them, and otherwise at a count of the passes.** WHY: a hint is followed as written.
+- **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **at the head of a loop's body, `variant append 3`, a
+  name and one argument after the word, is an infix call and not a clause.** WHY: a measure is never two words side by side, so
+  a collection of that name keeps its infix calls. ALTERNATIVE: a clause, which breaks such a program for no gain.
 - **Proposed** (branch `nested-tuple-match`; [compiler](/compiler/)): **an object held only by objects kept as their
   fields is kept as its fields too, and a tuple a call answers with is taken apart as words where scalar replacement
   finds that the caller only reads its parts.** The choices:
@@ -23030,6 +23092,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   override adds no `require`, a ghost one included.** WHY: a proof rests on it as on any other, so a
   caller that proved the member's preconditions must have proved the override's. ALTERNATIVES: let an
   override add a ghost `require`, which would make a proof through the member false.
+- **Proposed** (branch `recursion-variant`; [recursion](/spec/verification/#recursion)): **which calls a function's `variant` is
+  checked at, and against what.** The choices:
+  (1) **The caller's variant is measured as it is entered, after its preconditions, and kept.** WHY: a measure may read a
+  field the body changes. ALTERNATIVE: measuring it at each call, which costs nothing on entry and compares the wrong value.
+  (2) **Each part of a variant is a function of its own that takes what the function takes.** WHY: it is measured in one
+  place for generic, local and inherited functions alike. ALTERNATIVE: writing the measure out at each call.
+  (3) **Around a cycle of calls that name what they run, a variant on one function requires one on each.** WHY: a cycle
+  checked in part says it stops and does not show it. ALTERNATIVE: checking only the calls between functions that have one.
+  Constructors and defaults can declare none and are passed over, so those calls are not checked.
+  (4) **A call that chooses its method at run time is taken to run any override**, and is checked if one of them can come
+  back. A cycle found only through such calls asks no function for a variant, since an unrelated override would then make a
+  correct function an error. ALTERNATIVE: following only the member named, which misses a recursion.
+  (5) **An override takes the variant of the member it overrides and declares none**, as with preconditions. WHY: a call
+  through the member measures what the member says. ALTERNATIVE: a variant per override, chosen through the method table.
+  (6) **Passing such a function by its name, where it can come back, is an error naming the lambda to write.** WHY: a call
+  of a function value has nothing to check against. ALTERNATIVE: leaving those calls unchecked.
+  (7) **Calls in a function's own `require` and `variant` are not checked**: they run before its variant is known.
 
 ## Open
 

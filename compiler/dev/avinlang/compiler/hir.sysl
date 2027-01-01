@@ -75,6 +75,10 @@ enum TExprKind
      * constructor that made it. Yields unit. `checks` are the functions of the clauses it may check. An
      * instance whose receiver has no invariant checks nothing. */
     CheckInvariant(receiver: &TExpr, left: string, checks: Buf[usize])
+    /** Before a call of `function` that can come back to the function making it: the callee's variant
+     * over the call's arguments, its `parts`, is never negative and smaller than the caller's, which
+     * the locals in `last` hold from entry. It traps where it is not, and has no value. */
+    CheckVariant(function: usize, measure: TMeasure)
     /** The value of a module-level `val` or `var`, or an object, by its index in `TProgram.globals`. */
     Global(index: usize)
     /** The value of a module-level `lazy val`: `initialize`, the call of its initializer, runs on
@@ -153,8 +157,9 @@ enum TExprKind
      * where the link is a built-in comparison. */
     Compare(operands: Buf[&TExpr], ops: Buf[CompareOp], methods: Buf[Option[LinkMethod]])
     If(condition: &TExpr, yes: &TExpr, no: Option[&TExpr])
-    /** A loop, numbered within its function so `Break` and `Continue` can name it. */
-    While(label: usize, condition: &TExpr, body: &TExpr, otherwise: Option[&TExpr])
+    /** A loop, numbered within its function so `Break` and `Continue` can name it, with what the
+     * clauses at the head of its body state. */
+    While(label: usize, condition: &TExpr, body: &TExpr, otherwise: Option[&TExpr], contract: TLoopContract)
     Break(label: usize, value: Option[&TExpr])
     Continue(label: usize)
     Return(value: Option[&TExpr])
@@ -308,6 +313,19 @@ struct TContract
     ghost_requires: Buf[TCondition] = buf()
     ghost_olds: Buf[TOld] = buf()
     ghost_ensures: Buf[TCondition] = buf()
+    /** The function's `variant`, its own or the one of the member it overrides. */
+    variant: Option[TVariant] = None
+    /** For a function measuring one part of another's variant, which its body is, that variant. */
+    measures: Option[TVariant] = None
+
+/** A function's `variant`, written in `unit` inside the declaration of function `declared_in` (see
+ * `TCondition`). `entry` measures each part as the function is entered, into the local `last` names;
+ * it is empty where the function makes no call that can come back to it, and nothing is measured. */
+struct TVariant
+    measure: TMeasure
+    unit: usize
+    declared_in: usize
+    entry: Buf[&TExpr]
 
 /** An `old(e)`: the local of the function its value is kept in, and `e`, evaluated on entry, written
  * in `unit` inside the declaration of function `declared_in` (see `TCondition`). */
@@ -339,6 +357,57 @@ enum TShown
     /** Goes on only where `link` holds: a chain stops at its first link that does not, leaving the
      * operands after it unevaluated, so which link that was is found again from the values kept. */
     ShowWhile(link: &TExpr)
+
+/** What a loop's clauses state. The invariants are checked before each test of the loop's condition,
+ * in order, and the variant each time the test passes. */
+struct TLoopContract
+    invariants: Buf[TLoopInvariant]
+    variant: Option[TMeasure]
+    variable: Option[TLoopVariable]
+
+/** A loop's `invariant` clause, and whether it reads the variable of a `for` over a range. */
+struct TLoopInvariant
+    clause: TCondition
+    of_variable: bool
+
+/** The variable of a `for` over a range as its invariants read it: the local they name, the value it
+ * has where they are checked, and whether the range has such a value there; where it has none, the
+ * invariants reading the variable are not checked. */
+struct TLoopVariable
+    name: string
+    local: usize
+    value: &TExpr
+    counted: &TExpr
+
+/** A `variant`: its parts, each a `long`, compared left to right, with the text of each and of the
+ * whole. `now` holds each part as it is measured and `last` the one before, whose first part is
+ * below zero where there was none. */
+struct TMeasure
+    span: Span
+    text: string
+    parts: Buf[&TExpr]
+    texts: Buf[string]
+    now: Buf[usize]
+    last: Buf[usize]
+
+no_loop_contract() -> TLoopContract = TLoopContract(buf(), None, None)
+
+/** Every expression a loop's clauses hold, in the order they run. */
+loop_contract_parts(contract: TLoopContract) -> Buf[&TExpr]
+    var out: Buf[&TExpr] = buf()
+    if contract.variable is Some(v)
+        out.push(v.counted)
+        out.push(v.value)
+    for i in contract.invariants
+        out.push(i.clause.condition)
+        if i.clause.message is Some(m) then out.push(m)
+        for step in i.clause.shown
+            step match
+                ShowValue(_, value) -> out.push(value)
+                ShowWhile(link) -> out.push(link)
+    if contract.variant is Some(m)
+        for part in m.parts do out.push(part)
+    out
 
 no_contract() -> TContract = TContract(buf(), buf(), buf(), None)
 

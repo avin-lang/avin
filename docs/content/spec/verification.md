@@ -49,12 +49,14 @@ search.avin:15:16: cannot prove that `lo + hi` stays within int
 A run with an array that long traps there, as every overflow in Avin does; the proof finds it with no
 such array and no test that builds one.
 
-[Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else, and
-`avin prove` proves [functions over integers and `bool`](#what-avin-prove-covers), without quantifiers
-so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and `avin prove` reports a
-declaration that has or relies on one as not supported. [Pure functions](#pure-functions) are declared and checked, and the core library declares none of its own yet.
-The other forms on this page are the design of what the compiler will accept, and do not run
-until it does.
+[Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else. A
+loop's [`invariant` and `variant`](#loops) and a [recursive function's `variant`](#recursion) are
+checked when the program runs, as every contract is. `avin prove` proves
+[functions over integers, `bool`, tuples, data types and `Vector`](#what-avin-prove-covers), without
+loops or variants so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and
+`avin prove` reports a declaration that has or relies on one as not supported.
+[Pure functions](#pure-functions) are declared and checked, and the core library declares none of its
+own yet. The other forms on this page are the design of what the compiler will accept, and do not run until it does.
 
 ## One meaning, checked or proved
 
@@ -195,17 +197,26 @@ and an editor's hover show the word `ghost` with the clause.
 
 A loop's clauses stand at the **head of its body**, before its first statement, as a function's do:
 
-```avin
+```avin run
 isqrt(n: int) -> int
   require n >= 0
-  ensure long(result) * long(result) <= n < long(result + 1) * long(result + 1)
+  ensure long(result) * long(result) <= long(n) < long(result + 1) * long(result + 1)
   var r = 0
-  while long(r + 1) * long(r + 1) <= n
+  while long(r + 1) * long(r + 1) <= long(n)
     invariant 0 <= r <= 46340
     invariant r * r <= n
     variant n - r * r
     r += 1
   r
+
+main()
+  println(isqrt(50))
+  println(isqrt(2147483647))
+```
+
+```text output
+7
+46340
 ```
 
 - **`invariant condition`** (and `invariant condition, message`) holds before the loop's first test
@@ -216,9 +227,22 @@ isqrt(n: int) -> int
   part never negative. A variant takes no message: its failure says which way it failed.
 - `ghost invariant` is a loop invariant that is proved and not checked.
 - `old(e)` in a loop's clause is `e`'s value on entry to the function, as everywhere; a value from
-  the loop's entry is a `val` (or a ghost `val`) bound before the loop.
+  the loop's entry is a `val` (or a ghost `val`) bound before the loop. The function is the one
+  declared around the loop, a local function among them; a lambda takes no contract, so a loop in one
+  reads the values of the function the lambda is written in. `e` may name nothing the function's body
+  declares, which has no value on entry, and a loop in no function, in a class body or a module-level
+  value, has no `old`.
+- A clause is a [contract expression](/spec/contracts/#what-a-contract-may-say): it states a fact and
+  changes nothing.
 
-The clauses go on every loop: `while`, `loop`, the body of a `do … while`, and `for`.
+The clauses go on every loop: `while`, `loop`, the body of a `do … while`, and `for`. Those of a `for`
+with several generators belong to the innermost loop, as a `break` in its body does, and are checked
+at each of its tests, whatever its guards leave out.
+
+`invariant` and `variant` are keywords only where they begin a clause at the head of a block, followed
+by a space and the condition or the measure. Everywhere else they are ordinary names: `variant(x)` is a
+call, `variant += 1` an assignment, and `variant append 3`, a name and one argument after the word, an
+infix call.
 
 ### `for` loops
 
@@ -228,7 +252,7 @@ invariant holds at the head of each pass with the variable bound to the pass's v
 last pass with the variable read as the range's end. Over a collection no element is current between
 passes, so an invariant that needs a position loops over `xs.indices`:
 
-```avin
+```avin run
 sum(xs: Vector[int]) -> long
   ensure result == xs.map(x -> long(x)).sum
   var total: long = 0
@@ -236,7 +260,24 @@ sum(xs: Vector[int]) -> long
     invariant total == xs.take(i).map(x -> long(x)).sum
     total += long(xs(i))
   total
+
+main()
+  println(sum([3, 4, 5]))
 ```
+
+```text output
+12
+```
+
+The range's end is the value after its last: of `a..<b` that is `b`, and of `a..b` it is `b + 1`. Where
+`b` is the largest value of its type there is no such value, and an invariant naming the variable traps
+after the last pass: ``after the last pass `i` reads one past the end of its range, which no `int`
+is``. A range with a step reads its limit, and one that includes its limit the value one past it in
+the step's direction: after `for i in 0..10 by 4`, whose last pass has 8, `i` reads 11.
+
+A range that starts past its end, `5..<3`, has no value to give the variable, so the invariants that
+name it are not checked; the others are. One that is empty because it ends where it starts, `5..<5`,
+reads its end.
 
 ### When they run
 
@@ -248,39 +289,83 @@ sum(xs: Vector[int]) -> long
 
 A `break` and a `return` leave without checking the invariants, since the code after a `break` knows
 what held where the `break` was. A `loop` and a `do … while` check their invariants at the head of
-each pass and where the `do … while` tests its condition.
+each pass and where the `do … while` tests its condition: once before the first pass and once for each
+test.
+
+A failed clause stops the program as [every contract](/spec/contracts/#a-violation) does, with its
+message, or its text and the values it compared, at the clause:
+
+```text
+avin: trap: loop invariant failed: `r * r <= n`; `r * r` was 9, `n` was 8
+  at isqrt.avin:7:15
+```
+
+A variant says what its measure was and is. In the core library, which the program calls, the trap is
+reported at the program's call, as its other traps are.
 
 ## Recursion
 
-A recursive function says why it stops with a **`variant` clause** beside its `require` and `ensure`:
+A recursive function says why it stops with a **`variant` clause** beside its `require` and `ensure`.
+At every call that can come back to the function, the callee's variant over the arguments of that
+call must be never negative and smaller than the caller's. Ackermann's function decreases a pair:
 
-```avin
+```avin run
 gcd(a: int, b: int) -> int
   require a >= 0 and b >= 0
   ensure result >= 0
   variant b
 gcd(a, 0) = a
 gcd(a, b) = gcd(b, a mod b)
-```
 
-At every call that can come back to the function, the callee's variant over the arguments of that
-call must be never negative and smaller than the caller's: here `a mod b`, the next `b`, is below
-`b`. Functions that call one another in a cycle each declare a variant of the same shape (one integer
-each, or tuples of one length), and every call around the cycle must decrease it. Ackermann's
-function decreases a pair:
-
-```avin
 ackermann(m: long, n: long) -> long
   require m >= 0 and n >= 0
   variant (m, n)
 ackermann(0, n) = n + 1
 ackermann(m, 0) = ackermann(m - 1, 1)
 ackermann(m, n) = ackermann(m - 1, ackermann(m, n - 1))
+
+@tailrec
+countdown(n: long) -> string
+  variant n
+  if n == 0 then "done" else countdown(n - 1)
+
+main()
+  println(gcd(1071, 462))
+  println(ackermann(2, 3))
+  println(countdown(1000000))
 ```
 
-The variant is checked before the call, on the arguments, so nothing is left to do after the call
-and a function with a variant still loops its self calls in [tail position](/spec/contracts/#tail-calls):
-`@tailrec` and `variant` stand together.
+```text output
+21
+9
+done
+```
+
+In `gcd` the next `b` is `a mod b`, which is below `b`. The variant is checked before the call, on the
+arguments, so nothing is left to do after the call and a function with a variant still loops its self
+calls in [tail position](/spec/contracts/#tail-calls): `@tailrec` and `variant` stand together.
+
+A call is made in this order: its arguments are evaluated, each once; the callee's variant is measured
+over them and compared; then the call is made, and the callee checks its preconditions. The caller's
+variant is measured as the caller is entered, after its preconditions, so it is the value from before
+anything the body changes.
+
+**Functions that call one another in a cycle** each declare a variant of the same shape (one integer
+each, or tuples of one length), and every call around the cycle must decrease it. Where one function
+of such a cycle declares a variant and another does not, the other is an error. A constructor and the
+default of a parameter can declare none, so a call one of them makes is not checked.
+
+**A call made in a lambda** or a by-name argument is the function's it is written in. A function with a
+variant is not passed by its name as a value to code that could come back to it, since a call of a
+value checks nothing: `kids.map(k -> weight(k, fuel - 1))` is checked.
+
+**A method's variant belongs to the member**, as its preconditions do: an override takes the variant of
+the member it overrides and declares none. A call that chooses its method when the program runs may
+run the member it names or any override of it, and it is checked where any of them can come back. What
+it is checked against is the variant the member declares; an override whose member declares none may
+have its own, and then a call through the member is an error.
+
+A call in a function's own `require` or `variant` clause is not checked; one in an `ensure` clause is.
 
 ## Termination
 
@@ -615,11 +700,16 @@ never: not proved: its `require` clauses cannot all hold, so nothing was shown o
 A function is proved when its parameters, its result and everything in its body are among these:
 
 - `int`, `long`, `bool` and `unit`, and ranged types over `int` and `long`;
-- `val` and `var` locals, assignment, `if`, `match` on those types, clausal definitions, early
+- tuples, `Option`, and the program's own `data` types (see below);
+- `Vector` of any type covered;
+- `val` and `var` locals, assignment, `if`, `match` and `is` on those types, clausal definitions, early
   `return`, `assert` and `fail`;
 - the integer, comparison and logical operators, the wrapping, saturating and bitwise ones included,
   and the conversions between `int` and `long`;
 - `require` and `ensure`, with `result` and `old`;
+- `implies`, and `for all` and `for some` over ranges, stepped ones included, and over the elements of a
+  `Vector` or an `Option`, in clauses and in running code;
+- the members of `Vector`, `Option` and ranges listed below;
 - calls of functions, by their contracts. A function that calls itself is proved by its own contract,
   which shows what holds if the call returns; the report then adds that termination is not proved.
 
@@ -644,6 +734,43 @@ main()
 half: proved, 7 conditions
 ```
 
+**A data type** is covered when it is no more than its parts: each of them is of a type covered, and the
+type has no `invariant`, no `Eq` or `Hash` of its own and no variant that fixes its type arguments. It
+may hold itself directly, as a chain does, but not inside a `Vector` or another type.
+
+**These members** may stand in running code and in clauses:
+
+| On | Members |
+|---|---|
+| `Vector` | `length`, `size`, indexing, `==`, literals, `isEmpty`, `nonEmpty`, `head`, `last`, `contains`, `forall`, `exists`, `map`, `filter`, `distinct`, `take`, `drop`, `slice`, `updated`, `:+`, `++`; `indices` as the domain of a quantifier; `sum` of `int` or `long` |
+| `Option` | `isDefined`, `isEmpty`, `nonEmpty`, `get`, `getOrElse`, `contains`, `forall`, `exists`, `==` |
+| a range written in place | `forall`, `exists`, `by` |
+
+The function given to `forall`, `exists`, `map` or `filter` is written in place, and its body is a
+contract expression. A call of another function of the program in a clause is not covered, nor is a range
+or a function kept in a name.
+
+```avin run
+// The first of `xs` above `limit`, and how many there are.
+above(xs: Vector[int], limit: int) -> (Option[int], int)
+  ensure result.0.forall(x -> x > limit and xs.contains(x))
+  ensure result.1 <= xs.length
+  val found = xs.filter(x -> x > limit)
+  if found.isEmpty then (None, 0) else (Some(found.head), found.length)
+
+main()
+  println(above([3, 8, 9], 5))
+```
+
+```text output
+(Some(8), 2)
+```
+
+An index, a slice, the `head` or `last` of a vector, the `get` of an option and the step of a range are
+conditions, and so is every partial total of a `sum`, which traps where one leaves the type. What a
+quantifier or a function written in place does must be shown not to trap **for every element**, even for
+one that a run stopping sooner would not reach.
+
 Any other construct makes the function **not supported**. The report names the first one and its
 place, the function counts as not proved, and the others are proved as usual:
 
@@ -652,7 +779,9 @@ total: not supported: a loop, at sum.avin:3:3
 ```
 
 The contract of a function that is not supported or not proved may still be used by its callers, as
-an assumption that their lines show: `assuming the contract of `total`, which is not supported`.
+an assumption that their lines show: `assuming the contract of `total`, which is not supported`. A line
+also names the contracts that the functions it calls rest on in their turn: `assuming the contract of
+`total`, which a function it calls rests on and which is not supported`.
 
 ### Finding Why3
 
@@ -725,7 +854,7 @@ methods they call.
 | a data type, `Option`, `Result`, a union | an algebraic type; a data invariant is the type's invariant |
 | a ranged or predicate type | its base, with the rule as a condition at every entry and a fact at every read |
 | a distinct type | a new abstract type with its conversion to and from the base |
-| `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets |
+| `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets; an integer inside one, or inside a data type, is an `int` known to lie within its type |
 | a class, `Array`, `Buffer`, a mutable collection | a reference into a heap: one map per field from references to values, so two names may be one object and a write through one is seen through the other |
 | a pure function | a `function` or `predicate` with its definition, or with its contract where its body is not seen |
 | another function | a `let` function with its contract; with its frame as `writes` on the heap maps it may change |
@@ -751,7 +880,11 @@ A proof rests on what it is not asked to prove, and Avin keeps that list short a
   given at every call and lists the declaration as trusted in its report. Its own checks stay.
 - **The core library's pure members** are given to Why3 by a hand-written theory that says what
   `length`, indexing and the rest mean; its correctness is the library's, tested as every claim of
-  this specification is.
+  this specification is. Most members are defined over sequences. `distinct` and `filter` are given by
+  their properties, each of which is proved of a function defined as the library defines it, so the
+  theory cannot contradict itself. A module that uses no vector is not given it.
+- **A vector has at most 2147483647 elements**, since its `length` is an `int`. An operation that would
+  make a longer one does not answer, as one does not where memory is used up, and a proof shows neither.
 
 ## Threads
 
@@ -767,7 +900,7 @@ message at a time, each assuming the actor's invariants and re-establishing them
 | A quantifier over a range or collection | a loop over the domain, each time the clause is checked, until a value decides it |
 | A loop invariant | its condition at every test of the loop |
 | A loop variant | the measure and a comparison per pass, and a slot holding the last value |
-| A recursive variant | the measure over the arguments and a comparison per call around the recursion |
+| A recursive variant | the measure as the function is entered, and over the arguments with a comparison per call around the recursion |
 | `pure` | nothing: it restricts what the body may do |
 | `writes`, `reads` | nothing: the compiler checks them |
 | A ghost clause, value, parameter, function or statement | nothing: erased |
@@ -796,16 +929,26 @@ is proved, the check is gone anyway.
 | A loop with no variant in a pure or ghost function | `` `count` is pure, so it must stop: this `while` needs a `variant` `` |
 | A variant that is not an integer or a tuple of integers | `` a variant is an integer, or a tuple of integers compared in order; found `string` `` |
 | Variants of different shapes around a recursion | `` `even` and `odd` call each other, so their variants must have the same shape: one integer, or tuples of one length `` |
+| A function without a variant around such a recursion | `` `up` and `down` call each other, and `up` declares a variant, so `down` needs a `variant` too `` |
+| A variant on an override of a member that has one | `` an override takes the `variant` of the member it overrides, `Tree.height`, and declares none `` |
+| A call through a member without the caller's variant | `` this call may come back to `height`, whose variant `Tree.height` does not declare; declare the `variant` there `` |
+| A recursive function passed by its name | `` `weight` can come back to `weight`, and a call of it as a value does not check its variant; pass a lambda that calls it `` |
+| A function's variant after a statement | `` a `variant` clause stands at the head of the body, before any statement `` |
 | A variant with a message | `` a variant takes no message; its failure says how it failed `` |
+| A second variant | `` a loop has one `variant`; measures compared in order are a tuple, `variant (a, b)` ``, or `` a function has one `variant`; … `` |
+| A variant on a `for` | `` a `for` stops when its source is used up, so it takes no `variant` `` |
 | A loop clause after a statement | `` an `invariant` stands at the head of the loop's body, before any statement `` |
-| A `for` invariant naming the element of a collection | `` between passes of a loop over `items` no element is current; loop over `items.indices` to name a position `` |
+| A `for` invariant naming the element of a collection | `` between passes of a loop over `items` no element is current; loop over `items.indices` to name a position ``, or where the collection has no `indices`, `` …; count the passes in a `var` to name a position `` |
+| `old` in a loop's clause naming a local | `` `old(r)` is evaluated on entry, before `r` has a value; bind what it reads to a `val` before the loop `` |
+| `old` in a loop that is in no function | `` `old(…)` is a value on entry to a function, and this loop is in none; bind the value to a `val` before the loop `` |
 | A write outside the frame | `` `withdraw` writes only `cents`, and this assigns `limit` `` |
 | A call with a wider frame | `` `transfer` writes only `from` and `to`, and `audit` may write `log` `` |
 | An override writing more than its member | `` `Savings.withdraw` may write only what `Account.withdraw` declares, `cents`; it also writes `fees` `` |
 | `old` naming a quantifier's variable | `` `old(xs(k))` is evaluated on entry, before `k` has a value; write `old(xs.toVector)(k)` `` |
 | `implies` as a name | `` `implies` is an operator, `a implies b`, and cannot name a function `` |
-| A failed run-time variant | trap: `` variant failed: `hi - lo` was 3 and is now 3 `` or `` variant failed: `b` is -1 `` |
-| A failed loop invariant | trap: `` loop invariant failed: 0 <= lo <= hi <= xs.length `` |
+| A failed run-time variant | trap: `` variant failed: `hi - lo` was 3 and is now 3 ``, `` variant failed: `(a, b)` was 4, 0 and is now 4, 3 `` or `` variant failed: `b` is -1 `` |
+| A failed loop invariant | trap: `` loop invariant failed: `0 <= lo <= hi`; `lo` was 3, `hi` was 2 ``, or the clause's message: `` loop invariant failed: no room left `` |
+| A `for` variable with no value past its range | trap: `` after the last pass `i` reads one past the end of its range, which no `int` is `` |
 | `avin prove` with no Why3 | `` avin prove needs Why3 1.7 or later: none found through --why3, AVIN_WHY3 or PATH `` (exit 2) |
 | Contradictory preconditions, given to `avin prove` | `` never: not proved: its `require` clauses cannot all hold, so nothing was shown of it `` (exit 1) |
 | A construct `avin prove` does not cover | `` total: not supported: a loop, at sum.avin:3:3 `` (exit 1) |
