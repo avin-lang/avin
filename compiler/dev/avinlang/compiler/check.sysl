@@ -540,7 +540,9 @@ struct BodyState
 /** What a function's body declares before one of its loops: nothing read on entry may name it. */
 struct Unborn
     locals: Buf[usize]
-    functions: Buf[usize]
+    /** How many local functions were in scope at the `old`: those from `entry_functions` up to it are
+     * the body's. */
+    functions: usize
 
 fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf(), map(), map(), root)
 
@@ -22111,19 +22113,12 @@ private loop_old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
         c.note(unit, at, "`old(…)` is a value on entry to a function, and this loop is in none; bind the value to a `val` before the loop")
         return TExpr(at, ErrorType, UnitConst)
     val visible = c.body.visible
-    val functions = c.body.functions
-    val starts = c.body.function_starts
-    val marks = c.body.function_marks
     val block_start = c.body.block_start
     val current = c.current
     val locals_then = c.body.entry_locals
-    val functions_then = c.body.entry_functions
-    c.body.unborn = Some(Unborn(part_of(visible, locals_then, visible.len()), part_of(functions, functions_then, functions.len())))
+    c.body.unborn = Some(Unborn(ids_between(visible, locals_then, visible.len()), c.body.functions.len()))
     c.body.unborn_read = None
-    c.body.visible = part_of(visible, 0, locals_then)
-    c.body.functions = part_of(functions, 0, functions_then)
-    c.body.function_starts = part_of(starts, 0, functions_then)
-    c.body.function_marks = part_of(marks, 0, functions_then)
+    c.body.visible = ids_between(visible, 0, locals_then)
     c.body.block_start = locals_then
     c.current = owner
     c.contract_mode = ContractOldOperand
@@ -22131,9 +22126,6 @@ private loop_old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
     c.contract_mode = ContractLoop
     c.current = current
     c.body.visible = visible
-    c.body.functions = functions
-    c.body.function_starts = starts
-    c.body.function_marks = marks
     c.body.block_start = block_start
     c.body.unborn = None
     if c.body.unborn_read is Some(name)
@@ -22153,7 +22145,7 @@ private initializes_value(c: *Checker, f: usize) -> bool
         if g.init == f then return true
     false
 
-private part_of(xs: Buf[usize], from: usize, upto: usize) -> Buf[usize]
+private ids_between(xs: Buf[usize], from: usize, upto: usize) -> Buf[usize]
     var out: Buf[usize] = buf()
     for i in from..<upto do out.push(xs[i])
     out
@@ -23168,15 +23160,12 @@ private module_known(c: *Checker, unit: usize, path: string) -> bool =
 
 local_function(c: *Checker, name: string) -> Option[usize]
     var i = c.body.functions.len()
-    loop
-        if i == c.body.entry_functions && c.body.unborn is Some(u)
-            for f in u.functions
-                if c.symbols[f].name == name
-                    c.body.unborn_read = Some(name)
-                    return Some(f)
-        if i == 0 then return None
+    while i > 0
         i -= 1
-        if c.symbols[c.body.functions[i]].name == name then return Some(c.body.functions[i])
+        if c.symbols[c.body.functions[i]].name == name
+            if c.body.unborn is Some(u) && i >= c.body.entry_functions && i < u.functions then c.body.unborn_read = Some(name)
+            return Some(c.body.functions[i])
+    None
 
 /** The class whose constructor or method the code being checked belongs to. */
 enclosing_class(c: *Checker) -> Option[usize] = c.symbols[c.body.root].owner_class
@@ -24689,6 +24678,8 @@ lookup_local(c: *Checker, name: string) -> Option[usize]
  * wins, whichever kind each is. A parameter of the top-level function encloses every block, so any
  * local function of its name hides it (see `param_index`). */
 private function_hides(c: *Checker, name: string, at: usize) -> bool
+    // What the operand of a loop's `old` binds itself is inside every block there is.
+    if c.body.unborn is Some(_) && at >= c.body.entry_locals then return false
     var i = c.body.functions.len()
     while i > 0
         i -= 1
@@ -33364,7 +33355,8 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
             val x = c.body.locals.len()
             c.body.locals.push(TLocal(name, ty, false, c.current))
             c.loop_variables.push(x)
-            if value is Some(t) then bound = Some(TLoopVariable(x, t, check_expr(c, v.counted.unwrap(), Some(Bool))))
+            index_standing_local(c, v.named, name, x)
+            if value is Some(t) then bound = Some(TLoopVariable(name, x, t, check_expr(c, v.counted.unwrap(), Some(Bool))))
         for x in c.loop_variables do c.body.visible.push(x)
     c.contract_mode = ContractLoop
     var invariants: Buf[TLoopInvariant] = buf()
@@ -34181,7 +34173,7 @@ private loop_body(element: &Expr, steps: Buf[&Expr], body: &Expr, reading: Optio
     val block = Expr(body.span, Block(items, true))
     body.kind match
         LoopBody(head, _) ->
-            val variable = head.variable.map(v -> LoopVariable(v.names, v.source, v.simple, v.tag, v.at, reading, counted))
+            val variable = head.variable.map(v -> LoopVariable(v.names, v.named, v.source, v.simple, v.tag, v.at, reading, counted))
             Expr(body.span, LoopBody(LoopHead(head.invariants, head.variant, variable), block))
         _ -> block
 
@@ -34198,7 +34190,7 @@ private for_clauses(c: *Checker, at: Span, tag: string, pattern: &Pattern, sourc
             Member(_, _) -> true
             Call(_, _) -> true
             _ -> false
-        Expr(body.span, LoopBody(LoopHead(head.invariants, None, Some(LoopVariable(names, shown, simple, tag, at, None, None))), block))
+        Expr(body.span, LoopBody(LoopHead(head.invariants, None, Some(LoopVariable(names, pattern.span, shown, simple, tag, at, None, None))), block))
     _ -> body
 
 // `lo..hi` and `lo..<hi` count in `i`, while `go` says whether `i` is in the range. The step is taken
