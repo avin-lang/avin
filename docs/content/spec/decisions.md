@@ -23025,6 +23025,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   calls through a table or a function value keeps its tuple, so its stack is as deep as written.
   (3) **Two objects of one variable in use at once stay objects**, and so does one that may be absent. ALTERNATIVE:
   slots for each reference of an immutable object, copied where the reference is, which costs code for every copy.
+- Proposed 2027-01-01 (branch `ghost`; [verification](/spec/verification/#ghost-clauses)): **a contract
+  clause written `ghost` keeps every rule of its form: what it may hold, where it stands, and that an
+  override adds no `require`, a ghost one included.** WHY: a proof rests on it as on any other, so a
+  caller that proved the member's preconditions must have proved the override's. ALTERNATIVES: let an
+  override add a ghost `require`, which would make a proof through the member false.
 
 ## Open
 

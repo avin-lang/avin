@@ -1,0 +1,69 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// Clauses written `ghost`: how they are read, laid out and shown, and that no code is made of them.
+
+private ghost_shown(text: string) -> string
+    val src = source_of("probe.avin", text)
+    val parsed = parse(src)
+    if parsed.report.has_errors() then panic(parsed.report.render(src))
+    var out = ""
+    for item in parsed.file.items
+        if item is FunctionItem(f) then out = out + show_function(f)
+    out
+
+private ghost_ir(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(p) -> emit_llvm(p)
+    Err(d) -> panic(d)
+
+/** Asserts that `text` makes the code it makes with each line that holds `ghost` a comment of the same
+ * length, which leaves every place a trap reports where it was. */
+private erased(text: string)
+    var without = ""
+    for line in text.split("\n")
+        if line.contains("ghost ")
+            without = without + "//"
+            for _ in 2..<line.len do without = without + "."
+        else without = without + line
+        without = without + "\n"
+    assert(without != text + "\n", "the program has no ghost line")
+    assert(ghost_ir(text + "\n") == ghost_ir(without), text)
+
+private ghost_laid_out(given: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", given), 60) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_reflowed_at(source_of("probe.avin", once), 60).unwrap(), once)
+    once
+
+@test("`ghost` begins a clause before its word and a condition, and is a name anywhere else")
+ghost_clause_reads()
+    val both = ghost_shown("f(n: int) -> int\n  ghost require n > 0\n  require n > 1\n  ghost ensure result > 0, \"m\"\n  n\n")
+    assert(both.contains("(ghost require ") && both.contains("(ghost ensure "), both)
+    assert_eq(both.split("ghost ").len, 3usize)
+    assert(!ghost_shown("f(ghost: int) -> int\n  ghost\n").contains("ghost require"))
+    assert(!ghost_shown("f(ghost: int) -> int\n  ghost = ghost - 1\n  ghost(2)\n").contains("ghost require"))
+
+@test("fmt: a ghost clause is laid out as the clause is")
+ghost_clause_formats()
+    assert_eq(ghost_laid_out("f(n: int) -> int\n  ghost   require n>0,\"m\"\n  ghost ensure   result>0\n  n\n"), "f(n: int) -> int\n  ghost require n > 0, \"m\"\n  ghost ensure result > 0\n  n\n")
+    assert_eq(ghost_laid_out("f(n: int) -> int\n  ghost require (n>0 or n<9)\n  n\n"), "f(n: int) -> int\n  ghost require (n > 0 or n < 9)\n  n\n")
+    assert_eq(ghost_laid_out("trait T\n  f(n: int) -> int\n    ghost require n>0\n  g() -> int\n"), "trait T\n  f(n: int) -> int\n    ghost require n > 0\n  g() -> int\n")
+    assert_eq(ghost_laid_out("class C(val n: int)\n  ghost  invariant n>0\n"), "class C(val n: int)\n  ghost invariant n > 0\n")
+
+@test("no code is made of a function's ghost clauses, nor any kept value or captured variable")
+ghost_function_clauses_erased()
+    erased("f(n: int) -> int\n  ghost require n > 0\n  require n > 1\n  ghost ensure result > old(n + 1), \"m\"\n  n\n\nmain() = println(f(3))")
+    erased("f(xs: Vector[int]) -> int\n  ghost ensure for all k in int: xs.forall(x -> x < result + k)\n  ensure result > old(xs.length)\n  var n = 9\n  n += 1\n  n\n\nmain() = println(f([3]))")
+    // With no clause left that is checked, the function still loops on itself.
+    erased("f(n: int, a: int) -> int\n  ghost ensure result > 0\n  if n == 0 then a else f(n - 1, a + 1)\n\nmain() = println(f(3, 0))")
+
+@test("no code is made of a type's ghost invariants, nor of the check they would be")
+ghost_invariants_erased()
+    erased("class C(var n: int)\n  ghost invariant n > 0\n  set(to: int) = n = to\n\nmain()\n  val c = C(1)\n  c.set(2)\n  println(c.n)")
+    erased("class C(var n: int)\n  ghost invariant n > 0\n  invariant n > 1\n  set(to: int) = n = to\n\nmain()\n  val c = C(2)\n  c.set(3)\n  println(c.n)")
+    erased("data P(a: int, b: int)\n  ghost invariant a < b\n\nmain() = println(P(1, 2))")
+    erased("data S\n  Circle(r: int)\n    ghost invariant r > 0\n  Dot\n  ghost invariant self != Dot\n\nmain() = println(Circle(1))")
