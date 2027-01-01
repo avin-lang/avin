@@ -2,7 +2,7 @@ module dev.avinlang.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{current_dir, exists, make_dir_all, read_text, remove_dir_all, write_text}
+import sysl.fs.{current_dir, make_dir_all, read_text, remove_dir_all, write_text}
 import sysl.net.{resolve as resolve_host, socket}
 import sysl.process.{Exited, Group, Signalled, Spawned, Stdio, Var, capture, pid, spawn}
 import sysl.signal
@@ -11,36 +11,21 @@ import sysl.time.{millis, monotonic, sleep}
 // Nothing `avin test` or `avin run` starts outlives it: not a test that times out or traps while it
 // holds a listener and a child, not a program whose runner is stopped by a signal, and not one whose
 // runner is killed outright, which the program notices itself. A program started any other way is left
-// alone. The executable is built once for the module and run as a process, since a signal can only be
-// sent to one; each test program writes the process ids, and the port, to check to a file of its own.
-
-/** Where the module's executable is built, under the repository's ignored scratch directory. The
- * module has one `@setup_all`, so the tests of `avin test --prefix` run by a built executable
- * (prefix_binary_tests.sysl) run this one too. */
-const WatchDir: string = ".scratch/runner-watch-tests"
-
-@setup_all
-build_watch_compiler()
-    make_dir_all(WatchDir).unwrap()
-    val built = capture(repository_toolchain().sysl, ["build", "compiler", "-o", WatchDir + "/avin"], stderr = true, timeout = 900000).unwrap()
-    assert(built.status.ok(), built.err.unwrap_or(""))
-
-@teardown_all
-remove_watch_compiler()
-    _ = remove_dir_all(WatchDir)
+// alone. The compiler is run as a process, the executable the module's tests share
+// (built_once_tests.sysl), since a signal can only be sent to one; each test program writes the
+// process ids, and the port, to check to a file of its own.
 
 private struct Place
     dir: string
     bin: string
 
-// A directory of the test's own, beside the module's executable.
+// A directory of the test's own, beside the shared executables.
 private place(name: string) -> Place
-    val root = current_dir().unwrap() + "/" + WatchDir
-    val dir = root + "/" + name
+    val bin = built_compiler()
+    val dir = run_dir() + "/" + name
     _ = remove_dir_all(dir)
     make_dir_all(dir).unwrap()
-    assert(exists(root + "/avin"), "the module's executable was not built")
-    Place(dir, root + "/avin")
+    Place(dir, bin)
 
 private watch_env() -> Buf[Var]
     var env: Buf[Var] = buf()
@@ -100,7 +85,7 @@ private all_gone(pids: Buf[int], what: string, limit: int)
     assert(gone_within(pids[1], limit), s"$what: the child the program started outlived its runner")
     assert(port_closed(pids[2]), s"$what: the program's listener is still open")
 
-@test("a test that times out while it holds a listener and a sleeping child leaves neither, nor the port, once the runner reports it")
+@test("a test that times out while it holds a listener and a sleeping child leaves neither, nor the port, once the runner reports it", timeout: 2400)
 timed_out_test_with_a_listener()
     val p = place("timeout")
     val pids = p.dir + "/pids"
@@ -109,7 +94,7 @@ timed_out_test_with_a_listener()
     assert(ran.text.contains("timed out after 1s"), ran.text + ran.err.unwrap_or(""))
     all_gone(pids_in(pids), "timed out", Reaped)
 
-@test("a test that traps with a listener open and a child running leaves neither, nor the port")
+@test("a test that traps with a listener open and a child running leaves neither, nor the port", timeout: 2400)
 trapped_test_with_a_listener()
     val p = place("trap")
     val pids = p.dir + "/pids"
@@ -119,7 +104,7 @@ trapped_test_with_a_listener()
         assert(ran.text.contains("FAIL  traps holding a listener"), ran.text + ran.err.unwrap_or(""))
         all_gone(pids_in(pids), "trapped at " + level, Reaped)
 
-@test("a passing test that leaves a child running has it stopped, and the test's process reaped")
+@test("a passing test that leaves a child running has it stopped, and the test's process reaped", timeout: 2400)
 passing_test_is_reaped()
     val p = place("pass")
     val pids = p.dir + "/pids"
@@ -140,7 +125,7 @@ private started_run(p: Place, ignoring: bool) -> (&Spawned, Buf[int])
     assert(ids.len() == 3, "the program never wrote its process ids: " + read_text(p.dir + "/run.err").unwrap_or(""))
     (child, ids)
 
-@test("`avin run` sent SIGTERM passes it on to the program and its group, and exits as the program did")
+@test("`avin run` sent SIGTERM passes it on to the program and its group, and exits as the program did", timeout: 2400)
 run_stopped_by_term()
     val p = place("run-term")
     val (child, ids) = started_run(p, false)
@@ -148,7 +133,7 @@ run_stopped_by_term()
     assert_eq(child.wait().unwrap(), Exited(143))
     all_gone(ids, "avin run stopped by SIGTERM", Reaped)
 
-@test("`avin run` sent SIGINT or SIGHUP away from a terminal passes it on the same way")
+@test("`avin run` sent SIGINT or SIGHUP away from a terminal passes it on the same way", timeout: 2400)
 run_stopped_by_int_and_hup()
     val signals = [signal.INT, signal.HUP]
     val codes = [130, 129]
@@ -159,7 +144,7 @@ run_stopped_by_int_and_hup()
         assert_eq(child.wait().unwrap(), Exited(codes[k]))
         all_gone(ids, s"avin run stopped by signal ${signals[k]}", Reaped)
 
-@test("a program that keeps SIGTERM from ending it is killed once the grace `avin run` gives it has passed")
+@test("a program that keeps SIGTERM from ending it is killed once the grace `avin run` gives it has passed", timeout: 2400)
 run_kills_a_program_that_ignores_term()
     val p = place("run-ignores")
     val (child, ids) = started_run(p, true)
@@ -171,7 +156,7 @@ run_kills_a_program_that_ignores_term()
     assert(took < RunGrace + 5000, s"took ${took}ms")
     all_gone(ids, "avin run, program ignoring SIGTERM", Reaped)
 
-@test("`avin run` killed outright leaves nothing behind: the program sees its runner go and ends with its child")
+@test("`avin run` killed outright leaves nothing behind: the program sees its runner go and ends with its child", timeout: 2400)
 run_killed_outright()
     val p = place("run-kill")
     val (child, ids) = started_run(p, false)
@@ -179,7 +164,7 @@ run_killed_outright()
     assert_eq(child.wait().unwrap(), Signalled(9))
     all_gone(ids, "avin run killed by SIGKILL", 3000)
 
-@test("`avin test` killed outright leaves nothing behind either")
+@test("`avin test` killed outright leaves nothing behind either", timeout: 2400)
 test_killed_outright()
     val p = place("test-kill")
     val pids = p.dir + "/pids"
@@ -216,12 +201,12 @@ private still_running(ids: Buf[int], what: string)
     _ = signal.send(i64(ids[1]), signal.KILL)
     assert(alive, s"$what: the program ended when the shell that started it was killed")
 
-@test("a program started directly, with no runner named, keeps running when what started it is killed")
+@test("a program started directly, with no runner named, keeps running when what started it is killed", timeout: 2400)
 direct_program_is_not_watched()
     val p = place("direct")
     still_running(orphaned_directly(p, ""), "no runner named")
 
-@test("a program whose watch is held back still ends with a runner that went while it was held: the runner's exit is registered before `main`")
+@test("a program whose watch is held back still ends with a runner that went while it was held: the runner's exit is registered before `main`", timeout: 2400)
 held_watch_sees_an_early_exit()
     val p = place("held")
     val pids = p.dir + "/pids"
@@ -241,7 +226,7 @@ held_watch_sees_an_early_exit()
     _ = signal.send(i64(ids[1]), signal.KILL)
     assert(ended, "the program outlived a runner that went while its watch was held back")
 
-@test("a program started with a runner named that is not its parent watches nothing")
+@test("a program started with a runner named that is not its parent watches nothing", timeout: 2400)
 inherited_runner_is_not_watched()
     val p = place("inherited")
     still_running(orphaned_directly(p, pid().to_string()), "a runner that is not its parent")
