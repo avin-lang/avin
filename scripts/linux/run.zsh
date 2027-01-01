@@ -9,12 +9,18 @@
 # nothing the command writes reaches this tree. What is to be kept between runs goes under `/cache`,
 # a volume of Linux's own, where the caches of Sysl and of Avin already are.
 #
-# AVIN_LINUX_CONTEXT names docker's context (`colima-avin`), AVIN_LINUX_MEMORY the most memory the
+# The virtual machine is the colima profile `avin`, which is started for the command and stopped after
+# it, unless another run of this script is still using it, so it holds memory only while a command
+# runs.
+#
+# AVIN_LINUX_CONTEXT names docker's context where another engine is to be used, which is then neither
+# started nor stopped, AVIN_LINUX_MEMORY the most memory the
 # container may use (`5g`), and AVIN_LINUX_LIFETIME the seconds after which it ends by itself should
 # this script be killed (`14400`).
 
 set -eu
 setopt pipefail
+zmodload zsh/system
 
 if (( $# == 0 )); then
     print -u2 "usage: scripts/linux/run.zsh <command> [<argument>...]"
@@ -27,6 +33,8 @@ parsing=${root:h:h}/sysl-lang/parsing
 image=avin-linux
 name=avin-linux-$$
 engine=(docker --context ${AVIN_LINUX_CONTEXT:-colima-avin})
+# One file for each run using the virtual machine, named by its process.
+users=${TMPDIR:-/tmp}/avin-linux-machine
 
 if [[ ! -d $parsing ]]; then
     print -u2 "run.zsh: no checkout of sysl-lang/parsing at $parsing"
@@ -43,13 +51,42 @@ sources() {
         COPYFILE_DISABLE=1 tar -C $1 --null -T - --no-recursion --no-xattrs -s "|^|$2/|" -cf -
 }
 
-$engine build --quiet --tag $image $here >/dev/null
+# Runs `$@` while no other run of this script starts or stops the virtual machine.
+alone() {
+    local held
+    mkdir -p $users
+    : >> $users/lock
+    zsystem flock -f held $users/lock
+    "$@"
+    zsystem flock -u $held
+}
 
-cleanup() { $engine rm --force $name >/dev/null 2>&1 || true }
+start_machine() {
+    : > $users/$$
+    colima start --profile avin --activate=false --arch aarch64 --cpu 4 --memory 6 --disk 30 --mount none >&2
+}
+
+stop_machine() {
+    local user
+    rm -f $users/$$
+    for user in $users/<->(N:t); do
+        kill -0 $user 2>/dev/null && return 0
+        rm -f $users/$user
+    done
+    colima stop --profile avin >&2 || true
+}
+
+cleanup() {
+    $engine rm --force $name >/dev/null 2>&1 || true
+    if [[ -z ${AVIN_LINUX_CONTEXT:-} ]]; then alone stop_machine; fi
+}
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ -z ${AVIN_LINUX_CONTEXT:-} ]]; then alone start_machine; fi
+$engine build --quiet --tag $image $here >/dev/null
 
 $engine run --detach --rm --init --name $name --memory ${AVIN_LINUX_MEMORY:-5g} \
     --volume avin-linux-cache:/cache $image sleep ${AVIN_LINUX_LIFETIME:-14400} >/dev/null
