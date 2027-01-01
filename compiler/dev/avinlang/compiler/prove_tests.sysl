@@ -117,7 +117,10 @@ after_a_return()
 
 @test("the first construct not covered is named with its place")
 named_refusals()
-    assert_eq(refusal("f(n: int) -> int\n  var x = n\n  while x > 0 do x -= 1\n  x\n", "f"), "a loop at 3:3")
+    assert_eq(refusal("f(n: int) -> int\n  var x = n\n  while x > 0\n    val s = \"text\"\n    x -= 1\n  x\n", "f"), "a value of type `string` at 4:13")
+    assert(refusal("f(s: string)\n  for c in s.chars\n    ()\n", "f") != "supported")
+    assert(refusal("f(xs: Vector[int])\n  for (x, s) in xs.zip([\"a\"])\n    ()\n", "f") != "supported")
+    assert(refusal("f(xs: Vector[int]) -> Vector[int] = xs.map { x ->\n  var k = x\n  while k > 0 do k -= 1\n  k\n}\n", "f") != "supported")
     assert_eq(refusal("f(s: string) -> int = 1\n", "f"), "a value of type `string` at 1:3")
     assert_eq(refusal("f(n: int) -> string = \"a\"\n", "f"), "a value of type `string` at 1:1")
     assert_eq(refusal("var total = 0\nf(n: int) -> int = n + total\n", "f"), "the module's value `total` at 2:24")
@@ -147,6 +150,18 @@ member_refusals()
     // A range kept in a name is made of what its bounds were then.
     assert(refusal("f(n: int) -> bool\n  var k = n\n  val r = 0..<k\n  k = 0\n  for all i in r: i > 0\n", "f") != "supported")
     assert(refusal("f(n: int) -> bool = for all c in \"ab\".chars: n > 0\n", "f").starts_with("a quantifier over a value of type `"))
+
+@test("what a pass writes is forgotten at its head, and only what was shown of it is assumed again")
+loop_text()
+    val out = whyml("f(n: int) -> int\n  require 0 <= n\n  var i = 0\n  while i < n\n    invariant i <= n\n    variant n - i\n    i += 1\n  i\n")
+    assert(out.contains("while true do"), out)
+    // Shown before the loop and after a pass, and assumed once.
+    for (what, times) in [("expl:loop invariant init", 1usize), ("expl:loop invariant preservation", 1usize), ("expl:variant decrease", 1usize), ("expl:variant not negative", 1usize), ("diverges", 1usize)]
+        assert_eq(out.split(what).len() - 1, times)
+    val before = out.split("while true do")[0]
+    assert(before.contains("loop invariant init") && !before.contains("loop invariant preservation"), out)
+    // A function with no loop is one Why3 itself may find to stop.
+    assert(!whyml("f(n: int) -> int = n\n").contains("diverges"))
 
 @test("a module is given the theories it uses and no other")
 theories_given()
@@ -411,14 +426,56 @@ proofs_of_quantifiers()
 proofs_of_data()
     pairs_written("data")
 
+@test("whole proofs: `while`, `loop` and `do … while`, what they answer and that they stop")
+proofs_of_loops()
+    pairs_written("loops")
+
+@test("whole proofs: `for` over ranges and vectors")
+proofs_of_for_loops()
+    pairs_written("for")
+
+@test("whole proofs: recursions whose variants show that they stop")
+proofs_of_variants()
+    pairs_written("recursion")
+    with_why3(why3 ->
+        val run = report_on(why3, read_text("tests/prove/recursion_right.avin").unwrap(), "20")
+        assert(!run.said.contains("termination"), run.said)
+        for name in ["loops", "for"]
+            assert(!report_on(why3, read_text(s"tests/prove/${name}_right.avin").unwrap(), "20").said.contains("termination"), name))
+
+@test("whole proofs: a loop with no variant is proved for what it answers, and the report says where termination is not shown")
+proofs_without_variants()
+    with_why3(why3 ->
+        val run = report_on(why3, "down(n: int) -> int\n  ensure result <= 0\n  var k = n\n  while k > 0\n    k -= 1\n  k\nboth(n: int) -> int\n  ensure result <= 0\n  var k = n\n  while k > 0\n    k -= 1\n  loop\n    if k <= 0 then return k\n    k -= 1\nuse(n: int) -> int = down(n)\ngcd(a: int, b: int) -> int\n  require b >= 0\n  variant b\n  if b == 0 then a else gcd(b, a mod b)\nforever() -> int\n  ensure result == 1 and result == 2\n  while true do ()\n  3\n", "20")
+        assert(line_of(run.said, "down").ends_with("; termination not proved: the loop at a.avin:4:3 has no variant"), run.said)
+        assert(line_of(run.said, "both").ends_with("; termination not proved: the loops at a.avin:10:3 and a.avin:12:3 have no variant"), run.said)
+        assert(line_of(run.said, "use").ends_with("; termination not proved: it calls `down`, which has a loop with no variant"), run.said)
+        assert(!line_of(run.said, "gcd").contains("termination"), run.said)
+        assert(line_of(run.said, "forever").ends_with("; termination not proved: the loop at a.avin:22:3 has no variant"), run.said)
+        assert(run.said.contains("; 4 loops without a variant"), run.said)
+        assert_eq(run.status, 0))
+
+@test("whole proofs: a failed clause of a loop or a recursion is named with its place and how it failed")
+reports_of_loops()
+    with_why3(why3 ->
+        val run = report_on(why3, "f(n: int) -> int\n  var i = 0\n  while i < n\n    invariant i <= n\n    invariant i != 7\n    variant i\n    i += 1\n  i\ng(n: int) -> int\n  variant n\n  if n == 0 then 0 else g(n - 1)\nh(n: int) -> int\n  require n >= 0\n  variant n\n  h(n)\nlast(n: int) -> int\n  require n >= 0\n  for i in 0..n\n    invariant i >= 0\n    ()\n  n\n", "2")
+        for said in [
+            "a.avin:4:15: cannot prove that `i <= n` holds before the loop's first pass, the loop's invariant\n",
+            "a.avin:5:15: cannot prove that `i != 7` holds after every pass, the loop's invariant\n",
+            "a.avin:6:5: cannot prove that `i`, the variant, is smaller at the head of each pass than at the one before\n",
+            "a.avin:11:25: cannot prove that `n`, the variant of `g`, is not negative at the call `g(n - 1)`\n",
+            "a.avin:15:3: cannot prove that `n`, the variant of `h`, is smaller at the call `h(n)` than where `h` was entered\n",
+            "cannot prove that `i`, which reads one past the end of its range after the last pass, stays within int\n"]
+            assert(run.said.contains(said), said + run.said))
+
 @test("whole proofs: every member of a vector the theory covers")
 proofs_of_vectors()
     pairs_written("vectors")
 
-/** Functions defined as the library defines `distinct` and `filter`. The theories are taken here with
+/** Functions defined as the library defines `distinct`, `filter` and `sum`. The theories are taken here with
  * them in place of the functions they speak of, and every axiom becomes a goal: once each is proved, the
  * theories say nothing that functions do not have, so they cannot contradict themselves. */
-private const TheoryModel: string = "\nmodule AvinModel\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  let rec ghost function distinct_model (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { all_different result }\n    ensures { forall x. has result x <-> has s x }\n    ensures { length result <= length s }\n    ensures { all_different s -> result = s }\n    ensures { length result = length s -> all_different s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = distinct_model front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      if pure { has front x } then (assert { not (all_different s) }; r)\n      else (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; snoc r x)\n\n  lemma front_of_added: forall s: seq 'a, x. (snoc s x)[0..length s] = s\n\n  let rec ghost function filter_model (p: 'a -> bool) (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { forall x. has result x <-> has s x /\\ p x }\n    ensures { forall i. 0 <= i < length result -> p result[i] }\n    ensures { length result <= length s }\n    ensures { (forall i. 0 <= i < length s -> p s[i]) -> result = s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = filter_model p front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      assert { forall i. 0 <= i < n -> front[i] = s[i] };\n      if p x then (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; assert { (forall i. 0 <= i < length s -> p s[i]) -> r = front }; snoc r x) else (assert { not (p s[n]) }; r)\nend\n\nmodule AvinDistinctHolds\n  use AvinModel\n  clone AvinDistinct with function distinct_of = distinct_model, goal .\nend\n\nmodule AvinFilterHolds\n  use AvinModel\n  clone AvinFilter with function filter_of = filter_model, goal .\nend\n\nmodule AvinAbsurd\n  use AvinVector\n  use AvinDistinct\n  use AvinFilter\n  use AvinTotal\n  goal nothing: false\nend\n"
+private const TheoryModel: string = "\nmodule AvinModel\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  let rec ghost function distinct_model (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { all_different result }\n    ensures { forall x. has result x <-> has s x }\n    ensures { length result <= length s }\n    ensures { all_different s -> result = s }\n    ensures { length result = length s -> all_different s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = distinct_model front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      if pure { has front x } then (assert { not (all_different s) }; r)\n      else (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; snoc r x)\n\n  lemma front_of_added: forall s: seq 'a, x. (snoc s x)[0..length s] = s\n\n  let rec ghost function filter_model (p: 'a -> bool) (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { forall x. has result x <-> has s x /\\ p x }\n    ensures { forall i. 0 <= i < length result -> p result[i] }\n    ensures { length result <= length s }\n    ensures { (forall i. 0 <= i < length s -> p s[i]) -> result = s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = filter_model p front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      assert { forall i. 0 <= i < n -> front[i] = s[i] };\n      if p x then (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; assert { (forall i. 0 <= i < length s -> p s[i]) -> r = front }; snoc r x) else (assert { not (p s[n]) }; r)\nend\n\nmodule AvinDistinctHolds\n  use AvinModel\n  clone AvinDistinct with function distinct_of = distinct_model, goal .\nend\n\nmodule AvinFilterHolds\n  use AvinModel\n  clone AvinFilter with function filter_of = filter_model, goal .\nend\n\nmodule AvinTotalModel\n  use int.Int\n  use int.Sum as Sum\n  use seq.Seq\n\n  function total_model (s: seq int) (k: int) : int = Sum.sum (fun i -> s[i]) 0 k\n\n  lemma model_next: forall s: seq int, k. 0 <= k < length s -> total_model s (k + 1) = total_model s k + s[k]\n\n  let rec lemma model_same (s t: seq int) (k: int)\n    requires { 0 <= k <= length s /\\ k <= length t }\n    requires { forall i. 0 <= i < k -> s[i] = t[i] }\n    ensures { total_model s k = total_model t k }\n    variant { k }\n  = if k > 0 then model_same s t (k - 1)\n\n  let rec lemma model_of_ints (s: seq int) (k: int)\n    requires { 0 <= k <= length s }\n    requires { forall i. 0 <= i < k -> -2147483648 <= s[i] <= 2147483647 }\n    ensures { -2147483648 * k <= total_model s k <= 2147483647 * k }\n    variant { k }\n  = if k > 0 then model_of_ints s (k - 1)\nend\n\nmodule AvinTotalHolds\n  use AvinTotalModel\n  clone AvinTotal with function total_to = total_model, goal .\nend\n\nmodule AvinAbsurd\n  use AvinVector\n  use AvinDistinct\n  use AvinFilter\n  use AvinTotal\n  goal nothing: false\nend\n"
 
 /** The goals of module `name` of `file`, and how many of them no prover proves. */
 private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> (usize, usize)
@@ -437,13 +494,13 @@ private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> 
         if !s then open += 1
     (shown.len(), open)
 
-@test("the theories state nothing of `distinct` and `filter` that functions defined as the library's do not have")
+@test("the theories state nothing of `distinct`, `filter` and `sum` that functions defined as the library's do not have")
 theories_hold()
     with_why3(program ->
         val why3 = find_why3(Some(program), buf()).unwrap()
         in_directory("model.mlw", WhyPrelude + WhyVectorTheory + WhyDistinctTheory + WhyFilterTheory + WhyTotalTheory + TheoryModel, dir ->
             val file = dir + "/model.mlw"
-            for name in ["AvinVector", "AvinModel", "AvinDistinctHolds", "AvinFilterHolds"]
+            for name in ["AvinVector", "AvinTotalModel", "AvinTotalHolds", "AvinModel", "AvinDistinctHolds", "AvinFilterHolds"]
                 val (all, open) = unproved_goals(why3, file, name, 20)
                 assert(all >= 4 && open == 0, s"$name: $open of $all not proved")
             // And no prover finds a contradiction in them.

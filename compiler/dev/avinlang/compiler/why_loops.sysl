@@ -1,0 +1,447 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Loops, and the `variant`s of loops and of recursions, for `avin prove`.
+//
+// A loop becomes a Why3 loop that nothing but an exception leaves. Why3 forgets, at the head of a pass,
+// what every variable the pass writes was worth: it reads which those are from the same lines that write
+// them, so none can be missed. What is known there is then only what is assumed, and each fact assumed
+// at the head is one shown to hold before the loop and at the end of every pass, with one exception: that
+// a variable holds a value of its type.
+//
+// One pass is: the facts assumed; the test; where it passes, the variant measured and the body, which a
+// `continue` leaves by an exception of its own; the invariants shown; and, for a variant, the test of the
+// next pass once more, after which the measure must be smaller. A failed test and a `break` leave by an
+// exception, so the code after the loop knows all that held where it was left.
+
+/** A loop being translated. */
+struct WhyLoop
+    label: usize
+    /** The exceptions a `continue` and what leaves the loop raise. */
+    next: string
+    left: string
+    /** What the loop yields, `Nil` where that is dropped. */
+    kind: Scalar
+    continued: bool
+    broken: bool
+
+/** The steps of an iterator over a vector: the vector, and the variable holding how many elements it has
+ * given. */
+struct WhyWalk
+    vector: string
+    at: string
+
+/** What a `for` over a range keeps: the variables `value`, the element of the next pass, and `going`,
+ * whether there is one, and for a range with a step `passes`, how many passes there were. */
+private struct WhyCount
+    value: string
+    going: string
+    start: string
+    range: WhyDomain
+    passes: string
+
+private const HoldsBefore: string = "loop invariant init"
+private const HoldsAfter: string = "loop invariant preservation"
+private const NeverNegative: string = "variant not negative"
+private const Smaller: string = "variant decrease"
+
+/** The names the compiler gives what a `for` keeps end with the place of the `for`. */
+private tag_of(name: string, prefix: string) -> Option[string] = if name.starts_with(prefix) then Some(name[prefix.bytes.len..]) else None
+
+emit_while(w: *WhyWriter, e: &TExpr, condition: &TExpr, body: &TExpr, otherwise: Option[&TExpr], label: usize, contract: TLoopContract) -> Result[WhyYield, Untranslated]
+    val kind = scalar_at(w, e.span, e.ty)?
+    val count = count_of(w, condition, body)
+    val facts = always_true(w, e, condition, count)
+    if contract.variant is None && count is None && walk_of(w, condition) is None then ends_unshown(w, e.span)
+    for f in kept_true(w, condition, count) do w.lines.push(s"assert { [@expl:loop count] ($f) };")
+    for i in contract.invariants do show_invariant(w, contract, i, HoldsBefore, buf())?
+    w.next += 1
+    w.looped = true
+    w.loops.push(WhyLoop(label, s"Next_${w.next}", s"Left_${w.next}", kind, false, false))
+    val outer = w.lines
+    w.lines = buf()
+    for f in facts do w.lines.push(s"assume { $f };")
+    for i in contract.invariants
+        val formula = invariant_said(w, contract, i)?
+        w.lines.push(s"assume { $formula };")
+    val test = emit(w, condition)?
+    val head = w.lines
+    if test is Atom(c)
+        w.lines = buf()
+        emit_pass(w, condition, body, contract, count)?
+        val pass = closed(w, Atom("()"))
+        w.lines = buf()
+        val always = condition.kind is BoolConst(true)
+        if !always
+            val value = otherwise match
+                Some(o) -> atom_of(emit(w, o)?)
+                None -> Some("()")
+            if value is Some(v) then leave(w, w.loops.len() - 1, v)
+        val exit = closed(w, Gone)
+        w.lines = head
+        w.lines.push(if always then pass else s"(if $c then $pass else $exit)")
+    else w.lines = head
+    val whole = closed(w, Gone)
+    w.lines = outer
+    val done = w.loops.pop().unwrap()
+    val text = s"while true do $whole done; absurd"
+    if !done.broken
+        w.lines.push(s"($text)")
+        return Ok(Gone)
+    if done.kind is Nil
+        w.lines.push(s"exception ${done.left} in")
+        w.lines.push(s"(try $text with ${done.left} -> () end);")
+        return Ok(Atom("()"))
+    w.lines.push(s"exception ${done.left} ${why_type(done.kind)} in")
+    Ok(Atom(named(w, s"(try $text with ${done.left} r -> r end)")))
+
+/** Raises what leaves loop `k`, worth `value`. */
+private leave(w: *WhyWriter, k: usize, value: string)
+    w.loops[k].broken = true
+    w.lines.push(if w.loops[k].kind is Nil then s"raise ${w.loops[k].left}" else s"raise (${w.loops[k].left} $value)")
+
+// The body of a pass whose test passed, and what must hold after it.
+private emit_pass(w: *WhyWriter, condition: &TExpr, body: &TExpr, contract: TLoopContract, count: Option[WhyCount]) -> Result[unit, Untranslated]
+    var before: Buf[string] = buf()
+    if contract.variant is Some(m)
+        for k in 0..<m.parts.len()
+            val v = atom_of(emit(w, m.parts[k])?) match
+                Some(v) -> math(64, v)
+                None -> return Ok(())
+            hold(w, m.parts[k].span, NeverNegative, s"`${m.texts[k]}`, ${part_called(m, k)}, is never negative at the head of a pass", s"0 <= $v", known_within(w, m.parts[k].span))
+            before.push(v)
+    val k = w.loops.len() - 1
+    val (text, gone) = branch_as(w, body, Unit)?
+    if w.loops[k].continued
+        w.lines.push(s"exception ${w.loops[k].next} in")
+        w.lines.push(s"(try $text with ${w.loops[k].next} -> () end);")
+    else
+        w.lines.push(s"($text);")
+        // No pass follows one that always leaves the loop.
+        if gone then return Ok(())
+    if count is Some(n)
+        if n.passes != "" then w.lines.push(s"${n.passes} := !${n.passes} + 1;")
+    for f in kept_true(w, condition, count) do w.lines.push(s"assert { [@expl:loop count] ($f) };")
+    val known = known_within(w, body.span)
+    for i in contract.invariants do show_invariant(w, contract, i, HoldsAfter, known)?
+    if contract.variant is Some(m)
+        val outer = w.lines
+        w.lines = buf()
+        val again = emit(w, condition)?
+        if again is Atom(c)
+            val lines = w.lines
+            w.lines = buf()
+            var now: Buf[string] = buf()
+            // That measuring them does not trap is shown at the head of a pass, which this is.
+            for part in m.parts do now.push(now_said(w, part)?)
+            hold(w, m.span, Smaller, s"`${m.text}`, the variant, is smaller at the head of each pass than at the one before", is_smaller(now, before), known)
+            val measured = closed(w, Atom("()"))
+            w.lines = lines
+            w.lines.push(s"(if $c then $measured else ());")
+        val next = closed(w, if again is Gone then Gone else Atom("()"))
+        w.lines = outer
+        w.lines.push(s"($next);")
+    Ok(())
+
+private part_called(m: TMeasure, k: usize) -> string = if m.parts.len() == 1 then "the variant" else s"part ${k + 1} of the variant"
+
+/** That the measure `now` is smaller than `before`, left to right, as terms of logic. */
+private is_smaller(now: Buf[string], before: Buf[string]) -> string
+    var out = "false"
+    for j in 0..<now.len()
+        val k = now.len() - 1 - j
+        out = s"(${now[k]} < ${before[k]} \\/ (${now[k]} = ${before[k]} /\\ $out))"
+    out
+
+/** A `break`, whose `value` is what its loop yields. */
+emit_break(w: *WhyWriter, e: &TExpr, label: usize, value: Option[&TExpr]) -> Result[WhyYield, Untranslated]
+    val v = value match
+        Some(x) -> atom_of(emit(w, x)?) match
+            Some(v) -> v
+            None -> return Ok(Gone)
+        None -> "()"
+    val k = loop_at(w, e.span, label)?
+    leave(w, k, v)
+    Ok(Gone)
+
+emit_continue(w: *WhyWriter, e: &TExpr, label: usize) -> Result[WhyYield, Untranslated]
+    val k = loop_at(w, e.span, label)?
+    w.loops[k].continued = true
+    w.lines.push(s"raise ${w.loops[k].next}")
+    Ok(Gone)
+
+private loop_at(w: *WhyWriter, span: Span, label: usize) -> Result[usize, Untranslated]
+    for j in 0..<w.loops.len()
+        val k = w.loops.len() - 1 - j
+        if w.loops[k].label == label then return Ok(k)
+    unsupported(w, span, "a `break` or a `continue` of a loop around this function")
+
+private ends_unshown(w: *WhyWriter, span: Span)
+    for p in w.endless
+        if p.0 == w.unit && p.1.start == span.start then return
+    w.endless.push((w.unit, span))
+
+// --- invariants ---------------------------------------------------------------------------------
+
+/** Writes that an invariant holds here: what its own operations need, and then what it says. */
+private show_invariant(w: *WhyWriter, contract: TLoopContract, i: TLoopInvariant, when: string, known: Buf[string]) -> Result[unit, Untranslated]
+    val c = i.clause
+    if contract.variable is Some(v) && i.of_variable
+        // Only past the last pass of a range that includes its end is the value computed.
+        if v.value.kind is If(_, _, _) then _ = condition(w, v.value.span, "integer overflow", s"`${v.name}`, which reads one past the end of its range after the last pass, stays within ${type_name(solved(w.program, v.value.ty))}", buf())
+        val has = atom_of(emit(w, v.counted)?) match
+            Some(h) -> h
+            None -> return Ok(())
+        val outer = w.lines
+        w.lines = buf()
+        val x = atom_of(emit(w, v.value)?) match
+            Some(x) -> x
+            None -> return unsupported(w, c.span, "this loop's variable")
+        bind(w, v.local, x)
+        _ = emit(w, c.condition)?
+        val text = closed(w, Atom("()"))
+        w.lines = outer
+        w.lines.push(s"(if $has then $text else ());")
+    else _ = emit(w, c.condition)?
+    val formula = invariant_said(w, contract, i)?
+    hold(w, c.span, when, s"`${c.text}` holds ${if when == HoldsBefore then "before the loop's first pass" else "after every pass"}, the loop's invariant", formula, known)
+    Ok(())
+
+/** What an invariant says of the variables as they are now. */
+private invariant_said(w: *WhyWriter, contract: TLoopContract, i: TLoopInvariant) -> Result[string, Untranslated]
+    val before = w.reading
+    w.reading = true
+    val out = invariant_formula(w, contract, i)
+    w.reading = before
+    out
+
+private invariant_formula(w: *WhyWriter, contract: TLoopContract, i: TLoopInvariant) -> Result[string, Untranslated]
+    if contract.variable is Some(v) && i.of_variable
+        val has = say(w, v.counted)?
+        val open = bind_said(w, v.local, v.value.ty, say(w, v.value)?)
+        // A range with no value to give the variable leaves the invariant unchecked.
+        return Ok(s"$has -> ($open${say(w, i.clause.condition)?})")
+    say(w, i.clause.condition)
+
+/** What may be assumed at the head of a pass whatever the program says of it: what a `for` keeps, which is
+ * shown as an invariant is, and that each variable declared before the loop holds a value of its type. A
+ * variable left out here is one less known of. */
+private always_true(w: *WhyWriter, e: &TExpr, condition: &TExpr, count: Option[WhyCount]) -> Buf[string]
+    var out: Buf[string] = buf()
+    var stored: Map[usize, bool] = map()
+    var order: Buf[usize] = buf()
+    stored_in(e, &stored, &order)
+    for i in order
+        if stored.get(i) is Some(true) && w.locals.get(i) is Some(x) && x.mutable
+            val said = facts_of(w.program, w.program.functions[w.function].locals[i].ty, s"(!${x.name})")
+            if said != "" then out.push(said)
+    for f in kept_true(w, condition, count) do out.push(f)
+    out
+
+/** The locals `e` writes, false for one it declares. */
+private stored_in(e: &TExpr, out: *Map[usize, bool], order: *Buf[usize])
+    e.kind match
+        Store(i, _, _) -> written_local(i, out, order)
+        Step(i, _, _, _) -> written_local(i, out, order)
+        MultiStore(locals, _) ->
+            for l in locals
+                if l is Some(i) then written_local(i, out, order)
+        Let(i, _) -> out.put(i, false)
+        _ -> ()
+    for x in texpr_children(e) do stored_in(x, out, order)
+
+private written_local(i: usize, out: *Map[usize, bool], order: *Buf[usize])
+    if out.get(i) is Some(_) then return
+    out.put(i, true)
+    order.push(i)
+
+// --- `for` --------------------------------------------------------------------------------------
+
+/** What every pass of a `for` leaves true of what it keeps. */
+private kept_true(w: *WhyWriter, condition: &TExpr, count: Option[WhyCount]) -> Buf[string]
+    var out: Buf[string] = buf()
+    if walk_of(w, condition) is Some(walk) then out.push(s"0 <= !${walk.at} <= Seq.length ${walk.vector}")
+    if count is Some(n)
+        val (upper, step, inclusive, bits) = n.range match
+            Counted(_, upper, step, inclusive, bits) -> (upper, step, inclusive, bits)
+            _ -> return out
+        val i = math(bits, s"!${n.value}")
+        val going = truth(s"!${n.going}")
+        if n.passes != ""
+            out.push(s"0 <= !${n.passes} /\\ ($going -> $i = ${n.start} + !${n.passes} * $step /\\ ${before_end(upper, inclusive, step, i)})")
+        elif inclusive then out.push(s"${n.start} <= $i /\\ ($going -> $i <= $upper) /\\ (not $going -> (if ${n.start} <= $upper then $i = $upper else $i = ${n.start}))")
+        else out.push(s"${n.start} <= $i /\\ ($going <-> $i < $upper) /\\ ($i <= $upper \\/ $i = ${n.start})")
+    out
+
+/** What the loop whose test is `condition` counts, where it is a `for` over a range. Its variables are
+ * known by names no program can write. */
+private count_of(w: *WhyWriter, condition: &TExpr, body: &TExpr) -> Option[WhyCount]
+    val locals = w.program.functions[w.function].locals
+    val go = condition.kind match
+        Local(g) -> g
+        _ -> return None
+    val tag = tag_of(locals[go].name, "for go ")?
+    val going = w.locals.get(go)?
+    var value: Option[usize] = None
+    var upper = ""
+    var range: Option[WhyDomain] = None
+    for k in 0..<locals.len()
+        if !locals[k].name.ends_with(tag) then continue
+        val x = w.locals.get(k) match
+            Some(x) -> x
+            None -> 
+                if locals[k].name == s"for source $tag" then range = w.ranges_kept.get(k)
+                continue
+        if locals[k].name == s"for i $tag" && x.mutable then value = Some(k)
+        if locals[k].name == s"for hi $tag" && !x.mutable then upper = x.name
+    val i = value?
+    val x = w.locals.get(i)?
+    val bits = scalar_of(w.program, locals[i].ty)? match
+        Whole(bits) -> bits
+        _ -> return None
+    if !going.mutable then return None
+    val start = named(w, math(bits, s"!${x.name}"))
+    if range is Some(r)
+        val passes = local_name(w, "passes")
+        w.lines.push(s"let $passes = ref 0 in")
+        return Some(WhyCount(x.name, going.name, start, r, passes))
+    val inclusive = steps_past_end(body, i)?
+    if upper == "" then None else Some(WhyCount(x.name, going.name, start, Counted(start, math(bits, upper), "1", inclusive, bits), ""))
+
+/** Whether the range that a `for` counts over in local `i` includes its end: its body then steps only
+ * where the end is not reached. */
+private steps_past_end(body: &TExpr, i: usize) -> Option[bool]
+    body.kind match
+        Block(items) ->
+            for item in items
+                item.kind match
+                    Store(k, _, _) if k == i -> return Some(false)
+                    If(_, _, Some(no)) ->
+                        if no.kind is Store(k, _, _) && k == i then return Some(true)
+                    _ -> ()
+        _ -> ()
+    None
+
+/** Where `value`, bound to local `i`, is what a `for` goes over, keeps what the loop reads of it, and
+ * answers whether it did. The parts of a range are evaluated here, once. */
+begin_for(w: *WhyWriter, i: usize, value: &TExpr) -> Result[Option[WhyYield], Untranslated]
+    val name = w.program.functions[w.function].locals[i].name
+    if name.starts_with("for source ") && is_range_class(w, value.ty)
+        val source = domain_source(w, value) match
+            Some(s) -> s
+            None -> return Ok(None)
+        return emit_domain(w, value.span, source)? match
+            Some(d) ->
+                w.ranges_kept.put(i, d)
+                Ok(Some(Atom("()")))
+            None -> Ok(Some(Gone))
+    if name.starts_with("for iterator ")
+        val (f, args) = value.kind match
+            Call(f, args, _) -> (f, args)
+            Dispatch(f, _, args, _) -> (f, args)
+            _ -> return Ok(None)
+        if member_name(w.program, f) != "iterator" || args.len() != 1 || vector_element(w, args[0].ty) is None then return Ok(None)
+        val v = atom_of(emit(w, args[0])?) match
+            Some(v) -> v
+            None -> return Ok(Some(Gone))
+        val at = local_name(w, "given")
+        w.lines.push(s"let $at = ref 0 in")
+        w.walks.put(i, WhyWalk(v, at))
+        return Ok(Some(Atom("()")))
+    Ok(None)
+
+/** Whether local `i` is what a `for` keeps the value it goes over in. */
+for_source(w: *WhyWriter, i: usize) -> bool = w.program.functions[w.function].locals[i].name.starts_with("for source ")
+
+private walk_of(w: *WhyWriter, test: &TExpr) -> Option[WhyWalk] = test.kind match
+    Call(f, args, _) -> walk_step(w, f, args, "hasNext")
+    Dispatch(f, _, args, _) -> walk_step(w, f, args, "hasNext")
+    _ -> None
+
+private walk_step(w: *WhyWriter, f: usize, args: Buf[&TExpr], name: string) -> Option[WhyWalk]
+    if args.len() != 1 || member_name(w.program, f) != name then return None
+    args[0].kind match
+        Local(i) -> w.walks.get(i)
+        _ -> None
+
+/** What a `for` asks of the iterator it keeps; `None` for any other call. */
+emit_walk(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Option[WhyYield], Untranslated]
+    if walk_step(w, f, args, "hasNext") is Some(walk) then return Ok(Some(Atom(decided(w, s"!${walk.at} < Seq.length ${walk.vector}"))))
+    if walk_step(w, f, args, "next") is Some(walk)
+        val kind = scalar_at(w, e.span, e.ty)?
+        val at = named(w, "!" + walk.at)
+        w.lines.push(s"assert { [@expl:loop count] (0 <= $at < Seq.length ${walk.vector}) };")
+        val x = taken(w, kind, s"(Seq.get ${walk.vector} $at)")
+        val facts = facts_of(w.program, e.ty, x)
+        if facts != "" then w.lines.push(s"assume { $facts };")
+        w.lines.push(s"${walk.at} := $at + 1;")
+        return Ok(Some(Atom(x)))
+    Ok(None)
+
+/** The part `name` of a range a `for` keeps, as logic: a formula where it is a `bool`; `None` where
+ * `range` is no such range or has no such part. */
+private range_part(w: *WhyWriter, range: &TExpr, name: string) -> Option[string]
+    val kept = range.kind match
+        Local(i) -> w.ranges_kept.get(i)?
+        _ -> return None
+    kept match
+        Counted(lower, upper, step, inclusive, _) -> name match
+            "start" -> Some(lower)
+            "limit" -> Some(upper)
+            "step" -> Some(step)
+            "inclusive" -> Some(if inclusive then "true" else "false")
+            "nonEmpty" -> Some(s"(${before_end(upper, inclusive, step, lower)})")
+            _ -> None
+        _ -> None
+
+/** A part of a range that a `for` keeps, read by a call or as a field; `None` for anything else. */
+say_range_part(w: *WhyWriter, e: &TExpr) -> Option[string] = e.kind match
+    Call(f, args, _) -> if args.len() == 1 then range_part(w, args[0], member_name(w.program, f)) else None
+    Dispatch(f, _, args, _) -> if args.len() == 1 then range_part(w, args[0], member_name(w.program, f)) else None
+    Field(value, index) -> *solved(w.program, value.ty) match
+        Class(k, _, _) -> range_part(w, value, w.program.classes[k].fields[index].name)
+        _ -> None
+    _ -> None
+
+emit_range_part(w: *WhyWriter, e: &TExpr) -> Result[Option[WhyYield], Untranslated] = say_range_part(w, e) match
+    Some(said) -> scalar_at(w, e.span, e.ty)? match
+        Truth -> Ok(Some(Atom(decided(w, said))))
+        kind -> Ok(Some(Atom(taken(w, kind, said))))
+    None -> Ok(None)
+
+// --- recursion ----------------------------------------------------------------------------------
+
+/** One part of a function's variant, which `part` calls the function of: its measure, read where the
+ * clause is written. */
+private emit_measure(w: *WhyWriter, part: &TExpr) -> Result[WhyYield, Untranslated] = part.kind match
+    Call(h, args, _) -> emit_default(w, part, h, args)
+    _ -> unsupported(w, part.span, "this `variant`")
+
+/** Measures a function's variant as it is entered, into the locals its recursive calls are held to. */
+enter_variant(w: *WhyWriter, v: TVariant) -> Result[unit, Untranslated]
+    for k in 0..<v.entry.len()
+        val m = atom_of(emit_measure(w, v.entry[k])?) match
+            Some(m) -> m
+            None -> return unsupported(w, v.measure.span, "a `variant` that yields no value")
+        w.locals.put(v.measure.last[k], WhyLocal(m, false))
+    Ok(())
+
+/** Before a call of `f` that can come back: its variant over the arguments is never negative, and is
+ * smaller than the one this function was entered with. */
+emit_check_variant(w: *WhyWriter, e: &TExpr, f: usize, m: TMeasure) -> Result[WhyYield, Untranslated]
+    val callee = w.program.symbols[f].name
+    val call = written(w, e.span)
+    var now: Buf[string] = buf()
+    var before: Buf[string] = buf()
+    for k in 0..<m.parts.len()
+        val v = atom_of(emit_measure(w, m.parts[k])?) match
+            Some(v) -> math(64, v)
+            None -> return Ok(Gone)
+        hold(w, e.span, s"$NeverNegative ${k + 1}", s"`${m.texts[k]}`, ${part_called(m, k)} of `$callee`, is not negative at the call `$call`", s"0 <= $v", known_within(w, e.span))
+        now.push(v)
+        before.push(math(64, local_at(w, e.span, m.last[k])?.name))
+    hold(w, e.span, Smaller, s"`${m.text}`, the variant of `$callee`, is smaller at the call `$call` than where `${w.program.symbols[w.function].name}` was entered", is_smaller(now, before), known_within(w, e.span))
+    Ok(Atom("()"))

@@ -23273,3 +23273,14 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   of an `old` names no variable of its own clause, a lambda's parameter as much as a quantifier's.** WHY:
   neither has a value on entry. ALTERNATIVES: refuse only a quantifier's, leaving a lambda's read before
   it is set.
+- Proposed 2027-01-01 (branch `prove-loops`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **what a `for` keeps of its own needs no invariant.** That its variable is an element of its range is
+  shown by the proof itself and then known in every pass. WHY: the program cannot break it, so asking for
+  it says nothing. ALTERNATIVES: an invariant the program writes, as a `while` needs.
+- Proposed 2027-01-01 (branch `prove-loops`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a variable keeps its type's interval through a loop with no invariant.** WHY: every value that enters
+  a ranged type is checked as it enters. ALTERNATIVES: none that says more.
+- Proposed 2027-01-01 (branch `prove-loops`; [verification](/spec/verification/#termination)): **the note
+  "termination not proved" follows the calls.** A function that calls one whose loop or recursion has no
+  variant has the note too, naming it. WHY: it returns only if that one does. ALTERNATIVES: the note on
+  the one function, which lets a caller's line read as a whole proof.

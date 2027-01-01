@@ -24,8 +24,8 @@ const WhyDistinctTheory: string = "\nmodule AvinDistinct\n  use int.Int\n  use s
 /** What `filter` answers. */
 const WhyFilterTheory: string = "\nmodule AvinFilter\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  function filter_of (p: 'a -> bool) (s: seq 'a) : seq 'a\n  axiom filter_empty: forall p: 'a -> bool. filter_of p empty = empty\n  axiom filter_added: forall p: 'a -> bool, s x. filter_of p (snoc s x) = (if p x then snoc (filter_of p s) x else filter_of p s)\n  axiom filter_has: forall p: 'a -> bool, s x. has (filter_of p s) x <-> has s x /\\ p x\n  axiom filter_each: forall p: 'a -> bool, s i. 0 <= i < length (filter_of p s) -> p (filter_of p s)[i]\n  axiom filter_length: forall p: 'a -> bool, s. length (filter_of p s) <= length s\n  axiom filter_same: forall p: 'a -> bool, s. (forall i. 0 <= i < length s -> p s[i]) -> filter_of p s = s\nend\n"
 
-/** What `sum` answers. */
-const WhyTotalTheory: string = "\nmodule AvinTotal\n  use int.Int\n  use int.Sum as Sum\n  use seq.Seq\n\n  function total_to (s: seq int) (k: int) : int = Sum.sum (fun i -> s[i]) 0 k\n  function total (s: seq int) : int = total_to s (length s)\nend\n"
+/** What `sum` answers: the sum of the first elements, each told from the sum of one fewer. */
+const WhyTotalTheory: string = "\nmodule AvinTotal\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  (* the sum of the first `k` elements, and of them all *)\n  function total_to (s: seq int) (k: int) : int\n  function total (s: seq int) : int = total_to s (length s)\n\n  axiom total_none: forall s: seq int. total_to s 0 = 0\n  axiom total_same: forall s t: seq int, k [total_to s k, total_to t k]. 0 <= k <= length s -> k <= length t -> (forall i. 0 <= i < k -> s[i] = t[i]) -> total_to s k = total_to t k\n  axiom total_next: forall s t: seq int, k m [total_to s k, total_to t m]. m = k + 1 -> 0 <= k <= length s -> m <= length t -> (forall i. 0 <= i < k -> s[i] = t[i]) -> total_to t m = total_to s k + t[k]\n  axiom total_added: forall s: seq int, x [total_to (snoc s x) (length (snoc s x))]. total_to (snoc s x) (length (snoc s x)) = total_to s (length s) + x\n  (* no sum of `int`s leaves `long` *)\n  axiom total_of_ints: forall s: seq int, k [total_to s k]. 0 <= k <= length s <= 2147483647 -> (forall i. 0 <= i < k -> -2147483648 <= s[i] <= 2147483647) -> -9223372036854775808 <= total_to s k <= 9223372036854775807\nend\n"
 
 /** A theory, and the text by which a module that uses it is known. */
 struct WhyTheory
@@ -58,7 +58,7 @@ private const ListedElements: usize = 32
 // --- domains ------------------------------------------------------------------------------------
 
 /** What a quantifier or a member goes over, as it is written. */
-private enum DomainSource
+enum DomainSource
     FromRange(lower: &TExpr, upper: &TExpr, step: Option[&TExpr], inclusive: bool)
     /** The indices of a vector. */
     FromIndices(vector: &TExpr)
@@ -67,7 +67,7 @@ private enum DomainSource
     FromOption(option: &TExpr)
 
 /** A domain whose parts are terms of logic. */
-private enum WhyDomain
+enum WhyDomain
     Counted(lower: string, upper: string, step: string, inclusive: bool, bits: u32)
     Listed(vector: string, element: &Type)
     Present(option: string, ty: &Type, value: &Type)
@@ -83,7 +83,7 @@ private struct WhyBinder
     source: DomainSource
     binding: WhyBinding
 
-private is_range_class(w: *WhyWriter, t: &Type) -> bool = *solved(w.program, t) match
+is_range_class(w: *WhyWriter, t: &Type) -> bool = *solved(w.program, t) match
     Class(k, _, _) -> w.program.classes[k].module_name == "avin" && (w.program.classes[k].name == "Range" || w.program.classes[k].name == "NumericRange") && !w.program.classes[k].decl.object
     _ -> false
 
@@ -92,7 +92,7 @@ private is_option(w: *WhyWriter, t: &Type) -> bool = *solved(w.program, t) match
     _ -> false
 
 /** The element type of a vector type the theory covers. */
-private vector_element(w: *WhyWriter, t: &Type) -> Option[&Type] = *solved(w.program, t) match
+vector_element(w: *WhyWriter, t: &Type) -> Option[&Type] = *solved(w.program, t) match
     Class(_, _, args) -> if logic_type(w.program, t, buf()) is Some(_) then Some(args[0]) else None
     _ -> None
 
@@ -102,7 +102,7 @@ private type_argument(w: *WhyWriter, t: &Type) -> &Type = *solved(w.program, t) 
     _ -> t
 
 /** The domain `e` is, or `None` for one the translation does not cover. */
-private domain_source(w: *WhyWriter, e: &TExpr) -> Option[DomainSource]
+domain_source(w: *WhyWriter, e: &TExpr) -> Option[DomainSource]
     if vector_element(w, e.ty) is Some(_) then return Some(FromVector(e))
     if is_option(w, e.ty) && scalar_of(w.program, e.ty) is Some(_) then return Some(FromOption(e))
     if !is_range_class(w, e.ty) then return None
@@ -137,7 +137,7 @@ private domain_source(w: *WhyWriter, e: &TExpr) -> Option[DomainSource]
 holds_range(w: *WhyWriter, e: &TExpr) -> bool = e.kind match
     Let(i, value) ->
         val local = w.program.functions[w.function].locals[i]
-        if local.mutable || local.name != "" && !local.name.contains(" ") || !is_range_class(w, value.ty) || domain_source(w, value) is None then return false
+        if for_source(w, i) || local.mutable || local.name != "" && !local.name.contains(" ") || !is_range_class(w, value.ty) || domain_source(w, value) is None then return false
         w.ranges.put(i, value)
         true
     _ -> false
@@ -188,7 +188,7 @@ private whole_bits(w: *WhyWriter, e: &TExpr) -> Result[u32, Untranslated] = scal
     _ -> unsupported_type(w, e.span, e.ty)
 
 /** The domain evaluated by running code, or `None` where evaluating it never ends. */
-private emit_domain(w: *WhyWriter, span: Span, source: DomainSource) -> Result[Option[WhyDomain], Untranslated] = source match
+emit_domain(w: *WhyWriter, span: Span, source: DomainSource) -> Result[Option[WhyDomain], Untranslated] = source match
     FromRange(lower, upper, step, inclusive) ->
         val bits = whole_bits(w, lower)?
         val a = atom_of(emit(w, lower)?) match
@@ -235,7 +235,7 @@ private say_domain(w: *WhyWriter, source: DomainSource) -> Result[WhyDomain, Unt
     FromOption(option) -> Ok(Present(say(w, option)?, option.ty, type_argument(w, option.ty)))
 
 /** That the integer `n` is before the end of a range. */
-private before_end(upper: string, inclusive: bool, step: string, n: string) -> string
+before_end(upper: string, inclusive: bool, step: string, n: string) -> string
     val rising = s"$n ${if inclusive then "<=" else "<"} $upper"
     val falling = s"$n ${if inclusive then ">=" else ">"} $upper"
     if is_digits(step) then return if step == "0" then "false" else rising
@@ -357,7 +357,7 @@ say_quantifier(w: *WhyWriter, all: bool, binders: Buf[TBinder], condition: &TExp
     Ok(open + say(w, condition)? + close)
 
 /** What `say` answers for `e` in running code, where a variable is worth what it holds now. */
-private now_said(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
+now_said(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
     val before = w.reading
     w.reading = true
     val out = say(w, e)
@@ -509,6 +509,8 @@ private otherwise(w: *WhyWriter, f: usize, args: Buf[&TExpr]) -> Result[Option[&
 /** A call of a member the theory covers, in running code; `None` for any other call. */
 emit_member(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Option[WhyYield], Untranslated]
     val name = member_name(w.program, f)
+    if emit_walk(w, e, f, args)? is Some(out) then return Ok(Some(out))
+    if emit_range_part(w, e)? is Some(out) then return Ok(Some(out))
     if each_member(w, f, args)? is Some(each)
         if !emit_passes(w, each.0, each.1)? then return Ok(Some(Gone))
         return Ok(Some(Atom(answered(w, e, now_said(w, e)?)?)))
@@ -543,6 +545,7 @@ private answered(w: *WhyWriter, e: &TExpr, said: string) -> Result[string, Untra
 /** A call of a member the theory covers, in a clause. */
 say_member(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Option[string], Untranslated]
     val name = member_name(w.program, f)
+    if say_range_part(w, e) is Some(said) then return Ok(Some(said))
     if each_member(w, f, args)? is Some(each) then return Ok(Some(each_term(w, name, each.0[0], each.1)?))
     if otherwise(w, f, args)? is Some(body)
         val o = say(w, args[0])?

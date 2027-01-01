@@ -463,16 +463,23 @@ private with_examples(p: FunctionProof, prover: string, answers: Result[Buf[Goal
 /** The report of a run, and its exit status. */
 proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: string) -> (string, int)
     var out = ""
-    var (proved, failed, late, uncovered, trusted, looping) = (0, 0, 0, 0, 0, 0)
+    var (proved, failed, late, uncovered, trusted, looping, endless) = (0, 0, 0, 0, 0, 0, 0)
     var code = ProveDone
     for p in proofs
         val assumed = assumptions(proofs, p)
         if assumed != "" then code = ProveFailed
         val loops = calls_itself(proofs, p)
         if loops then looping += 1
-        val within = if loops then "" else calls_looping(proofs, p)
+        var unshown: Buf[string] = buf()
+        if loops then unshown.push("it calls itself and has no variant")
+        if p.why is Some(w)
+            endless += int(w.endless.len())
+            if w.endless.len() > 0 then unshown.push(endless_loops(program, w, root))
+        if unshown.len() == 0
+            val within = calls_endless(proofs, p)
+            if within != "" then unshown.push(within)
         val name = if p.asked then p.label else s"${p.label} (called)"
-        val ending = (if assumed == "" then "" else ", assuming " + assumed) + (if loops then "; termination not proved: it calls itself and has no variant" elif within != "" then s"; termination not proved: it calls `$within`, which has no variant" else "")
+        val ending = (if assumed == "" then "" else ", assuming " + assumed) + (if unshown.len() == 0 then "" else "; termination not proved: " + spoken_list(unshown))
         val total = p.why match
             Some(w) -> int(w.conditions.len())
             None -> 0
@@ -515,6 +522,7 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
     if uncovered > 0 then out = out + s"; ${counted(uncovered, "declaration")} not supported"
     if trusted > 0 then out = out + s"; ${counted(trusted, "binding")} trusted"
     if looping > 0 then out = out + s"; ${counted(looping, "recursive function")} without a variant"
+    if endless > 0 then out = out + s"; ${counted(endless, "loop")} without a variant"
     (out, code)
 
 private counted(n: int, what: string) -> string = if n == 1 then s"1 $what" else s"$n ${what}s"
@@ -541,17 +549,38 @@ private assumptions(proofs: Buf[FunctionProof], p: FunctionProof) -> string
             _ -> said.push(s"the contract of `${q.label}`$how is not proved")
     spoken_list(said)
 
-/** Whether a call `p` makes can come back to it. */
-private calls_itself(proofs: Buf[FunctionProof], p: FunctionProof) -> bool
-    for f in reached(proofs, p)
-        if f == p.symbol then return true
-    false
+/** The loops of a function that no variant shows to stop, by their places. */
+private endless_loops(program: TProgram, w: WhyFunction, root: string) -> string
+    var places: Buf[string] = buf()
+    for l in w.endless
+        val src = program.sources[l.0]
+        places.push(s"${shown_file(src.name, root)}:${src.locate(l.1.start)}")
+    if places.len() == 1 then s"the loop at ${places[0]} has no variant" else s"the loops at ${spoken_list(places)} have no variant"
 
-/** The first function `p` reaches by its calls that calls itself, or "". */
-private calls_looping(proofs: Buf[FunctionProof], p: FunctionProof) -> string
+/** Whether a call `p` makes can come back to it by a way around which some call is not shown to make the
+ * variant smaller. Where every call of such a way is, the variants cannot go down for ever. */
+private calls_itself(proofs: Buf[FunctionProof], p: FunctionProof) -> bool
+    var around: Map[usize, bool] = map()
     for f in reached(proofs, p)
         for q in proofs
-            if q.symbol == f && calls_itself(proofs, q) then return q.label
+            if q.symbol != f then continue
+            for g in reached(proofs, q)
+                if g == p.symbol then around.put(f, true)
+    for q in proofs
+        if around.get(q.symbol) is None then continue
+        if q.why is Some(w)
+            for c in w.calls
+                if !c.measured && around.get(c.callee) is Some(_) then return true
+    false
+
+/** Why the first function `p` reaches by its calls that is not shown to stop is not, or "". */
+private calls_endless(proofs: Buf[FunctionProof], p: FunctionProof) -> string
+    for f in reached(proofs, p)
+        for q in proofs
+            if q.symbol != f then continue
+            if calls_itself(proofs, q) then return s"it calls `${q.label}`, which has no variant"
+            if q.why is Some(w)
+                if w.endless.len() > 0 then return s"it calls `${q.label}`, which has a loop with no variant"
     ""
 
 /** Every function the calls of `p` lead to, `p` too where one leads back. */
