@@ -5544,7 +5544,9 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
                 l.insts.push(Load(checking, CheckingWord))
                 l.insts.push(Store(CheckingWord, ConstInt(32, 1)))
             l.tail_calls = !guaranteed && !answering && !is_class_constructor(l.program, f.symbol)
-            val result = lower_at(l, body, true)
+            val result = f.contract.measures match
+                Some(v) -> measured_part(l, v, body)
+                None -> lower_at(l, body, true)
             l.tail_calls = false
             if answering then l.insts.push(Store(CheckingWord, Value(checking)))
             // A class's object is made by its constructor and complete when the constructor is. One
@@ -5862,6 +5864,11 @@ private take_caller_site(l: *Lowering, contract: TContract)
 private enter_contract(l: *Lowering, contract: TContract)
     for clause in contract.requires
         contract_check(l, clause, false, contract.invariant_of)
+    if contract.variant is Some(v)
+        val outer = enter_declaration(l, v.unit, v.declared_in)
+        for k in 0..<v.entry.len()
+            bind_local(l, v.measure.last[k], lower_expr(l, v.entry[k]))
+        leave_declaration(l, outer)
     for old in contract.olds
         val outer = enter_declaration(l, old.unit, old.declared_in)
         val value = lower_expr(l, old.value)
@@ -5872,6 +5879,15 @@ private enter_contract(l: *Lowering, contract: TContract)
     l.contract_value = if l.returns_value then new_slot(l, symbol.result.unwrap_or(Unit)) else None
     l.contract_exit = machine_slot(l, MPtr)
     l.contract_post = Some(new_block(l))
+
+// The body of a function that measures one part of variant `v`: a trap in it names the clause.
+private measured_part(l: *Lowering, v: TVariant, part: &TExpr) -> Option[Operand]
+    val outer = enter_declaration(l, v.unit, v.declared_in)
+    if !l.library then l.clause = "variant " + v.measure.text
+    val out = lower_expr(l, part)
+    l.clause = ""
+    leave_declaration(l, outer)
+    out
 
 // The block every way out of a function with postconditions jumps to, after the way out has run its
 // deferred statements: `result` takes the value being returned, each postcondition is checked, top to
@@ -9725,6 +9741,9 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
     CheckInvariant(receiver, left, _) ->
         lower_invariant(l, receiver, left)
         None
+    CheckVariant(_, m) ->
+        check_measure(l, m, false)
+        None
     Block(items) ->
         // A deferred statement runs after the block's last item, which is then not in tail
         // position; the block's value is kept in a slot while its deferred statements run.
@@ -10442,9 +10461,15 @@ private stop_at_clause(l: *Lowering, at: Span, reason: Operand)
     val entry = if l.library then "avin_rt_caller_trap_message" else "avin_rt_requirement_trap"
     l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
 
-// A loop's variant, at the head of a pass: each part is measured and never negative, and together they
-// are smaller than at the pass before, whose parts the `last` locals hold.
+// A loop's variant, at the head of a pass, and then the slots that hold it for the next one.
 private check_loop_variant(l: *Lowering, m: TMeasure)
+    check_measure(l, m, true)
+    for k in 0..<m.parts.len()
+        lower_expr(l, TExpr(m.span, Unit, Store(m.last[k], TExpr(m.span, Int(64), Local(m.now[k])), false)))
+
+// A variant: each part is measured and never negative, and together they are smaller than the parts the
+// `last` locals hold. With `may_be_first` those are below zero where there was no measure before.
+private check_measure(l: *Lowering, m: TMeasure, may_be_first: bool)
     val long_type: &Type = Int(64)
     if !l.library then l.clause = "variant " + m.text
     for k in 0..<m.parts.len()
@@ -10470,7 +10495,8 @@ private check_loop_variant(l: *Lowering, m: TMeasure)
     val first = link_of(m.span, TExpr(m.span, long_type, Local(m.last[0])), Less, TExpr(m.span, long_type, IntConst("0")))
     val failing = new_block(l)
     val next = new_block(l)
-    finish_into(l, Branch(lower_expr(l, TExpr(m.span, Bool, Logic(false, first, smaller))).unwrap(), next, failing), failing)
+    val holds = if may_be_first then TExpr(m.span, Bool, Logic(false, first, smaller)) else smaller
+    finish_into(l, Branch(lower_expr(l, holds).unwrap(), next, failing), failing)
     failure_call(l, "avin_rt_begin_failure", MRef, string_constant(l, s"variant failed: `${m.text}`"), None)
     for k in 0..<m.parts.len()
         failure_call(l, "avin_rt_show_int", MRef, string_constant(l, if k == 0 then " was " else ", "), Some((MInt(64), lower_expr(l, TExpr(m.span, long_type, Local(m.last[k]))).unwrap())))
@@ -10478,8 +10504,6 @@ private check_loop_variant(l: *Lowering, m: TMeasure)
         failure_call(l, "avin_rt_show_int", MRef, string_constant(l, if k == 0 then " and is now " else ", "), Some((MInt(64), lower_expr(l, TExpr(m.span, long_type, Local(m.now[k]))).unwrap())))
     stop_at_clause(l, m.span, NullAddress)
     finish_into(l, Unreachable, next)
-    for k in 0..<m.parts.len()
-        lower_expr(l, TExpr(m.span, Unit, Store(m.last[k], TExpr(m.span, long_type, Local(m.now[k])), false)))
 
 private link_of(at: Span, left: &TExpr, op: CompareOp, right: &TExpr) -> &TExpr
     var operands: Buf[&TExpr] = buf()
