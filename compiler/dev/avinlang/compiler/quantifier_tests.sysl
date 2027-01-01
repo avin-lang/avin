@@ -1,0 +1,82 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// `for all`, `for some` and `implies`: how each is read and told from a loop, laid out by the formatter,
+// and compiled.
+
+private quantified(text: string) -> string
+    val src = source_of("test.avin", text)
+    val parsed = parse_expression(src)
+    if parsed.report.has_errors() then panic(parsed.report.render(src))
+    show_expr(parsed.tree)
+
+private quantifier_errors(text: string) -> string
+    val src = source_of("test.avin", text)
+    unwrapped(parse(src).report.render(src))
+
+private laid_out(width: usize, given: string) -> string
+    val once = format_reflowed_at(source_of("probe.avin", given), width) match
+        Ok(t) -> t
+        Err(why) -> panic(s"not formatted: $why")
+    assert_eq(format_reflowed_at(source_of("probe.avin", once), width).unwrap(), once)
+    once
+
+@test("a quantifier has one binder or several, each a pattern and a domain, and a condition that goes as far as it can")
+quantifier_reads()
+    assert_eq(quantified("for all x in xs: x > 0"), "(for-all (x xs) (> x 0))")
+    assert_eq(quantified("for some i in 0..<n, j in i..<n: i == j"), "(for-some (i (..< 0 n)) (j (..< i n)) (== i j))")
+    assert_eq(quantified("for all x in xs: a and b or c"), "(for-all (x xs) (or (and a b) c))")
+    assert_eq(quantified("(for all x in xs: a) and b"), "(and (for-all (x xs) a) b)")
+    assert_eq(quantified("c and for all x in xs: a or b"), "(and c (for-all (x xs) (or a b)))")
+    assert_eq(quantified("for all x in xs: for some y in ys: x == y"), "(for-all (x xs) (for-some (y ys) (== x y)))")
+    assert_eq(quantified("for all x in xs:\n  x > 0"), "(for-all (x xs) (> x 0))")
+
+@test("two names before `in` make a quantifier and one makes a loop, whatever it is called")
+quantifier_or_loop()
+    assert_eq(quantified("for all in groups do f()"), "(for all groups (call f))")
+    assert_eq(quantified("for some in groups do f()"), "(for some groups (call f))")
+    assert_eq(quantified("for all all in all: all"), "(for-all (all all) all)")
+    assert(quantified("for all (a, b) in ps: a").starts_with("(for-all "))
+    assert(quantified("for all(a) in ps do f()").starts_with("(for "))
+
+@test("`implies` binds more loosely than `or`, more tightly than an assignment, and groups to the right")
+implies_binds()
+    assert_eq(quantified("a and b implies c or d"), "(implies (and a b) (or c d))")
+    assert_eq(quantified("a implies b implies c"), "(implies a (implies b c))")
+    assert_eq(quantified("not a implies b == c"), "(implies (not a) (== b c))")
+    assert_eq(quantified("a\n  implies b"), "(implies a b)")
+    assert_eq(quantified("a implies\n  b"), "(implies a b)")
+
+@test("a quantifier with no condition or with two names before one domain is reported once, saying what is written")
+quantifier_mistakes()
+    val none = quantifier_errors("f(xs: Vector[int]) -> bool\n  val a = for all x in xs do true\n  a\n")
+    assert(none.contains("a quantifier's condition follows a `:`, as in `for all x in xs: x > 0`"), none)
+    assert_eq(none.split("error:").len, 2usize)
+    val two = quantifier_errors("f(xs: Vector[int]) -> bool\n  val a = for some x, y in xs: true\n  a\n")
+    assert(two.contains("each binder of a quantifier has its own domain"), two)
+    assert_eq(two.split("error:").len, 2usize)
+
+@test("fmt: a quantifier is spaced as a sentence, keeps its binders on one line and breaks in its condition; `implies` breaks first")
+quantifier_formats()
+    assert_eq(laid_out(80, "val a = for all   x  in xs , y in 0 ..< x :x>y\n"), "val a = for all x in xs, y in 0..<x: x > y\n")
+    assert_eq(laid_out(80, "val a = for some (k,v) in ps:k<v   implies v>k\n"), "val a = for some (k, v) in ps: k < v implies v > k\n")
+    assert_eq(laid_out(40, "val a = for all i in 0..<n, j in i..<n: first(i, j) and second(i, j)\n"), "val a = for all i in 0..<n, j in i..<n: first(i, j)\n  and second(i, j)\n")
+    assert_eq(laid_out(40, "val a = first(x, y) or second(x, y) implies third(x, y)\n"), "val a = first(x, y) or second(x, y)\n  implies third(x, y)\n")
+    assert_eq(laid_out(80, "f(xs: Vector[int])\n  for all in xs do println(all)\n"), "f(xs: Vector[int])\n  for all in xs do println(all)\n")
+
+@test("a quantifier over ranges is a loop in the function it stands in: it allocates nothing and makes no closure")
+quantifier_is_a_loop()
+    val ir = lower_source(repository_toolchain(), source_of("probe.avin", "ranged(n: int) -> bool = for all i in 0..<n, j in i..n: i <= j\n\nmain() = println(ranged(3))\n")) match
+        Ok(p) -> emit_llvm(p)
+        Err(d) -> panic(d)
+    var body = ""
+    var inside = false
+    for line in ir.split("\n")
+        if line.starts_with("define ") && line.contains(".ranged\"(") then inside = true
+        if inside then body = body + line + "\n"
+        if line == "}" then inside = false
+    assert(body != "", ir)
+    assert(!body.contains("alloc(") && !body.contains("%frame"), body)

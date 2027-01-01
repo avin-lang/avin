@@ -1,0 +1,159 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+
+// `for all` and `for some`, and `implies`: how the first two are checked, and the code all three run as.
+//
+// The typed tree keeps each as it was written, so that a proof reads the binders, the domains and the
+// condition of a quantifier where it stands. Code is made of `evaluated_form`.
+
+/** Checks the quantifier `e`. Each binder's domain is gone over as a `for` loop's source is, and sees the
+ * names of the binders before it. */
+quantifier_expr(c: *Checker, e: &Expr, all: bool, binders: Buf[Binder], condition: &Expr) -> &TExpr
+    val mark = c.body.visible.len()
+    val outer_start = c.body.block_start
+    var typed: Buf[TBinder] = buf()
+    var sound = true
+    for b in binders
+        c.body.block_start = c.body.visible.len()
+        val made = type_domain(c, b.domain) match
+            Some(t) ->
+                if !c.ghost && !(*t is ErrorType)
+                    c.note(unit_of(c), b.span, type_domain_refused(c, all, b))
+                    sound = false
+                over_type(c, b, t)
+            None -> over_elements(c, b)
+        if made is Some(x) then typed.push(x) else sound = false
+    c.body.block_start = c.body.visible.len()
+    val tested = check_condition(c, condition)
+    c.body.block_start = outer_start
+    if !fits(c, tested.expr.ty, Bool)
+        val word = if all then "all" else "some"
+        c.note(unit_of(c), condition.span, s"expected `bool` for the condition of a `for $word`, found ${type_name_quoted(tested.expr.ty)}")
+        sound = false
+    c.body.visible.truncate(mark)
+    if !sound then return TExpr(e.span, ErrorType, UnitConst)
+    TExpr(e.span, if never_reached(typed[0].setup) then Nothing else Bool, Quantifier(all, typed, tested.expr))
+
+// Whether evaluating `items` in turn never finishes.
+private never_reached(items: Buf[&TExpr]) -> bool
+    for x in items
+        if *x.ty is Nothing then return true
+    false
+
+// A binder over the values of `b.domain`, or nothing where no loop goes over them, which is reported.
+private over_elements(c: *Checker, b: Binder) -> Option[TBinder]
+    val at = b.span
+    var setup: Buf[&TExpr] = buf()
+    var items: Buf[&Expr] = buf()
+    loop_over(c, at, s"all ${at.start}", b.pattern, b.domain, Expr(at, UnitLit), None, &setup, &items)
+    val domain = if b.domain.kind is Range(_, _, inclusive) && setup.len() == 2 then RangeDomain(held_value(setup[0]), held_value(setup[1]), inclusive) else ElementsDomain(held_value(setup[0]))
+    for i in 0..<items.len() - 1
+        setup.push(check_quantified(c, b, items[i]))
+    val (test, body) = items[items.len() - 1].kind match
+        While(test, body, _) -> (test, body)
+        // No loop goes over the domain: the binder's names are declared, and that is all.
+        _ -> return None
+    val going = check_expr(c, test, Some(Bool))
+    val from = c.body.visible.len()
+    var step: Buf[&TExpr] = buf()
+    if body.kind is Block(parts, _)
+        // The last part is the loop's own body, which the condition stands in place of.
+        for i in 0..<parts.len() - 1
+            step.push(check_quantified(c, b, parts[i]))
+    Some(TBinder(at, domain, bound_since(c, from), next_label(c), setup, going, step))
+
+// A binder over every value of type `t`.
+private over_type(c: *Checker, b: Binder, t: &Type) -> Option[TBinder]
+    val at = b.span
+    val name = s"for item all ${at.start}"
+    val element = declare_local(c, at, name, t, false)
+    val from = c.body.visible.len()
+    var step: Buf[&TExpr] = buf()
+    step.push(check_quantified(c, b, element_binding(b.pattern, name_at(at, name))))
+    Some(TBinder(at, TypeDomain(t, element), bound_since(c, from), next_label(c), buf(), TExpr(at, Bool, BoolConst(false)), step))
+
+private check_quantified(c: *Checker, b: Binder, item: &Expr) -> &TExpr
+    c.quantifier_patterns.push(b.pattern.span.start)
+    val t = check_statement(c, item)
+    _ = c.quantifier_patterns.pop()
+    t
+
+private next_label(c: *Checker) -> usize
+    val label = c.body.labels
+    c.body.labels += 1
+    label
+
+// The locals a binder's pattern bound: those in scope from position `from` that a program can name.
+private bound_since(c: *Checker, from: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for i in from..<c.body.visible.len()
+        val x = c.body.visible[i]
+        if !c.body.locals[x].name.contains(" ") then out.push(x)
+    out
+
+private held_value(e: &TExpr) -> &TExpr = e.kind match
+    Let(_, value) -> value
+    _ -> e
+
+// What is said of binder `b`, over a type, where the running program would evaluate it.
+private type_domain_refused(c: *Checker, all: bool, b: Binder) -> string
+    val word = if all then "all" else "some"
+    val said = s"`for $word ${collapsed_text(c.units[unit_of(c)].src, b.span)}` cannot be checked when the program runs"
+    if c.contract_word == "" then s"$said, so it stands only in a ghost clause, which is proved instead"
+    else s"$said; write `ghost ${c.contract_word}` to have it proved instead"
+
+/** The type `domain` names, where it is a type's name rather than a value: `int`, `Percent`,
+ * `Option[int]`. A value of the name hides the type, as it does where a static member is called. */
+private type_domain(c: *Checker, domain: &Expr) -> Option[&Type]
+    val target = type_target(c, domain)
+    val (name, written) = target.kind match
+        Name(n) -> (n, buf[&TypeExpr]())
+        TypeApply(inner, types) ->
+            if inner.kind is Name(n) then (n, types) else return None
+        _ -> return None
+    if name == "self" || name == "super" || name == "_" then return None
+    if lookup_local(c, name) is Some(_) || param_index(c, name) is Some(_) || class_member(c, name) is Some(_) then return None
+    // The name of a type's companion is the type's here, since a companion is no domain of its own.
+    if global_named(c, name) is Some(g)
+        if c.globals[g].object is None then return None
+    for f in lookup_functions(c, name)
+        if !c.symbols[f].constructor then return None
+    val unit = unit_of(c)
+    val key = resolve_type_name(c, unit, name)
+    var names_type = builtin_type(name) is Some(_) || (name == "Self" && c.self_trait is Some(_))
+    if c.generic is Some(scope)
+        if names_type_param(scope.params, name) then names_type = true
+    if c.class_types.get(key) is Some(k)
+        if !c.classes[k].decl.object then names_type = true
+    if c.types.get(key) is Some(_) || c.alias_names.get(key) is Some(_) || opaque_named(c, unit, name) is Some(_) then names_type = true
+    if !names_type then return None
+    Some(resolve_type(c, unit, TypeExpr(target.span, Named(name, written))))
+
+/** The code `e`, a quantifier or an `implies`, runs as, with no closure: `a implies b` is `not a or b`,
+ * and each binder a loop, left with the answer at the first value that decides it. */
+evaluated_form(e: &TExpr) -> &TExpr = e.kind match
+    Implies(left, right) -> TExpr(e.span, e.ty, Logic(false, TExpr(left.span, left.ty, Not(left)), right))
+    Quantifier(all, binders, condition) -> binder_loop(e.span, all, binders, 0, condition)
+    _ -> e
+
+// The loop over binder `i`, whose body is the loop over the next, or the condition after the last: a
+// loop that is left with the answer `not all` at the first value that gives it, and answers `all` once
+// its values are used up.
+private binder_loop(at: Span, all: bool, binders: Buf[TBinder], i: usize, condition: &TExpr) -> &TExpr
+    if i == binders.len() then return condition
+    val b = binders[i]
+    val inner = binder_loop(at, all, binders, i + 1, condition)
+    var pass: Buf[&TExpr] = buf()
+    for x in b.step do pass.push(x)
+    if *inner.ty is Nothing then pass.push(inner)
+    else
+        val decided = if all then TExpr(inner.span, Bool, Not(inner)) else inner
+        val answer = TExpr(at, Bool, BoolConst(!all))
+        pass.push(TExpr(at, Unit, If(decided, TExpr(at, Nothing, Break(b.label, Some(answer))), None)))
+    val body = TExpr(at, if *inner.ty is Nothing then Nothing else Unit, Block(pass))
+    var items: Buf[&TExpr] = buf()
+    for x in b.setup do items.push(x)
+    items.push(TExpr(at, Bool, While(b.label, b.test, body, Some(TExpr(at, Bool, BoolConst(all))))))
+    TExpr(at, if never_reached(b.setup) then Nothing else Bool, Block(items))

@@ -62,7 +62,7 @@ impl Add for Point
 | Explicit saturation | `+\|` `-\|` `*\|` |
 | Bitwise | `~` `&` `^` `\|` |
 | Shifts | `<<` `>>` `>>>` (shifts bind like multiplication) |
-| Logical | the words `not`, and short-circuit `and` `or` |
+| Logical | the words `not`, and short-circuit `and` `or` `implies` |
 | Comparison | `==` `!=` `<` `<=` `>` `>=`, chained |
 | Identity | `===` `!==` (one side a reference type; see [identity](/spec/equality-and-memory/#identity)) |
 | Range | `..` `..<` |
@@ -81,8 +81,8 @@ are not operator characters. `?:` written against the operand before it and foll
 `?` and the `:` of a type, `(x?: int)`; a method named `?:` is called with a space on both sides,
 `a ?: b`, or on neither.
 
-The logical and remainder operators are words, and keywords: `and`, `or`, `not`, `rem`, `mod` and
-`div` name no function, parameter or local. `rem` is the remainder of the quotient cut toward zero,
+The logical and remainder operators are words, and keywords: `and`, `or`, `implies`, `not`, `rem`,
+`mod` and `div` name no function, parameter or local. `rem` is the remainder of the quotient cut toward zero,
 taking the dividend's sign; `mod` is the remainder of the quotient rounded down, taking the
 divisor's sign; `div` is that rounded-down quotient, so `a == (a div b) * b + a mod b`:
 
@@ -344,6 +344,7 @@ single `#` is no operator. The levels, tightest first:
 | Logical not | prefix `not` | |
 | Logical and | `and` | none; a method declared `@precedence("and")` |
 | Logical or | `or` | none; a method declared `@precedence("or")` |
+| Implication, grouping to the right | `implies` | none |
 | Assignment | `=` `:=` and compound forms | a name ending in `=` that is not a comparison: `+=`, `++=`, `\|=` |
 
 So `a ++ b + c` is `(a ++ b) + c`, `a ++ b * c` is `a ++ (b * c)`, `xs ++ ys :+ z` is
@@ -541,12 +542,12 @@ on one line, to the operand right before it, so `names` is `people.filter(…).m
   except a call's trailing block or an infix call's argument, indented under its own line as usual.
 - **Blank lines and comments** between continuation lines are skipped, as they are everywhere.
 - **Or after the break.** A line that ends with a binary operator, a symbol (`+`, `*`, `==`, `::`,
-  `..<`, `|`, a method named by a symbol) or a word (`and`, `or`, `mod`, `rem`, `div`), is not
+  `..<`, `|`, a method named by a symbol) or a word (`and`, `or`, `implies`, `mod`, `rem`, `div`), is not
   finished: the next line continues it where that line is indented deeper than the line the
   expression began on. An operator ending a line that nothing continues, because the next line is
   at the expression's depth or shallower or there is none, is one error, at the operator.
 - **In a header too.** A line indented deeper than the line before it that starts with `and`,
-  `or`, `mod`, `rem`, `div`, `then`, `else`, `elif` or a comparison, or that follows a line ending
+  `or`, `implies`, `mod`, `rem`, `div`, `then`, `else`, `elif` or a comparison, or that follows a line ending
   with a binary operator, continues the line before it everywhere, the test of an `if`, `elif` or
   `while` included, since nothing else can begin with those words and operators. A comparison
   or `mod`, `rem` or `div` written right before `(` or `[` is the name of a method being declared
@@ -1297,7 +1298,8 @@ total(xs: List[int]) -> int
 - `x is not P` binds them where the test failed: the `else` of an `if`, the `else` of a `while`, and
   the right operand of `or`.
 - `not` swaps the two: `not (x is P)` binds like `x is not P`.
-- A condition binds its operands' names where it holds, for `and`, or where it fails, for `or`.
+- A condition binds its operands' names where it holds, for `and`, or where it fails, for `or` and
+  `implies`; the right operand of `implies` sees what the left one binds where it holds.
   Neither side of `a is P(v) or b is Q(v)` holds wherever the whole does, so the `then` branch sees
   no `v`.
 - A guard binds them in what it stands before, which runs only where the guard held: the body of an

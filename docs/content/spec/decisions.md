@@ -23120,3 +23120,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   WHY: a program that tries something and undoes it has to put its generator back, and counting draws to
   repeat them fails, since a draw may take several steps. ALTERNATIVES: `snapshot` and `restore`, two
   names and a type for what a copy does; a public state, which fixes the algorithm in the interface.
+- Proposed 2027-01-01 (branch `quantifiers`; [verification](/spec/verification/#quantifiers)): **a
+  quantifier's condition may stand on a line of its own, indented under the `:`, as a lambda's body may
+  under its `->`.** WHY: the binders of a long clause leave little of the line, and the design has the
+  condition extend as a lambda's body does. ALTERNATIVES: one line only, which leaves a long condition
+  to be broken at its operators.
+- Proposed 2027-01-01 (branch `quantifiers`; [verification](/spec/verification/#quantifiers)): **`for
+  all (…)` with a space before the parenthesis is a quantifier over a pattern, and `for all(…)` written
+  against it a loop whose pattern is named `all`.** WHY: an extractor or a variant keeps its meaning, as
+  two names before `in` and one do for plain names. ALTERNATIVES: always a quantifier, which takes the
+  name from a pattern.
+- Proposed 2027-01-01 (branch `quantifiers`; [contracts](/spec/contracts/#result-and-old)): **the operand
+  of an `old` names no variable of its own clause, a lambda's parameter as much as a quantifier's.** WHY:
+  neither has a value on entry. ALTERNATIVES: refuse only a quantifier's, leaving a lambda's read before
+  it is set.

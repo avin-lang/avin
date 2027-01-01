@@ -260,7 +260,7 @@ private starts_continuation(p: Parser, offset: usize) -> bool
         Some(t) -> t
         None -> return false
     t.value match
-        AddOp | MultiplyOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AndOp | OrOp | SymbolOp -> true
+        AddOp | MultiplyOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AndOp | OrOp | ImpliesOp | SymbolOp -> true
         Symbol -> p.spelling(t) == "~"
         Postfix -> p.spelling(t) == "." || operand_follows(p, t, offset)
         // An `as` continues the line above, to be reported there as one error, not as a name.
@@ -269,11 +269,12 @@ private starts_continuation(p: Parser, offset: usize) -> bool
             word_operator_token(w) is Some(_) || (w == "as" && p.as_pattern != Some(p.toks.position + offset))
         _ -> false
 
-/** The operator family of a word operator between two operands: `and`, `or`, and `mod`, `rem` and
+/** The operator family of a word operator between two operands: `and`, `or`, `implies`, and `mod`, `rem` and
  * `div`, which bind as multiplication does. */
 word_operator_token(word: string) -> Option[Token] =
     if word == "and" then Some(AndOp)
     elif word == "or" then Some(OrOp)
+    elif word == "implies" then Some(ImpliesOp)
     elif word == "mod" || word == "rem" || word == "div" then Some(MultiplyOp)
     else None
 
@@ -370,6 +371,7 @@ private binding(t: Spanned[Token]) -> u16
     t.value match
         AssignOp -> 2
         MatchKeyword -> 5
+        ImpliesOp -> 7
         OrOp -> 10
         AndOp -> 20
         CompareOp -> 30
@@ -437,10 +439,10 @@ private call_level(declared: Buf[DeclaredLevel], name: string) -> u16 =
     if is_operator_spelling(name) then binding(Spanned(level_token(declared, name), Span(0, 0))) else InfixBinding
 
 // The reserved words, which keep their meaning wherever they stand and so never name a method called
-// infix. The word operators `and`, `or`, `not`, `mod`, `rem` and `div` are among them. The words of
+// infix. The word operators `and`, `or`, `implies`, `not`, `mod`, `rem` and `div` are among them. The words of
 // `is_declaration_word` are not: they are keywords only where they begin a declaration.
 is_keyword(word: string) -> bool
-    for k in ["and", "as", "break", "continue", "def", "defer", "derives", "div", "do", "elif", "else", "end", "false", "for", "if", "is", "loop", "match", "mod", "not", "or", "override", "private", "rem", "return", "self", "static", "super", "then", "true", "val", "var", "while", "yield"]
+    for k in ["and", "as", "break", "continue", "def", "defer", "derives", "div", "do", "elif", "else", "end", "false", "for", "if", "implies", "is", "loop", "match", "mod", "not", "or", "override", "private", "rem", "return", "self", "static", "super", "then", "true", "val", "var", "while", "yield"]
         if word == k then return true
     false
 
@@ -573,8 +575,8 @@ private layout_after_operator(p: *Parser, t: Spanned[Token]) -> bool
     if !(t.value == Newline || t.value == Indent || t.value == Dedent) || p.toks.position < 2 then return false
     val before = p.toks.items[p.toks.position - 2]
     before.value match
-        OrOp | AndOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AddOp | MultiplyOp | SymbolOp -> true
-        // `and`, `or`, `mod`, `rem` and `div` are words the operator loop reads as operators.
+        ImpliesOp | OrOp | AndOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AddOp | MultiplyOp | SymbolOp -> true
+        // `and`, `or`, `implies`, `mod`, `rem` and `div` are words the operator loop reads as operators.
         Word -> word_operator_token(p.spelling(before)) is Some(_)
         _ -> false
 
@@ -685,7 +687,7 @@ private word_prefix(t: Spanned[Token], text: string, p: *Parser) -> &Expr
     if text == "if" then return parse_if(p, t.span)
     if text == "while" then return parse_while(p, t.span)
     if text == "loop" then return parse_loop(p, t.span)
-    if text == "for" then return parse_for(p, t.span)
+    if text == "for" then return if quantifier_ahead(p) then parse_quantifier(p, t.span) else parse_for(p, t.span)
     if text == "select" && select_ahead(p) then return parse_select(p, t.span)
 
     if text == "do" then return parse_do(p, t.span)
@@ -943,8 +945,9 @@ private infix_form(left: &Expr, t: Spanned[Token], p: *Parser) -> &Expr
             // accepts only as the last argument of a call to a function with a repeated parameter.
             if op == "*" && (p.at(")") || p.at(",")) then return Expr(left.span.to(t.span), Splice(left))
             val kind = binary_op(op)
-            val written = expression(p, binding(t))
-            val right = if kind is And || kind is Or then written else grouped_operand(p, written)
+            // `implies` groups to the right: its right operand takes in a following `implies`.
+            val written = expression(p, if kind is Implies then binding(t) - 1 else binding(t))
+            val right = if kind is And || kind is Or || kind is Implies then written else grouped_operand(p, written)
             Expr(left.span.to(right.span), Binary(kind, left, right, t.span))
 
 // `x as T` is no expression: `as` converts nothing and casts nothing. It is read as `RefusedAs`,
@@ -1101,7 +1104,7 @@ private mixed_grouping(p: *Parser, operand: &Expr, right: bool, level: u16, at: 
 private argument_cannot_start(p: *Parser) -> bool
     p.toks.peek() match
         Some(next) -> next.value match
-            CompareOp | MultiplyOp | AssignOp | AndOp | OrOp | BitOrOp | BitXorOp | BitAndOp | RangeOp | ConsOp | SymbolOp | IsKeyword -> true
+            CompareOp | MultiplyOp | AssignOp | AndOp | OrOp | ImpliesOp | BitOrOp | BitXorOp | BitAndOp | RangeOp | ConsOp | SymbolOp | IsKeyword -> true
             _ -> p.at("then") || p.at("do")
         None -> true
 
@@ -2081,6 +2084,7 @@ private binary_op(text: string) -> BinaryOp
     elif text == "|" then BitOr
     elif text == "^" then BitXor
     elif text == "and" then And
+    elif text == "implies" then Implies
     else Or
 
 private compare_op(text: string) -> CompareOp

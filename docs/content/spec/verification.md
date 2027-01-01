@@ -49,8 +49,8 @@ search.avin:15:16: cannot prove that `lo + hi` stays within int
 A run with an array that long traps there, as every overflow in Avin does; the proof finds it with no
 such array and no test that builds one.
 
-The forms on this page are written in `text` fences: they are the design of what the compiler will
-accept, and nothing here runs until it does.
+[Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else. The
+other forms on this page are the design of what the compiler will accept, and do not run until it does.
 
 ## One meaning, checked or proved
 
@@ -93,8 +93,36 @@ for all i in 0..<n, j in i..<n: xs(i) <= xs(j)
 collection named `all` (`for all in groups`) and a local named `some` keep their meaning: two names
 before `in` make a quantifier, one makes a loop.
 
+A condition may also stand on a line of its own, indented under the `:`.
+
 A quantifier is an expression, legal wherever a `bool` is; outside a contract it reads naturally as a
 test (`val ordered = for all i in 1..<n: xs(i - 1) <= xs(i)`).
+
+```avin run
+// Where `key` belongs in `xs`.
+search(xs: Vector[int], key: int) -> int
+  require for all i in 1..<xs.length: xs(i - 1) <= xs(i), "not in order"
+  ensure for all i in 0..<result: xs(i) < key
+  ensure for all i in 0..<xs.length: xs(i) == key implies i >= result
+  var i = 0
+  while i < xs.length and xs(i) < key do i++
+  i
+
+main()
+  val xs = [1, 3, 5, 7]
+  println(search(xs, 4))
+  println(for some i in 0..<xs.length, j in i + 1..<xs.length: xs(i) + xs(j) == 10)
+  println(for all (name, age) in [("Ada", 36), ("Alan", 41)]: age > 36)
+```
+
+```text output
+2
+true
+false
+```
+
+`old` in such a clause is evaluated on entry, before the quantifier's variables have values, so its
+operand names none of them: `old(xs.toVector)(k)` rather than `old(xs(k))`.
 
 ### Domains
 

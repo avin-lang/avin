@@ -108,7 +108,8 @@ class Counter(private var n: int)
 ```
 
 - `e` reads what the clause could read on entry: the parameters, `self`, fields and module values.
-  It may not hold `result` or another `old`.
+  It may not hold `result`, another `old`, or a variable of the clause's own: a quantifier's, or the
+  parameter of a lambda around the `old`.
 - **`old` keeps a value, never a copy of an object.** `old(items)` of a `Buffer` is the same buffer,
   so a postcondition comparing it with `items` compares the buffer with itself. A clause states what
   it needs as a value: `old(items.length)`, `old(items.toVector)`. Where `e` is of a type whose

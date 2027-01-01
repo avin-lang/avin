@@ -839,7 +839,7 @@ private fmt_word_like(t: FmtToken) -> bool = t.kind match
     _ -> false
 
 private fmt_operator_kind(t: FmtToken) -> bool = t.kind match
-    AddOp | MultiplyOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AndOp | OrOp | SymbolOp | AssignOp -> true
+    AddOp | MultiplyOp | CompareOp | RangeOp | ConsOp | BitOrOp | BitXorOp | BitAndOp | AndOp | OrOp | ImpliesOp | SymbolOp | AssignOp -> true
     Symbol -> t.text == "~" || t.text == "->" || t.text == "=>" || t.text == "|"
     _ -> false
 
@@ -1015,15 +1015,27 @@ private fmt_spaces(n: usize) -> string
         out.push(" ")
     out.finish()
 
+// Whether the `for` at `k` begins a quantifier, `for all x in xs: …`, as the parser reads one: `all` or
+// `some`, and then a binder rather than `in`.
+private fmt_quantifies(f: Fmt, k: usize) -> bool
+    if k + 2 >= f.toks.len() || f.toks[k + 1].text != "all" && f.toks[k + 1].text != "some" then return false
+    val next = f.toks[k + 2]
+    if next.kind == Word then return next.text != "in" && next.text != "do" && next.text != "yield" && word_operator_token(next.text) is None
+    (next.text == "(" || next.text == "[") && next.start > f.toks[k + 1].end
+
 // Whether a comma stands between tokens `a` and `b` outside every bracket opened there.
 private fmt_has_comma(f: Fmt, a: usize, b: usize) -> bool
     var k = a
-    // The commas between a `for`'s generators, up to its `yield` or `do`, separate no items.
+    // The commas between a `for`'s generators, up to its `yield` or `do`, or a quantifier's binders, up
+    // to its `:`, separate no items.
     var generators = false
+    var quantified = false
     while k < b
         val t = f.toks[k].text
-        if t == "for" then generators = true
-        elif t == "yield" || t == "do" then generators = false
+        if t == "for"
+            generators = true
+            quantified = fmt_quantifies(f, k)
+        elif t == "yield" || t == "do" || t == ":" && quantified then generators = false
         if t == "," && !generators then return true
         if is_opener(t) then k = f.partner[k]
         k += 1
@@ -1077,33 +1089,35 @@ private fmt_annotates(toks: Buf[FmtToken], o: usize) -> bool =
 
 // The binding power of an operator a line may be broken before; 0 for one it may not.
 private fmt_level(t: FmtToken) -> usize = t.kind match
-    OrOp -> 1
-    AndOp -> 2
-    CompareOp -> 3
-    RangeOp -> 4
-    ConsOp -> 5
-    BitOrOp -> 6
-    BitXorOp -> 7
-    BitAndOp -> 8
-    AddOp -> 9
-    MultiplyOp -> 10
+    ImpliesOp -> 1
+    OrOp -> 2
+    AndOp -> 3
+    CompareOp -> 4
+    RangeOp -> 5
+    ConsOp -> 6
+    BitOrOp -> 7
+    BitXorOp -> 8
+    BitAndOp -> 9
+    AddOp -> 10
+    MultiplyOp -> 11
     SymbolOp -> symbol_token(t.text) match
-        SymbolCompare -> 3
-        SymbolCons -> 5
-        SymbolBitOr -> 6
-        SymbolBitXor -> 7
-        SymbolBitAnd -> 8
-        SymbolAdd -> 9
-        SymbolMultiply -> 10
-        _ -> 11
-    Symbol -> if t.text == "~" then 11 else 0
+        SymbolCompare -> 4
+        SymbolCons -> 6
+        SymbolBitOr -> 7
+        SymbolBitXor -> 8
+        SymbolBitAnd -> 9
+        SymbolAdd -> 10
+        SymbolMultiply -> 11
+        _ -> 12
+    Symbol -> if t.text == "~" then 12 else 0
     Word -> word_operator_token(t.text) match
-        Some(OrOp) -> 1
-        Some(AndOp) -> 2
-        Some(_) -> 10
+        Some(ImpliesOp) -> 1
+        Some(OrOp) -> 2
+        Some(AndOp) -> 3
+        Some(_) -> 11
         None -> 0
     // Between two operands, `++` and `--` bind as `+` does.
-    Postfix -> if fmt_steps(t.text) then 9 else 0
+    Postfix -> if fmt_steps(t.text) then 10 else 0
     _ -> 0
 
 // Whether tokens `a` to `b` are one short, simple item of a packed literal: a number, a character,
@@ -1322,7 +1336,7 @@ private fmt_render_continued(f: Fmt, a: usize, b: usize, indent: usize, out: *Bu
 
 // Whether deeper lines that start with the loosest operators of tokens `a` to `b`, a line that goes on
 // with a statement, may be followed by another such line at its own depth. A line that starts with
-// `and`, `or`, `mod`, `rem`, `div` or a comparison is joined to the one above without opening a block of
+// `and`, `or`, `implies`, `mod`, `rem`, `div` or a comparison is joined to the one above without opening a block of
 // lines, so under it only a line that starts with one of those leaves the depth as it was.
 private fmt_deeper_goes_on(f: Fmt, a: usize, b: usize) -> bool
     if !fmt_joins_line(f.toks[a]) then return true
@@ -1331,7 +1345,7 @@ private fmt_deeper_goes_on(f: Fmt, a: usize, b: usize) -> bool
     true
 
 private fmt_joins_line(t: FmtToken) -> bool = t.kind match
-    AndOp | OrOp | CompareOp -> true
+    AndOp | OrOp | ImpliesOp | CompareOp -> true
     Word -> word_operator_token(t.text) is Some(_)
     _ -> false
 
@@ -1454,9 +1468,12 @@ private fmt_render_list(f: Fmt, a: usize, o: usize, b: usize, indent: usize, nes
     while e < c
         var to = e
         var generators = false
+        var quantified = false
         while to < c && (generators || f.toks[to].text != ",")
-            if f.toks[to].text == "for" then generators = true
-            elif f.toks[to].text == "yield" || f.toks[to].text == "do" then generators = false
+            if f.toks[to].text == "for"
+                generators = true
+                quantified = fmt_quantifies(f, to)
+            elif f.toks[to].text == "yield" || f.toks[to].text == "do" || f.toks[to].text == ":" && quantified then generators = false
             if is_opener(f.toks[to].text) then to = f.partner[to]
             to += 1
         // The last item takes a comma too, so the list reads one item to a line throughout, but in
@@ -1890,13 +1907,15 @@ private fmt_reads_as_signature(f: Fmt, a: usize, b: usize) -> bool
 // `from` is not theirs.
 //
 // A `for` takes no break among its generators and guards. One with a `yield` is broken before that
-// where the tokens are `inside` brackets, and any other only in what follows its `yield` or `do`.
+// where the tokens are `inside` brackets, and any other only in what follows its `yield` or `do`, as a
+// quantifier is only in the condition after its `:`.
 // Outside brackets the `|`s of a pattern after `is` take none, a line that starts with one being no part
 // of the pattern.
 private fmt_operator_cuts(f: Fmt, from: usize, b: usize, inside: bool = true) -> Buf[usize]
     val end = fmt_reach(f, from, b)
     var cuts: Buf[usize] = buf()
     var generators = false
+    var quantified = false
     var pattern = false
     // A one-line `if`'s tests and every branch but its last take no break here: outside brackets the
     // indented line after a test is the `if`'s block, and a continuation line goes on only to the
@@ -1915,9 +1934,10 @@ private fmt_operator_cuts(f: Fmt, from: usize, b: usize, inside: bool = true) ->
             return cuts
         elif depth == 0 && t.text == "for"
             generators = true
+            quantified = fmt_quantifies(f, i)
             loosest = 0
             cuts.clear()
-        elif depth == 0 && (t.text == "then" || t.text == "elif" || t.text == "else" || t.text == "yield" || t.text == "do")
+        elif depth == 0 && (t.text == "then" || t.text == "elif" || t.text == "else" || t.text == "yield" || t.text == "do" || t.text == ":" && generators && quantified)
             settled = i
             generators = false
             loosest = 0

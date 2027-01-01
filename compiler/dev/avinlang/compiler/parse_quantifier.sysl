@@ -1,0 +1,47 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// `for all binders: condition` and `for some binders: condition`.
+
+/** Whether the `for` just read begins a quantifier: `all` or `some` comes next, and after it a binder
+ * rather than the `in` of a loop over a pattern that is that one name, so `for all in groups` is a
+ * loop. A bracket written against the word is the word's own, as in a pattern `some(x)`. */
+quantifier_ahead(p: *Parser) -> bool
+    val word = p.ahead(0)
+    if word != "all" && word != "some" then return false
+    val at = p.toks.position
+    if at + 1 >= p.toks.items.len() then return false
+    val next = p.toks.items[at + 1]
+    val text = p.spelling(next)
+    next.value match
+        Word -> text != "in" && word_operator_token(text) is None && text != "do" && text != "yield"
+        _ -> (text == "(" || text == "[" || text == "_") && next.span.start > p.toks.items[at].span.end
+
+/** Reads a quantifier after its `for`, which stands at `at`. The condition extends as far as the
+ * expression can, as a lambda's body does; one that starts a line of its own, indented, is the
+ * block it is written as. */
+parse_quantifier(p: *Parser, at: Span) -> &Expr
+    val word = p.spelling(p.toks.advance().unwrap())
+    var binders: Buf[Binder] = buf()
+    loop
+        val start = p.toks.here()
+        val pattern = parse_pattern(p)
+        if !p.at("in")
+            p.report.add(error(p.toks.here(), s"each binder of a quantifier has its own domain, as in `for $word x in xs, y in ys: x < y`, and this has none"))
+            return Expr(at.to(p.ended()), Invalid)
+        p.toks.advance()
+        val domain = header_expression(p)
+        binders.push(Binder(start.to(p.ended()), pattern, domain))
+        if !p.accept(",") then break
+    if !p.at(":")
+        p.report.add(error(p.toks.here(), s"a quantifier's condition follows a `:`, as in `for $word x in xs: x > 0`, and this has none"))
+        return Expr(at.to(p.ended()), Invalid)
+    p.toks.advance()
+    val body = parse_body(p, false)
+    // A condition alone on a line of its own is that condition.
+    val condition = body.kind match
+        Block(items, false) -> if items.len() == 1 then items[0] else body
+        _ -> body
+    Expr(at.to(p.ended()), Quantifier(word == "all", binders, condition))

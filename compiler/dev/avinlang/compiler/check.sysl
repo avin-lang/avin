@@ -1154,6 +1154,20 @@ struct Checker
     /** The function whose declaration holds the clause being checked: the contract's owner, or the
      * declaration an inherited clause was written in. */
     contract_source: usize = 0
+    /** The word the contract clause being checked begins with, `require`, `ensure` or `invariant`;
+     * "" outside one. */
+    contract_word: string = ""
+    /** Whether what is being checked is never run: a ghost clause, value or function, where a
+     * quantifier may range over a type. */
+    ghost: bool = false
+    /** How many locals were in scope where the clause being checked begins: those after them are the
+     * clause's own, its quantifiers' variables and its lambdas' parameters. */
+    clause_mark: usize = 0
+    /** While the operand of an `old` is checked, the clause's own locals around it, which have no
+     * value yet on entry. */
+    old_unset: Buf[usize] = buf()
+    /** The name of one of `old_unset` the operand reads, "" while it reads none. */
+    old_reads: string = ""
     /** While a lambda that is an element of a collection literal is checked, what its diagnostic for a
      * parameter nothing types says: the type the other elements agree on, and the literal's default
      * collection, `Vector` or `Set`. */
@@ -1169,6 +1183,8 @@ struct Checker
     /** Where each `for` loop's pattern begins, so that a pattern there that does not match every
      * element is said to be the loop's. */
     for_patterns: Buf[string] = buf()
+    /** Where the pattern of the quantifier's binder being checked begins, while it is. */
+    quantifier_patterns: Buf[usize] = buf()
     /** The loops of a `for` with several generators but its outermost, by `span_key`: a `break` leaves
      * the innermost of them alone, and none takes an `else`. */
     inner_generators: Map[string, bool] = map()
@@ -1553,7 +1569,7 @@ private is_member(c: *Checker, key: string) -> bool
 /** The qualified name the name of a type, `name`, denotes in a unit, as `resolve_name` finds it, or "",
  * which nothing has, where the type is private to another module: the name may reach a public
  * declaration there that shares it, as another type's variant does. */
-private resolve_type_name(c: *Checker, unit: usize, name: string) -> string
+resolve_type_name(c: *Checker, unit: usize, name: string) -> string
     if hidden_type(c, unit, name) is Some(_) then "" else resolve_name(c, unit, name)
 
 /** The type `name` means in a unit, where it is private to another module: the module, and the name it
@@ -4441,7 +4457,7 @@ private ascii_letter_or_high(b: u8) -> bool =
     b >= u8(0x80) || (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z'))
 
 /** Whether `name` is one of `params`. */
-private names_type_param(params: Buf[TypeParam], name: string) -> bool
+names_type_param(params: Buf[TypeParam], name: string) -> bool
     for tp in params
         if tp.name == name then return true
     false
@@ -13859,6 +13875,15 @@ texpr_children(e: &TExpr) -> Buf[&TExpr]
         Logic(_, a, b) ->
             out.push(a)
             out.push(b)
+        Implies(a, b) ->
+            out.push(a)
+            out.push(b)
+        Quantifier(_, binders, condition) ->
+            for b in binders
+                push_all(&out, b.setup)
+                out.push(b.test)
+                push_all(&out, b.step)
+            out.push(condition)
         Compare(operands, _, methods) ->
             push_all(&out, operands)
             for m in methods
@@ -19598,7 +19623,7 @@ private opaque_at(c: *Checker, id: usize, args: Buf[&Type]) -> &Type =
     Opaque(id, c.aliases[id].decl.name, args, substitute(alias_body(c, id), alias_owner(id), args))
 
 /** The opaque type `name` names in `unit`, where it names one. */
-private opaque_named(c: *Checker, unit: usize, name: string) -> Option[usize]
+opaque_named(c: *Checker, unit: usize, name: string) -> Option[usize]
     val id = c.alias_names.get(resolve_type_name(c, unit, name))?
     if c.aliases[id].decl.opaque then Some(id) else None
 
@@ -21805,6 +21830,8 @@ private check_contract(c: *Checker, id: usize)
     val outer_names = c.contract_names
     val outer_unit = c.unit_override
     val outer_source = c.contract_source
+    val outer_word = c.contract_word
+    val outer_mark = c.clause_mark
     for k in 0..<from.len()
         val source = from[k]
         val clause = c.symbols[source].decl.contract[at[k]]
@@ -21828,6 +21855,8 @@ private check_contract(c: *Checker, id: usize)
             c.body.visible.push(x)
             result_local = Some(x)
         c.contract_mode = if clause.guarantee then ContractEnsure else ContractRequire
+        c.contract_word = word
+        c.clause_mark = c.body.visible.len()
         var condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
             c.note(clause_unit, clause.condition.span, s"expected `bool` for the condition of this `$word` clause, found ${type_name_quoted(condition.ty)}")
@@ -21851,6 +21880,8 @@ private check_contract(c: *Checker, id: usize)
         val checked = TCondition(clause.span, clause_unit, condition, message, clause.text, source, shown)
         if clause.guarantee then ensures.push(checked) else requires.push(checked)
     c.contract_source = outer_source
+    c.contract_word = outer_word
+    c.clause_mark = outer_mark
     c.body.visible.truncate(mark)
     c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local, c.invariant_types.get(id).unwrap_or("")))
     c.contract_mode = outer_mode
@@ -22051,8 +22082,15 @@ private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
         c.note(unit, at, "`old(…)` holds no other `old`: its operand is already read on entry")
         return TExpr(at, ErrorType, UnitConst)
     c.contract_mode = ContractOldOperand
+    for i in c.clause_mark..<c.body.visible.len()
+        c.old_unset.push(c.body.visible[i])
+    c.old_reads = ""
     val value = check_expr(c, operand, None)
     c.contract_mode = ContractEnsure
+    c.old_unset = buf()
+    if c.old_reads != ""
+        c.note(unit, at, unset_in_old(c, operand, value, c.old_reads))
+        return TExpr(at, ErrorType, UnitConst)
     // An inherited clause is read again muted, and was warned of where it was written.
     if c.muted == 0 then warn_mutable_old(c, unit, at, operand, value.ty)
     val x = c.body.locals.len()
@@ -22062,6 +22100,31 @@ private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
     // A lambda in the clause captures it.
     if c.contract_owner != c.current then c.body.uses.push(CaptureUse(c.current, x, false))
     TExpr(at, value.ty, Local(x))
+
+// What is said of `old(operand)` where the operand reads `name`, a variable of the clause's own, which
+// has no value on entry. Where the variable only picks an element of a sequence, the sequence is what
+// to keep: as a `Vector` where its elements may change.
+private unset_in_old(c: *Checker, operand: &Expr, value: &TExpr, name: string) -> string
+    val src = c.units[unit_of(c)].src
+    val said = s"`old(${collapsed_text(src, operand.span)})` is evaluated on entry, before `$name` has a value"
+    val target = operand.kind match
+        Call(target, args) ->
+            if args.len() != 1 then return said
+            val index = args[0].value.kind match
+                Name(n) -> n
+                _ -> ""
+            if index != name then return said
+            target
+        _ -> return said
+    val read = texpr_children(value)
+    if read.len() != 2 then return said
+    val kept = *zonk(c, read[0].ty) match
+        Class(k, _, _) ->
+            if c.classes[k].module_name != CoreModule then return said
+            val kind = c.classes[k].name
+            if kind == "Vector" then "" elif kind == "Buffer" || kind == "Array" || kind == "Deque" then ".toVector" else return said
+        _ -> return said
+    s"$said; write `old(${collapsed_text(src, target.span)}$kept)($name)`"
 
 // `old` keeps a value, never a copy: of a type whose values change in place it keeps the same object,
 // which the postcondition then compares with itself, so the compiler names a value to keep instead.
@@ -22146,6 +22209,9 @@ private contract_parts(e: &Expr) -> Buf[&Expr]
         Binary(_, left, right, _) ->
             out.push(left)
             out.push(right)
+        Quantifier(_, binders, condition) ->
+            for b in binders do out.push(b.domain)
+            out.push(condition)
         Compare(operands, _) -> out = operands
         Range(lower, upper, _) ->
             out.push(lower)
@@ -22911,7 +22977,7 @@ private declare_local_functions(c: *Checker, items: Buf[&Expr])
 // The functions a name refers to: the local functions of that name in the innermost block that
 // declares any, or else the top-level ones. A block's functions of a name hide every outer one of the
 // same name, whatever their parameter types.
-private lookup_functions(c: *Checker, name: string) -> Buf[usize]
+lookup_functions(c: *Checker, name: string) -> Buf[usize]
     var found: Buf[usize] = buf()
     var i = c.body.functions.len()
     while i > 0
@@ -23285,7 +23351,7 @@ private comprehension_exit(word: string) -> string =
 check_expr(c: *Checker, e: &Expr, expected: Option[&Type]) -> &TExpr = check_value(c, e, expected, true)
 
 /** Checks an expression whose value is discarded, so the branches of an `if` need not agree. */
-private check_statement(c: *Checker, e: &Expr) -> &TExpr = check_value(c, e, None, false)
+check_statement(c: *Checker, e: &Expr) -> &TExpr = check_value(c, e, None, false)
 
 /** Checks an expression only for its own errors, where the form around it already failed, so a
  * `Result` it drops is not reported as discarded on top of that failure, and neither is a type the
@@ -24374,6 +24440,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     DoWhile(body, condition, otherwise) -> check_form(c, do_while_form(e, body, condition, otherwise), expected, used)
     For(pattern, source, body, otherwise) -> for_expr(c, e, pattern, source, body, otherwise, expected, used)
     ForYield(generators, body) -> for_yield_expr(c, e, generators, body, expected)
+    Quantifier(all, binders, condition) -> quantifier_expr(c, e, all, binders, condition)
     Range(lower, upper, inclusive) -> range_expr(c, e, lower, upper, inclusive)
     Cons(head, tail, op_span) -> cons_expr(c, e, head, tail, op_span, expected)
     ListLit(items) -> collection_literal(c, e, "sequence", items, buf(), expected)
@@ -24782,7 +24849,10 @@ private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) 
     // In an actor, `self` is the actor's reference; the object holding its state is never a value.
     if name == "self" && in_actor(c) then return name_expr(c, at, ActorSelf, expected)
     if name == "self" && refuse_static_self(c, at, "") then return TExpr(at, ErrorType, UnitConst)
-    if binding_ref(c, at, name) is Some(t) then return evaluated(t)
+    if binding_ref(c, at, name) is Some(t)
+        if t.kind is Local(x)
+            if contains_id(c.old_unset, x) then c.old_reads = name
+        return evaluated(t)
     if type_value_named(c, name) is Some(x) then return type_value_read(c, at, x)
     // In a method an impl adds to an opaque type in its module, `repr` is `self.repr`.
     if own_repr(c, name) is Some(repr) then return TExpr(at, repr, Reveal(self_ref(c, at)))
@@ -28035,7 +28105,7 @@ private literal_value(e: &Expr) -> bool =
     e.kind is IntLit(_) || e.kind is RealLit(_, _) || e.kind is StringLit(_) || e.kind is CharLit(_) || e.kind is BoolLit(_)
 
 /** Brings a new local into scope; a name may be declared once per block. */
-private declare_local(c: *Checker, at: Span, name: string, ty: &Type, mutable: bool) -> usize = declare_local_shown(c, at, name, ty, mutable, ty)
+declare_local(c: *Checker, at: Span, name: string, ty: &Type, mutable: bool) -> usize = declare_local_shown(c, at, name, ty, mutable, ty)
 
 /** `declare_local`, with the type the definition index shows for it, `shown`: a local `lazy val`'s
  * value type rather than its cell's. */
@@ -29116,6 +29186,15 @@ private sure_expr(c: *Checker, w: *SureRun, f: usize, at: *SelfAt, e: &TExpr) ->
         Logic(_, a, b) ->
             val out = sure_expr(c, w, f, at, a)
             return if out != GoesOn then out else may_leave(c, b)
+        Implies(a, b) ->
+            val out = sure_expr(c, w, f, at, a)
+            return if out != GoesOn then out else may_leave(c, b)
+        // The first binder's domain is always evaluated, and the rest only for a value of it.
+        Quantifier(_, binders, _) ->
+            val out = sure_all(c, w, f, at, binders[0].setup)
+            if out != GoesOn then return out
+            val tested = sure_expr(c, w, f, at, binders[0].test)
+            return if tested != GoesOn then tested else may_leave(c, e)
         While(_, condition, _, _) ->
             val out = sure_expr(c, w, f, at, condition)
             return if out != GoesOn then out else may_leave(c, e)
@@ -30263,6 +30342,8 @@ private uncovered_binding(c: *Checker, e: &Expr, ty: &Type) -> string
         val key = s"${unit_of(c)}:${pattern.span.start}"
         for k in c.for_patterns
             if k == key then in_for = true
+    if e.kind is Destructure(pattern, _, _, _)
+        if contains_index(c.quantifier_patterns, pattern.span.start) then return s"a quantifier's pattern must match every element, and these are `$shown` values; bind the element and say in the condition what holds of it, as in `for all x in xs: x is …`"
     if !in_for then return s"a binding's pattern must match every `$shown` value; take the value apart with `match`${leaving_hint(c, e)}"
     val option = *zonk(c, ty) match
         Data(d, _, _) -> is_option_data(c, d)
@@ -30879,7 +30960,7 @@ private prefix_method_call(c: *Checker, at: Span, op: UnaryOp, x: &TExpr, wanted
 // The operand that is not a bare literal is checked first, so a literal on either side takes the
 // other operand's type: in `1 + x` with `x: i8`, the `1` is an `i8`.
 private binary_expr(c: *Checker, e: &Expr, op: BinaryOp, left: &Expr, right: &Expr, op_span: Span, wanted: Option[&Type]) -> &TExpr
-    if op is And || op is Or then return check_condition(c, e).expr
+    if op is And || op is Or || op is Implies then return check_condition(c, e).expr
     val expected = operand_hint(c, wanted)
     // A result type still partly unknown says nothing of an operand's: an operator method may yield
     // another type than its receiver's, and the operand checked against it would settle the unknown
@@ -32989,7 +33070,7 @@ private narrow_part_widened(c: *Checker, x: &Type, to: &Type) -> &Type
 /** Whether a value of type `from` may be used where `to` is expected: an instance of a subclass is an
  * instance of its superclass, and an instance of a generic type one of another instance as its
  * parameters' variance allows, also inside a tuple or a function type. */
-private fits(c: *Checker, from: &Type, to: &Type) -> bool
+fits(c: *Checker, from: &Type, to: &Type) -> bool
     // Under the equalities in scope a type and what it equals are one type.
     if c.body.equalities.len() > 0
         val x = refined_type(c, from)
@@ -33296,45 +33377,7 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
     if at.start == pattern.span.start then c.inner_generators.put(span_key(unit, at), true)
     var lets: Buf[&TExpr] = buf()
     var items: Buf[&Expr] = buf()
-    source.kind match
-        Range(lower, upper, inclusive) ->
-            val (lo, hi) = range_bounds(c, lower, upper)
-            val ty = zonk(c, lo.ty)
-            var counted = *ty is Int(_)
-            if counted && !fits(c, hi.ty, ty)
-                c.note(unit, source.span, s"a range's bounds have one integer type, not ${type_name_quoted(ty)} and ${type_name_quoted(zonk(c, hi.ty))}")
-                counted = false
-            elif !counted && settled(ty)
-                c.note(unit, source.span, s"a range counts integers, not `${type_name(ty)}`${chars_loop_hint(c, lower, upper, inclusive)}")
-            if !counted
-                hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), &lets)
-                items.push(element_binding(pattern, name_at(at, s"for item $tag")))
-                items.push(body)
-                if otherwise is Some(o) then items.push(o)
-            else
-                hold(c, at, s"for lo $tag", ty, lo, &lets)
-                hold(c, at, s"for hi $tag", ty, hi, &lets)
-                counted_range(at, tag, pattern, body, otherwise, inclusive, &items)
-        _ ->
-            val typed = check_expr(c, source, None)
-            val ty = zonk(c, typed.ty)
-            val seq = s"for source $tag"
-            if is_array_type(c, ty)
-                hold(c, at, seq, ty, typed, &lets)
-                indexed_array(at, tag, pattern, body, otherwise, &items)
-            elif is_range_type(c, ty)
-                hold(c, at, seq, ty, typed, &lets)
-                stepped_range(at, tag, pattern, body, otherwise, &items)
-            elif iterable_source(c, ty)
-                hold(c, at, seq, ty, typed, &lets)
-                iterated(c, at, tag, ty, pattern, body, otherwise, &lets, &items)
-            else
-                if settled(ty) then c.note(unit, source.span, not_iterable(c, ty) + string_source_hint(ty, source))
-                else lets.push(typed)
-                hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), &lets)
-                items.push(element_binding(pattern, name_at(at, s"for item $tag")))
-                items.push(body)
-                if otherwise is Some(o) then items.push(o)
+    loop_over(c, at, tag, pattern, source, body, otherwise, &lets, &items)
     // The loop is the block's last item, so with an `else` the block yields what the loop yields.
     val valued = otherwise is Some(_) && used
     val looped = check_value(c, Expr(at, Block(items, !valued)), if valued then expected else None, valued)
@@ -33347,6 +33390,52 @@ private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, body: 
     all.push(looped)
     val ty: &Type = if !finishes || *looped.ty is Nothing then Nothing elif valued then looped.ty else Unit
     TExpr(at, ty, Block(all))
+
+/** The parts of a loop over `source`, `at` being where it is written and `tag` what its hidden names end
+ * with: what is evaluated before it goes to `lets`, and its own declarations and then the `while` that
+ * runs it to `items`, still to be checked. A source no loop goes over is reported, and leaves no
+ * `while`. */
+loop_over(c: *Checker, at: Span, tag: string, pattern: &Pattern, source: &Expr, body: &Expr, otherwise: Option[&Expr], lets: *Buf[&TExpr], items: *Buf[&Expr])
+    val unit = unit_of(c)
+    source.kind match
+        Range(lower, upper, inclusive) ->
+            val (lo, hi) = range_bounds(c, lower, upper)
+            val ty = zonk(c, lo.ty)
+            var counted = *ty is Int(_)
+            if counted && !fits(c, hi.ty, ty)
+                c.note(unit, source.span, s"a range's bounds have one integer type, not ${type_name_quoted(ty)} and ${type_name_quoted(zonk(c, hi.ty))}")
+                counted = false
+            elif !counted && settled(ty)
+                c.note(unit, source.span, s"a range counts integers, not `${type_name(ty)}`${chars_loop_hint(c, lower, upper, inclusive)}")
+            if !counted
+                hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), lets)
+                items.push(element_binding(pattern, name_at(at, s"for item $tag")))
+                items.push(body)
+                if otherwise is Some(o) then items.push(o)
+            else
+                hold(c, at, s"for lo $tag", ty, lo, lets)
+                hold(c, at, s"for hi $tag", ty, hi, lets)
+                counted_range(at, tag, pattern, body, otherwise, inclusive, items)
+        _ ->
+            val typed = check_expr(c, source, None)
+            val ty = zonk(c, typed.ty)
+            val seq = s"for source $tag"
+            if is_array_type(c, ty)
+                hold(c, at, seq, ty, typed, lets)
+                indexed_array(at, tag, pattern, body, otherwise, items)
+            elif is_range_type(c, ty)
+                hold(c, at, seq, ty, typed, lets)
+                stepped_range(at, tag, pattern, body, otherwise, items)
+            elif iterable_source(c, ty)
+                hold(c, at, seq, ty, typed, lets)
+                iterated(c, at, tag, ty, pattern, body, otherwise, lets, items)
+            else
+                if settled(ty) then c.note(unit, source.span, not_iterable(c, ty) + string_source_hint(ty, source))
+                else lets.push(typed)
+                hold(c, at, s"for item $tag", ErrorType, TExpr(at, ErrorType, UnitConst), lets)
+                items.push(element_binding(pattern, name_at(at, s"for item $tag")))
+                items.push(body)
+                if otherwise is Some(o) then items.push(o)
 
 // A `for` with `yield` is calls on its sources, checked as they would be if written out. The first
 // generator's source is evaluated first; each of its guards becomes `withFilter`, which tests an
@@ -33521,6 +33610,7 @@ private binds_for_holding(c: *Checker, e: &Expr, holding: bool) -> bool = e.kind
     Unary(Not, operand) -> binds_for_holding(c, operand, !holding)
     Binary(And, left, right, _) -> holding && (binds_for_holding(c, left, true) || binds_for_holding(c, right, true))
     Binary(Or, left, right, _) -> !holding && (binds_for_holding(c, left, false) || binds_for_holding(c, right, false))
+    Binary(Implies, left, right, _) -> !holding && (binds_for_holding(c, left, true) || binds_for_holding(c, right, false))
     _ -> false
 
 /** Whether `p` binds a name or tests for a refined variant. A name alone is a variant's where one of
@@ -33896,7 +33986,7 @@ private string_source_hint(t: &Type, source: &Expr) -> string
         _ -> "s"
     s"; a string's characters are a sequence, `$shown.chars`"
 
-private name_at(at: Span, name: string) -> &Expr = Expr(at, Name(name))
+name_at(at: Span, name: string) -> &Expr = Expr(at, Name(name))
 
 private call_at(at: Span, target: &Expr, method: string) -> &Expr = Expr(at, Call(Expr(at, Member(target, method)), buf()))
 
@@ -33912,7 +34002,7 @@ private compare_at(at: Span, op: CompareOp, a: &Expr, b: &Expr) -> &Expr
 
 /** Binds the loop's element by the `for`'s pattern: a name as a `val`, `_` not at all, and any other
  * pattern by taking the element apart. */
-private element_binding(pattern: &Pattern, value: &Expr) -> &Expr = pattern.kind match
+element_binding(pattern: &Pattern, value: &Expr) -> &Expr = pattern.kind match
     Name(n) -> Expr(pattern.span, Binding(n, None, value, false))
     Wildcard -> value
     _ -> Expr(pattern.span, Destructure(pattern, None, value, false))
@@ -34595,6 +34685,10 @@ private gather_names(e: &Expr, out: *Buf[string]) -> bool = e.kind match
             for d in g.definitions
                 if !gather_pattern_names(d.pattern, out) || !gather_names(d.value, out) || !gather_all_names(d.guards, out) then return false
         gather_names(body, out)
+    Quantifier(_, binders, condition) ->
+        for b in binders
+            if !gather_pattern_names(b.pattern, out) || !gather_names(b.domain, out) then return false
+        gather_names(condition, out)
     Break(value) -> gather_option_names(value, out)
     Continue -> true
     Return(value) -> gather_option_names(value, out)
@@ -41414,6 +41508,10 @@ private exits_lambda(e: &Expr) -> bool = e.kind match
     Loop(body) -> exits_lambda(body)
     DoWhile(body, condition, otherwise) -> exits_lambda(body) || exits_lambda(condition) || exits_option(otherwise)
     For(_, source, body, otherwise) -> exits_lambda(source) || exits_lambda(body) || exits_option(otherwise)
+    Quantifier(_, binders, condition) ->
+        for b in binders
+            if exits_lambda(b.domain) then return true
+        exits_lambda(condition)
     Break(value) -> exits_option(value)
     Defer(body) -> exits_lambda(body)
     Match(subject, arms) ->
@@ -45427,7 +45525,7 @@ struct Condition
 // Checks a condition whose `is` tests may bind names, and leaves none of them in scope: an `if` or
 // `while` brings back the ones its branches may use. A name is bound once in a condition, and may
 // shadow a local of the enclosing block, as an arm of `match` may.
-private check_condition(c: *Checker, e: &Expr) -> Condition
+check_condition(c: *Checker, e: &Expr) -> Condition
     val outer_start = c.body.block_start
     c.body.block_start = c.body.visible.len()
     val t = condition_parts(c, e)
@@ -45436,7 +45534,7 @@ private check_condition(c: *Checker, e: &Expr) -> Condition
 
 // `a && b` holds where both hold, so the right operand sees what the left one bound for holding,
 // and the whole binds both sides' names for holding and none for failing. `a || b` is the mirror
-// image, and `!a` swaps the two outcomes.
+// image, and `!a` swaps the two outcomes. `a implies b` is `!a || b`.
 private condition_parts(c: *Checker, e: &Expr) -> Condition
     val mark = c.body.visible.len()
     if e.kind is Is(value, pattern, negated)
@@ -45454,16 +45552,19 @@ private condition_parts(c: *Checker, e: &Expr) -> Condition
         val t = TExpr(e.span, if *v.ty is Nothing then Nothing else Bool, Is(v, p, negated))
         return if negated then Condition(t, buf(), bound) else Condition(t, bound, buf())
     if e.kind is Binary(op, left, right, _)
-        if op is And || op is Or
+        if op is And || op is Or || op is Implies
             val and = op is And
+            val implies = op is Implies
             val l = condition_parts(c, left)
             expect_bool(c, l.expr)
-            for x in (if and then l.yes else l.no) do c.body.visible.push(x)
+            for x in (if and || implies then l.yes else l.no) do c.body.visible.push(x)
             val r = condition_parts(c, right)
             expect_bool(c, r.expr)
             c.body.visible.truncate(mark)
             // The right operand may not run, so only the left one decides that the operation never finishes.
-            val t = TExpr(e.span, if *l.expr.ty is Nothing then Nothing else Bool, Logic(and, l.expr, r.expr))
+            val ty: &Type = if *l.expr.ty is Nothing then Nothing else Bool
+            if implies then return Condition(TExpr(e.span, ty, Implies(l.expr, r.expr)), buf(), joined(l.yes, r.no))
+            val t = TExpr(e.span, ty, Logic(and, l.expr, r.expr))
             return if and then Condition(t, joined(l.yes, r.yes), buf()) else Condition(t, buf(), joined(l.no, r.no))
     if e.kind is Unary(op, operand)
         if op is Not
@@ -47861,6 +47962,8 @@ private scan_init(c: *Checker, s: InitScan, e: &TExpr, unsafe: *Buf[bool]) -> bo
         Logic(_, a, b) ->
             val ok = scan_init(c, s, a, unsafe)
             scan_init(c, s, b, unsafe) && ok
+        Implies(_, _) -> scan_init_all(c, s, texpr_children(e), unsafe)
+        Quantifier(_, _, _) -> scan_init_all(c, s, texpr_children(e), unsafe)
         Compare(operands, _, methods) ->
             var ok = scan_init_all(c, s, operands, unsafe)
             for m in methods
