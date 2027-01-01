@@ -16,6 +16,9 @@ parse_body(p: *Parser, discard: bool) -> &Expr
     var items: Buf[&Expr] = buf()
     // A function's contract is the run of clauses its block opens with.
     var heading = owner == BlockOfFunction
+    // A loop's clauses are the run its body opens with.
+    var loop_heading = owner == BlockOfLoop
+    var loop_head = LoopHead(buf(), None)
     var refused: Option[Span] = None
     // A block starts a new line context: commas inside it make tuples again.
     val outer = p.in_list
@@ -31,7 +34,19 @@ parse_body(p: *Parser, discard: bool) -> &Expr
         val reported = p.report.len()
         val keyword = contract_keyword_ahead(p)
         val clauses_before = p.contract.len()
-        if keyword != ""
+        val loop_keyword = loop_keyword_ahead(p)
+        if loop_keyword != "invariant" && !(loop_keyword == "variant" && owner == BlockOfLoop) then loop_heading = false
+        if loop_keyword == "invariant" || loop_keyword == "variant" && owner == BlockOfLoop
+            val clause = parse_contract_clause(p, false)
+            if !loop_heading
+                val article = if loop_keyword == "invariant" then "an" else "a"
+                p.refuse_clause(clause.span, s"$article `$loop_keyword` stands at the head of the loop's body, before any statement")
+                refused = Some(clause.span)
+            elif loop_keyword == "invariant" then loop_head.invariants.push(clause)
+            elif clause.message is Some(m) then p.refuse_clause(m.span, "a variant takes no message; its failure says how it failed")
+            elif loop_head.variant is Some(_) then p.refuse_clause(clause.span, "a loop has one `variant`; measures compared in order are a tuple, `variant (a, b)`")
+            else loop_head.variant = Some(clause)
+        elif keyword != ""
             val clause = parse_contract_clause(p, keyword == "ensure")
             // A misplaced clause is reported and left out of the block, which is checked without it.
             if heading then p.contract.push(clause)
@@ -100,7 +115,14 @@ parse_body(p: *Parser, discard: bool) -> &Expr
     if items.len() == 0 && refused is Some(at) then items.push(Expr(at, Invalid))
     // A block of only clauses is a bodiless declaration's contract, which its parser takes as such.
     if items.len() == 0 && !(owner == BlockOfFunction && p.contract.len() > 0) then p.report.add(error(start, "expected a nonempty block"))
-    Expr(start.to(p.ended()), Block(items, discard))
+    val block = Expr(start.to(p.ended()), Block(items, discard))
+    if loop_head.invariants.len() == 0 && loop_head.variant is None then block
+    else Expr(block.span, LoopBody(loop_head, block))
+
+/** A loop's body, whose head takes `invariant` and `variant` clauses. */
+private loop_block(p: *Parser) -> &Expr
+    p.block_owner = BlockOfLoop
+    parse_body(p, true)
 
 /** A lambda's body, whose head takes no contract clause. */
 lambda_body(p: *Parser) -> &Expr
@@ -114,6 +136,22 @@ const RequireAfterStatement: string = "a `require` clause stands at the head of 
 const BlockOfOther: u8 = 0
 const BlockOfFunction: u8 = 1
 const BlockOfLambda: u8 = 2
+const BlockOfLoop: u8 = 3
+
+/** `invariant` or `variant` when the parser is at the start of a loop's clause, on the terms
+ * `contract_keyword_ahead` gives. An infix call on a value of that name, `variant add 3`, is none. */
+private loop_keyword_ahead(p: *Parser) -> string
+    val word = p.ahead(0)
+    if (word == "invariant" || word == "variant") && clause_begins(p, 0) && !infix_call_ahead(p) then word else ""
+
+// Whether a name, a method's name and one argument stand side by side, as in `seen add x`. A clause
+// whose condition is an infix call has one part more: `invariant seen contains x`.
+private infix_call_ahead(p: *Parser) -> bool
+    val at = p.toks.position
+    if at + 2 >= p.toks.items.len() || p.toks.items[at + 1].value != Word || is_keyword(p.spelling(p.toks.items[at + 1])) then return false
+    if !clause_begins(p, 1) then return false
+    val argument = p.spelling(p.toks.items[at + 2])
+    argument != "-" && argument != "+" && argument != "~" && !clause_begins(p, 2)
 
 /** `require` or `ensure` when the parser is at the start of a contract clause: the word, then on the
  * same line after a space a token that begins an expression. Anywhere else the words are ordinary
@@ -384,7 +422,7 @@ parse_while(p: *Parser, at: Span) -> &Expr
     val do_word = p.accept("do")
     var indented = p.at_kind(Indent)
     if !do_word && !indented then p.report.add(error(p.toks.here(), "a one-line `while` needs `do`"))
-    val body = parse_body(p, true)
+    val body = loop_block(p)
     var otherwise: Option[&Expr] = None
     if following(p, "else") && p.accept("else")
         indented = p.at_kind(Indent)
@@ -452,7 +490,7 @@ parse_for(p: *Parser, at: Span) -> &Expr
     val do_word = p.accept("do")
     var indented = p.at_kind(Indent)
     if !do_word && !indented then p.report.add(error(p.toks.here(), "a one-line `for` needs `do`"))
-    val body = parse_body(p, true)
+    val body = loop_block(p)
     var otherwise: Option[&Expr] = None
     if following(p, "else")
         val else_at = p.toks.here()
@@ -471,7 +509,12 @@ parse_for(p: *Parser, at: Span) -> &Expr
 // `return` leaves the function, exactly as in the nested form. `otherwise` is the outermost loop's
 // `else`.
 private nested_loops(generators: Buf[Generator], body: &Expr, otherwise: Option[&Expr]) -> &Expr
+    // The body's clauses are the innermost loop's, as its `break` is, and stand outside its guards.
+    var head: Option[LoopHead] = None
     var inner = body
+    if body.kind is LoopBody(stated, block)
+        head = Some(stated)
+        inner = block
     var i = generators.len()
     while i > 0
         i -= 1
@@ -489,6 +532,7 @@ private nested_loops(generators: Buf[Generator], body: &Expr, otherwise: Option[
             items.push(inner)
             inner = Expr(definition.span.to(inner.span), Block(items, true))
         inner = guarded(g.guards, inner)
+        if head is Some(stated) && i + 1 == generators.len() then inner = Expr(inner.span, LoopBody(stated, inner))
         inner = Expr(g.span.to(inner.span), For(g.pattern, g.source, inner, if i == 0 then otherwise else None))
     inner
 
@@ -650,7 +694,7 @@ parse_loop(p: *Parser, at: Span) -> &Expr
     val do_word = p.accept("do")
     val indented = p.at_kind(Indent)
     if !do_word && !indented then p.report.add(error(p.toks.here(), "a one-line `loop` needs `do`"))
-    val body = parse_body(p, true)
+    val body = loop_block(p)
     optional_end(p, "loop", indented)
     Expr(at.to(p.ended()), Loop(body))
 
@@ -658,7 +702,7 @@ parse_loop(p: *Parser, at: Span) -> &Expr
  * test, then an optional `else` that runs when the test fails. */
 parse_do(p: *Parser, at: Span) -> &Expr
     val indented = p.at_kind(Indent)
-    val body = parse_body(p, true)
+    val body = loop_block(p)
     if !(following(p, "while") && p.accept("while"))
         p.report.add(error(p.toks.here(), "a `do` body needs a `while` test after it"))
         return Expr(at.to(p.ended()), DoWhile(body, Expr(p.toks.here(), BoolLit(false)), None))
