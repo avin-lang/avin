@@ -22970,6 +22970,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (6) **An array of a type with an invariant keeps objects, and an array of any other holds words**, where an element a race
   reads before it is written is a zero, as a number's is, and not a trap. ALTERNATIVE: objects in every array,
   which would keep the trap and lose what the words gain there.
+- **Proposed** (branch `nested-tuple-match`; [compiler](/compiler/)): **an object held only by objects kept as their
+  fields is kept as its fields too, and a tuple a call answers with is taken apart as words where scalar replacement
+  finds that the caller only reads its parts.** The choices:
+  (1) **The holders are replaced first, from the outermost in, and calls inlined again between.** WHY: what an object
+  held is then in local slots, which the pass already handles, so tuples, `data` values and a class's objects are one
+  case at any depth. ALTERNATIVES: following fields as if they were slots in one analysis, whose answer for the inner
+  object would rest on one not yet known for the outer; lowering a nested tuple pattern part by part, which helps
+  neither a `val` nor a loop.
+  (2) **Lowering no longer chooses which calls answer with a tuple's parts.** WHY: it saw `val (a, b) = f(x)` and not
+  `val t = f(x)`, `f(x) match` or a tuple made of `f(x)`, and compiled the function twice where the pass copies it. The
+  rules are those of `data` values but for the three-word limit, which a tuple does not have. A function that tail
+  calls through a table or a function value keeps its tuple, so its stack is as deep as written.
+  (3) **Two objects of one variable in use at once stay objects**, and so does one that may be absent. ALTERNATIVE:
+  slots for each reference of an immutable object, copied where the reference is, which costs code for every copy.
 
 ## Open
 
