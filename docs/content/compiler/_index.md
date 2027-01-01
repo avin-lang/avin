@@ -977,6 +977,26 @@ not inlined, or holds two of them at once calls `f`, and so does every call thro
 function value, whose code is not known. A copy is an instance of its own: its key is its function's
 with the words it answers with.
 
+**Data values held as a word.** `read_held_types` (`representation.sysl`) finds the `data` types kept as
+the word of their one field: no type parameters, one variant, one field, and that field an integer of at
+most 64 bits, `byte`, `char`, `bool`, `real`, an opaque, ranged or literal type over one, or another
+type so held. A mirror of a C or Sysl type is none, since a shim reads its object. As with an option
+kept as a pointer, the views and type patterns the checker recorded decide, but for each type by
+itself: one seen inside another value as an `Any`, a trait, a union or a type parameter, one an open
+pattern such as `Vector[Any]` on an `Any` could find, and one conforming to a trait that names `Self`
+inside another type stay objects. Lowering writes a value as its object everywhere in a function, and
+`MHeld` where it is stored or named in a signature: `store_at` reads the word, `load_at` makes the
+object of it, and `union_words` does both at calls. So a boxing is no operation of its own and none can
+be forgotten: the object is there, with the type's own descriptor. `held_values`
+(`held_values.sysl`) then replaces each reference to such an object by its word, a slot of them by a
+slot of words, and makes the object again only before a use that asks for one; since the objects
+never change, two in use at once are no obstacle, as they are to scalar replacement. An object asked
+for more than once and never in a slot is left as it is, made once. A method's entry in a table takes
+the receiver as an object and passes its word (`lower_adapter`). An `Option` of such a type is one of a
+scalar. An `Atomic` keeps the object, and so does an array of a type with an invariant: a racing read
+of an element not yet written traps on a null reference, where a word would read as a zero the
+invariant may refuse. The held types and their words are part of every instance's key (`held_text`).
+
 **Unions of references.** `concrete` gives the type a value is laid out as (`laid_out_as`): `Any` for a
 union of references, and any other type as it is. A union inside a type, a type argument or a tuple's
 part, is kept, so a `Box[Dog | Cat]` has a descriptor, a method table and a type record of its own,

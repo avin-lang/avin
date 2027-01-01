@@ -1,0 +1,72 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// Which data types are held as the word of their one field, and what stays an object. The functions
+// here are recursive or in a cycle, so they are called rather than copied in.
+
+private lowered(text: string) -> MirProgram = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(p) -> p
+    Err(d) -> panic(d)
+
+private function_named(program: MirProgram, name: string) -> MirFunction
+    for f in program.functions
+        if f.symbol == "<program>." + name then return f
+    panic(s"no function $name")
+
+private allocations(f: MirFunction) -> int
+    var n = 0
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Alloc(_, _) then n += 1
+    n
+
+private const Cycle = "data Id(n: int)\nvar seed = 3\nnext(d: Id, n: int) -> Id = if n == 0 then d else nextOn(Id(d.n + n), n - 1)\nnextOn(d: Id, n: int) -> Id = next(d, n)\n"
+
+/** What `next` takes and gives in the program `rest` completes. */
+private next_signature(rest: string) -> string = signature_key(function_named(lowered(Cycle + rest), "next").signature)
+
+@test
+parameters_and_results_are_words()
+    val p = lowered(Cycle + "main() = println(next(Id(seed), 4).n)\n")
+    val f = function_named(p, "next")
+    assert(signature_key(f.signature) == "i32,i32,|i32,|")
+    assert(allocations(f) == 0)
+
+@test
+a_value_seen_as_any_at_the_top_keeps_the_word()
+    assert(next_signature("kind(x: Any) -> int = x match\n  i: Id -> i.n\n  _ -> 0\nmain() = println(kind(next(Id(seed), 4)))\n") == "i32,i32,|i32,|")
+
+@test
+a_value_seen_as_any_inside_another_keeps_the_object()
+    assert(next_signature("main()\n  val xs: Vector[Any] = [next(Id(seed), 4)].map(x -> x)\n  val ids = [next(Id(seed), 2)]\n  val all: Vector[Any] = ids\n  println(s\"$xs $all\")\n") == "R,i32,|R,|")
+
+@test
+a_pattern_that_finds_any_inside_an_any_keeps_the_object()
+    assert(next_signature("count(x: Any) -> int = x match\n  xs: Vector[Any] -> xs.length\n  _ -> 0\nmain() = println(count([next(Id(seed), 4)]))\n") == "R,i32,|R,|")
+
+@test
+two_held_values_in_use_at_once_make_no_object()
+    val p = lowered("data Id(n: int)\nvar seed = 3\nbest(xs: Vector[Id], n: int) -> Id\n  if n > 100 then return bestOn(xs, n - 1)\n  var top = xs(0)\n  for x in xs\n    if x.n > top.n then top = x\n  top\nbestOn(xs: Vector[Id], n: int) -> Id = best(xs, n)\nmain() = println(best([Id(seed), Id(5)], seed).n)\n")
+    assert(allocations(function_named(p, "best")) == 0)
+
+/** The words the function `f` of a type `W` whose one field is a `field`, made from `value`, takes. */
+private word_of(field: string, value: string) -> string
+    val p = lowered(s"data Inner(k: int)\ndata Gen[T](v: T)\ndata W(v: $field)\nvar seed = $value\nf(d: W, n: int) -> W = if n == 0 then d else g(d, n - 1)\ng(d: W, n: int) -> W = f(d, n)\nmain() = println(f(W(seed), 3))\n")
+    signature_key(function_named(p, "f").signature)
+
+@test
+each_scalar_and_a_nested_type_is_its_word()
+    assert(word_of("int", "3") == "i32,i32,|i32,|")
+    assert(word_of("byte", "byte(3)") == "i8,i32,|i8,|")
+    assert(word_of("char", "'x'") == "i32,i32,|i32,|")
+    assert(word_of("bool", "true") == "b,i32,|b,|")
+    assert(word_of("real", "0.5") == "r,i32,|r,|")
+    assert(word_of("Inner", "Inner(3)") == "i32,i32,|i32,|")
+
+@test
+what_is_no_scalar_word_stays_an_object()
+    assert(word_of("string", "\"x\"") == "R,i32,|R,|")
+    assert(word_of("Gen[int]", "Gen(3)") == "R,i32,|R,|")

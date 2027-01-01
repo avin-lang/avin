@@ -22954,6 +22954,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   caller takes the value apart, the copy replaces the function.
   (5) **A function that tail calls through a table or a function value is not copied.** WHY: its copy would have to read
   the words out after that call, and the program's stack would be deeper than it is with the object.
+- **Proposed** (branch `scalar-data`; [compiler](/compiler/)): **a `data` type of one constructor and one scalar field is that
+  field wherever its values are kept or handed on.** The choices:
+  (1) **Each type is decided by itself from the program's views.** WHY: one `Vector[Id]` taken as a `Vector[Any]` costs
+  `Id` its words and no other type. ALTERNATIVE: one answer for the whole program, as for options kept as pointers.
+  (2) **A type with type parameters stays an object.** WHY: its values may be seen at other type arguments by variance,
+  and only the object says which it was made with. ALTERNATIVE: words for the instances over a scalar whose
+  parameters are all invariant.
+  (3) **A type over another such type is its word too**, and so is one over an opaque or ranged scalar.
+  (4) **In a union the value is an object**, so `Date | int` tells its members apart as before. ALTERNATIVE: a tag of
+  its own among the union's scalars.
+  (5) **Every use as an `Any` or a trait's value makes the object anew.** A program that only does that is slower than one
+  that keeps objects.
+  (6) **An array of a type with an invariant keeps objects, and an array of any other holds words**, where an element a race
+  reads before it is written is a zero, as a number's is, and not a trap. ALTERNATIVE: objects in every array,
+  which would keep the trap and lose what the words gain there.
 
 ## Open
 
