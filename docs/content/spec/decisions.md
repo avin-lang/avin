@@ -17203,6 +17203,34 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   gives one; exit 0 all proved, 1 something not, 2 could not start.** WHY: a failure must name one
   operation, and CI must tell "not proved" from "no prover". ALTERNATIVES: a flag on `avin check`
   (proving is slow and needs tools `check` must not).
+- Proposed 2027-01-01 (branch `prove-core`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a function using what `avin prove` does not cover is reported as not supported, with the first such
+  construct and its place; it, and any proof that assumes a contract not proved in the same run, make
+  the exit status 1.**
+  WHY: status 0 then always means that everything selected was proved. ALTERNATIVES: a warning with
+  status 0 (a green run over a function nothing was shown of); status 2 (that means proving could not
+  start).
+- Proposed 2027-01-01 (branch `prove-core`; [verification](/spec/verification/#avin-prove)):
+  **the functions that the selected ones call are proved in the same run and shown as `(called)`.**
+  WHY: a proof rests on the contracts of what it calls. ALTERNATIVES: assume them and say so (proving one
+  function by name could then never exit 0).
+- Proposed 2027-01-01 (branch `prove-core`; [verification](/spec/verification/#avin-prove)):
+  **an argument that is an existing file or directory is the program, and any other a name or a `*`
+  pattern; tests are proved only when named; a name that matches nothing exits 2.**
+  WHY: a misspelt name must not pass as proved. ALTERNATIVES: a flag for names (longer to write).
+- Proposed 2027-01-01 (branch `prove-core`; [verification](/spec/verification/#avin-prove)):
+  **`require` clauses that a prover shows cannot all hold make the function not proved.**
+  WHY: every condition follows from a contradiction, so "proved" would say nothing. ALTERNATIVES: a
+  warning beside "proved".
+- Proposed 2027-01-01 (branch `prove-core`; [verification](/spec/verification/#avin-prove)):
+  **`--jobs` counts functions, each given to Why3 in one run with a goal per place.**
+  WHY: starting Why3 and reading the module for every condition costs more than most proofs.
+  ALTERNATIVES: conditions at once, as first designed.
+- Proposed 2027-01-01 (branch `prove-core`; [verification](/spec/verification/#avin-prove)):
+  **a counterexample is shown only when the prover answers that the condition is false; termination not
+  proved and a trusted binding are noted and leave the exit status alone.**
+  WHY: a model from a prover that gave up may satisfy the condition; partial correctness and the
+  trust in bindings are what the design says a proof rests on. ALTERNATIVES: show every model.
 - Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#finding-why3)):
   **Why3 (1.7 or later) is a separate program found through `--why3`, `AVIN_WHY3`, then `PATH`; its
   provers are Why3's configured ones, tried CVC5, Z3, Alt-Ergo; nothing of Why3 is linked or shipped;

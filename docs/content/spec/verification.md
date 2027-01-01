@@ -49,8 +49,8 @@ search.avin:15:16: cannot prove that `lo + hi` stays within int
 A run with an array that long traps there, as every overflow in Avin does; the proof finds it with no
 such array and no test that builds one.
 
-The forms on this page are written in `text` fences: they are the design of what the compiler will
-accept, and nothing here runs until it does.
+The forms on this page written in `text` fences are the design of what the compiler will accept.
+[What `avin prove` covers](#what-avin-prove-covers) says which declarations it proves.
 
 ## One meaning, checked or proved
 
@@ -489,11 +489,16 @@ condition not proved the place, the condition in words, what was known there, an
 when a prover gives one. It ends with the counts: conditions proved, not proved, timed out, and
 loops and recursions without a variant.
 
+The first argument that names an existing file or directory says which program is meant, as for
+`avin run`, and every such argument selects the functions written there. Any other argument is a name, a qualified name, or a pattern in which `*` stands for any text, and one that matches no declaration is a mistake. With no name, every function of the program is proved
+but its tests, which are proved when named. A function that a selected one calls is proved in the same
+run and shown as `inc (called)`, since the proof rests on its contract.
+
 | Flag | Meaning |
 |---|---|
 | `--prover names` | the provers to try, in order, as Why3 names them; default: each of CVC5, Z3 and Alt-Ergo that Why3 has configured, in that order |
 | `--timeout seconds` | per condition and prover; default 5 |
-| `--jobs n` | conditions proved at once; default the machine's cores |
+| `--jobs n` | functions proved at once, each by one run of Why3; default the machine's cores |
 | `--why3 path` | the `why3` executable |
 | `--status` | which declarations the [proof record](#the-proof-record) holds and whether each is current, without running Why3 |
 | `--emit dir` | write the WhyML it gives Why3 into `dir`, to read or to prove by hand in Why3's own tools |
@@ -503,7 +508,64 @@ one goal per place, so a failure names one operation or one clause rather than a
 
 The exit status is **0** when every condition is proved, **1** when one is not (a failed or timed-out
 condition, or a ghost clause unproved), and **2** when proving could not start: Why3 is missing or too
-old, no prover is configured, or the program does not compile.
+old, no prover is configured, or the program does not compile. A selected declaration that is not
+supported, and a proof that assumes a contract not proved in the same run, also make it 1, so 0 always
+means that everything selected was proved.
+
+A counterexample is shown only when a prover answers that the condition is false, never when it gives
+up; of CVC5, Z3 and Alt-Ergo, the last never answers so.
+
+**Preconditions that contradict each other** would make every condition of a body true. `avin prove`
+asks whether the `require` clauses of each function can all hold, and where a prover shows that they
+cannot, the function is not proved:
+
+```text
+never: not proved: its `require` clauses cannot all hold, so nothing was shown of it
+```
+
+### What `avin prove` covers
+
+A function is proved when its parameters, its result and everything in its body are among these:
+
+- `int`, `long`, `bool` and `unit`, and ranged types over `int` and `long`;
+- `val` and `var` locals, assignment, `if`, `match` on those types, clausal definitions, early
+  `return`, `assert` and `fail`;
+- the integer, comparison and logical operators, the wrapping, saturating and bitwise ones included,
+  and the conversions between `int` and `long`;
+- `require` and `ensure`, with `result` and `old`;
+- calls of functions, by their contracts. A function that calls itself is proved by its own contract,
+  which shows what holds if the call returns; the report then adds that termination is not proved.
+
+```avin run
+half(n: int) -> int
+  require n >= 0
+  ensure result * 2 <= n
+  ensure n - 1 <= result * 2
+  n / 2
+
+main()
+  println(half(7))
+```
+
+```text output
+3
+```
+
+`avin prove half` answers:
+
+```text
+half: proved, 7 conditions
+```
+
+Any other construct makes the function **not supported**. The report names the first one and its
+place, the function counts as not proved, and the others are proved as usual:
+
+```text
+total: not supported: a loop, at sum.avin:3:3
+```
+
+The contract of a function that is not supported or not proved may still be used by its callers, as
+an assumption that their lines show: `assuming the contract of `total`, which is not supported`.
 
 ### Finding Why3
 
@@ -654,4 +716,7 @@ is proved, the check is gone anyway.
 | A failed run-time variant | trap: `` variant failed: `hi - lo` was 3 and is now 3 `` or `` variant failed: `b` is -1 `` |
 | A failed loop invariant | trap: `` loop invariant failed: 0 <= lo <= hi <= xs.length `` |
 | `avin prove` with no Why3 | `` avin prove needs Why3 1.7 or later: none found through --why3, AVIN_WHY3 or PATH `` (exit 2) |
+| Contradictory preconditions, given to `avin prove` | `` never: not proved: its `require` clauses cannot all hold, so nothing was shown of it `` (exit 1) |
+| A construct `avin prove` does not cover | `` total: not supported: a loop, at sum.avin:3:3 `` (exit 1) |
+| A name that matches no declaration | `` no declaration here is named `nothing` `` (exit 2) |
 | `avin prove` with Why3 but no prover | `` Why3 has no prover configured; install CVC5, Z3 or Alt-Ergo and run `why3 config detect` `` (exit 2) |
