@@ -186,7 +186,7 @@ value or an option of a scalar that a function answers with is no object where t
 apart at once, as with a `match`, a `?` or `getOrElse`; where the call goes through a trait or a
 function value, or the caller keeps the value, it is one.
 
-A `data` type without type parameters whose one constructor has one field, a scalar of one machine
+A `data` type that has no type parameters and is no function type, and whose one constructor has one field, a scalar of one machine
 word such as `Date`'s `int` or `Duration`'s `long`, is that word wherever its values are kept or
 handed on: a field, an array's element, a capture, a module-level value, a parameter, a result. An
 object is made where a value becomes an `Any`, a trait's value or a member of a union, each time it

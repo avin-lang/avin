@@ -980,7 +980,8 @@ with the words it answers with.
 **Data values held as a word.** `read_held_types` (`representation.sysl`) finds the `data` types kept as
 the word of their one field: no type parameters, one variant, one field, and that field an integer of at
 most 64 bits, `byte`, `char`, `bool`, `real`, an opaque, ranged or literal type over one, or another
-type so held. A mirror of a C or Sysl type is none, since a shim reads its object. As with an option
+type so held. A mirror of a C or Sysl type is none, since a shim reads its object, and neither is a type whose values
+are functions, since a call of a function value hands the code it runs the object. As with an option
 kept as a pointer, the views and type patterns the checker recorded decide, but for each type by
 itself: one seen inside another value as an `Any`, a trait, a union or a type parameter, one an open
 pattern such as `Vector[Any]` on an `Any` could find, and one conforming to a trait that names `Self`

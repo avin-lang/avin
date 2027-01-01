@@ -22961,6 +22961,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (2) **A type with type parameters stays an object.** WHY: its values may be seen at other type arguments by variance,
   and only the object says which it was made with. ALTERNATIVE: words for the instances over a scalar whose
   parameters are all invariant.
+      So does a type whose values are functions: a call of a function value hands the code it runs the object.
   (3) **A type over another such type is its word too**, and so is one over an opaque or ranged scalar.
   (4) **In a union the value is an object**, so `Date | int` tells its members apart as before. ALTERNATIVE: a tag of
   its own among the union's scalars.
