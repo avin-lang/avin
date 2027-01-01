@@ -5,7 +5,7 @@ FROM debian:13
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates clang curl git libc6-dev libssl-dev lld llvm pkg-config procps tzdata \
+      ca-certificates clang curl git libc6-dev libjemalloc2 libssl-dev lld llvm pkg-config procps tzdata \
       zlib1g-dev zsh \
  && rm -rf /var/lib/apt/lists/*
 
@@ -26,8 +26,9 @@ RUN set -eu; \
     sysl --version
 
 # Commands run as a user who is not root, for whom a file's permissions mean what they say.
-# `/cache` is the caches' volume and `/work` the copied sources.
-RUN useradd --create-home --shell /usr/bin/zsh avin \
+# `/cache` is the caches' volume and `/work` the copied sources. The user's number is fixed, since the
+# volume outlives the image and its files keep their owner.
+RUN useradd --uid 1001 --create-home --shell /usr/bin/zsh avin \
  && install -d -o avin -g avin /cache /work
 USER avin
 ENV XDG_CACHE_HOME=/cache LANG=C.UTF-8
