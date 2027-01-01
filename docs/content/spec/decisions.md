@@ -23291,3 +23291,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   pure; over a program's own, the iterator's methods must be seen to write only the iterator.** WHY: a
   walk changes only the iterator the loop made. ALTERNATIVES: trust every `Iterable`, whose iterator may
   do anything.
+- Settled on the user's delegation 2027-01-01 (branch `quoted-dollars`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
+  **A plain literal with a quotation mark in it is not warned of as a missing `s`.** WHY: a package that
+  writes shell scripts had 125 warnings and no mistake among those read, since a script's variables often
+  share a name with a value in scope; 108 of them are literals with a `\"` in them, and most of the rest
+  are tests holding programs as text. The cost is that `"no file \"$name\""` with its `s` forgotten is no
+  longer caught. ALTERNATIVES: a manifest setting (turns the warning off where it would help); a literal
+  form for text with dollars (a language addition); leaving out literals with a shell's other uses of `$`
+  (`$(…)`, `$1`), which covers far fewer. Review with the user.
