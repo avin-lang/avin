@@ -968,7 +968,9 @@ is one word already. The function must return an object it makes on some path, o
 function answers with: a copy of any other would save nothing. And every call it makes in tail
 position must be of a function that can answer with the same words, whose copy the copy calls, so
 the stack is as deep as it was: a function that tail calls through a table or a function value keeps
-its result. A copy reads the words out of what each path returns: the slots of an object it made,
+its result. In a copy each
+path that only hands its value to one shared return returns by itself, so a value made on one path is
+not taken with one another path found. A copy reads the words out of what each path returns: the slots of an object it made,
 a constant's fields, or, for an object from a parameter, a field or an array, the object itself, by
 its tag. A caller that stores, returns or passes on the value, compares it with `==` in a function
 not inlined, or holds two of them at once calls `f`, and so does every call through a method table or of a
