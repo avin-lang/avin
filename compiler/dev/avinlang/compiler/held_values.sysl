@@ -1,0 +1,247 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+
+// A data value held as the word of its one field (`representation.sysl`) is written by lowering as its
+// object: made of the word where it is read from memory, a parameter or a call, and read where it is
+// stored or handed on. This pass keeps the word alone in the code of each function. Such an object
+// never changes once made and is compared only by its field, so unlike the objects scalar replacement
+// keeps (`scalar.sysl`) each reference to one is simply its word: two of them may be in use at once,
+// as the best of a loop's values beside the next, and a slot holds a word where it held a reference.
+//
+// The references are grouped as there: a value, the slots it is stored to, what is loaded back from
+// them, and both operands of a `select`. A group is kept as words where every reference in it is an
+// object of one held type made in the function or at compile time. Where a reference goes anywhere but
+// into a slot of the group or a read of its field (into an `Any`, a trait's value, an option, a call
+// taking the object), the object is made there. A single object used so more than once and never
+// stored to a slot is left as it is, so that it is made once.
+
+/** What is known of a group of references. */
+private struct HeldGroup
+    /** The descriptor of the objects, once one is seen. */
+    descriptor: Option[usize]
+    /** Whether a reference comes from somewhere else, or is of another type. */
+    other: bool
+    /** How many uses ask for the object. */
+    escapes: usize
+    /** How many slots hold one. */
+    slots: usize
+
+/** Keeps the data values of each of `functions` held as words, `held` being the descriptor of each
+ * held data type's object, as those words. */
+held_values(functions: Buf[MirFunction], descriptors: Buf[Descriptor], constants: Buf[ConstantObject], held: Buf[usize]) -> Buf[MirFunction]
+    var words: Buf[Option[MirType]] = buf()
+    for _ in descriptors do words.push(None)
+    var any = false
+    for d in 0..<held.len()
+        if held[d] < words.len()
+            words[held[d]] = Some(held_word(d))
+            any = true
+    if !any then return functions
+    var out: Buf[MirFunction] = buf()
+    for f in functions do out.push(words_of_function(f, words, constants))
+    out
+
+/** The word a constant object of a held type holds, with the object's descriptor. */
+private constant_word(constants: Buf[ConstantObject], words: Buf[Option[MirType]], o: Operand) -> Option[(usize, Operand)]
+    o match
+        ConstData(k, d) ->
+            if words[d] is None || constants[k].fields.len() != 1 then return None
+            Some((d, constants[k].fields[0].value))
+        _ -> None
+
+private words_of_function(f: MirFunction, words: Buf[Option[MirType]], constants: Buf[ConstantObject]) -> MirFunction
+    var makes = false
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Alloc(_, d)
+                if words[d] is Some(_) then makes = true
+    if !makes then return f
+    val n = f.value_types.len()
+    // Values come first, then slots.
+    var parent: Buf[usize] = buf()
+    for i in 0..<(n + f.slots.len()) do parent.push(i)
+    val local = private_slots(f)
+    for block in f.blocks
+        for inst in block.insts
+            inst match
+                Load(v, SlotAddress(x)) -> if local[x] then unite(&parent, v, n + x)
+                Store(SlotAddress(x), Value(v)) -> if local[x] then unite(&parent, v, n + x)
+                Select(v, _, a, b) ->
+                    if f.value_types[v] is MRef
+                        if a is Value(y) then unite(&parent, v, y)
+                        if b is Value(y) then unite(&parent, v, y)
+                _ -> ()
+    var groups: Buf[HeldGroup] = buf()
+    for _ in 0..<parent.len() do groups.push(HeldGroup(None, false, 0, 0))
+    var defined: Buf[bool] = buf()
+    for _ in 0..<n do defined.push(false)
+    for x in 0..<f.slots.len()
+        groups[find_root(&parent, n + x)].slots += 1
+    // The address of each object's field, and the word an object is made of.
+    var field: Buf[Option[usize]] = buf()
+    for _ in 0..<n do field.push(None)
+    var made: Buf[Option[Operand]] = buf()
+    for _ in 0..<n do made.push(None)
+    for block in f.blocks
+        for inst in block.insts
+            inst match
+                Alloc(v, d) ->
+                    defined[v] = true
+                    source(&groups[find_root(&parent, v)], words, d)
+                Load(v, SlotAddress(x)) -> defined[v] = local[x]
+                Select(v, _, a, b) ->
+                    defined[v] = true
+                    for o in [a, b]
+                        if !(o is Value(_)) then source_constant(&groups[find_root(&parent, v)], words, constants, o)
+                Store(SlotAddress(x), o) ->
+                    if local[x] && !(o is Value(_)) then source_constant(&groups[find_root(&parent, n + x)], words, constants, o)
+                Offset(a, Value(v), 0) -> field[a] = Some(v)
+                _ -> ()
+    for v in 0..<n
+        if f.value_types[v] is MRef && !defined[v] then groups[find_root(&parent, v)].other = true
+    for block in f.blocks
+        for inst in block.insts
+            inst match
+                Store(Value(a), o) ->
+                    if field[a] is Some(v)
+                        // The one store to an object is of the word it is made of.
+                        if made[v] is Some(_) then groups[find_root(&parent, v)].other = true
+                        made[v] = Some(o)
+                _ -> ()
+    // An address of a field is only read and written through, an object's other uses ask for it.
+    for block in f.blocks
+        for inst in block.insts
+            val operands = inst_operands(inst)
+            for k in 0..<operands.len()
+                if operands[k] is Value(v)
+                    if field[v] is Some(o)
+                        if !(k == 0 && (inst is Load(_, _) || inst is Store(_, _))) then groups[find_root(&parent, o)].other = true
+                    if f.value_types[v] is MRef && !kept_use(inst, local, k) then groups[find_root(&parent, v)].escapes += 1
+        block.term match
+            Return(Some(Value(v))) -> if f.value_types[v] is MRef then groups[find_root(&parent, v)].escapes += 1
+            _ -> ()
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Alloc(v, _)
+                if made[v] is None then groups[find_root(&parent, v)].other = true
+    var kept: Buf[bool] = buf()
+    for g in groups do kept.push(!g.other && g.descriptor is Some(_) && (g.slots > 0 || g.escapes < 2))
+    var types: Buf[MirType] = buf()
+    for v in 0..<n
+        val g = find_root(&parent, v)
+        types.push(if f.value_types[v] is MRef && kept[g] then words[groups[g].descriptor.unwrap()].unwrap() else f.value_types[v])
+    var slots: Buf[MirType] = buf()
+    for x in 0..<f.slots.len()
+        val g = find_root(&parent, n + x)
+        slots.push(if local[x] && kept[g] then words[groups[g].descriptor.unwrap()].unwrap() else f.slots[x])
+    // What a value no instruction defines any more stands for.
+    var stands: Buf[Option[Operand]] = buf()
+    for _ in 0..<n do stands.push(None)
+    for block in f.blocks
+        for inst in block.insts
+            inst match
+                Alloc(v, _) -> if kept[find_root(&parent, v)] then stands[v] = made[v]
+                Load(x, Value(a)) ->
+                    if field[a] is Some(v)
+                        if kept[find_root(&parent, v)] then stands[x] = Some(Value(v))
+                DescriptorOf(x, Value(v)) ->
+                    val g = find_root(&parent, v)
+                    if f.value_types[v] is MRef && kept[g] then stands[x] = Some(DescriptorAddress(groups[g].descriptor.unwrap()))
+                _ -> ()
+    for v in 0..<n
+        var at = stands[v]
+        while at is Some(Value(x)) && stands[x] is Some(next) do at = Some(next)
+        stands[v] = at
+    val r = Remap(0, 0, 0, 0, buf(), stands)
+    var blocks: Buf[MirBlock] = buf()
+    for block in f.blocks
+        var insts: Buf[Inst] = buf()
+        for inst in block.insts
+            inst match
+                Alloc(v, _) -> if kept[find_root(&parent, v)] then continue
+                Publish(Value(v)) -> if kept[find_root(&parent, v)] then continue
+                Offset(_, Value(v), 0) -> if f.value_types[v] is MRef && kept[find_root(&parent, v)] then continue
+                DescriptorOf(x, _) -> if stands[x] is Some(_) then continue
+                Load(x, _) -> if stands[x] is Some(_) then continue
+                Store(Value(a), _) ->
+                    if field[a] is Some(v)
+                        if kept[find_root(&parent, v)] then continue
+                Store(SlotAddress(x), o) ->
+                    if local[x] && kept[find_root(&parent, n + x)]
+                        val w = constant_word(constants, words, o) match
+                            Some((_, w)) -> w
+                            None -> map_operand(r, o)
+                        insts.push(Store(SlotAddress(x), w))
+                        continue
+                Select(v, c, a, b) ->
+                    if f.value_types[v] is MRef && kept[find_root(&parent, v)]
+                        val yes = constant_word(constants, words, a) match
+                            Some((_, w)) -> w
+                            None -> map_operand(r, a)
+                        val no = constant_word(constants, words, b) match
+                            Some((_, w)) -> w
+                            None -> map_operand(r, b)
+                        insts.push(Select(v, map_operand(r, c), yes, no))
+                        continue
+                _ -> ()
+            // Any other use of a reference kept as its word asks for the object.
+            var boxed = stands
+            var copied = false
+            val operands = inst_operands(inst)
+            for k in 0..<operands.len()
+                if operands[k] is Value(v)
+                    val g = find_root(&parent, v)
+                    if f.value_types[v] is MRef && kept[g] && !kept_use(inst, local, k)
+                        if !copied
+                            boxed = copy_stands(stands)
+                            copied = true
+                        boxed[v] = Some(object_of(&types, &insts, groups[g].descriptor.unwrap(), words, map_operand(r, operands[k])))
+            insts.push(map_inst(Remap(0, 0, 0, 0, buf(), boxed), inst))
+        var term = map_term(r, block.term)
+        if block.term is Return(Some(Value(v)))
+            val g = find_root(&parent, v)
+            if f.value_types[v] is MRef && kept[g]
+                term = Return(Some(object_of(&types, &insts, groups[g].descriptor.unwrap(), words, map_operand(r, Value(v)))))
+        blocks.push(MirBlock(insts, term))
+    MirFunction(f.symbol, f.signature, types, slots, blocks)
+
+private copy_stands(items: Buf[Option[Operand]]) -> Buf[Option[Operand]]
+    var out: Buf[Option[Operand]] = buf()
+    for x in items do out.push(x)
+    out
+
+/** Adds to group `g` an object made with the descriptor `d`. */
+private source(g: *HeldGroup, words: Buf[Option[MirType]], d: usize)
+    if words[d] is None then g.other = true
+    if g.descriptor is Some(x)
+        if x != d then g.other = true
+    g.descriptor = Some(d)
+
+/** Adds to group `g` the operand `o`, which is no value of the function. */
+private source_constant(g: *HeldGroup, words: Buf[Option[MirType]], constants: Buf[ConstantObject], o: Operand)
+    constant_word(constants, words, o) match
+        Some((d, _)) -> source(g, words, d)
+        None -> g.other = true
+
+/** Whether operand `k` of `inst`, a reference, is used as its word serves: in a slot or a `select` of its
+ * group, a read or write of its field, a read of its descriptor, or the end of its making. */
+private kept_use(inst: Inst, local: Buf[bool], k: usize) -> bool = inst match
+    Store(SlotAddress(x), _) -> k == 1 && local[x]
+    Select(_, _, _, _) -> k > 0
+    Offset(_, _, bytes) -> bytes == 0
+    DescriptorOf(_, _) -> true
+    Publish(_) -> true
+    _ -> false
+
+/** Makes the object of the word `word`, adding to `insts`. */
+private object_of(types: *Buf[MirType], insts: *Buf[Inst], descriptor: usize, words: Buf[Option[MirType]], word: Operand) -> Operand
+    types.push(MRef)
+    val object = types.len() - 1
+    types.push(MPtr)
+    val address = types.len() - 1
+    insts.push(Alloc(object, descriptor))
+    insts.push(Offset(address, Value(object), 0))
+    insts.push(Store(Value(address), word))
+    insts.push(Publish(Value(object)))
+    Value(object)

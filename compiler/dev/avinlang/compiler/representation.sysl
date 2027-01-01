@@ -1,6 +1,7 @@
 module dev.avinlang.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
 
 // Which instances of the core library's `Option` are kept as one pointer.
 //
@@ -116,7 +117,8 @@ private pointer_shaped(plan: OptionPlan, t: &Type) -> bool = *t match
     Tuple(_) -> true
     Function(_, _, _) -> true
     Class(_, _, _) -> true
-    Data(_, _, _) -> option_argument(plan, t) is None
+    // A data type held as a word is no reference.
+    Data(_, _, _) -> option_argument(plan, t) is None && held_data(t) is None
     // A union of references is laid out as an `Any`.
     Union(_) -> *laid_out_as(t) is AnyType
     Opaque(id, _, _, base) -> id < plan.narrowing.len() && plan.narrowing[id] && pointer_shaped(plan, base)
@@ -330,3 +332,209 @@ private any_self(items: Buf[&Type]) -> bool
     for item in items
         if mentions_self(item) then return true
     false
+
+// Which data types are held as the word of their one field.
+//
+// A `data` type without type parameters whose one variant has exactly one field, of a scalar of one
+// machine word (an integer of at most 64 bits, `byte`, `char`, `bool`, `real`, an opaque, ranged or
+// literal type over one of these, or another type so held), is its field wherever a value is kept or
+// handed on: a field, an element, a capture, a module-level value, a parameter and a result. In the
+// code of one function lowering writes it as its object, made from the word where it is read and read
+// where it is handed on, and `held_values` then keeps the word alone, making the object only where
+// one is asked for: as an `Any`, a trait's value, a member of a union.
+//
+// A value inside another is taken as another type with no conversion, as an option kept as a pointer
+// is (above), so a type is held only if no view and no type pattern could find its word where a
+// reference is expected. That is decided for each type by itself: a `Vector[Date]` seen as a
+// `Vector[Any]` keeps `Date` an object and leaves every other type as it is. A type with type
+// parameters is always an object: its variance lets a value be seen at other arguments, whose
+// record it must still say, and a word says none.
+
+/** A data type held as the word of its one field. */
+private struct HeldType
+    name: string
+    word: MirType
+    /** Whether its constructor may refuse a value, so that a word nobody wrote could be one. */
+    guarded: bool
+
+/** The held types of the program being lowered, by data type. */
+private var held_types: Buf[Option[HeldType]] = buf()
+
+/** Has types read which data types of `program` are held as words, until `forget_held_types`. */
+read_held_types(program: TProgram)
+    var out: Buf[Option[HeldType]] = buf()
+    for _ in program.data do out.push(None)
+    // A type over another held one is held once that one is.
+    var changed = true
+    while changed
+        changed = false
+        for d in 0..<program.data.len()
+            if out[d] is Some(_) then continue
+            val s = program.data[d]
+            if s.decl.type_params.len() > 0 || s.variants.len() != 1 || s.variants[0].fields.len() != 1 then continue
+            if s.variants[0].params.len() > 0 || s.variants[0].result is Some(_) then continue
+            if mirror_target(s.decl) is Some(_) || c_struct_type(s.decl) is Some(_) then continue
+            val word = one_word(out, solve(program.vars, s.variants[0].fields[0])) match
+                Some(w) -> w
+                None -> continue
+            val guarded = s.invariants.check is Some(_) || s.variants[0].invariants.check is Some(_)
+            out[d] = Some(HeldType(s.module_name + "." + s.name, word, guarded))
+            changed = true
+    var plan = HeldPlan(buf())
+    for h in out do plan.objects.push(h is None)
+    for d in 0..<program.data.len()
+        if !plan.objects[d] && nests_self(program, d) then plan.objects[d] = true
+    for v in program.views
+        held_view(program, &plan, erase_unions(as_roots(program.narrowing, v.from)), erase_unions(as_roots(program.narrowing, v.to)), true, 0)
+    for t in program.type_tests
+        held_test(program, &plan, erase_unions(as_roots(program.narrowing, t.from)), erase_unions(as_roots(program.narrowing, t.to)))
+    // What is over a type kept as an object is a reference to one, and no word.
+    changed = true
+    while changed
+        changed = false
+        for d in 0..<program.data.len()
+            if plan.objects[d] then continue
+            if *representation(solve(program.vars, program.data[d].variants[0].fields[0])) is Data(e, _, _)
+                if plan.objects[e]
+                    plan.objects[d] = true
+                    changed = true
+    for d in 0..<program.data.len()
+        if plan.objects[d] then out[d] = None
+    held_types = out
+
+/** Ends what `read_held_types` began. */
+forget_held_types() = held_types = buf()
+
+/** The word a value of the scalar type `t` is, `None` for a type of no value, of more than a word or
+ * that is a reference. */
+private one_word(held: Buf[Option[HeldType]], t: &Type) -> Option[MirType]
+    val r = representation(t)
+    if *r is Data(d, _, _) then return if held[d] is Some(h) then Some(h.word) else None
+    if *r is Union(_) then return None
+    mir_type(r) match
+        Some(MInt(bits)) -> if bits <= 64 then Some(MInt(bits)) else None
+        Some(MBool) -> Some(MBool)
+        Some(MReal) -> Some(MReal)
+        _ -> None
+
+/** The held data type a value of type `t` is one of: `t` itself, or what an opaque type is over. */
+held_data(t: &Type) -> Option[usize] = *representation(t) match
+    Data(d, _, _) -> if d < held_types.len() && held_types[d] is Some(_) then Some(d) else None
+    _ -> None
+
+/** The word a value of the held data type `d` is. */
+held_word(d: usize) -> MirType = held_types[d].unwrap().word
+
+/** Whether zero may be no value of the held data type `d`, whose constructor may refuse one. */
+held_guarded(d: usize) -> bool = held_types[d].unwrap().guarded
+
+/** The name of the held data type `d`, and the held type of a name. */
+held_name(d: usize) -> string = held_types[d].unwrap().name
+
+held_named(name: string) -> Option[usize]
+    for d in 0..<held_types.len()
+        if held_types[d] is Some(h)
+            if h.name == name then return Some(d)
+    None
+
+/** The held types with their words, as an instance's key tells them: code handing on a value it never
+ * looks into is written for the word too. */
+held_text() -> string
+    var out = str_builder()
+    for h in held_types
+        if h is Some(x) then out.push(s" held ${x.name} ${signature_key(mir_signature(buf(), Some(x.word)))}${x.guarded}")
+    out.finish()
+
+/** Which data types are kept as objects. */
+private struct HeldPlan
+    objects: Buf[bool]
+
+    /** Keeps every type a value of which may be seen as `up` an object. */
+    seen_as(*self, program: TProgram, up: &Type)
+        for d in 0..<self.objects.len()
+            if self.objects[d] then continue
+            val may = *up match
+                Class(k, _, _) -> ancestor_type(program.classes, program.data, own_type(program.data[d], d), k) is Some(_)
+                Function(_, _, _) -> function_ancestor(program.classes, program.data, own_type(program.data[d], d)) is Some(_)
+                Data(e, _, _) -> e == d
+                Tuple(_) -> false
+                Str -> false
+                _ -> true
+            if may then self.objects[d] = true
+
+end HeldPlan
+
+// Follows a view as `walk_view` does. At the top the value is an object in the code that takes it, so
+// only what is inside another value matters.
+private held_view(program: TProgram, plan: *HeldPlan, x: &Type, to: &Type, top: bool, depth: usize)
+    if depth > 32 || same_type(x, to) then return
+    if *x is Nothing || *x is ErrorType || *to is ErrorType || unknown(to) then return
+    if *x is TypeVar(owner, _, _)
+        if is_self_owner(owner) then return
+    if unknown(x)
+        if !top then plan.seen_as(program, to)
+        return
+    *to match
+        Data(d, _, ys) ->
+            if *x is Data(e, _, xs)
+                if d == e then held_args(program, plan, program.data[d].decl.type_params, xs, ys, depth)
+        Class(k, _, ys) ->
+            if ancestor_type(program.classes, program.data, x, k) is Some(up)
+                if *up is Class(_, _, xs) then held_args(program, plan, program.classes[k].decl.type_params, xs, ys, depth)
+        Tuple(ys) ->
+            if *x is Tuple(xs)
+                if xs.len() == ys.len()
+                    for i in 0..<xs.len() do held_view(program, plan, xs[i], ys[i], false, depth + 1)
+        Function(ys, s, _) ->
+            val f = if *x is Function(_, _, _) then Some(x) elif *x is Class(_, _, _) || *x is Data(_, _, _) then function_ancestor(program.classes, program.data, x) else None
+            if f is Some(g)
+                if *g is Function(xs, r, _)
+                    if xs.len() == ys.len()
+                        for i in 0..<xs.len() do held_view(program, plan, ys[i], xs[i], false, depth + 1)
+                    held_view(program, plan, r, s, false, depth + 1)
+        _ -> ()
+    if *x is Data(d, _, _)
+        if !top then plan.objects[d] = true
+
+private held_args(program: TProgram, plan: *HeldPlan, params: Buf[TypeParam], xs: Buf[&Type], ys: Buf[&Type], depth: usize)
+    if xs.len() != ys.len() || xs.len() != params.len() then return
+    for i in 0..<xs.len()
+        val v = params[i].variance
+        if v is Covariant then held_view(program, plan, xs[i], ys[i], false, depth + 1)
+        elif v is Contravariant then held_view(program, plan, ys[i], xs[i], false, depth + 1)
+
+// Follows a type pattern as `walk_test` does.
+private held_test(program: TProgram, plan: *HeldPlan, from: &Type, to: &Type)
+    if *from is ErrorType || *to is ErrorType then return
+    val fixed = *from match
+        Data(d, _, _) -> *to match
+            Data(e, _, _) -> d == e
+            _ -> false
+        Class(k, _, _) -> ancestor_type(program.classes, program.data, to, k) is Some(_)
+        Tuple(_) -> *to is Tuple(_)
+        _ -> false
+    if fixed then held_view(program, plan, to, from, true, 0)
+    else held_open(program, plan, to, true)
+
+// Keeps an object each type that an open pattern's target `t` may find inside a value as `Any`, a
+// trait or a type parameter it names there.
+private held_open(program: TProgram, plan: *HeldPlan, t: &Type, top: bool)
+    val args = *t match
+        Data(_, _, xs) -> xs
+        Opaque(_, _, xs, _) -> xs
+        Tuple(xs) -> xs
+        Class(_, _, xs) ->
+            if !top then plan.seen_as(program, t)
+            xs
+        Function(params, result, _) ->
+            if !top then plan.seen_as(program, t)
+            held_open(program, plan, result, false)
+            params
+        AnyType ->
+            if !top then plan.seen_as(program, t)
+            buf()
+        TypeVar(_, _, _) ->
+            if !top then plan.seen_as(program, t)
+            buf()
+        _ -> buf()
+    for x in args do held_open(program, plan, x, false)

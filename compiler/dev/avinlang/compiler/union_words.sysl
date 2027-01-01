@@ -16,6 +16,9 @@ import sysl.buf.{Buf, buf}
 //   gets back, unless the block returns the call's value as it is, which then returns those words
 //   straight on, so a call in tail position stays one.
 //
+// A data value held as the word of its one field (`representation.sysl`) crosses a call the same way, as
+// one word: `MHeld` in a signature is that word, and the object a body reads is made of it.
+//
 // Every cell a function makes is then made from words in it and only read, so scalar replacement
 // keeps it as its fields, and a union passed to a call or returned from one allocates nothing.
 
@@ -38,45 +41,58 @@ union_cell_descriptor(descriptors: *Buf[Descriptor], refs: bool) -> usize
     descriptors.len() - 1
 
 /** The machine types of a union's words. */
-private cell_word_types(refs: bool) -> Buf[MirType]
+private cell_word_types(t: MirType) -> Buf[MirType]
     var out: Buf[MirType] = buf()
+    if t is MHeld(d)
+        out.push(held_word(d))
+        return out
     out.push(MInt(32))
     out.push(MInt(64))
-    if refs then out.push(MRef)
+    if t is MCell(true) then out.push(MRef)
     out
 
-private cell_offsets(refs: bool) -> Buf[usize]
+private cell_offsets(t: MirType) -> Buf[usize]
     var out: Buf[usize] = buf()
     out.push(CellTagOffset)
+    if t is MHeld(_) then return out
     out.push(CellBitsOffset)
-    if refs then out.push(CellReferenceOffset)
+    if t is MCell(true) then out.push(CellReferenceOffset)
     out
+
+/** Whether `t` is handed on as words: a union's cell, or a data value held as one. */
+private in_words(t: MirType) -> bool = t is MCell(_) || t is MHeld(_)
+
+private same_words(a: MirType, b: MirType) -> bool = a match
+    MCell(x) -> if b is MCell(y) then x == y else false
+    MHeld(x) -> if b is MHeld(y) then x == y else false
+    _ -> false
 
 private has_cell(s: MirSignature) -> bool
     for p in s.params
-        if p is MCell(_) then return true
-    s.result is Some(MCell(_))
+        if in_words(p) then return true
+    s.result match
+        Some(r) -> in_words(r)
+        None -> false
 
 /** `s` with each `MCell` replaced by its words: a parameter by one parameter each, a result by the tag
  * and the rest. */
 private words_of_signature(s: MirSignature) -> MirSignature
     var params: Buf[MirType] = buf()
     for p in s.params
-        p match
-            MCell(refs) ->
-                for w in cell_word_types(refs) do params.push(w)
-            _ -> params.push(p)
-    s.result match
-        Some(MCell(refs)) ->
+        if in_words(p)
+            for w in cell_word_types(p) do params.push(w)
+        else params.push(p)
+    if s.result is Some(r)
+        if in_words(r)
             var rest: Buf[MirType] = buf()
-            val words = cell_word_types(refs)
+            val words = cell_word_types(r)
             for k in 1..<words.len() do rest.push(words[k])
-            MirSignature(params, Some(MInt(32)), rest)
-        _ -> MirSignature(params, s.result, s.rest)
+            return MirSignature(params, Some(words[0]), rest)
+    MirSignature(params, s.result, s.rest)
 
 /** Replaces every union cell in the signatures of `functions` and of their calls with the union's
  * words. */
-union_words(functions: Buf[MirFunction], descriptors: *Buf[Descriptor]) -> Buf[MirFunction]
+union_words(functions: Buf[MirFunction], descriptors: *Buf[Descriptor], held: Buf[usize]) -> Buf[MirFunction]
     var any = false
     for f in functions
         if has_cell(f.signature) then any = true
@@ -87,7 +103,7 @@ union_words(functions: Buf[MirFunction], descriptors: *Buf[Descriptor]) -> Buf[M
     if !any then return functions
     var out: Buf[MirFunction] = buf()
     for f in functions
-        out.push(function_words(f, functions, descriptors))
+        out.push(function_words(f, functions, descriptors, held))
     out
 
 /** The code a function is being rewritten into: its value types, which grow as words are read. */
@@ -101,9 +117,9 @@ private struct WordsCode
 end WordsCode
 
 /** Makes the cell `cell` of a union with a reference word where `refs`, holding `words`. */
-private make_cell_from(code: *WordsCode, insts: *Buf[Inst], cell: usize, descriptor: usize, refs: bool, words: Buf[Operand])
+private make_cell_from(code: *WordsCode, insts: *Buf[Inst], cell: usize, descriptor: usize, t: MirType, words: Buf[Operand])
     insts.push(Alloc(cell, descriptor))
-    val offsets = cell_offsets(refs)
+    val offsets = cell_offsets(t)
     for k in 0..<words.len()
         val address = code.fresh(MPtr)
         insts.push(Offset(address, Value(cell), offsets[k]))
@@ -111,10 +127,10 @@ private make_cell_from(code: *WordsCode, insts: *Buf[Inst], cell: usize, descrip
     insts.push(Publish(Value(cell)))
 
 /** The words of the cell `cell`, read out of it. */
-private read_words(code: *WordsCode, insts: *Buf[Inst], cell: Operand, refs: bool) -> Buf[Operand]
+private read_words(code: *WordsCode, insts: *Buf[Inst], cell: Operand, t: MirType) -> Buf[Operand]
     var out: Buf[Operand] = buf()
-    val offsets = cell_offsets(refs)
-    val types = cell_word_types(refs)
+    val offsets = cell_offsets(t)
+    val types = cell_word_types(t)
     for k in 0..<offsets.len()
         val address = code.fresh(MPtr)
         insts.push(Offset(address, cell, offsets[k]))
@@ -186,11 +202,16 @@ private inst_operands(inst: Inst) -> Buf[Operand]
         _ -> ()
     out
 
+/** The descriptor of the object made of the words of a value of type `t`; `held` is each held data type's. */
+private words_descriptor(descriptors: *Buf[Descriptor], held: Buf[usize], t: MirType) -> usize = t match
+    MHeld(d) -> held[d]
+    _ -> union_cell_descriptor(descriptors, t is MCell(true))
+
 /** `f` with its own cell parameters and result, and those of its calls, as words. */
-private function_words(f: MirFunction, functions: Buf[MirFunction], descriptors: *Buf[Descriptor]) -> MirFunction
+private function_words(f: MirFunction, functions: Buf[MirFunction], descriptors: *Buf[Descriptor], held: Buf[usize]) -> MirFunction
     var cells = false
     for p in f.signature.params
-        if p is MCell(_) then cells = true
+        if in_words(p) then cells = true
     var code = WordsCode(buf())
     var blocks: Buf[MirBlock] = buf()
     if cells
@@ -201,24 +222,23 @@ private function_words(f: MirFunction, functions: Buf[MirFunction], descriptors:
         var params: Buf[MirType] = buf()
         for p in f.signature.params
             first.push(params.len())
-            p match
-                MCell(refs) ->
-                    for w in cell_word_types(refs) do params.push(w)
-                _ -> params.push(p)
+            if in_words(p)
+                for w in cell_word_types(p) do params.push(w)
+            else params.push(p)
         for t in params do code.values.push(t)
         for i in n..<f.value_types.len() do code.values.push(f.value_types[i])
         var args: Buf[Operand] = buf()
         var entry: Buf[Inst] = buf()
         for i in 0..<n
-            f.signature.params[i] match
-                MCell(refs) ->
-                    val cell = code.fresh(MRef)
-                    args.push(Value(cell))
-                    var words: Buf[Operand] = buf()
-                    for k in 0..<cell_word_types(refs).len()
-                        words.push(Value(first[i] + k))
-                    make_cell_from(&code, &entry, cell, union_cell_descriptor(descriptors, refs), refs, words)
-                _ -> args.push(Value(first[i]))
+            val p = f.signature.params[i]
+            if in_words(p)
+                val cell = code.fresh(MRef)
+                args.push(Value(cell))
+                var words: Buf[Operand] = buf()
+                for k in 0..<cell_word_types(p).len()
+                    words.push(Value(first[i] + k))
+                make_cell_from(&code, &entry, cell, words_descriptor(descriptors, held, p), p, words)
+            else args.push(Value(first[i]))
         val r = Remap(params.len() - n, 0, 0, n, args, buf())
         for b in 0..<f.blocks.len()
             var insts: Buf[Inst] = buf()
@@ -231,8 +251,9 @@ private function_words(f: MirFunction, functions: Buf[MirFunction], descriptors:
         for t in f.value_types do code.values.push(t)
         for block in f.blocks do blocks.push(block)
     val reads = value_reads(MirFunction(f.symbol, f.signature, code.values, f.slots, blocks))
-    var result_refs: Option[bool] = None
-    if f.signature.result is Some(MCell(refs)) then result_refs = Some(refs)
+    var result_type: Option[MirType] = None
+    if f.signature.result is Some(r)
+        if in_words(r) then result_type = Some(r)
     var out: Buf[MirBlock] = buf()
     for block in blocks
         var insts: Buf[Inst] = buf()
@@ -259,34 +280,36 @@ private function_words(f: MirFunction, functions: Buf[MirFunction], descriptors:
                 continue
             var operands: Buf[Operand] = buf()
             for i in 0..<args.len()
-                if i < s.params.len() && s.params[i] is MCell(refs)
-                    for w in read_words(&code, &insts, args[i], refs) do operands.push(w)
+                if i < s.params.len() && in_words(s.params[i])
+                    for w in read_words(&code, &insts, args[i], s.params[i]) do operands.push(w)
                 else operands.push(args[i])
             val target = callee match
                 Indirect(t, _) -> Indirect(t, words_of_signature(s))
                 _ -> callee
-            s.result match
-                Some(MCell(refs)) ->
-                    val tag = code.fresh(MInt(32))
-                    insts.push(Call(Some(tag), target, operands))
-                    var words: Buf[Operand] = buf()
-                    words.push(Value(tag))
-                    val types = cell_word_types(refs)
-                    for k in 1..<types.len()
-                        val w = code.fresh(types[k])
-                        insts.push(CallWord(w, tag, k))
-                        words.push(Value(w))
-                    if dest is Some(d)
-                        var returned_only = false
-                        if reads[d] == 1 && block.term is Return(Some(Value(x))) && result_refs is Some(r)
-                            returned_only = x == d && r == refs
-                        if returned_only
-                            passed.push(d)
-                            passed_words.push(words)
-                        else make_cell_from(&code, &insts, d, union_cell_descriptor(descriptors, refs), refs, words)
-                _ -> insts.push(Call(dest, target, operands))
+            val given = s.result match
+                Some(r) -> if in_words(r) then Some(r) else None
+                None -> None
+            if given is Some(r)
+                val types = cell_word_types(r)
+                val tag = code.fresh(types[0])
+                insts.push(Call(Some(tag), target, operands))
+                var words: Buf[Operand] = buf()
+                words.push(Value(tag))
+                for k in 1..<types.len()
+                    val w = code.fresh(types[k])
+                    insts.push(CallWord(w, tag, k))
+                    words.push(Value(w))
+                if dest is Some(d)
+                    var returned_only = false
+                    if reads[d] == 1 && block.term is Return(Some(Value(x))) && result_type is Some(own)
+                        returned_only = x == d && same_words(own, r)
+                    if returned_only
+                        passed.push(d)
+                        passed_words.push(words)
+                    else make_cell_from(&code, &insts, d, words_descriptor(descriptors, held, r), r, words)
+            else insts.push(Call(dest, target, operands))
         var term = block.term
-        if result_refs is Some(refs)
+        if result_type is Some(own)
             if block.term is Return(Some(v))
                 var words: Option[Buf[Operand]] = None
                 if v is Value(x)
@@ -294,7 +317,7 @@ private function_words(f: MirFunction, functions: Buf[MirFunction], descriptors:
                         if passed[k] == x then words = Some(passed_words[k])
                 val given = words match
                     Some(w) -> w
-                    None -> read_words(&code, &insts, v, refs)
+                    None -> read_words(&code, &insts, v, own)
                 for k in 1..<given.len()
                     insts.push(ReturnWord(k, given[k]))
                 term = Return(Some(given[0]))

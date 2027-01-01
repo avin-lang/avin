@@ -44,7 +44,20 @@ mir_type(t: &Type) -> Option[MirType] = *t match
  * `MCell`; every other type as its machine type. */
 private storage_type(t: &Type) -> Option[MirType]
     if is_scalar_union(t) then return Some(MCell(union_holds_reference(t)))
+    if held_data(t) is Some(d) then return Some(MHeld(d))
     mir_type(t)
+
+/** The type of the bits a value of storage type `t` is in memory: the word of a data value held as
+ * one, and any other type itself. */
+memory_word(t: MirType) -> MirType = if t is MHeld(d) then held_word(d) else t
+
+/** The storage type of an array's element of type `t`. A library array may be read by a thread before
+ * another has filled it, where a null reference traps and a word reads as zero, so a data type whose
+ * constructor may refuse a value is kept as its object there. */
+private element_storage(t: &Type) -> Option[MirType]
+    if held_data(t) is Some(d)
+        if held_guarded(d) then return Some(MRef)
+    storage_type(t)
 
 /** The machine type a value of type `t` of the code being lowered is stored as: see `storage_type`. */
 private stored(l: *Lowering, t: &Type) -> Option[MirType] = storage_type(concrete(l, t))
@@ -661,12 +674,14 @@ private layouts_text(program: TProgram) -> string
 lower_program_cached(program: TProgram, cached: Map[string, string], caching: bool, debug: bool = false, files: Buf[string] = buf(), profile: int = NotProfiled, picked: Buf[bool] = buf()) -> MirProgram
     read_union_program(program)
     defer forget_union_program()
+    read_held_types(program)
+    defer forget_held_types()
     val some = picked.len() > 0
     var global_types: Buf[Option[MirType]] = buf()
     for g in 0..<program.globals.len()
         // A union with a scalar member keeps its tag and bits here, and its reference word apart.
         val m = global_storage(program, g)
-        global_types.push(if m is Some(MCell(_)) then Some(MInt(128)) else m)
+        global_types.push(if m is Some(MCell(_)) then Some(MInt(128)) else m.map(memory_word))
     // Each `lazy val` also has a state word, after every module-level value: see `lazy_state`.
     for g in program.globals
         if g.lazy then global_types.push(Some(MInt(64)))
@@ -684,7 +699,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
         if x.table.len() > generic_base then generic_base = x.table.len()
     val local = local_values(program)
     val plan = option_plan(program)
-    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}${layouts_text(program)}" + guarded_types(program)
+    val world = s"options ${plan.pointers} ${plan.nothing} ${plan.nothing_as_pointer} ${plan.nothing_as_object}${layouts_text(program)}${held_text()}" + guarded_types(program)
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
@@ -820,7 +835,12 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
             rows.push(profile_row(&l, k))
         profile_functions(&functions, rows, &l.signatures)
     // A union with a scalar member crosses every call as its words.
-    functions = union_words(functions, &l.descriptors)
+    var held: Buf[usize] = buf()
+    for d in 0..<program.data.len()
+        val t: &Type = Data(d, program.data[d].name, buf())
+        held.push(if held_data(t) is Some(_) then l.layout_index.get(type_key(t)).map((i: usize) -> l.layouts[i].variants[0].descriptor).unwrap_or(AbsentVariant) else AbsentVariant)
+    functions = union_words(functions, &l.descriptors, held)
+    functions = held_values(functions, l.descriptors, l.constants, held)
     var devirt_facts: Buf[string] = buf()
     functions = devirtualize(functions, l.descriptors, dispatch_sites(&l), &devirt_facts)
     // An object whose kind has a finalizer, a Sysl or C handle, must stay an object, however
@@ -878,7 +898,7 @@ private result_shape(l: *Lowering, inst: Instance, signature: MirSignature) -> R
     val id = *t match
         Data(id, _, _) -> id
         _ -> return none
-    if pointer_option(l, t) then return none
+    if pointer_option(l, t) || held_data(t) is Some(_) then return none
     val variants = l.layout_index.get(type_key(t)) match
         Some(index) -> l.layouts[index].variants
         None -> return none
@@ -888,7 +908,7 @@ private result_shape(l: *Lowering, inst: Instance, signature: MirSignature) -> R
         for field in variants[v].fields
             if field is Some(slot)
                 if slot.ty is MCell(_) || slot.ty is MPtr then return none
-                add_result_word(&words, v, slot.offset, slot.ty)
+                add_result_word(&words, v, slot.offset, memory_word(slot.ty))
     if result_word_types(words).len() > MaxResultWords then return none
     words
 
@@ -1101,7 +1121,7 @@ private layout_made(l: *Lowering, t: &Type) -> DataLayout
         Class(id, _, args) ->
             if is_array_class(l.program.classes[id])
                 // An array's descriptor gives the size of an element; the elements follow the length.
-                val element = storage_type(args[0])
+                val element = element_storage(args[0])
                 val methods = method_table(l, t)
                 val shape = VariantLayout(l.descriptors.len(), buf())
                 l.descriptors.push(element_array_descriptor(key, element, methods, record, call_entry(l, t)))
@@ -1522,6 +1542,7 @@ private element_size(t: Option[MirType]) -> usize = t match
     Some(MInt(bits)) -> if bits <= 8 then 1 elif bits <= 16 then 2 elif bits <= 32 then 4 else field_size(MInt(bits))
     Some(MBool) -> 1
     Some(MCell(refs)) -> field_size(MCell(refs))
+    Some(MHeld(d)) -> element_size(Some(held_word(d)))
     Some(_) -> 8
     None -> 0
 
@@ -1579,7 +1600,7 @@ private table_entry(l: *Lowering, t: &Type, m: usize, given_args: Buf[&Type], po
     // A constructor trait's default body is compiled for the constructor `t` is an application of.
     val code = instance(l, m, with_constructor(l, m, t, type_args))
     if is_trait_method(l, l.program.symbols[m]) && !own_copy then return code
-    if !pointer_option(l, t) && !value_boxed(l, t) then return code
+    if !pointer_option(l, t) && !object_receiver(l, t) then return code
     val key = s"adapter ${instance_key(m, type_args, false)}"
     if l.instance_index.get(key) is Some(index) then return index
     val symbol = l.program.symbols[m]
@@ -1601,6 +1622,10 @@ private table_entry(l: *Lowering, t: &Type, m: usize, given_args: Buf[&Type], po
 /** Whether a value of type `t` is kept in a box when it is an `Any` or a trait's value: a built-in
  * value that is no reference. */
 private value_boxed(l: *Lowering, t: &Type) -> bool = (is_builtin(t) && !(machine(l, t) is Some(MRef))) || *concrete(l, t) is Opaque(_, _, _, _)
+
+/** Whether a method of type `t` takes its receiver as another form than the object a trait's value is:
+ * the value in its box, or the word of a data value held as one. */
+private object_receiver(l: *Lowering, t: &Type) -> bool = value_boxed(l, t) || held_data(concrete(l, t)) is Some(_)
 
 /** The method a trait `t` conforms to declares at checker position `position`, named `name`. */
 private trait_method_at(l: *Lowering, t: &Type, position: usize, name: string) -> Option[usize]
@@ -2074,10 +2099,34 @@ private store_at(l: *Lowering, address: Operand, t: MirType, v: Operand)
         val words = cell_words(l, v, refs)
         for k in 0..<words.len()
             l.insts.push(Store(addresses[k], words[k]))
+    elif t is MHeld(d) then l.insts.push(Store(address, held_field(l, v, d)))
     else l.insts.push(Store(address, v))
 
-/** The value of storage type `t` at `address`. */
+/** The word of `v`, an object of the held data type `d`. */
+private held_field(l: *Lowering, v: Operand, d: usize) -> Operand = load_field(l, v, FieldSlot(0, held_word(d)))
+
+/** The descriptor of the held data type `d`'s object. */
+private held_descriptor(l: *Lowering, d: usize) -> usize = layout(l, Data(d, l.program.data[d].name, buf())).variants[0].descriptor
+
+/** The value of storage type `t`, of one word, that `word` is in memory. */
+private value_of_word(l: *Lowering, t: MirType, word: Operand) -> Operand
+    val d = t match
+        MHeld(d) -> d
+        _ -> return word
+    val descriptor = held_descriptor(l, d)
+    val object = fresh(l, MRef)
+    l.insts.push(Alloc(object, descriptor))
+    l.insts.push(Store(field_address(l, Value(object), FieldSlot(0, held_word(d))), word))
+    l.insts.push(Publish(Value(object)))
+    Value(object)
+
+/** The value of storage type `t` at `address`. A data value held as its word is made an object of it,
+ * which `held_values` takes away again wherever only the word is used. */
 private load_at(l: *Lowering, address: Operand, t: MirType) -> Operand
+    if t is MHeld(d)
+        val word = fresh(l, held_word(d))
+        l.insts.push(Load(word, address))
+        return value_of_word(l, t, Value(word))
     if !(t is MCell(_))
         val dest = fresh(l, t)
         l.insts.push(Load(dest, address))
@@ -2253,6 +2302,12 @@ private constants_of(l: *Lowering, items: Buf[&TExpr]) -> Option[Buf[Option[Oper
         values.push(constant_of(l, x)?.value)
     Some(values)
 
+/** The field at `offset`, of storage type `t`, of an object made at compile time holding `v`: the word
+ * of a data value held as one. */
+private constant_field_of(l: *Lowering, offset: usize, t: MirType, v: Operand) -> Option[ConstantField]
+    if t is MHeld(d) then Some(ConstantField(offset, held_word(d), constant_field(l, v, FieldSlot(0, held_word(d)))?))
+    else Some(ConstantField(offset, t, v))
+
 // A data value or a tuple, laid out as `construct` lays it out.
 private constant_construct(l: *Lowering, e: &TExpr, variant: usize, args: Buf[&TExpr], hidden: Buf[&Type]) -> Option[Constant]
     val values = constants_of(l, args)?
@@ -2272,7 +2327,7 @@ private constant_construct(l: *Lowering, e: &TExpr, variant: usize, args: Buf[&T
             // Inside a function only an object named by its content is made at compile time (see
             // `constant_object_made`).
             if l.constant_owner == "" && constant_key(v).contains("?") then return None
-            fields.push(ConstantField(slot.offset, slot.ty, v))
+            fields.push(constant_field_of(l, slot.offset, slot.ty, v)?)
     Some(Constant(Some(constant_object(l, shape.descriptor, l.descriptors[shape.descriptor].size, fields, true))))
 
 // A vector literal, laid out as the library lays out the vectors it builds: no elements is a
@@ -2287,7 +2342,7 @@ private constant_vector(l: *Lowering, e: &TExpr, elements: Buf[&TExpr]) -> Optio
     if elements.len() == 0
         val empty = layout(l, Class(core_class(l, "Vector0")?, "Vector0", args)).variants[0]
         return Some(Constant(Some(constant_object(l, empty.descriptor, l.descriptors[empty.descriptor].size, buf(), false))))
-    val element = mir_type(args[0])?
+    val element = element_storage(args[0])?
     if is_scalar_union(args[0]) then return None
     val size = element_size(Some(element))
     var cells: Buf[ConstantField] = buf()
@@ -2296,7 +2351,7 @@ private constant_vector(l: *Lowering, e: &TExpr, elements: Buf[&TExpr]) -> Optio
         val v = values[i] match
             Some(v) -> v
             None -> return None
-        cells.push(ConstantField(ArrayHeader + i * size, element, v))
+        cells.push(constant_field_of(l, ArrayHeader + i * size, element, v)?)
     val array = layout(l, Class(core_class(l, "Array")?, "Array", args)).variants[0].descriptor
     val leaf = constant_object(l, array, ArrayHeader + elements.len() * size, cells, false)
     val one = layout(l, Class(core_class(l, "Vector1")?, "Vector1", args)).variants[0]
@@ -2602,7 +2657,7 @@ private stable_constant_key(l: *Lowering, o: Operand) -> string = o match
 
 /** A field of an object made at compile time is its value; `None` for any other object. */
 private constant_field(l: *Lowering, object: Operand, field: FieldSlot) -> Option[Operand]
-    if field.ty is MCell(_) then return None
+    if field.ty is MCell(_) || field.ty is MHeld(_) then return None
     val index = object match
         ConstData(k, _) -> k
         _ -> return None
@@ -4036,6 +4091,7 @@ private machine_name(t: MirType) -> string = t match
     MPtr -> "address"
     MRef -> "reference"
     MCell(refs) -> if refs then "union" else "scalar union"
+    MHeld(d) -> held_name(d)
 
 // A closure is the value of each local and top-level parameter the function captures; a boxed local
 // is captured as its box, so it stays shared. Its descriptor's `call` is `entry`, the function's code.
@@ -4382,10 +4438,13 @@ private dispatch_keeping(l: *Lowering, function: usize, slot: usize, args: Buf[&
 private signature_machine(l: *Lowering, t: &Type) -> Option[MirType]
     val c = concrete(l, t)
     if is_scalar_union(c) then return Some(MCell(union_holds_reference(c)))
+    if held_data(c) is Some(d)
+        _ = held_descriptor(l, d)
+        return Some(MHeld(d))
     mir_type(c)
 
 /** The machine type of a value of signature type `t`: a union's cell is a reference to it. */
-private value_machine(t: MirType) -> MirType = if t is MCell(_) then MRef else t
+private value_machine(t: MirType) -> MirType = if t is MCell(_) || t is MHeld(_) then MRef else t
 
 // `display`, `debug` or `toString` called on the union `t`'s cell, `operands[0]`, by its tag: each
 // scalar member rendered by its own implementation, a reference through the rendering entries of
@@ -4858,14 +4917,14 @@ private words_call(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr], 
     push_captures(l, callee, &operands)
     val concrete_args = instance_args(l, function, callee, type_args)
     val index = words_instance(l, function, concrete_args)
-    val first = fresh(l, words[0].ty)
+    val first = fresh(l, memory_word(words[0].ty))
     push_call(l, Some(first), Direct(index), operands)
     var out: Buf[Operand] = buf()
-    out.push(Value(first))
+    out.push(value_of_word(l, words[0].ty, Value(first)))
     for k in 1..<words.len()
-        val dest = fresh(l, words[k].ty)
+        val dest = fresh(l, memory_word(words[k].ty))
         l.insts.push(CallWord(dest, first, k))
-        out.push(Value(dest))
+        out.push(value_of_word(l, words[k].ty, Value(dest)))
     keep_after(l, kept)
     Some(out)
 
@@ -5679,7 +5738,10 @@ private passed_words(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr]
         if same && machine_name(words[k].ty) != machine_name(l.result_words[k].ty) then same = false
     if !same then return returned_call(l, true, direct_call(l, e, function, args, type_args))
     val values = words_call(l, e, function, args, type_args, words)?
-    leave(l, return_words(l, values))
+    var given: Buf[Operand] = buf()
+    for k in 0..<values.len()
+        given.push(if words[k].ty is MHeld(d) then held_field(l, values[k], d) else values[k])
+    leave(l, return_words(l, given))
     None
 
 // A call in tail position of the instance being lowered: its arguments are evaluated, every one
@@ -5771,9 +5833,11 @@ private returning(l: *Lowering, value: Option[Operand]) -> Terminator
     // only to be read here, and so is kept as its parts.
     var words: Buf[Operand] = buf()
     for field in l.result_words
-        words.push(constant_field(l, v, field) match
+        // A data value held as a word is given as that word.
+        val word = FieldSlot(field.offset, memory_word(field.ty))
+        words.push(constant_field(l, v, word) match
             Some(known) -> known
-            None -> load_field(l, v, field))
+            None -> load_field(l, v, word))
     return_words(l, words)
 
 /** The expression whose value a block yields: its last, or the expression itself. */
@@ -5953,8 +6017,8 @@ private tuple_words(l: *Lowering, t: &Type) -> Buf[FieldSlot]
 private words_signature(params: Buf[MirType], words: Buf[FieldSlot]) -> MirSignature
     var rest: Buf[MirType] = buf()
     for k in 1..<words.len()
-        rest.push(words[k].ty)
-    MirSignature(params, Some(words[0].ty), rest)
+        rest.push(memory_word(words[k].ty))
+    MirSignature(params, Some(memory_word(words[0].ty)), rest)
 
 // A Sysl binding is a function like any other in the object file; its body passes its parameters to
 // the binding's shim, with the context first, and returns what the shim returns. The shim is
@@ -8900,7 +8964,7 @@ private array_operation(l: *Lowering, name: string, array: &Type, args: Buf[Oper
     val element: &Type = *array match
         Class(_, _, type_args) -> type_args[0]
         _ -> Unit
-    val m = storage_type(element)
+    val m = element_storage(element)
     val size = element_size(m)
     if name == "array_new"
         trap_if(l, compare(l, CmpLt, args[0], ConstInt(32, 0)), "negative array length", at)
@@ -9194,7 +9258,7 @@ private type_slot(l: *Lowering, t: &Type) -> TypeSlot
         value = Some(l.global_types.len())
         // A union with a scalar member keeps its tag and bits in one value and its reference word in
         // another, as a module-level one does.
-        l.global_types.push(if m is MCell(_) then Some(MInt(128)) else Some(m))
+        l.global_types.push(if m is MCell(_) then Some(MInt(128)) else Some(memory_word(m)))
         l.global_list.push(name)
         if m is MCell(true)
             l.type_references.put(value.unwrap(), l.global_types.len())
@@ -9206,7 +9270,7 @@ private type_slot(l: *Lowering, t: &Type) -> TypeSlot
 
 /** Where a module-level value is kept, or `None` for one with no runtime value. */
 private global_place(l: *Lowering, g: usize) -> Option[Place] = l.global_types[g] match
-    Some(t) -> Some(Place(GlobalAddress(g), if global_storage(l.program, g) is Some(MCell(refs)) then MCell(refs) else t))
+    Some(_) -> Some(Place(GlobalAddress(g), global_storage(l.program, g).unwrap()))
     None -> None
 
 /** The storage type of module-level value `g`: see `storage_type`. */
@@ -11710,7 +11774,7 @@ private lower_adapter(l: *Lowering, inst: Instance) -> MirFunction
     l.subst = inst.type_args
     l.subst_owner = symbol.type_owner
     set_self(l, inst.function)
-    val boxed = value_boxed(l, shape.option)
+    val boxed = object_receiver(l, shape.option)
     val signature = signature_of(l, l.program.functions[inst.function])
     var params: Buf[MirType] = buf()
     var given: Buf[Option[Operand]] = buf()
