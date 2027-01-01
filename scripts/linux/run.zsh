@@ -14,9 +14,9 @@
 # runs.
 #
 # AVIN_LINUX_CONTEXT names docker's context where another engine is to be used, which is then neither
-# started nor stopped, AVIN_LINUX_MEMORY the most memory the
-# container may use (`5g`), and AVIN_LINUX_LIFETIME the seconds after which it ends by itself should
-# this script be killed (`14400`).
+# started nor stopped; AVIN_LINUX_MEMORY the most memory the container may use before it swaps
+# (`5500m`); and AVIN_LINUX_LIFETIME the seconds after which it ends by itself should this script be
+# killed (`14400`).
 
 set -eu
 setopt pipefail
@@ -64,6 +64,12 @@ alone() {
 start_machine() {
     : > $users/$$
     colima start --profile avin --activate=false --arch aarch64 --cpu 4 --memory 6 --disk 30 --mount none >&2
+    # Building the compiler takes more memory at its peak than the machine has, so it swaps to a file
+    # of its own.
+    colima ssh --profile avin -- sudo sh -c '
+        grep -q "^/swap " /proc/swaps && exit 0
+        [ -e /swap ] || { fallocate -l 6G /swap && chmod 600 /swap && mkswap /swap; }
+        swapon /swap' >&2
 }
 
 stop_machine() {
@@ -88,7 +94,7 @@ trap 'exit 143' TERM
 if [[ -z ${AVIN_LINUX_CONTEXT:-} ]]; then alone start_machine; fi
 $engine build --quiet --tag $image $here >/dev/null
 
-$engine run --detach --rm --init --name $name --memory ${AVIN_LINUX_MEMORY:-5g} \
+$engine run --detach --rm --init --name $name --memory ${AVIN_LINUX_MEMORY:-5500m} --memory-swap -1 \
     --volume avin-linux-cache:/cache $image sleep ${AVIN_LINUX_LIFETIME:-14400} >/dev/null
 sources $root avin-lang/avin | $engine exec --interactive $name tar -xf - -C /work
 sources $parsing sysl-lang/parsing | $engine exec --interactive $name tar -xf - -C /work

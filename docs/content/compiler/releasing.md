@@ -86,8 +86,8 @@ a docker volume (`avin-linux-cache`) where the caches of Sysl and Avin are, so t
 no cache and nothing is left in the worktree:
 
 ```sh
-scripts/linux/run.zsh sysl build compiler -O2 -o /cache/avin
-scripts/linux/run.zsh zsh -c 'AVIN_ROOT=$PWD /cache/avin run examples/collatz.avin'
+scripts/linux/run.zsh sysl build compiler -O2 -o /cache/compiler
+scripts/linux/run.zsh zsh -c 'AVIN_ROOT=$PWD /cache/compiler run examples/collatz.avin'
 ```
 
 The work runs in the virtual machine, out of marshal's sight, so each command is a job whose memory,
