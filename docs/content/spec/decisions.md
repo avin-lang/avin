@@ -23066,6 +23066,23 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   override adds no `require`, a ghost one included.** WHY: a proof rests on it as on any other, so a
   caller that proved the member's preconditions must have proved the override's. ALTERNATIVES: let an
   override add a ghost `require`, which would make a proof through the member false.
+- **Proposed** (branch `recursion-variant`; [recursion](/spec/verification/#recursion)): **which calls a function's `variant` is
+  checked at, and against what.** The choices:
+  (1) **The caller's variant is measured as it is entered, after its preconditions, and kept.** WHY: a measure may read a
+  field the body changes. ALTERNATIVE: measuring it at each call, which costs nothing on entry and compares the wrong value.
+  (2) **Each part of a variant is a function of its own that takes what the function takes.** WHY: it is measured in one
+  place for generic, local and inherited functions alike. ALTERNATIVE: writing the measure out at each call.
+  (3) **Around a cycle of calls that name what they run, a variant on one function requires one on each.** WHY: a cycle
+  checked in part says it stops and does not show it. ALTERNATIVE: checking only the calls between functions that have one.
+  Constructors and defaults can declare none and are passed over, so those calls are not checked.
+  (4) **A call that chooses its method at run time is taken to run any override**, and is checked if one of them can come
+  back. A cycle found only through such calls asks no function for a variant, since an unrelated override would then make a
+  correct function an error. ALTERNATIVE: following only the member named, which misses a recursion.
+  (5) **An override takes the variant of the member it overrides and declares none**, as with preconditions. WHY: a call
+  through the member measures what the member says. ALTERNATIVE: a variant per override, chosen through the method table.
+  (6) **Passing such a function by its name, where it can come back, is an error naming the lambda to write.** WHY: a call
+  of a function value has nothing to check against. ALTERNATIVE: leaving those calls unchecked.
+  (7) **Calls in a function's own `require` and `variant` are not checked**: they run before its variant is known.
 
 ## Open
 

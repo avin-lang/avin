@@ -50,7 +50,8 @@ A run with an array that long traps there, as every overflow in Avin does; the p
 such array and no test that builds one.
 
 [Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else, a
-loop's [`invariant` and `variant`](#loops) are checked when the program runs, as every contract is, and
+loop's [`invariant` and `variant`](#loops) and a [recursive function's `variant`](#recursion) are
+checked when the program runs, as every contract is, and
 `avin prove` proves [functions over integers and `bool`](#what-avin-prove-covers), without quantifiers
 or loops so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and `avin prove`
 reports a declaration that has or relies on one as not supported. The other forms on this page are the
@@ -303,35 +304,67 @@ reported at the program's call, as its other traps are.
 
 ## Recursion
 
-A recursive function says why it stops with a **`variant` clause** beside its `require` and `ensure`:
+A recursive function says why it stops with a **`variant` clause** beside its `require` and `ensure`.
+At every call that can come back to the function, the callee's variant over the arguments of that
+call must be never negative and smaller than the caller's. Ackermann's function decreases a pair:
 
-```avin
+```avin run
 gcd(a: int, b: int) -> int
   require a >= 0 and b >= 0
   ensure result >= 0
   variant b
 gcd(a, 0) = a
 gcd(a, b) = gcd(b, a mod b)
-```
 
-At every call that can come back to the function, the callee's variant over the arguments of that
-call must be never negative and smaller than the caller's: here `a mod b`, the next `b`, is below
-`b`. Functions that call one another in a cycle each declare a variant of the same shape (one integer
-each, or tuples of one length), and every call around the cycle must decrease it. Ackermann's
-function decreases a pair:
-
-```avin
 ackermann(m: long, n: long) -> long
   require m >= 0 and n >= 0
   variant (m, n)
 ackermann(0, n) = n + 1
 ackermann(m, 0) = ackermann(m - 1, 1)
 ackermann(m, n) = ackermann(m - 1, ackermann(m, n - 1))
+
+@tailrec
+countdown(n: long) -> string
+  variant n
+  if n == 0 then "done" else countdown(n - 1)
+
+main()
+  println(gcd(1071, 462))
+  println(ackermann(2, 3))
+  println(countdown(1000000))
 ```
 
-The variant is checked before the call, on the arguments, so nothing is left to do after the call
-and a function with a variant still loops its self calls in [tail position](/spec/contracts/#tail-calls):
-`@tailrec` and `variant` stand together.
+```text output
+21
+9
+done
+```
+
+In `gcd` the next `b` is `a mod b`, which is below `b`. The variant is checked before the call, on the
+arguments, so nothing is left to do after the call and a function with a variant still loops its self
+calls in [tail position](/spec/contracts/#tail-calls): `@tailrec` and `variant` stand together.
+
+A call is made in this order: its arguments are evaluated, each once; the callee's variant is measured
+over them and compared; then the call is made, and the callee checks its preconditions. The caller's
+variant is measured as the caller is entered, after its preconditions, so it is the value from before
+anything the body changes.
+
+**Functions that call one another in a cycle** each declare a variant of the same shape (one integer
+each, or tuples of one length), and every call around the cycle must decrease it. Where one function
+of such a cycle declares a variant and another does not, the other is an error. A constructor and the
+default of a parameter can declare none, so a call one of them makes is not checked.
+
+**A call made in a lambda** or a by-name argument is the function's it is written in. A function with a
+variant is not passed by its name as a value to code that could come back to it, since a call of a
+value checks nothing: `kids.map(k -> weight(k, fuel - 1))` is checked.
+
+**A method's variant belongs to the member**, as its preconditions do: an override takes the variant of
+the member it overrides and declares none. A call that chooses its method when the program runs may
+run the member it names or any override of it, and it is checked where any of them can come back. What
+it is checked against is the variant the member declares; an override whose member declares none may
+have its own, and then a call through the member is an error.
+
+A call in a function's own `require` or `variant` clause is not checked; one in an `ensure` clause is.
 
 ## Termination
 
@@ -782,7 +815,7 @@ message at a time, each assuming the actor's invariants and re-establishing them
 | A quantifier over a range or collection | a loop over the domain, each time the clause is checked, until a value decides it |
 | A loop invariant | its condition at every test of the loop |
 | A loop variant | the measure and a comparison per pass, and a slot holding the last value |
-| A recursive variant | the measure over the arguments and a comparison per call around the recursion |
+| A recursive variant | the measure as the function is entered, and over the arguments with a comparison per call around the recursion |
 | `pure` | nothing: it restricts what the body may do |
 | `writes`, `reads` | nothing: the compiler checks them |
 | A ghost clause, value, parameter, function or statement | nothing: erased |
@@ -807,8 +840,13 @@ is proved, the check is gone anyway.
 | A loop with no variant in a pure or ghost function | `` `count` is pure, so it must stop: this `while` needs a `variant` `` |
 | A variant that is not an integer or a tuple of integers | `` a variant is an integer, or a tuple of integers compared in order; found `string` `` |
 | Variants of different shapes around a recursion | `` `even` and `odd` call each other, so their variants must have the same shape: one integer, or tuples of one length `` |
+| A function without a variant around such a recursion | `` `up` and `down` call each other, and `up` declares a variant, so `down` needs a `variant` too `` |
+| A variant on an override of a member that has one | `` an override takes the `variant` of the member it overrides, `Tree.height`, and declares none `` |
+| A call through a member without the caller's variant | `` this call may come back to `height`, whose variant `Tree.height` does not declare; declare the `variant` there `` |
+| A recursive function passed by its name | `` `weight` can come back to `weight`, and a call of it as a value does not check its variant; pass a lambda that calls it `` |
+| A function's variant after a statement | `` a `variant` clause stands at the head of the body, before any statement `` |
 | A variant with a message | `` a variant takes no message; its failure says how it failed `` |
-| A second variant | `` a loop has one `variant`; measures compared in order are a tuple, `variant (a, b)` `` |
+| A second variant | `` a loop has one `variant`; measures compared in order are a tuple, `variant (a, b)` ``, or `` a function has one `variant`; … `` |
 | A variant on a `for` | `` a `for` stops when its source is used up, so it takes no `variant` `` |
 | A loop clause after a statement | `` an `invariant` stands at the head of the loop's body, before any statement `` |
 | A `for` invariant naming the element of a collection | `` between passes of a loop over `items` no element is current; loop over `items.indices` to name a position ``, or where the collection has no `indices`, `` …; count the passes in a `var` to name a position `` |

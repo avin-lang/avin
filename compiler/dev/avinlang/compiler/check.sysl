@@ -2209,6 +2209,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     mark_invariants(&c)
     check_expansion(&c)
     check_tailrec(&c)
+    check_recursion(&c)
     var reach = reach_graph(&c)
     check_module_state_in_threads(&c, &reach)
     check_lent_reads(&c, &reach)
@@ -7896,7 +7897,7 @@ private record_contract_base(c: *Checker, m: usize, base: usize)
     c.contract_bases.put(m, bases)
 
 /** The declarations method `m` overrides or implements, directly. */
-private contract_bases_of(c: *Checker, m: usize) -> Buf[usize]
+contract_bases_of(c: *Checker, m: usize) -> Buf[usize]
     var out: Buf[usize] = buf()
     if c.contract_bases.get(m) is Some(known)
         for b in known
@@ -7906,8 +7907,23 @@ private contract_bases_of(c: *Checker, m: usize) -> Buf[usize]
 /** Whether function `f` writes a `require` clause of its own. */
 private writes_requires(c: *Checker, f: usize) -> bool
     for clause in c.symbols[f].decl.contract
-        if !clause.guarantee then return true
+        if !clause.guarantee && !clause.variant then return true
     false
+
+/** The declaration whose variant function `f` has, `f` itself or one it overrides or implements, at any
+ * depth, and the clause's place among its clauses: the furthest that declares one, whose measure every
+ * implementation is held to. */
+private variant_source(c: *Checker, f: usize, depth: usize) -> Option[TVariantSource]
+    if depth <= 64
+        for b in contract_bases_of(c, f)
+            if variant_source(c, b, depth + 1) is Some(s) then return Some(s)
+    for i in 0..<c.symbols[f].decl.contract.len()
+        if c.symbols[f].decl.contract[i].variant then return Some(TVariantSource(f, i))
+    None
+
+private struct TVariantSource
+    function: usize
+    clause: usize
 
 /** The declaration whose preconditions function `f` has, `f` itself or one it overrides or
  * implements, at any depth: the first found that writes `require` clauses. */
@@ -11289,8 +11305,11 @@ private contract_kinds(contract: Buf[ContractClause]) -> string
     var requires = 0
     var ensures = 0
     for clause in contract
-        if clause.guarantee then ensures += 1 else requires += 1
-    if requires > 0 && ensures > 0 then "`require` and `ensure` clauses"
+        if clause.variant then ()
+        elif clause.guarantee then ensures += 1
+        else requires += 1
+    if requires == 0 && ensures == 0 then "`variant` clause"
+    elif requires > 0 && ensures > 0 then "`require` and `ensure` clauses"
     elif requires > 0 then (if requires == 1 then "`require` clause" else "`require` clauses")
     else (if ensures == 1 then "`ensure` clause" else "`ensure` clauses")
 
@@ -13909,6 +13928,7 @@ texpr_children(e: &TExpr) -> Buf[&TExpr]
             out.push(object)
             out.push(value)
         CheckInvariant(receiver, _, _) -> out.push(receiver)
+        CheckVariant(_, m) -> push_all(&out, m.parts)
         StoreGlobal(_, value, _) -> out.push(value)
         Block(items) -> push_all(&out, items)
         Let(_, value) -> out.push(value)
@@ -21851,11 +21871,11 @@ private check_contract(c: *Checker, id: usize)
         elif sources.len() == 1
             val s = sources[0]
             for i in 0..<c.symbols[s].decl.contract.len()
-                if !c.symbols[s].decl.contract[i].guarantee
+                if !c.symbols[s].decl.contract[i].guarantee && !c.symbols[s].decl.contract[i].variant
                     from.push(s)
                     at.push(i)
         for clause in decl.contract
-            if !clause.guarantee
+            if !clause.guarantee && !clause.variant
                 val named = if sources.len() > 0 then sources[0] else bases[0]
                 c.note(unit, clause.span, s"an override takes the preconditions of the member it overrides, `${member_label(c, named)}`, and declares none")
         var guaranteeing: Buf[usize] = buf()
@@ -21866,10 +21886,14 @@ private check_contract(c: *Checker, id: usize)
                     from.push(s)
                     at.push(i)
     for i in 0..<decl.contract.len()
-        if decl.contract[i].guarantee || bases.len() == 0
+        if !decl.contract[i].variant && (decl.contract[i].guarantee || bases.len() == 0)
             from.push(id)
             at.push(i)
-    if from.len() == 0 then return
+    val stated = variant_source(c, id, 0)
+    if stated is Some(v) && v.function != id
+        for clause in decl.contract
+            if clause.variant then c.note(unit, clause.span, s"an override takes the `variant` of the member it overrides, `${member_label(c, v.function)}`, and declares none")
+    if from.len() == 0 && stated is None then return
     var guarantees = false
     // Whether a clause that runs reads `result`.
     var result_kept = false
@@ -21961,11 +21985,35 @@ private check_contract(c: *Checker, id: usize)
             if clause.guarantee then ghost_ensures.push(checked) else ghost_requires.push(checked)
         elif clause.guarantee then ensures.push(checked)
         else requires.push(checked)
+    var variant: Option[TVariant] = None
+    if stated is Some(v)
+        val clause_unit = c.symbols[v.function].unit
+        val inherited = v.function != id
+        val muted_before = c.muted_notes
+        // A postcondition's `result` is no name here, and an inherited clause was checked where it was
+        // written, as a precondition is.
+        c.body.visible.truncate(mark)
+        c.contract_source = v.function
+        c.contract_mode = ContractRequire
+        c.contract_word = outer_word
+        if inherited
+            c.contract_names = Some(c.symbols[v.function].param_names)
+            c.unit_override = Some(clause_unit)
+            c.muted += 1
+        val clause = c.symbols[v.function].decl.contract[v.clause]
+        if c.symbols[v.function].param_names.len() == c.symbols[id].param_names.len()
+            variant = variant_measure(c, clause_unit, clause).map(m -> TVariant(m, clause_unit, v.function, buf()))
+        if inherited
+            c.muted -= 1
+            c.contract_names = outer_names
+            c.unit_override = outer_unit
+            if c.muted_notes > muted_before
+                c.note(unit, decl.name_span, s"`${decl.name}` takes the clause `${clause.text}` of `${member_label(c, v.function)}`, which does not read the same from here; a clause a member is overridden under reads only what every implementation can reach")
     c.contract_source = outer_source
     c.contract_word = outer_word
     c.clause_mark = outer_mark
     c.body.visible.truncate(mark)
-    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local, c.invariant_types.get(id).unwrap_or(""), ghost_requires, ghost_olds, ghost_ensures))
+    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local, c.invariant_types.get(id).unwrap_or(""), ghost_requires, ghost_olds, ghost_ensures, variant))
     c.contract_mode = outer_mode
     c.contract_olds = outer_olds
     c.contract_owner = outer_owner
@@ -22274,7 +22322,7 @@ private keep_loop_olds(c: *Checker, id: usize)
     val before = olds.len()
     for old in c.body.loop_olds
         if c.body.locals[old.local].owner == id && read.get(old.local) is Some(_) then olds.push(old)
-    if olds.len() > before then c.contracts.put(id, TContract(k.requires, olds, k.ensures, k.result_local, k.invariant_of, k.ghost_requires, k.ghost_olds, k.ghost_ensures))
+    if olds.len() > before then c.contracts.put(id, TContract(k.requires, olds, k.ensures, k.result_local, k.invariant_of, k.ghost_requires, k.ghost_olds, k.ghost_ensures, k.variant, k.measures))
 
 private locals_read(e: &TExpr, out: *Map[usize, bool])
     if e.kind is Local(x) then out.put(x, true)
@@ -22616,7 +22664,7 @@ private with_turned_away(c: *Checker, contract: Buf[ContractClause], names: Buf[
     for t in typed
         out.push(t)
     for clause in contract
-        if !clause.guarantee then turn_away(c, clause.condition, names, params, out)
+        if !clause.guarantee && !clause.variant then turn_away(c, clause.condition, names, params, out)
     out
 
 // Adds to `out` a clause for each set of arguments condition `e` refuses, as `with_turned_away` says.
@@ -22992,7 +23040,7 @@ private super_initialization(c: *Checker, receiver: &TExpr, sup: &Type, parent: 
         call_args.push(a)
     applied.wrap(parent.span, Call(s.initializer, call_args, applied.type_args))
 
-private local_functions_of(c: *Checker, root: usize) -> Buf[usize]
+local_functions_of(c: *Checker, root: usize) -> Buf[usize]
     // A symbol keeps the root it is declared with, so each is put with its root's others once.
     for i in c.roots_known..<c.symbols.len()
         if c.symbols[i].root is Some(r)
@@ -24337,6 +24385,8 @@ private checked_parts(c: *Checker, id: usize) -> Buf[&TExpr]
         for r in contract.ghost_requires do parts.push(r.condition)
         for o in contract.ghost_olds do parts.push(o.value)
         for r in contract.ghost_ensures do parts.push(r.condition)
+        if contract.variant is Some(v)
+            for part in v.measure.parts do parts.push(part)
     parts
 
 private find_sure_tests(c: *Checker, root: usize, unit: usize, e: &TExpr, read: Map[string, bool])
@@ -33508,7 +33558,7 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
     c.loop_variables = outer_variables
     c.loop_variable_read = outer_read
     var variant: Option[TMeasure] = None
-    if head.variant is Some(clause) then variant = loop_variant(c, unit, clause)
+    if head.variant is Some(clause) then variant = variant_measure(c, unit, clause)
     c.contract_mode = outer_mode
     TLoopContract(invariants, variant, bound)
 
@@ -33525,8 +33575,8 @@ private position_hint(c: *Checker, v: LoopVariable) -> string
     if !found then "count the passes in a `var` to name a position"
     else s"loop over `${if v.simple then v.source else "(" + v.source + ")"}.indices` to name a position"
 
-// A loop's `variant`: an integer, or a tuple of integers, each part taken as a `long`.
-private loop_variant(c: *Checker, unit: usize, clause: ContractClause) -> Option[TMeasure]
+// A loop's or a function's `variant`: an integer, or a tuple of integers, each part taken as a `long`.
+private variant_measure(c: *Checker, unit: usize, clause: ContractClause) -> Option[TMeasure]
     refuse_effects(c, unit, clause.condition, "a `variant` clause")
     var written: Buf[&Expr] = buf()
     clause.condition.kind match

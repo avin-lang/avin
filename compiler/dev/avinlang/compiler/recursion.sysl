@@ -1,0 +1,357 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// The `variant` clauses of recursive functions.
+//
+// A function that declares a variant measures it over its own parameters as it is entered, after its
+// preconditions, and every call it makes that can come back to it measures the callee's variant over
+// the arguments before the call. The check is written into the typed bodies here: such a call becomes a
+// block that evaluates the arguments in order, holds a `CheckVariant`, and ends with the call, which is
+// therefore still in tail position. Each part of a variant is the body of a function of its own,
+// `f.<variant>`, which takes what `f` takes, so a part means the same wherever it is measured.
+//
+// Which calls can come back is read from the calls the bodies make. What a lambda or a by-name argument
+// does is done by the function it is written in. A call through a method table may run the member it
+// names or any override of it.
+
+/** What one function calls: `named` the functions its calls name, `chosen` those a call through a method
+ * table or a bound may run instead. */
+private struct Callees
+    named: Buf[usize]
+    chosen: Buf[usize]
+
+private struct Recursion
+    /** The function whose variant each function's calls are held to: itself, or for a lambda the named
+     * function it is written in. */
+    homes: Buf[usize]
+    callees: Buf[Callees]
+    /** The declarations that directly override or implement each. */
+    overrides: Map[usize, Buf[usize]]
+    /** For each function asked about, what its calls lead to. */
+    reached: Map[usize, Map[usize, bool]]
+    /** The functions measuring the parts of each variant. */
+    measures: Map[usize, Buf[usize]]
+    /** The pairs of functions whose variants were reported to differ in shape. */
+    mismatched: Map[string, bool]
+
+/** Checks the variants around each recursion, and writes their checks into the bodies. */
+check_recursion(c: *Checker)
+    var any = false
+    for id in 0..<c.symbols.len()
+        if variant_of(c, id) is Some(_) then any = true
+    if !any then return
+    val count = c.symbols.len()
+    var r = Recursion(buf(), buf(), map(), map(), map(), map())
+    for id in 0..<count
+        r.homes.push(home_of(c, id))
+        r.callees.push(Callees(buf(), buf()))
+        for b in contract_bases_of(c, id)
+            r.overrides.get(b) match
+                Some(known) -> known.push(id)
+                None ->
+                    var first: Buf[usize] = buf()
+                    first.push(id)
+                    r.overrides.put(b, first)
+    for id in 0..<count
+        for e in recursive_parts(c, id) do find_callees(c, &r, r.homes[id], e)
+    find_unmeasured(c, &r)
+    for id in 0..<count
+        for e in recursive_parts(c, id) do check_shapes(c, &r, id, e)
+    for u in c.units
+        if u.report.has_errors() then return
+    for id in 0..<count
+        for e in recursive_parts(c, id) do measure_calls(c, &r, id, e)
+    for id in 0..<c.symbols.len()
+        if c.symbols[id].root is Some(root) then c.locals[id] = c.locals[root]
+    for id in 0..<count
+        if r.measures.get(id) is Some(made)
+            for h in made do c.locals[h] = own_locals(c.locals[id], id, h)
+
+// The locals of `f` as function `h` has them, which measures a part of `f`'s variant: those that are
+// `f`'s own are `h`'s own.
+private own_locals(locals: Buf[TLocal], f: usize, h: usize) -> Buf[TLocal]
+    var out: Buf[TLocal] = buf()
+    for x in locals do out.push(if x.owner == f then TLocal(x.name, x.ty, x.mutable, h, x.ghost) else x)
+    out
+
+/** The variant function `id` declares or takes from the member it overrides. */
+variant_of(c: *Checker, id: usize) -> Option[TVariant] = c.contracts.get(id).and_then(k -> k.variant)
+
+// The expressions of function `id` whose calls are measured: its body, its `old`s and its
+// postconditions, which all run once its own variant is known. The steps that show what a failed
+// postcondition compared hold parts of its condition.
+private recursive_parts(c: *Checker, id: usize) -> Buf[&TExpr]
+    var out: Buf[&TExpr] = buf()
+    if c.bodies[id] is Some(body) then out.push(body)
+    if c.contracts.get(id) is Some(contract)
+        for old in contract.olds do out.push(old.value)
+        for clause in contract.ensures
+            out.push(clause.condition)
+            if clause.message is Some(m) then out.push(m)
+            for step in clause.shown
+                step match
+                    ShowValue(_, value) -> out.push(value)
+                    ShowWhile(link) -> out.push(link)
+    out
+
+// The named function lambda `id` is written in, the innermost one; any other function itself.
+private home_of(c: *Checker, id: usize) -> usize
+    val s = c.symbols[id]
+    if !s.lambda then return id
+    val root = s.root.unwrap_or(id)
+    var best = root
+    for g in local_functions_of(c, root)
+        if g != id && !c.symbols[g].lambda && nested_in(c, id, g)
+            if best == root || nested_in(c, g, best) then best = g
+    best
+
+/** What an expression's own parts and its patterns' are. */
+private recursive_children(e: &TExpr) -> Buf[&TExpr]
+    val out = texpr_children(e)
+    e.kind match
+        LetPattern(p, _) -> pattern_parts(p, out)
+        Match(_, arms) ->
+            for arm in arms do pattern_parts(arm.pattern, out)
+        Is(_, p, _) -> pattern_parts(p, out)
+        Clauses(_, clauses) ->
+            for clause in clauses
+                for p in clause.patterns do pattern_parts(p, out)
+        _ -> ()
+    out
+
+private pattern_parts(p: &TPattern, out: Buf[&TExpr])
+    p.kind match
+        PAlternatives(options) ->
+            for x in options do pattern_parts(x, out)
+        PNamed(_, inner) -> pattern_parts(inner, out)
+        PVariant(_, fields, _) ->
+            for x in fields do pattern_parts(x, out)
+        PSequence(_, test, elements, items, _) ->
+            out.push(test)
+            for x in elements do out.push(x)
+            for x in items do pattern_parts(x, out)
+        PView(_, view, inner) ->
+            out.push(view)
+            pattern_parts(inner, out)
+        PAdmits(inner, test) ->
+            pattern_parts(inner, out)
+            out.push(test)
+        PUnion(parts) ->
+            for x in parts do pattern_parts(x, out)
+        _ -> ()
+
+private find_callees(c: *Checker, r: *Recursion, home: usize, e: &TExpr)
+    e.kind match
+        Call(f, _, _) -> note_callee(r.callees[home].named, r.homes[f])
+        Dispatch(f, _, _, _) -> note_overrides(r, r.callees[home].chosen, f)
+        BoundCall(f, _, _, _) -> note_overrides(r, r.callees[home].chosen, f)
+        FunctionValue(f, _) ->
+            if !c.symbols[f].lambda then note_callee(r.callees[home].chosen, f)
+        _ -> ()
+    for x in recursive_children(e) do find_callees(c, r, home, x)
+
+private note_callee(out: Buf[usize], f: usize)
+    if !contains_id(out, f) then out.push(f)
+
+private note_overrides(r: *Recursion, out: Buf[usize], f: usize)
+    if contains_id(out, f) then return
+    out.push(f)
+    if r.overrides.get(f) is Some(ids)
+        for g in ids do note_overrides(r, out, g)
+
+// Every function a call of `f` can lead to, `f` itself only where it can come back. `sure` follows only
+// the calls that name what they run.
+private led_to(r: *Recursion, f: usize, sure: bool) -> Map[usize, bool]
+    val key = if sure then f * 2 + 1 else f * 2
+    if r.reached.get(key) is Some(known) then return known
+    var seen: Map[usize, bool] = map()
+    var waiting: Buf[usize] = buf()
+    waiting.push(f)
+    while waiting.pop() is Some(g)
+        for h in r.callees[g].named
+            if seen.get(h) is None
+                seen.put(h, true)
+                waiting.push(h)
+        if !sure
+            for h in r.callees[g].chosen
+                if seen.get(h) is None
+                    seen.put(h, true)
+                    waiting.push(h)
+    r.reached.put(key, seen)
+    seen
+
+private leads_to(r: *Recursion, f: usize, g: usize, sure: bool) -> bool = f == g || led_to(r, f, sure).get(g) is Some(_)
+
+// Whether a call of `f`, which may run an override of it where `chosen`, can come back to `home`.
+private comes_back(r: *Recursion, f: usize, chosen: bool, home: usize) -> bool
+    if !chosen then return leads_to(r, f, home, false)
+    var ids: Buf[usize] = buf()
+    note_overrides(r, ids, f)
+    for g in ids
+        if leads_to(r, g, home, false) then return true
+    false
+
+// Each function around a cycle of calls that name what they run, one of which declares a variant,
+// declares one too. A constructor and the default of a parameter can declare none, and are passed over.
+private find_unmeasured(c: *Checker, r: *Recursion)
+    var told: Map[usize, bool] = map()
+    for f in 0..<r.homes.len()
+        if variant_of(c, f) is None then continue
+        for g in 0..<r.homes.len()
+            val s = c.symbols[g]
+            if g == f || s.lambda || s.constructor || s.default_param is Some(_) || told.get(g) is Some(_) then continue
+            if variant_of(c, g) is Some(_) || led_to(r, f, true).get(g) is None || led_to(r, g, true).get(f) is None then continue
+            told.put(g, true)
+            c.note(s.unit, s.decl.name_span, s"`${c.symbols[f].decl.name}` and `${s.decl.name}` call each other, and `${c.symbols[f].decl.name}` declares a variant, so `${s.decl.name}` needs a `variant` too")
+
+/** A call that is measured: the function it names, its arguments and type arguments. */
+private struct MeasuredCall
+    function: usize
+    args: Buf[&TExpr]
+    type_args: Buf[&Type]
+    bound: bool
+
+// `e` as a call whose callee's variant is measured against `home`'s, where it is one.
+private measured_call(c: *Checker, r: *Recursion, home: usize, e: &TExpr) -> Option[MeasuredCall]
+    if variant_of(c, home) is None then return None
+    val call = e.kind match
+        Call(f, args, type_args) -> MeasuredCall(f, args, type_args, false)
+        Dispatch(f, _, args, type_args) -> MeasuredCall(f, args, type_args, false)
+        BoundCall(f, _, args, type_args) -> MeasuredCall(f, args, type_args, true)
+        _ -> return None
+    if call.function >= r.homes.len() || variant_of(c, call.function) is None then return None
+    val chosen = !(e.kind is Call(_, _, _))
+    if comes_back(r, call.function, chosen, home) then Some(call) else None
+
+private check_shapes(c: *Checker, r: *Recursion, id: usize, e: &TExpr)
+    val home = r.homes[id]
+    val own = variant_of(c, home) match
+        Some(v) -> v
+        None -> return ()
+    val unit = c.symbols[id].unit
+    if measured_call(c, r, home, e) is Some(call)
+        val other = variant_of(c, call.function).unwrap()
+        val pair = if home < call.function then s"$home ${call.function}" else s"${call.function} $home"
+        if own.measure.parts.len() != other.measure.parts.len() && r.mismatched.get(pair) is None
+            r.mismatched.put(pair, true)
+            c.note(unit, e.span, s"`${c.symbols[home].decl.name}` and `${c.symbols[call.function].decl.name}` call each other, so their variants must have the same shape: one integer, or tuples of one length")
+    e.kind match
+        FunctionValue(f, _) ->
+            if !c.symbols[f].lambda && variant_of(c, f) is Some(_) && leads_to(r, f, home, false)
+                val name = c.symbols[f].decl.name
+                c.note(unit, e.span, s"`$name` can come back to `${c.symbols[home].decl.name}`, and a call of it as a value does not check its variant; pass a lambda that calls it")
+        Dispatch(f, _, _, _) ->
+            if variant_of(c, f) is None && overrides_member(c, home, f, 0)
+                c.note(unit, e.span, s"this call may come back to `${c.symbols[home].decl.name}`, whose variant `${member_label(c, f)}` does not declare; declare the `variant` there")
+        _ -> ()
+    for x in recursive_children(e) do check_shapes(c, r, id, x)
+
+private overrides_member(c: *Checker, m: usize, base: usize, depth: usize) -> bool
+    if depth > 64 then return false
+    for b in contract_bases_of(c, m)
+        if b == base || overrides_member(c, b, base, depth + 1) then return true
+    false
+
+private measure_calls(c: *Checker, r: *Recursion, id: usize, e: &TExpr)
+    // Already measured, where two places share the expression.
+    if e.kind is Block(items)
+        for x in items
+            if x.kind is CheckVariant(_, _) then return
+    for x in recursive_children(e) do measure_calls(c, r, id, x)
+    val home = r.homes[id]
+    val call = measured_call(c, r, home, e) match
+        Some(k) -> k
+        None -> return
+    for a in call.args
+        // The arguments never end, so the call is never made.
+        if *zonk(c, a.ty) is Nothing then return
+    val own = entered_measure(c, r, home)
+    capture_measure(c, id, home, own)
+    val root = c.symbols[id].root.unwrap_or(id)
+    var items: Buf[&TExpr] = buf()
+    var args: Buf[&TExpr] = buf()
+    for a in call.args
+        if settled_value(c, root, a) then args.push(a)
+        else
+            val x = made_local(c, root, id, "argument", a.ty)
+            items.push(TExpr(a.span, Unit, Let(x, a)))
+            args.push(TExpr(a.span, a.ty, Local(x)))
+    val stated = variant_of(c, call.function).unwrap().measure
+    var parts: Buf[&TExpr] = buf()
+    var now: Buf[usize] = buf()
+    for h in measuring_functions(c, r, call.function)
+        parts.push(TExpr(e.span, Int(64), if call.bound then BoundCall(h, None, args, call.type_args) else Call(h, args, call.type_args)))
+        now.push(made_local(c, root, id, "variant", Int(64)))
+    items.push(TExpr(e.span, Unit, CheckVariant(call.function, TMeasure(e.span, stated.text, parts, stated.texts, now, own.last))))
+    val again = e.kind match
+        Dispatch(f, slot, _, type_args) -> Dispatch(f, slot, args, type_args)
+        BoundCall(f, slot, _, type_args) -> BoundCall(f, slot, args, type_args)
+        _ -> Call(call.function, args, call.type_args)
+    items.push(TExpr(e.span, e.ty, again))
+    e.kind = Block(items)
+
+// Whether `a` is the same value whenever it is read, with nothing to run.
+private settled_value(c: *Checker, root: usize, a: &TExpr) -> bool = a.kind match
+    TypeReceiver -> true
+    Param(_) -> true
+    IntConst(_) -> true
+    BoolConst(_) -> true
+    Local(x) -> !c.locals[root][x].mutable
+    _ -> false
+
+private made_local(c: *Checker, root: usize, owner: usize, name: string, ty: &Type) -> usize
+    val x = c.locals[root].len()
+    c.locals[root].push(TLocal(name, ty, false, owner))
+    x
+
+// The variant of `f` as measured on entry, which its first measured call has written into its contract.
+private entered_measure(c: *Checker, r: *Recursion, f: usize) -> TMeasure
+    val contract = c.contracts.get(f).unwrap()
+    val v = contract.variant.unwrap()
+    if v.entry.len() > 0 then return v.measure
+    val s = c.symbols[f]
+    val at = v.measure.span
+    var args: Buf[&TExpr] = buf()
+    for i in 0..<s.params.len()
+        val kind = if s.static_member && i == 0 then TypeReceiver elif s.root is Some(_) then Local(s.param_locals[i]) else Param(i)
+        args.push(TExpr(at, s.params[i], kind))
+    var type_args: Buf[&Type] = buf()
+    for i in 0..<s.type_params.len() do type_args.push(TypeVar(s.type_owner, i, s.type_params[i].name))
+    for h in measuring_functions(c, r, f)
+        v.entry.push(TExpr(at, Int(64), Call(h, args, type_args)))
+    v.measure
+
+// Lambda `id` of `home`, and each lambda it is written in, captures what `home` measured on entry.
+private capture_measure(c: *Checker, id: usize, home: usize, own: TMeasure)
+    if id == home then return
+    val root = c.symbols[id].root.unwrap_or(id)
+    for g in local_functions_of(c, root)
+        if !c.symbols[g].lambda || g != id && !nested_in(c, id, g) || g != home && nested_in(c, home, g) then continue
+        val captured = c.symbols[g].captured_locals
+        for x in own.last
+            if !contains_id(captured, x) then captured.push(x)
+
+// The functions that measure the parts of `f`'s variant: each takes what `f` takes and yields a `long`.
+private measuring_functions(c: *Checker, r: *Recursion, f: usize) -> Buf[usize]
+    if r.measures.get(f) is Some(known) then return known
+    val v = variant_of(c, f).unwrap()
+    val s = c.symbols[f]
+    var out: Buf[usize] = buf()
+    for k in 0..<v.measure.parts.len()
+        val name = s"${s.decl.name}.<variant${if k == 0 then "" else (k + 1).to_string()}>"
+        val decl = Function(buf(), s.decl.span, s.decl.name_span, name, s.decl.type_params, s.decl.params, None, None, buf(), false, buf())
+        val h = c.symbols.len()
+        val shown = if s.owner_class is Some(_) || s.receiver is Some(_) then s.name + name[s.decl.name.bytes.len..] else name
+        var made = FunctionSymbol(s.unit, s.module_name, shown, decl, s.params, s.param_names, Some(Int(64)), None, s.root, s.param_locals, s.captured_locals, s.captured_params, false, false, false, buf(), None, s.type_owner, s.type_params, s.owner_class, false, false, s.overload, s.receiver, s.static_member)
+        for _ in s.params do made.defaults.push(None)
+        c.symbols.push(made)
+        c.states.push(2)
+        c.bodies.push(Some(v.measure.parts[k]))
+        c.locals.push(c.locals[f])
+        c.contracts.put(h, TContract(buf(), buf(), buf(), None, measures = Some(TVariant(v.measure, v.unit, v.declared_in, buf()))))
+        out.push(h)
+    r.measures.put(f, out)
+    out
