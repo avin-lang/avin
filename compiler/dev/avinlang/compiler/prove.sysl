@@ -338,14 +338,25 @@ module_text(program: TProgram, proofs: Buf[FunctionProof], module_name: string) 
         if p.module_name != module_name then continue
         if p.why is Some(w)
             texts = texts + "\n" + w.text
+            add_types(&names.types, w.types)
             if w.contradiction != "" then texts = texts + "\n  (* proved only where the clauses above cannot all hold *)\n" + w.contradiction
             for c in w.calls
                 if held.get(c.callee) is Some(_) then continue
                 held.put(c.callee, true)
                 // A call is translated only where its contract is.
                 if contract_text(program, &names, c.callee) is Ok(t) then contracts = contracts + "\n" + t
+    var types = ""
+    for d in names.types
+        types = types + "\n" + d.text
+    val all = types + contracts + texts
     // A theory none of it uses only gives a prover more to look through.
-    WhyPrelude + s"\nmodule ${why_module(module_name)}\n  use int.Int\n  use bool.Bool\n  use ref.Ref\n${if (contracts + texts).contains("(power ") then "  use int.Power\n" else ""}  use int.ComputerDivision as C\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n  use Avin\n" + contracts + texts + "end\n"
+    var theories = ""
+    var uses = ""
+    for t in vector_theories()
+        if all.contains(t.sign)
+            theories = theories + t.text
+            uses = uses + s"  use ${t.name}\n"
+    WhyPrelude + theories + s"\nmodule ${why_module(module_name)}\n  use int.Int\n  use bool.Bool\n  use ref.Ref\n${if all.contains("(power ") then "  use int.Power\n" else ""}${if uses == "" then "" else "  use seq.Seq as Seq\n"}  use int.ComputerDivision as C\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n  use Avin\n" + uses + all + "end\n"
 
 // --- running ------------------------------------------------------------------------------------
 
@@ -507,22 +518,26 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
 
 private counted(n: int, what: string) -> string = if n == 1 then s"1 $what" else s"$n ${what}s"
 
-/** The contracts that the proof of `p` takes at their word and this run did not prove, in words. */
+/** The contracts that the proof of `p` rests on and this run did not prove, in words: those of the
+ * functions it calls, and those their proofs rest on in turn. */
 private assumptions(proofs: Buf[FunctionProof], p: FunctionProof) -> string
     var said: Buf[string] = buf()
     val w = p.why match
         Some(w) -> w
         None -> return ""
+    var rests: Map[usize, bool] = map()
+    for f in reached(proofs, p)
+        rests.put(f, true)
     for q in proofs
-        if q.symbol == p.symbol then continue
+        if q.symbol == p.symbol || rests.get(q.symbol) is None then continue
         var called = false
         for c in w.calls
             if c.callee == q.symbol then called = true
-        if !called then continue
+        val how = if called then "" else ", which a function it calls rests on,"
         q.state match
             Shown | Trusted -> ()
-            NotCovered(_) -> said.push(s"the contract of `${q.label}`, which is not supported")
-            _ -> said.push(s"the contract of `${q.label}`, which is not proved")
+            NotCovered(_) -> said.push(s"the contract of `${q.label}`${if called then ", which" else how} is not supported")
+            _ -> said.push(s"the contract of `${q.label}`${if called then ", which" else how} is not proved")
     spoken_list(said)
 
 /** Whether a call `p` makes can come back to it. */
