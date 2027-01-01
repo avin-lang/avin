@@ -103,11 +103,40 @@ kept_tuple_calls_the_function()
     assert(program.functions[plain].signature.rest.len() == 0)
     assert(program.functions[plain].signature.result is Some(MRef))
 
-@test("a tuple with one part that has a runtime value is no value of several words")
-one_word_tuple_is_no_words()
+// Two functions that call each other in tail position, so neither is ever copied into a caller.
+const Hops: string = "count(n: int) -> (string, int) = if n > 9 then hop(n - 9) else (n.toString, n)\n\nhop(n: int) -> (string, int) = if n > 9 then count(n - 9) else (\"h\", n)\n\n"
+
+/** Checks that `use` of `body`, which calls `count`, calls only the copy of it answering with words,
+ * and makes no object. */
+private count_as_words(body: string)
+    val program = words_lowered(Hops + "use(n: int) -> int\n" + body + "\nmain()\n    println(use(3))\n")
+    val f = program.functions[function_index(program, "<program>.use")]
+    assert_eq(calls_to(f, function_index(program, "<program>.count#words")), 1, body)
+    assert_eq(calls_to(f, function_index(program, "<program>.count")), 0, body)
+    assert_eq(count_insts(f, inst -> inst is Alloc(_, _)), 0, body)
+
+@test("a call whose tuple a `val` holds only to be read by part, by pattern or matched takes the words")
+tuple_in_a_val_takes_words()
+    count_as_words("    val t = count(n)\n    t.0.byteLength + t.1\n")
+    count_as_words("    val t = count(n)\n    val (s, k) = t\n    s.byteLength + k\n")
+    count_as_words("    val t = count(n)\n    t match\n        (\"a\", k) -> k\n        (s, k) -> s.byteLength + k\n")
+    count_as_words("    count(n).1\n")
+    count_as_words("    count(n) match\n        (s, k) -> s.byteLength + k\n")
+
+@test("a tuple a method answers with is taken apart as words, called on the object itself")
+method_tuple_takes_words()
+    val program = words_lowered("class Walk(k: int)\n    down(n: int) -> (int, int) = if n > 9 then up(n - 9) else (k, n)\n    up(n: int) -> (int, int) = if n > 9 then down(n - 9) else (n, k)\n\nuse(w: Walk) -> int\n    val t = w.down(3)\n    t.0 + t.1\n\nmain()\n    println(use(Walk(2)))\n")
+    val f = program.functions[function_index(program, "<program>.use")]
+    assert_eq(calls_to(f, function_index(program, "<program>.Walk.down#words")), 1)
+
+@test("a tuple with one part that has a runtime value is answered as that one word")
+one_word_tuple_is_its_word()
     val text = "solo(n: int) -> (unit, int)\n    if n == 0 then return ((), 0)\n    val (_, k) = solo(n - 1)\n    ((), k + 1)\n\nmain()\n    val (_, k) = solo(3)\n    println(k.toString)\n"
     val program = words_lowered(text)
-    assert(!has_function(program, "<program>.solo#words"))
+    val f = program.functions[function_index(program, "<program>.solo#words")]
+    assert(f.signature.result is Some(MInt(32)))
+    assert_eq(f.signature.rest.len(), 0usize)
+    assert_eq(count_insts(f, inst -> inst is Alloc(_, _)), 0)
 
 @test("a part with no runtime value is no word; the others keep their order and types")
 unit_part_is_no_word()
@@ -132,7 +161,7 @@ small_words_function_is_inlined()
 
 @test("a call in tail position of a copy answering with words passes the callee's words straight on")
 tail_call_passes_words_on()
-    val text = "ping(n: int) -> (string, int)\n    if n == 0 then return (\"p\", 0)\n    pong(n - 1)\n\npong(n: int) -> (string, int)\n    if n == 0 then (\"q\", 1) else ping(n - 1)\n\nmain()\n    val (s, k) = ping(5)\n    println(s + k.toString)\n"
+    val text = "ping(n: int) -> (string, int)\n    if n == 0 then return (\"p\", n)\n    pong(n - 1)\n\npong(n: int) -> (string, int)\n    if n == 0 then (\"q\", n) else ping(n - 1)\n\nmain()\n    val (s, k) = ping(5)\n    println(s + k.toString)\n"
     val program = words_lowered(text)
     val ping = program.functions[function_index(program, "<program>.ping#words")]
     val pong = function_index(program, "<program>.pong#words")
@@ -152,10 +181,22 @@ tail_call_passes_words_on()
     assert_eq(calls_to(ping, function_index(program, "<program>.pong")), 0)
     assert_eq(calls_to(program.functions[pong], function_index(program, "<program>.ping")), 0)
 
-@test("the reference word of a call's result is rooted across an allocation before it is stored, the scalar word never")
+/** The value first loaded from the slot that `f` stores the value `v` to. */
+private reloaded(f: MirFunction, v: usize) -> usize
+    var slot: Option[usize] = None
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Store(SlotAddress(x), Value(stored))
+                if stored == v && slot is None then slot = Some(x)
+            if inst is Load(d, SlotAddress(x))
+                if slot is Some(y)
+                    if x == y then return d
+    panic("the word is never read back")
+
+@test("the reference word of a call's result is rooted across an allocation, the scalar word never")
 call_word_rooted_across_box()
-    // `n` is a `var` a closure changes, so binding it allocates its box while `s` is still the call's
-    // word.
+    // `n` is a `var` a closure changes, so binding it allocates its box while `s` is only the
+    // word of the call's result, read from the slot of the tuple's part.
     val text = "make(k: int) -> (int, string)\n    if k == 0 then return (0, \"s\")\n    val (n, s) = make(k - 1)\n    (n + 1, s + \"x\")\n\nkeep(k: int) -> int\n    var (n, s) = make(k)\n    val bump = () -> n += 1\n    bump()\n    n + s.byteLength\n\nmain()\n    println(keep(3).toString)\n"
     val program = words_lowered(text)
     val index = function_index(program, "<program>.keep")
@@ -169,14 +210,17 @@ call_word_rooted_across_box()
                 word = Some(d)
                 first = Some(call)
     val w = word.unwrap()
+    val n = first.unwrap()
     assert(f.value_types[w] is MRef)
-    assert(plan.value_cells[w] is Some(_))
-    assert(f.value_types[first.unwrap()] is MInt(32))
-    assert(plan.value_cells[first.unwrap()] is None)
+    assert(f.value_types[n] is MInt(32))
     val text_of_keep = text_of(program, "<program>.keep")
-    assert(text_of_keep.contains(s"%v$w = extractvalue { i32, ptr } %r${first.unwrap()}, 1"))
-    assert(text_of_keep.contains(s"store ptr %v$w, ptr %root"))
-    assert(!text_of_keep.contains(s"%v${first.unwrap()}, ptr %root"))
+    assert(text_of_keep.contains(s"%v$w = extractvalue { i32, ptr } %r$n, 1"))
+    val held = reloaded(f, w)
+    assert(plan.value_cells[held] is Some(_))
+    assert(text_of_keep.contains(s"store ptr %v$held, ptr %root"))
+    for v in [n, reloaded(f, n)]
+        assert(plan.value_cells[v] is None)
+        assert(!text_of_keep.contains(s"%v$v, ptr %root"))
     assert(text_of(program, "<program>.make#words").contains("ret { i32, ptr }"))
 
 @test("a value of three words as parameters: only the reference word held across an allocation is rooted")
