@@ -22929,8 +22929,21 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   queue, and certificates and buffers one copy made were read by the other. Where the archives cover
   everything, the shared library is still loaded, and the program does not start without it.
   ALTERNATIVES: a warning, which a release ships past; linking the second statically too, which
-  overrules a `dynamic` and cannot be done for a shared library's own dependencies. Two libraries of
-  the program's packages linked both ways are not looked at.
+  overrules a `dynamic` and cannot be done for a shared library's own dependencies.
+- **Proposed** (branch `link-both-ways`; [C bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)):
+  **so is a library that one C library of the program's packages brings in from its archive, and that a
+  shared library of another loads**, told by the link and not by `avin check`. WHY: the program runs
+  both copies and nothing says so. What decides it is what is there, not what `pkg-config` lists: the
+  linker's own list of the archives it read, the names the program defines, and the libraries each shared library's file names.
+  `Libs.private` often lists more than a program uses, and a program that is right must build. The
+  choices: (1) **The shared library must be the one beside the archive.** WHY: elsewhere one of the same name
+  may be another library; two installations of one library are then not found. (2) **A program that links
+  a library both ways only for itself is built.** WHY: its linker gives every call to one copy, so nothing
+  is split; the shared one is loaded for nothing. (3) **On Linux it is an error only where the shared
+  library calls a function the program does not have.** WHY: every other call goes to the program's copy.
+  (4) **A name of `static-system` is not looked at**, as the system's libraries are not. ALTERNATIVES: the
+  rule for a Sysl package's libraries, decided from `pkg-config` before the link, which `avin check` could
+  report and which refuses programs that are right; a warning, which a release ships past.
 - **Proposed** (branch `data-inline`; [compiler](/compiler/)): **the fence that ends an object names the object and goes when the
   object is kept as its fields, unless a field holds an array the function got from the runtime.** WHY: no thread can
   read a reference to an object that is never in the heap, so its fence orders nothing, and each one kept is a barrier
@@ -23006,6 +23019,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - **Proposed** (branch `loop-clauses`; [verification](/spec/verification/#loops)): **at the head of a loop's body, `variant append 3`, a
   name and one argument after the word, is an infix call and not a clause.** WHY: a measure is never two words side by side, so
   a collection of that name keeps its infix calls. ALTERNATIVE: a clause, which breaks such a program for no gain.
+- **Proposed** (branch `nested-tuple-match`; [compiler](/compiler/)): **an object held only by objects kept as their
+  fields is kept as its fields too, and a tuple a call answers with is taken apart as words where scalar replacement
+  finds that the caller only reads its parts.** The choices:
+  (1) **The holders are replaced first, from the outermost in, and calls inlined again between.** WHY: what an object
+  held is then in local slots, which the pass already handles, so tuples, `data` values and a class's objects are one
+  case at any depth. ALTERNATIVES: following fields as if they were slots in one analysis, whose answer for the inner
+  object would rest on one not yet known for the outer; lowering a nested tuple pattern part by part, which helps
+  neither a `val` nor a loop.
+  (2) **Lowering no longer chooses which calls answer with a tuple's parts.** WHY: it saw `val (a, b) = f(x)` and not
+  `val t = f(x)`, `f(x) match` or a tuple made of `f(x)`, and compiled the function twice where the pass copies it. The
+  rules are those of `data` values but for the three-word limit, which a tuple does not have. A function that tail
+  calls through a table or a function value keeps its tuple, so its stack is as deep as written.
+  (3) **Two objects of one variable in use at once stay objects**, and so does one that may be absent. ALTERNATIVE:
+  slots for each reference of an immutable object, copied where the reference is, which costs code for every copy.
 
 ## Open
 

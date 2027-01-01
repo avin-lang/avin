@@ -25,7 +25,10 @@ import sysl.buf.{Buf, buf}
 //   made only by allocations, used only to reach fields, to read the descriptor and to compare with
 //   null, is replaced by its fields, provided that no two of its objects are ever in use at once: an
 //   allocation in a loop makes a new object each time round, and every reference read after it must be
-//   to that newest one. A handle, Sysl or C, is never replaced, however little it is used: its
+//   to that newest one. A slot set to null holds none of its objects until another is stored to it. An
+//   object stored in a field of another escapes only while that other one is an object: the objects
+//   that hold such ones are replaced first, which leaves the ones they held in local slots, then
+//   calls are inlined again and the rest is replaced, from the outermost in. A handle, Sysl or C, is never replaced, however little it is used: its
 //   finalizer gives back the reference it holds, and runs only when the collector frees the object.
 // - Words. A call that is not inlined and whose object the caller would then keep as its fields is
 //   made to a copy of the function, `f#words`, that answers with the object's words (see
@@ -87,6 +90,8 @@ private const Filled: u32 = 2048
 /** A call's result belongs to the group, and the call is of a function that does not answer with
  * words. */
 private const Unanswered: u32 = 4096
+/** A slot of the group is set to null, so it holds no object until one is stored to it. */
+private const Nulled: u32 = 8192
 
 /** What the whole program shows of each function: whether it may be inlined, whether what it
  * returns is always an object it made, whether it returns only parameters it is handed, and for each
@@ -167,14 +172,16 @@ scalar_replace(functions: Buf[MirFunction], descriptors: Buf[Descriptor], consta
     var inlined_into: Buf[Buf[usize]] = buf()
     for i in 0..<n
         var inlined: Buf[usize] = buf()
-        grown.push(inline_for_objects(functions[i], functions, summary, &inlined))
-        out.push(direct_closure_calls(replace_objects(grown[i], whole, &copies, None), descriptors, functions))
+        val made = replace_holders(functions[i], functions, whole, &copies, &inlined)
+        grown.push(made.f)
+        out.push(direct_closure_calls(replace_objects(made.f, made.a, whole, &copies, None, false), descriptors, functions))
         inlined_into.push(inlined)
     // A copy may call others, which are made in turn.
     var k = 0usize
     while k < copies.made.len()
         val g = copies.made[k]
-        out.push(direct_closure_calls(replace_objects(split_returns(grown[g]), whole, &copies, Some(words[g])), descriptors, functions))
+        val split = split_returns(grown[g])
+        out.push(direct_closure_calls(replace_objects(split, analyze(split, summary), whole, &copies, Some(words[g]), false), descriptors, functions))
         inlined_into.push(inlined_into[g])
         k += 1
     val exits = fence_exits(out)
@@ -211,7 +218,7 @@ private answering(functions: Buf[MirFunction], in_place: Buf[bool]) -> Buf[bool]
             for block in f.blocks
                 if block.term is Return(Some(o))
                     if grouped(a.value_group, o) is Some(g)
-                        if (a.flags[g] & (Foreign | FromParam | Escapes)) == 0u32
+                        if (a.flags[g] & (Foreign | Nulled | FromParam | Escapes)) == 0u32
                             wanted[g] = true
                             if (a.flags[g] & Allocated) != 0u32 then makes = true
             for block in f.blocks
@@ -362,7 +369,7 @@ private returns_fresh(f: MirFunction, a: Analysis) -> bool
                     None -> return false
                 val flags = a.flags[g]
                 if (flags & (Allocated | FromCall)) == 0u32 then return false
-                if (flags & (Foreign | FromParam | BadSource | Passing | Escapes | BadUse)) != 0u32 then return false
+                if (flags & (Foreign | Nulled | FromParam | BadSource | Passing | Escapes | BadUse)) != 0u32 then return false
                 any = true
             Return(Some(o)) -> if !is_shared_object(o) then return false
             _ -> ()
@@ -380,7 +387,7 @@ private returns_params(f: MirFunction, a: Analysis) -> bool
                     None -> return false
                 val flags = a.flags[g]
                 if (flags & FromParam) == 0u32 then return false
-                if (flags & (Foreign | Allocated | FromCall | Escapes | BadUse)) != 0u32 then return false
+                if (flags & (Foreign | Nulled | Allocated | FromCall | Escapes | BadUse)) != 0u32 then return false
                 any = true
             Return(Some(_)) -> return false
             _ -> ()
@@ -501,7 +508,8 @@ private analyze(f: MirFunction, s: Summary) -> Analysis
                             field_offset[d] = field_offset[b] + bytes
                 Store(SlotAddress(x), v) ->
                     if slot_group[x] is Some(g)
-                        if grouped(value_group, v) is None && !is_shared_object(v) then mark(&flags, Some(g), Foreign)
+                        if v is NullAddress then mark(&flags, Some(g), Nulled)
+                        elif grouped(value_group, v) is None && !is_shared_object(v) then mark(&flags, Some(g), Foreign)
                 _ -> ()
             val dest = inst_dest(inst) match
                 Some(d) -> d
@@ -597,38 +605,62 @@ private escape_operands(flags: *Buf[u32], value_group: Buf[Option[usize]], field
 
 // ---- Inlining
 
-/** `f` with the calls that make or are handed objects it could keep as fields inlined, round by
- * round, while it grows by no more than `MaxGrowth` instructions. */
-private inline_for_objects(f: MirFunction, functions: Buf[MirFunction], s: Summary, inlined: *Buf[usize]) -> MirFunction
-    var current = f
+/** `f` with the calls inlined that make or are handed objects it could keep as fields, and the
+ * objects it makes that hold others it made kept as their fields, from the outermost in: each one
+ * gone leaves the objects it held in local slots, where they may be kept as fields in turn, and the
+ * calls they are handed to inlined. */
+private replace_holders(f: MirFunction, functions: Buf[MirFunction], whole: Whole, copies: *Copies, inlined: *Buf[usize]) -> Analyzed
     var grown = 0usize
+    var current = inline_for_objects(f, functions, whole.summary, inlined, &grown)
+    while true
+        val next = replace_objects(current.f, current.a, whole, copies, None, true)
+        if allocations_of(next) == allocations_of(current.f) then break
+        current = inline_for_objects(next, functions, whole.summary, inlined, &grown)
+    current
+
+/** A function, and the groups of its references. */
+private struct Analyzed
+    f: MirFunction
+    a: Analysis
+
+private allocations_of(f: MirFunction) -> usize
+    var n = 0usize
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Alloc(_, _) then n += 1
+    n
+
+/** `f` with the calls that make or are handed objects it could keep as fields inlined, round by
+ * round, while `grown`, the instructions inlining has added to it, is below `MaxGrowth`. */
+private inline_for_objects(f: MirFunction, functions: Buf[MirFunction], s: Summary, inlined: *Buf[usize], grown: *usize) -> Analyzed
+    var current = f
+    var a = analyze(current, s)
     for _ in 0..<MaxRounds
-        val a = analyze(current, s)
         var marks: Buf[bool] = buf()
         var any = false
         for block in current.blocks
             for inst in block.insts
                 var wanted = false
-                if grown < MaxGrowth
+                if *grown < MaxGrowth
                     if inst is Call(dest, Direct(g), args)
                         if s.inlinable[g]
                             // A result of several words is read out of what the callee holds, often
-                            // an object it makes only for that, as a tuple whose parts it answers
-                            // with: inlined, such an object is made and read in one function, and
-                            // kept as its fields.
+                            // an object it makes only for that, as a union's cell: inlined, such an
+                            // object is made and read in one function, and kept as its fields.
                             if functions[g].signature.rest.len() > 0 then wanted = true
                             if dest is Some(d)
                                 if (s.fresh[g] || s.passes[g]) && worthy(a, a.value_group[d]) then wanted = true
                             for arg in args
                                 if worthy(a, grouped(a.value_group, arg)) then wanted = true
                         if wanted
-                            grown += size_of(functions[g])
+                            *grown = *grown + size_of(functions[g])
                             add_once(inlined, g)
                 if wanted then any = true
                 marks.push(wanted)
         if !any then break
         current = inline_marked(current, marks, functions)
-    current
+        a = analyze(current, s)
+    Analyzed(current, a)
 
 /** Whether a group's objects could be kept as fields once the calls that make or take them are
  * inlined. */
@@ -639,7 +671,7 @@ private worthy(a: Analysis, group: Option[usize]) -> bool
     val flags = a.flags[g]
     // A group whose only sources are calls handing back what they were given has nothing to keep.
     val made = (flags & Allocated) != 0u32 || ((flags & FromCall) != 0u32 && (flags & Passing) == 0u32)
-    made && (flags & (Foreign | FromParam | BadSource | Escapes | BadUse | Returned)) == 0u32
+    made && (flags & (Foreign | Nulled | FromParam | BadSource | Escapes | BadUse | Returned)) == 0u32
 
 /** How the code of an inlined function is placed in its caller: its values, slots and blocks are
  * numbered after the caller's, and its parameters are the call's arguments. A value with a
@@ -828,19 +860,27 @@ private zero_of(t: MirType) -> Operand = t match
     MReal -> ConstReal(0.0)
     _ -> NullAddress
 
-/** `f` with every group of objects that never leaves it, and of which no two are in use at once,
+/** `f`, whose references `a` groups, with every group of objects that never leaves it, and of which no two are in use at once,
  * kept as local slots, one for each field. An object that comes from a call answering with words is
  * one of them, and its call is made to the copy that does. With `answer`, the result is `f`'s own copy
- * answering with those words. */
-private replace_objects(f: MirFunction, whole: Whole, copies: *Copies, answer: Option[ResultWords]) -> MirFunction
+ * answering with those words. With `holders`, only the objects `f` itself makes that hold others are
+ * replaced. */
+private replace_objects(f: MirFunction, a: Analysis, whole: Whole, copies: *Copies, answer: Option[ResultWords], holders: bool) -> MirFunction
     val descriptors = whole.descriptors
-    val a = analyze(f, whole.summary)
     val groups = a.flags.len()
     val refused = Foreign | FromParam | Unanswered | Escapes | Called | (if answer is None then Returned else 0u32)
     var valid: Buf[bool] = buf()
     for g in 0..<groups
         val flags = a.flags[g]
         valid.push((flags & (Allocated | FromCall)) != 0u32 && (flags & refused) == 0u32)
+    if holders
+        val holding = holding_groups(f, a)
+        for g in 0..<groups
+            if !holding[g] || (a.flags[g] & FromCall) != 0u32 then valid[g] = false
+    var some = answer is Some(_)
+    for v in valid
+        if v then some = true
+    if !some then return f
     // The functions whose calls each group's objects come from.
     var sources: Buf[Buf[usize]] = buf()
     for _ in 0..<groups do sources.push(buf())
@@ -984,7 +1024,7 @@ private replace_objects(f: MirFunction, whole: Whole, copies: *Copies, answer: O
                 Alloc(d, descriptor) ->
                     if valid_group(a, valid, Value(d)) is Some(g)
                         for fs in kept
-                            if fs.group == g then insts.push(Store(SlotAddress(fs.slot), zero_of(fs.ty)))
+                            if fs.group == g && !stored_next(f, a, valid, kept, block.insts, k + 1, fs.slot) then insts.push(Store(SlotAddress(fs.slot), zero_of(fs.ty)))
                         if descriptor_slot[g] is Some(x) then insts.push(Store(SlotAddress(x), DescriptorAddress(descriptor)))
                         continue
                 Store(SlotAddress(x), value) ->
@@ -1080,6 +1120,31 @@ private replace_objects(f: MirFunction, whole: Whole, copies: *Copies, answer: O
     answer match
         Some(w) -> MirFunction(f.symbol + "#words", result_words_signature(f.signature, w), values, slots, blocks)
         None -> MirFunction(f.symbol, f.signature, values, slots, blocks)
+
+/** For each group, whether a field of its objects is given one that may be an object made here. */
+private holding_groups(f: MirFunction, a: Analysis) -> Buf[bool]
+    var out: Buf[bool] = buf()
+    for _ in a.flags do out.push(false)
+    for block in f.blocks
+        for inst in block.insts
+            if inst is Store(address, value)
+                if grouped(a.value_group, value) is Some(held)
+                    val flags = a.flags[held]
+                    if (flags & (Allocated | FromCall)) != 0u32 && (flags & (Foreign | FromParam)) == 0u32
+                        if field_of(a.value_group, a.field_group, a.field_offset, address) is Some(at) then out[at.group] = true
+    out
+
+/** Whether the code from `start`, right after an object kept as its fields is made, stores to its
+ * field in `slot` before anything could read it, so the field needs no zero first. */
+private stored_next(f: MirFunction, a: Analysis, valid: Buf[bool], kept: Buf[KeptField], insts: Buf[Inst], start: usize, slot: usize) -> bool
+    for k in start..<insts.len()
+        insts[k] match
+            Offset(_, _, _) -> ()
+            Store(address, value) ->
+                if valid_field(a, valid, kept, address, operand_type_of(f, value)) is Some(x)
+                    if x == slot then return true
+            _ -> return false
+    false
 
 /** Whether `block`, of a copy answering with the words `answer`, returns the result of a call as it
  * comes, which a copy of the function called answers with the same words. */
@@ -1320,7 +1385,11 @@ private currency(inst: Inst, state: *Buf[u64], value_bit: Buf[Option[usize]], sl
                 return
         Store(SlotAddress(x), value) ->
             if slot_bit[x] is Some(j)
-                // So does the store of a constant object.
+                // A slot set to null holds no object, so nothing may read it.
+                if value is NullAddress
+                    set_current(state, j, false)
+                    return
+                // The store of a constant object makes a new one too.
                 if is_shared_object(value)
                     make_current(state, j, bit_group, group_start, group_member)
                     return

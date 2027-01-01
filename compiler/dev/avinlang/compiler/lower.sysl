@@ -110,9 +110,9 @@ private struct Instance
      * the type `type_args[0]`, which no source declares: its structural `==` or hash, its type
      * record's equality entries, or the comparison and hash of values of unknown type. */
     generated: u8
-    /** Whether this copy of a function answering with a tuple answers with the tuple's parts instead,
-     * one machine word each, for a call that takes the tuple apart (see `words_call`), or the copy of
-     * one answering with a small data value answers with its words (see `result_words.sysl`). */
+    /** Whether this is the copy of a function answering with a tuple or a small data value that answers
+     * with the value's words instead, for a call that takes the value apart (see
+     * `result_words.sysl`). */
     words: bool
 
 /** The layout of a closure of one function: its descriptor, and where each captured value is kept,
@@ -319,9 +319,6 @@ private struct Lowering
     trap_names: Map[string, usize]
     traps_named: usize
     global_list: Buf[string]
-    /** Where the instance being lowered answers with the parts of a tuple, one word each, the
-     * tuple's fields its words are read from; empty for any other instance. */
-    result_words: Buf[FieldSlot]
     /** The deferred statements reached in the blocks enclosing the code being lowered, innermost
      * last: each is lowered again at every edge that leaves its block. */
     defers: Buf[&TExpr]
@@ -706,7 +703,7 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     val ordinals = local_ordinals(program)
     var constant_globals: Buf[bool] = buf()
     val keyer = key_maker(program, ordinals, constant_globals, world)
-    var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), map(), map(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
+    var l = Lowering(program, buf(), map(), buf(), map(), buf(), buf(), map(), buf(), buf(), map(), map(), map(), map(), buf(), map(), buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, buf(), buf(), 0, map(), false, global_types, generic_base, buf(), map(), map(), map(), buf(), buf(), false, false, Span(0, 0), buf(), false, buf(), false, 0, buf(), plan, map(), buf(), map(), buf(), buf(), false, buf(), false, None, buf(), false, buf(), buf(), map(), conformance_memo(), map(), buf(), local, ordinals, map(), "", map(), false, buf(), keyer, buf(), cached, caching, buf(), buf(), false, 0, entry_writer(), 0, false, type_names(program), map(), map(), map(), map(), 0, map(), 0, map(), 0, map(), 0, global_names(program), buf(), debug, false, buf(), 0, buf(), false, false, map(), buf(), buf(), false, mir_signatures(), map(), map())
     for e in program.narrow_entries
         if e is Some(_) then l.narrows = true
     for i in 0..<program.sources.len()
@@ -877,8 +874,8 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     mir
 
 /** For each function, the words its result may be answered as (see `result_words.sysl`): those of a
- * data type each of whose fields is one machine word, of at most `MaxResultWords` words in all. A type
- * hiding types in a variant lays its fields out by the pack, and an option kept as a pointer is one
+ * tuple, or of a data type of at most `MaxResultWords` words in all, each of whose fields is one
+ * machine word. A type hiding types in a variant lays its fields out by the pack, and an option kept as a pointer is one
  * word already; neither has any. Nor does a type nothing has laid out, whose values nothing takes
  * apart. */
 private result_shapes(l: *Lowering, functions: Buf[MirFunction]) -> Buf[ResultWords]
@@ -898,8 +895,9 @@ private result_shape(l: *Lowering, inst: Instance, signature: MirSignature) -> R
     set_self(l, symbol.root.unwrap_or(inst.function))
     l.refined = function_refinements(l, f.symbol)
     val t = concrete(l, symbol.result.unwrap_or(Unit))
-    val id = *t match
-        Data(id, _, _) -> id
+    val data = *t match
+        Data(id, _, _) -> Some(id)
+        Tuple(_) -> None
         _ -> return none
     if pointer_option(l, t) || held_data(t) is Some(_) then return none
     val variants = l.layout_index.get(type_key(t)) match
@@ -907,12 +905,13 @@ private result_shape(l: *Lowering, inst: Instance, signature: MirSignature) -> R
         None -> return none
     var words = ResultWords(variants.len() > 1, buf())
     for v in 0..<variants.len()
-        if hides(l, id, v) then return none
+        if data is Some(id)
+            if hides(l, id, v) then return none
         for field in variants[v].fields
             if field is Some(slot)
                 if slot.ty is MCell(_) || slot.ty is MPtr then return none
                 add_result_word(&words, v, slot.offset, memory_word(slot.ty))
-    if result_word_types(words).len() > MaxResultWords then return none
+    if data is Some(_) && result_word_types(words).len() > MaxResultWords then return none
     words
 
 /** The classes and traits with invariants, and what each is held to, as an instance's key tells them: the
@@ -2678,18 +2677,6 @@ private tuple_parts(l: *Lowering, e: &TExpr) -> Option[Buf[Option[Operand]]]
             if *a.ty is Nothing || (v is None && machine(l, a.ty) is Some(_)) then return None
             parts.push(v)
         return Some(parts)
-    // A call of a function yielding the tuple answers with its parts instead.
-    if e.kind is Call(function, args, type_args)
-        val words = words_result(l, e, function)
-        if words.len() > 0
-            val values = words_call(l, e, function, args, type_args, words)?
-            var k = 0usize
-            for field in layout(l, concrete(l, e.ty)).variants[0].fields
-                if field is Some(_)
-                    parts.push(Some(values[k]))
-                    k += 1
-                else parts.push(None)
-            return Some(parts)
     val object = lower_expr(l, e)?
     for field in layout(l, concrete(l, e.ty)).variants[0].fields
         parts.push(field match
@@ -2750,28 +2737,6 @@ private instance_made(l: *Lowering, function: usize, type_args: Buf[&Type], entr
     l.instances.push(Instance(function, type_args, entry, Written, false))
     l.instance_index.put(key, index)
     index
-
-/** The copy of `function` for `type_args` that answers with the parts of the tuple it yields, made
- * when first asked for. The calling instance's key names it, since which calls are made to it depends
- * on the callee's declaration. */
-private words_instance(l: *Lowering, function: usize, type_args: Buf[&Type]) -> usize
-    if begin_request(l, "D")
-        record_function(l, function)
-        record_types(l, type_args)
-    val made = words_made(l, function, type_args)
-    l.depth -= 1
-    note_fact(l, "words " + function_symbol(l, function, type_args))
-    made
-
-private words_made(l: *Lowering, function: usize, type_args: Buf[&Type]) -> usize
-    val key = words_key(function, type_args)
-    if l.instance_index.get(key) is Some(index) then return index
-    val index = l.instances.len()
-    l.instances.push(Instance(function, type_args, false, Written, true))
-    l.instance_index.put(key, index)
-    index
-
-private words_key(function: usize, type_args: Buf[&Type]) -> string = "words " + instance_key(function, type_args, false)
 
 /** Whether an instance is the core library's code or code lowering makes, rather than the
  * program's own. The function that initializes the module-level values counts as the library's:
@@ -4900,37 +4865,6 @@ private push_captures(l: *Lowering, callee: FunctionSymbol, operands: *Buf[Opera
     for x in callee.captured_params
         if param_operand(l, x) is Some(v) then operands.push(v)
 
-/** The fields of the tuple a direct call `e` of `function` yields, read out as the words of the
- * result of its words instance, where the call can be made to that instead: `function` is one of the
- * program's with a body, neither a constructor nor a trait's method, and the tuple has at least two
- * parts with runtime values. Empty where it cannot. */
-private words_result(l: *Lowering, e: &TExpr, function: usize) -> Buf[FieldSlot]
-    val callee = l.program.symbols[function]
-    if callee.intrinsic is Some(_) || callee.constructor || is_trait_method(l, callee) then return buf()
-    if l.program.functions[function].body is None || is_class_constructor(l.program, function) then return buf()
-    tuple_words(l, concrete(l, e.ty))
-
-/** A direct call `e` of `function`, whose tuple the caller takes apart, made to the instance that
- * answers with the tuple's parts (`words_instance`), so no tuple is made between the two: the parts'
- * values, read as the words `words` of the call's result. `None` where an argument never finishes. */
-private words_call(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr], type_args: Buf[&Type], words: Buf[FieldSlot]) -> Option[Buf[Operand]]
-    val callee = l.program.symbols[function]
-    var kept: Buf[Operand] = buf()
-    var operands = call_operands(l, callee, args, false, &kept)?
-    push_captures(l, callee, &operands)
-    val concrete_args = instance_args(l, function, callee, type_args)
-    val index = words_instance(l, function, concrete_args)
-    val first = fresh(l, memory_word(words[0].ty))
-    push_call(l, Some(first), Direct(index), operands)
-    var out: Buf[Operand] = buf()
-    out.push(value_of_word(l, words[0].ty, Value(first)))
-    for k in 1..<words.len()
-        val dest = fresh(l, memory_word(words[k].ty))
-        l.insts.push(CallWord(dest, first, k))
-        out.push(value_of_word(l, words[k].ty, Value(dest)))
-    keep_after(l, kept)
-    Some(out)
-
 /** Whether a function is a method a trait declares, compiled once for every conforming type. */
 private is_trait_method(l: *Lowering, symbol: FunctionSymbol) -> bool = symbol.owner_class match
     Some(k) -> l.program.classes[k].decl.modifier == "trait"
@@ -5445,7 +5379,6 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
     l.tail_head = None
     l.tail_calls = false
     l.param_slots = buf()
-    l.result_words = buf()
     l.marks = buf()
     l.locating = false
     if inst.generated != Written then return lower_generated(l, inst)
@@ -5473,13 +5406,8 @@ private lower_function(l: *Lowering, k: usize) -> MirFunction
     // The code before the body's first expression, which takes the parameters in, is placed
     // nowhere, so a debugger stopping at the function's first line sees them taken.
     l.locating = l.debug
-    var signature = signature_of(l, f)
-    var name = function_symbol(l, f.symbol, inst.type_args)
-    if inst.words
-        // The same body, yielding the same tuple, whose parts every return reads out (`returning`).
-        l.result_words = tuple_words(l, concrete(l, symbol.result.unwrap_or(Unit)))
-        signature = words_signature(signature.params, l.result_words)
-        name = name + "#words"
+    val signature = signature_of(l, f)
+    val name = function_symbol(l, f.symbol, inst.type_args)
     l.returns_value = signature.result is Some(_)
     l.current = new_block(l)
     // The function's own locals get slots; a local function's parameters are among them.
@@ -5731,22 +5659,6 @@ private returned_call(l: *Lowering, tail: bool, value: Option[Operand]) -> Optio
     leave(l, returning(l, value))
     None
 
-// A call in tail position of an instance answering with its tuple's parts, of a function yielding a
-// tuple of the same words: its words instance is called and its words returned as they come, so
-// neither function makes the tuple. Any other call returns its value, which `returning` takes apart.
-private passed_words(l: *Lowering, e: &TExpr, function: usize, args: Buf[&TExpr], type_args: Buf[&Type]) -> Option[Operand]
-    val words = words_result(l, e, function)
-    var same = words.len() == l.result_words.len()
-    for k in 0..<words.len()
-        if same && machine_name(words[k].ty) != machine_name(l.result_words[k].ty) then same = false
-    if !same then return returned_call(l, true, direct_call(l, e, function, args, type_args))
-    val values = words_call(l, e, function, args, type_args, words)?
-    var given: Buf[Operand] = buf()
-    for k in 0..<values.len()
-        given.push(if words[k].ty is MHeld(d) then held_field(l, values[k], d) else values[k])
-    leave(l, return_words(l, given))
-    None
-
 // A call in tail position of the instance being lowered: its arguments are evaluated, every one
 // before any parameter changes, then become the parameters, and control goes back to the start. The
 // call has no value, since control never comes back to it.
@@ -5831,17 +5743,7 @@ private returning(l: *Lowering, value: Option[Operand]) -> Terminator
     val v = value match
         Some(v) -> v
         None -> return Unreachable
-    if l.result_words.len() == 0 then return Return(Some(v))
-    // An instance answering with its tuple's parts reads each out of the tuple, which is then made
-    // only to be read here, and so is kept as its parts.
-    var words: Buf[Operand] = buf()
-    for field in l.result_words
-        // A data value held as a word is given as that word.
-        val word = FieldSlot(field.offset, memory_word(field.ty))
-        words.push(constant_field(l, v, word) match
-            Some(known) -> known
-            None -> load_field(l, v, word))
-    return_words(l, words)
+    Return(Some(v))
 
 /** The expression whose value a block yields: its last, or the expression itself. */
 private last_part(e: &TExpr) -> &TExpr = e.kind match
@@ -5993,35 +5895,6 @@ private failure_call(l: *Lowering, entry: string, first: MirType, text: Operand,
         types.push(v.0)
         values.push(v.1)
     l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
-
-/** Returns a result of several words: the first as the return's value, each later one by its
- * `ReturnWord`, which come last in the block. */
-private return_words(l: *Lowering, words: Buf[Operand]) -> Terminator
-    for k in 1..<words.len()
-        l.insts.push(ReturnWord(k, words[k]))
-    Return(Some(words[0]))
-
-/** The fields of a tuple type that hold its runtime parts, where there are at least two: what a
- * function yielding the tuple answers with as words instead (see `words_call`); empty for any other
- * type. */
-private tuple_words(l: *Lowering, t: &Type) -> Buf[FieldSlot]
-    var out: Buf[FieldSlot] = buf()
-    if !(*t is Tuple(_)) then return out
-    for field in layout(l, t).variants[0].fields
-        if field is Some(f)
-            // A union part is several words of its own, which a result's words do not nest.
-            if f.ty is MCell(_) then return buf()
-            out.push(f)
-    if out.len() < 2 then return buf()
-    out
-
-/** The signature of a function taking `params` and answering with one word of each type of
- * `words`. */
-private words_signature(params: Buf[MirType], words: Buf[FieldSlot]) -> MirSignature
-    var rest: Buf[MirType] = buf()
-    for k in 1..<words.len()
-        rest.push(memory_word(words[k].ty))
-    MirSignature(params, Some(memory_word(words[0].ty)), rest)
 
 // A Sysl binding is a function like any other in the object file; its body passes its parameters to
 // the binding's shim, with the context first, and returns what the shim returns. The shim is
@@ -9662,7 +9535,6 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
     TypeReceiver -> panic("a static member's receiver is a type, which has no value to lower")
     Call(function, args, type_args) ->
         if tail && l.tail_head is Some(_) && same_instance(l, function, type_args) then return tail_call(l, function, args)
-        if tail && l.tail_calls && l.result_words.len() > 0 then return passed_words(l, e, function, args, type_args)
         returned_call(l, tail, direct_call(l, e, function, args, type_args))
     Dispatch(function, slot, args, type_args) ->
         // `Self.member()` in a static member's default body is called on the type the instance is
@@ -12315,10 +12187,6 @@ private replay_requests(l: *Lowering, r: *EntryReader, apply: bool) -> Option[un
             val args = read_types(r, l.type_names)?
             val entry = r.flag()
             if apply then _ = instance_of(l, function, args, entry)
-        elif tag == "D"
-            val function = function_named(l, r.text())?
-            val args = read_types(r, l.type_names)?
-            if apply then _ = words_instance(l, function, args)
         elif tag == "Q"
             val kind = u8(r.num())
             val t = read_type(r, l.type_names)?
@@ -12441,7 +12309,6 @@ private write_instance(l: *Lowering, w: *EntryWriter, g: usize) -> bool
         w.word(if inst.generated == Written then "W" else "J")
         w.text(symbol_spelling(l.program, l.local_ordinals, inst.function, buf()))
         w.flag(inst.entry)
-        w.flag(inst.words)
         return write_types(w, l.program, inst.type_args)
     w.word("G")
     w.num(usize(inst.generated))
@@ -12452,9 +12319,7 @@ private read_instance(l: *Lowering, r: *EntryReader) -> Option[usize]
     if tag == "W" || tag == "J"
         val function = function_named(l, r.text())?
         val entry = r.flag()
-        val words = r.flag()
         val args = read_types(r, l.type_names)?
-        if words then return l.instance_index.get(words_key(function, args))
         val key = instance_key(function, args, entry)
         return l.instance_index.get(if tag == "W" then key else "adapter " + key)
     if tag == "G"

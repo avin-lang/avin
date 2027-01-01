@@ -343,6 +343,27 @@ c-linking {
   ```text
   error: the program links `libssl` twice, from its archive `/opt/homebrew/opt/openssl@4/lib/libssl.a` and dynamically with `libssl`, which the program's Sysl packages need, and would run two copies of it that share nothing: name `libssl` in `c-linking`'s `static` too, or link the library whose archive that is dynamically
   ```
+
+  The same holds between the C libraries of the program's own packages
+  ([proposed](/spec/decisions/#proposed)). With `a` linked statically, its archive bringing in
+  `libx.a`, and `b` a shared library that loads `libx.dylib`, a counter in `libx` would count the calls
+  of each apart:
+
+  ```text
+  avin: the program links `libx` twice, from its archive `/opt/x/lib/libx.a` for the C library `a` of package `pa` and dynamically for the C library `b` of package `pb`, whose `libb.dylib` loads `/opt/x/lib/libx.dylib`, and would run two copies of it that share nothing: name `pb/b` in `c-linking`'s `static`, or `pa/a` in its `dynamic`
+  ```
+
+  This one is found as the program is linked, so `avin build`, `run` and `test` report it and `avin
+  check` does not: the program itself shows whether it holds code of the archive, and each shared
+  library says in its own file what it loads, so a library that a module lists and the program does not
+  use is no error. Nor is one the program itself links both ways when no other shared library loads
+  it: the program's calls all go to the copy its linker finds first. Some second copies are
+  therefore not found: an archive with no shared library beside it, which may be another library of the
+  same name; a shared library loaded through a run path and found neither beside the library loading it
+  nor in a directory the program links from; one opened while the program runs; one put inside another
+  shared library; and a library `static-system` names. On Linux a shared library calls the program's
+  copy of each function the program has, so it is an error only where it calls one the program does not
+  have.
 - **`default` is how every library neither list names is linked.** `static-c-libraries = true` is
   `default = "static"`, kept as its shorthand; a manifest saying both is refused, so there is never
   a question which wins.
