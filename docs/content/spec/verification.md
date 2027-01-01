@@ -51,7 +51,8 @@ such array and no test that builds one.
 
 [Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else, and
 `avin prove` proves [functions over integers and `bool`](#what-avin-prove-covers), without quantifiers
-so far. The other forms on this page are the design of what the compiler will accept, and do not run
+so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and `avin prove` reports a
+declaration that has or relies on one as not supported. The other forms on this page are the design of what the compiler will accept, and do not run
 until it does.
 
 ## One meaning, checked or proved
@@ -164,6 +165,25 @@ checked. It is how a contract says what no run should pay for, or what no run co
 A clause that reads a ghost value or quantifies over a type and is not written `ghost` is an error
 that names the clause to write: no check is ever removed silently, and a clause that cannot be
 checked says so where it is written.
+
+```avin run
+// Doubling a whole number of halves gives it back.
+halved(n: int) -> int
+  require n >= 0
+  ghost ensure n mod 2 == 0 implies result * 2 == n
+  ghost ensure for all k in int: k * 2 == n implies result == k
+  n div 2
+
+main() = println(halved(8))
+```
+
+```text output
+4
+```
+
+The word goes with a clause wherever one stands: at the head of a function's body, on a method with no
+body, and in a class, a trait, an actor, a data type and a variant. An override takes a ghost clause as
+it takes any other. `ghost` is a name everywhere else.
 
 **A ghost clause is a promise only a proof keeps.** In a program that has not been proved, nothing
 checks it: a caller that passes an unsorted vector to `binarySearch` gets a wrong index, not a trap.
