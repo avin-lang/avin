@@ -523,8 +523,26 @@ struct BodyState
     /** Whether each call refused by itself checks with the expected type deciding its type arguments through
      * a supertype (`apply_expecting`), by the scenes it was checked in, under its `span_key`. */
     decided_calls: Map[string, Buf[DecidedCall]] = map()
+    /** The declared function whose body is being checked, and how many locals and local functions are
+     * in scope as it is entered: those outside it and its parameters. A lambda has no entry of its
+     * own, since it has no contract. */
+    entry: usize = 0
+    entry_locals: usize = 0
+    entry_functions: usize = 0
+    /** The `old`s of loops' clauses checked so far, each with a local of the function it is evaluated
+     * on entry to; those of a body checked on trial among them. */
+    loop_olds: Buf[TOld] = buf()
+    /** While the operand of a loop's `old` is checked, the locals and the local functions of the
+     * body, which do not exist on entry, and the name of one the operand reads. */
+    unborn: Option[Unborn] = None
+    unborn_read: Option[string] = None
 
-fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf())
+/** What a function's body declares before one of its loops: nothing read on entry may name it. */
+struct Unborn
+    locals: Buf[usize]
+    functions: Buf[usize]
+
+fresh_body(root: usize) -> BodyState = BodyState(root, buf(), buf(), buf(), buf(), 0, buf(), 0, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, 0, buf(), false, buf(), map(), map(), root)
 
 /** The locals the guard of a `select`'s arm bound, and the hidden binding its test is in. */
 struct HeldGuard
@@ -822,6 +840,10 @@ struct SteppedAside
     vars: Option[SavedVars]
     sendables: usize
     unknowns: usize
+    contract_mode: u8
+    contract_names: Option[Buf[string]]
+    loop_variables: Buf[usize]
+    loop_variable_read: bool
 
 /** A lambda written as an element of a collection literal: the type the elements before it agree on,
  * if any, and the collection the literal builds by default. */
@@ -1138,7 +1160,8 @@ struct Checker
     /** The locals keeping an object made with its invariants left unchecked, as `root.local`. */
     unproven_objects: Map[string, bool] = map()
     /** What contract expression is being checked: `ContractNone`, a `require` clause, an `ensure`
-     * clause, or the operand of an `old`, which decides what `result` and `old` mean. */
+     * clause, a loop's clause, or the operand of an `old`, which decides what `result` and `old`
+     * mean. */
     contract_mode: u8 = 0
     /** While a loop's `invariant` is checked, the locals standing for the names its `for` binds, and
      * whether the clause has read one. */
@@ -2956,13 +2979,17 @@ private step_aside(c: *Checker) -> SteppedAside
     c.in_trial = outer || c.muted > 0
     if !c.in_trial then c.kept_bindings = buf()
     val vars: Option[SavedVars] = if c.in_trial then Some(save_vars(c)) else None
-    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, c.choosing, vars, c.late_sendables.len(), c.unknowns.len())
+    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, c.choosing, vars, c.late_sendables.len(), c.unknowns.len(), c.contract_mode, c.contract_names, c.loop_variables, c.loop_variable_read)
     c.muted = 0
     c.trying_reference = 0
     c.whole_names = false
     c.orphan_lambda = false
     c.asked_call = None
     c.choosing = false
+    c.contract_mode = ContractNone
+    c.contract_names = None
+    c.loop_variables = buf()
+    c.loop_variable_read = false
     aside
 
 private step_back(c: *Checker, aside: SteppedAside)
@@ -2986,6 +3013,10 @@ private step_back(c: *Checker, aside: SteppedAside)
     c.orphan_lambda = aside.orphan_lambda
     c.asked_call = aside.asked_call
     c.choosing = aside.choosing
+    c.contract_mode = aside.contract_mode
+    c.contract_names = aside.contract_names
+    c.loop_variables = aside.loop_variables
+    c.loop_variable_read = aside.loop_variable_read
 
 // Reports a type of qualified name `key` declared again, naming the data type or class that has it.
 private note_type_duplicate(c: *Checker, unit: usize, at: Span, name: string, key: string)
@@ -21720,6 +21751,7 @@ private check_function(c: *Checker, id: usize)
             c.bodies[id] = Some(broken_invariant_body(c, id))
             c.muted -= 1
         else check_contract(c, id)
+        keep_loop_olds(c, id)
         if forwarding is Some(w)
             c.muted -= 1
             if c.muted_notes > muted_before then report_forwarder_mismatch(c, w)
@@ -21743,6 +21775,7 @@ const ContractNone: u8 = 0
 const ContractRequire: u8 = 1
 const ContractEnsure: u8 = 2
 const ContractOldOperand: u8 = 3
+const ContractLoop: u8 = 4
 
 // Checks the `require` and `ensure` clauses of function `id`, after its body, so `result` has the
 // body's type when the result is inferred. Each condition is a `bool` contract expression over what
@@ -22055,6 +22088,7 @@ private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
     if c.contract_mode == ContractOldOperand
         c.note(unit, at, "`old(…)` holds no other `old`: its operand is already read on entry")
         return TExpr(at, ErrorType, UnitConst)
+    if c.contract_mode == ContractLoop then return loop_old_expr(c, at, operand)
     c.contract_mode = ContractOldOperand
     val value = check_expr(c, operand, None)
     c.contract_mode = ContractEnsure
@@ -22067,6 +22101,88 @@ private old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
     // A lambda in the clause captures it.
     if c.contract_owner != c.current then c.body.uses.push(CaptureUse(c.current, x, false))
     TExpr(at, value.ty, Local(x))
+
+// `old(e)` in a loop's clause: `e` as it reads on entry to the function declared around the loop, which
+// is no lambda, kept in a local of that function its entry fills. Nothing the body declares exists then.
+private loop_old_expr(c: *Checker, at: Span, operand: &Expr) -> &TExpr
+    val unit = unit_of(c)
+    val owner = c.body.entry
+    if c.symbols[owner].constructor || initializes_value(c, owner)
+        c.note(unit, at, "`old(…)` is a value on entry to a function, and this loop is in none; bind the value to a `val` before the loop")
+        return TExpr(at, ErrorType, UnitConst)
+    val visible = c.body.visible
+    val functions = c.body.functions
+    val starts = c.body.function_starts
+    val marks = c.body.function_marks
+    val block_start = c.body.block_start
+    val current = c.current
+    val locals_then = c.body.entry_locals
+    val functions_then = c.body.entry_functions
+    c.body.unborn = Some(Unborn(part_of(visible, locals_then, visible.len()), part_of(functions, functions_then, functions.len())))
+    c.body.unborn_read = None
+    c.body.visible = part_of(visible, 0, locals_then)
+    c.body.functions = part_of(functions, 0, functions_then)
+    c.body.function_starts = part_of(starts, 0, functions_then)
+    c.body.function_marks = part_of(marks, 0, functions_then)
+    c.body.block_start = locals_then
+    c.current = owner
+    c.contract_mode = ContractOldOperand
+    val value = check_expr(c, operand, None)
+    c.contract_mode = ContractLoop
+    c.current = current
+    c.body.visible = visible
+    c.body.functions = functions
+    c.body.function_starts = starts
+    c.body.function_marks = marks
+    c.body.block_start = block_start
+    c.body.unborn = None
+    if c.body.unborn_read is Some(name)
+        c.note(unit, at, s"`old(${collapsed_text(c.units[unit].src, operand.span)})` is evaluated on entry, before `$name` has a value; bind what it reads to a `val` before the loop")
+        return TExpr(at, ErrorType, UnitConst)
+    if c.muted == 0 then warn_mutable_old(c, unit, at, operand, value.ty)
+    val x = c.body.locals.len()
+    c.body.locals.push(TLocal(s"old ${c.body.loop_olds.len()}", value.ty, false, owner))
+    c.body.loop_olds.push(TOld(x, value, unit, owner))
+    if owner != current then c.body.uses.push(CaptureUse(current, x, false))
+    TExpr(at, value.ty, Local(x))
+
+// Whether function `f` computes a module-level value or a type's `static` one, before or outside any call.
+private initializes_value(c: *Checker, f: usize) -> bool
+    if c.type_value_of.get(f) is Some(_) then return true
+    for g in c.globals
+        if g.init == f then return true
+    false
+
+private part_of(xs: Buf[usize], from: usize, upto: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for i in from..<upto do out.push(xs[i])
+    out
+
+// Adds to the contract of function `id`, whose body has just been checked, the `old`s its loops' clauses
+// read, after those of its postconditions. A body checked more than once leaves the `old`s of each time,
+// so only those the function's code or its lambdas' reads are kept.
+private keep_loop_olds(c: *Checker, id: usize)
+    if c.body.loop_olds.len() == 0 then return
+    var read: Map[usize, bool] = map()
+    var reached: Buf[usize] = buf1u(id)
+    var at = 0usize
+    while at < reached.len()
+        if c.bodies[reached[at]] is Some(body)
+            locals_read(body, &read)
+            for site in uses_of(body).sites
+                if c.symbols[site.function].root == Some(c.body.root) && !contains_index(reached, site.function) then reached.push(site.function)
+        at += 1
+    val k = c.contracts.get(id).unwrap_or(no_contract())
+    var olds: Buf[TOld] = buf()
+    for old in k.olds do olds.push(old)
+    val before = olds.len()
+    for old in c.body.loop_olds
+        if c.body.locals[old.local].owner == id && read.get(old.local) is Some(_) then olds.push(old)
+    if olds.len() > before then c.contracts.put(id, TContract(k.requires, olds, k.ensures, k.result_local, k.invariant_of))
+
+private locals_read(e: &TExpr, out: *Map[usize, bool])
+    if e.kind is Local(x) then out.put(x, true)
+    for x in texpr_children(e) do locals_read(x, out)
 
 // `old` keeps a value, never a copy: of a type whose values change in place it keeps the same object,
 // which the postcondition then compares with itself, so the compiler names a value to keep instead.
@@ -23052,10 +23168,15 @@ private module_known(c: *Checker, unit: usize, path: string) -> bool =
 
 local_function(c: *Checker, name: string) -> Option[usize]
     var i = c.body.functions.len()
-    while i > 0
+    loop
+        if i == c.body.entry_functions && c.body.unborn is Some(u)
+            for f in u.functions
+                if c.symbols[f].name == name
+                    c.body.unborn_read = Some(name)
+                    return Some(f)
+        if i == 0 then return None
         i -= 1
         if c.symbols[c.body.functions[i]].name == name then return Some(c.body.functions[i])
-    None
 
 /** The class whose constructor or method the code being checked belongs to. */
 enclosing_class(c: *Checker) -> Option[usize] = c.symbols[c.body.root].owner_class
@@ -23253,8 +23374,18 @@ private check_local_symbol(c: *Checker, id: usize)
     var subjects: Buf[&TExpr] = buf()
     for i in 0..<param_locals.len()
         subjects.push(TExpr(decl.name_span, symbol.params[i], Local(param_locals[i])))
+    val outer_entry = c.body.entry
+    val outer_entry_locals = c.body.entry_locals
+    val outer_entry_functions = c.body.entry_functions
+    c.body.entry = id
+    c.body.entry_locals = c.body.visible.len()
+    c.body.entry_functions = c.body.functions.len()
     check_definition(c, id, subjects)
+    c.body.entry = outer_entry
+    c.body.entry_locals = outer_entry_locals
+    c.body.entry_functions = outer_entry_functions
     check_contract(c, id)
+    keep_loop_olds(c, id)
     c.generic = outer_generic
     c.body.visible.truncate(mark)
     c.body.block_start = outer_start
@@ -24536,14 +24667,22 @@ private unsupported(c: *Checker, e: &Expr, what: string) -> &TExpr
 lookup_local(c: *Checker, name: string) -> Option[usize]
     if name == "_" then return None
     var i = c.body.visible.len()
-    while i > 0
+    loop
+        // In the operand of a loop's `old`, a name the body declares still means what it declares.
+        if i == c.body.entry_locals && c.body.unborn is Some(u)
+            var k = u.locals.len()
+            while k > 0
+                k -= 1
+                if c.body.locals[u.locals[k]].name == name
+                    c.body.unborn_read = Some(name)
+                    return Some(u.locals[k])
+        if i == 0 then return None
         i -= 1
         val index = c.body.visible[i]
         if c.body.locals[index].name == name
             if function_hides(c, name, i) then return None
             if contains_id(c.loop_variables, index) then c.loop_variable_read = true
             return Some(index)
-    None
 
 /** Whether the innermost local function of `name` is declared in a block nested inside the scope of
  * the local at position `at` of `visible`, and so hides it: the innermost declaration of a name
@@ -24777,7 +24916,7 @@ private function_shape(count: usize) -> string
     s"($params) -> …"
 
 private name_expr(c: *Checker, at: Span, name: string, expected: Option[&Type]) -> &TExpr
-    if name == "result" && c.contract_mode == ContractOldOperand
+    if name == "result" && c.contract_mode == ContractOldOperand && c.body.unborn is None
         c.note(unit_of(c), at, "`old(…)` is evaluated on entry, before `result` exists")
         return TExpr(at, ErrorType, UnitConst)
     if name == "_"
@@ -33211,6 +33350,7 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
     val mark = c.body.visible.len()
     val outer_variables = c.loop_variables
     val outer_read = c.loop_variable_read
+    val outer_mode = c.contract_mode
     c.loop_variables = buf()
     var bound: Option[TLoopVariable] = None
     if head.variable is Some(v)
@@ -33226,13 +33366,14 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
             c.loop_variables.push(x)
             if value is Some(t) then bound = Some(TLoopVariable(x, t, check_expr(c, v.counted.unwrap(), Some(Bool))))
         for x in c.loop_variables do c.body.visible.push(x)
+    c.contract_mode = ContractLoop
     var invariants: Buf[TLoopInvariant] = buf()
     for clause in head.invariants
         c.loop_variable_read = false
         refuse_effects(c, unit, clause.condition, "an `invariant` clause")
         var condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
-            c.note(unit, clause.condition.span, s"expected `bool` for the condition of this `invariant` clause, found ${type_name_quoted(condition.ty)}")
+            c.note(unit, clause.condition.span, s"expected `bool` for the condition of this `invariant` clause, found ${type_name_quoted(zonk(c, condition.ty))}")
         var message: Option[&TExpr] = None
         if clause.message is Some(m)
             refuse_effects(c, unit, m, "an `invariant` clause")
@@ -33242,7 +33383,7 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
         val of_variable = c.loop_variable_read
         if head.variable is Some(v)
             if of_variable && v.reading is None
-                c.note(unit, clause.condition.span, s"between passes of a loop over `${v.source}` no element is current; loop over `${v.source}.indices` to name a position")
+                c.note(unit, clause.condition.span, s"between passes of a loop over `${v.source}` no element is current; ${position_hint(c, v)}")
         var shown: Buf[TShown] = buf()
         if message is None then condition = compared_values(c, c.current, unit, clause, condition, &shown)
         invariants.push(TLoopInvariant(TCondition(clause.span, unit, condition, message, clause.text, c.current, shown), of_variable))
@@ -33251,7 +33392,21 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
     c.loop_variable_read = outer_read
     var variant: Option[TMeasure] = None
     if head.variant is Some(clause) then variant = loop_variant(c, unit, clause)
+    c.contract_mode = outer_mode
     TLoopContract(invariants, variant, bound)
+
+// How an invariant of the `for` whose variable is `v`, over a collection, names a position: by looping
+// over the collection's `indices`, where it has them.
+private position_hint(c: *Checker, v: LoopVariable) -> string
+    val before = c.muted_notes
+    val saved = save_vars(c)
+    c.muted += 1
+    val indices = check_expr(c, Expr(v.at, Member(name_at(v.at, s"for source ${v.tag}"), "indices")), None)
+    val found = c.muted_notes == before && !(*zonk(c, indices.ty) is ErrorType)
+    c.muted -= 1
+    restore_vars(c, saved)
+    if !found then "count the passes in a `var` to name a position"
+    else s"loop over `${if v.simple then v.source else "(" + v.source + ")"}.indices` to name a position"
 
 // A loop's `variant`: an integer, or a tuple of integers, each part taken as a `long`.
 private loop_variant(c: *Checker, unit: usize, clause: ContractClause) -> Option[TMeasure]
@@ -33385,9 +33540,9 @@ private range_expr(c: *Checker, e: &Expr, lower: &Expr, upper: &Expr, inclusive:
 // loop then yields the value its `else` and every `break` agree on.
 private for_expr(c: *Checker, e: &Expr, pattern: &Pattern, source: &Expr, stated: &Expr, otherwise: Option[&Expr], expected: Option[&Type], used: bool) -> &TExpr
     val unit = unit_of(c)
-    val body = for_clauses(c, pattern, source, stated)
     val at = e.span
     val tag = s"${at.start}"
+    val body = for_clauses(c, at, tag, pattern, source, stated)
     val mark = c.body.visible.len()
     c.for_patterns.push(s"$unit:${pattern.span.start}")
     // A generator's own loop begins at its pattern, and a loop written as one at its `for`.
@@ -34026,19 +34181,24 @@ private loop_body(element: &Expr, steps: Buf[&Expr], body: &Expr, reading: Optio
     val block = Expr(body.span, Block(items, true))
     body.kind match
         LoopBody(head, _) ->
-            val variable = head.variable.map(v -> LoopVariable(v.names, v.source, reading, counted))
+            val variable = head.variable.map(v -> LoopVariable(v.names, v.source, v.simple, v.tag, v.at, reading, counted))
             Expr(body.span, LoopBody(LoopHead(head.invariants, head.variant, variable), block))
         _ -> block
 
 // A `for`'s body, its clauses told the names `pattern` binds and the source they come from. A `for`
 // stops when its source is used up, so it takes no variant.
-private for_clauses(c: *Checker, pattern: &Pattern, source: &Expr, body: &Expr) -> &Expr = body.kind match
+private for_clauses(c: *Checker, at: Span, tag: string, pattern: &Pattern, source: &Expr, body: &Expr) -> &Expr = body.kind match
     LoopBody(head, block) ->
         if head.variant is Some(v) then c.note(unit_of(c), v.span, "a `for` stops when its source is used up, so it takes no `variant`")
         var names: Buf[string] = buf()
         gather_pattern_names(pattern, &names)
         val shown = collapsed_text(c.units[unit_of(c)].src, source.span)
-        Expr(body.span, LoopBody(LoopHead(head.invariants, None, Some(LoopVariable(names, shown, None, None))), block))
+        val simple = source.kind match
+            Name(_) -> true
+            Member(_, _) -> true
+            Call(_, _) -> true
+            _ -> false
+        Expr(body.span, LoopBody(LoopHead(head.invariants, None, Some(LoopVariable(names, shown, simple, tag, at, None, None))), block))
     _ -> body
 
 // `lo..hi` and `lo..<hi` count in `i`, while `go` says whether `i` is in the range. The step is taken
