@@ -196,6 +196,9 @@ struct ClassSymbol
     invariant: Option[usize] = None
     /** The function answering what a failure of them would say. */
     broken: Option[usize] = None
+    /** The function that has its clauses written `ghost`, in its contract's `ghost_requires`: it has no
+     * body and is never called. */
+    ghost_invariant: Option[usize] = None
     /** The function making an object with the constructor and then checking it, where a derived `build`
      * makes one of the class: the constructor then checks nothing (`unproven_object`). */
     proving: Option[usize] = None
@@ -291,11 +294,13 @@ struct DataSymbol
     /** The functions of the invariants written for the whole type. */
     invariants: InvariantFunctions = InvariantFunctions(None, None)
 
-/** The two functions made of a list of `invariant` clauses, where there are any (`declare_invariants`):
- * `check` traps where one fails, and `broken` answers what that trap would say, "" where all hold. */
+/** The functions made of a list of `invariant` clauses, where there are any (`declare_invariants`):
+ * `check` traps where one fails, and `broken` answers what that trap would say, "" where all hold.
+ * `ghost` has the clauses written `ghost`, in its contract's `ghost_requires`, and is never called. */
 struct InvariantFunctions
     check: Option[usize]
     broken: Option[usize]
+    ghost: Option[usize] = None
 
 /** One constructor of a data type. */
 struct VariantSymbol
@@ -822,6 +827,7 @@ struct SteppedAside
     vars: Option[SavedVars]
     sendables: usize
     unknowns: usize
+    ghost: bool
 
 /** A lambda written as an element of a collection literal: the type the elements before it agree on,
  * if any, and the collection the literal builds by default. */
@@ -1129,9 +1135,11 @@ struct Checker
     /** Each function's checked contract, by symbol, for the functions that have one. */
     contracts: Map[usize, TContract] = map()
     /** The name of the type each function made of `invariant` clauses is of, by its symbol, and of
-     * those the ones that answer what a failure would say (`InvariantFunctions.broken`). */
+     * those the ones that answer what a failure would say (`InvariantFunctions.broken`) and the ones
+     * of the clauses that are only proved (`InvariantFunctions.ghost`). */
     invariant_types: Map[usize, string] = map()
     invariant_answers: Map[usize, bool] = map()
+    invariant_ghosts: Map[usize, bool] = map()
     /** Whether the data value about to be made has its invariants left unchecked (`Unproven`): read,
      * and cleared, where it is made. */
     unproven: bool = false
@@ -2968,7 +2976,8 @@ private step_aside(c: *Checker) -> SteppedAside
     c.in_trial = outer || c.muted > 0
     if !c.in_trial then c.kept_bindings = buf()
     val vars: Option[SavedVars] = if c.in_trial then Some(save_vars(c)) else None
-    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, c.choosing, vars, c.late_sendables.len(), c.unknowns.len())
+    val aside = SteppedAside(outer, c.muted, c.trying_reference, c.whole_names, c.orphan_lambda, c.asked_call, c.choosing, vars, c.late_sendables.len(), c.unknowns.len(), c.ghost)
+    c.ghost = false
     c.muted = 0
     c.trying_reference = 0
     c.whole_names = false
@@ -2998,6 +3007,7 @@ private step_back(c: *Checker, aside: SteppedAside)
     c.orphan_lambda = aside.orphan_lambda
     c.asked_call = aside.asked_call
     c.choosing = aside.choosing
+    c.ghost = aside.ghost
 
 // Reports a type of qualified name `key` declared again, naming the data type or class that has it.
 private note_type_duplicate(c: *Checker, unit: usize, at: Span, name: string, key: string)
@@ -5081,12 +5091,11 @@ private declare_data_invariants(c: *Checker, id: usize)
 
 private const MirrorInvariant: string = "a mirror's values are made by the code it mirrors, which checks no invariant of Avin's; check the condition with `require` in the functions that take one"
 
-/** The two functions of the invariants `clauses` of data type `id`, of its variant `variant` or, where
+/** The functions of the invariants `clauses` of data type `id`, of its variant `variant` or, where
  * that is "", of the whole type: over a value of `self_type` and the variant's fields. */
 private invariant_functions(c: *Checker, id: usize, variant: string, self_type: &Type, type_params: Buf[TypeParam], field_names: Buf[string], fields: Buf[&Type], clauses: Buf[ContractClause]) -> InvariantFunctions
     if clauses.len() == 0 then return InvariantFunctions(None, None)
     val d = c.data[id]
-    val at = clauses[0].span.to(clauses[clauses.len() - 1].span)
     var params: Buf[&Type] = buf()
     var names: Buf[string] = buf()
     var defaults: Buf[Option[usize]] = buf()
@@ -5098,20 +5107,27 @@ private invariant_functions(c: *Checker, id: usize, variant: string, self_type: 
         names.push(field_names[i])
         defaults.push(None)
     val what = if variant == "" then d.name else d.name + "." + variant
-    var made: Buf[usize] = buf()
-    for answers in [false, true]
+    var made: Buf[Option[usize]] = buf()
+    for purpose in [InvariantCheck, InvariantAnswer, InvariantGhost]
+        val own = clauses_written(clauses, purpose == InvariantGhost)
+        if own.len() == 0
+            made.push(None)
+            continue
+        val answers = purpose == InvariantAnswer
+        val at = own[0].span.to(own[own.len() - 1].span)
         val body = if answers then Expr(at, StringLit("")) else Expr(at, UnitLit)
-        val decl = Function(buf(), at, at, d.name, type_params, buf(), None, Some(body), buf(), false, clauses)
+        val decl = Function(buf(), at, at, d.name, type_params, buf(), None, Some(body), buf(), false, own)
         val f = c.symbols.len()
         val result: &Type = if answers then Str else Unit
-        c.symbols.push(FunctionSymbol(d.unit, d.module_name, what + (if answers then ".broken" else ".invariant"), decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, data_owner(id), type_params, None, false, false, "", None, false))
+        c.symbols.push(FunctionSymbol(d.unit, d.module_name, what + (if answers then ".broken" elif purpose == InvariantGhost then ".ghost" else ".invariant"), decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, data_owner(id), type_params, None, false, false, "", None, false))
         c.states.push(0)
         c.bodies.push(None)
         c.locals.push(buf())
         c.invariant_types.put(f, d.name)
         if answers then c.invariant_answers.put(f, true)
-        made.push(f)
-    InvariantFunctions(Some(made[0]), Some(made[1]))
+        if purpose == InvariantGhost then c.invariant_ghosts.put(f, true)
+        made.push(Some(f))
+    InvariantFunctions(made[0], made[1], made[2])
 
 /** Whether variant `v` of `d` is refined: it declares type parameters of its own, or makes an
  * instance of its type other than the one at the type's own parameters, `-> Expr[T]` for
@@ -21739,7 +21755,10 @@ private check_function(c: *Checker, id: usize)
             check_contract(c, id)
             c.bodies[id] = Some(broken_invariant_body(c, id))
             c.muted -= 1
-        else check_contract(c, id)
+        else
+            check_contract(c, id)
+            // Nothing runs the clauses that are only proved.
+            if c.invariant_ghosts.get(id) is Some(_) then c.bodies[id] = None
         if forwarding is Some(w)
             c.muted -= 1
             if c.muted_notes > muted_before then report_forwarder_mismatch(c, w)
@@ -21827,6 +21846,10 @@ private check_contract(c: *Checker, id: usize)
     var result_local: Option[usize] = None
     var requires: Buf[TCondition] = buf()
     var ensures: Buf[TCondition] = buf()
+    var ghost_requires: Buf[TCondition] = buf()
+    var ghost_olds: Buf[TOld] = buf()
+    var ghost_ensures: Buf[TCondition] = buf()
+    val outer_ghost = c.ghost
     val outer_names = c.contract_names
     val outer_unit = c.unit_override
     val outer_source = c.contract_source
@@ -21849,6 +21872,11 @@ private check_contract(c: *Checker, id: usize)
         val word = if c.invariant_types.get(id) is Some(_) then "invariant" elif clause.guarantee then "ensure" else "require"
         val form = if word == "require" then "a `require` clause" else s"an `$word` clause"
         refuse_effects(c, clause_unit, clause.condition, form)
+        // What a ghost clause captures, no code reads.
+        val checked_olds = c.contract_olds
+        val uses_before = c.body.uses.len()
+        c.ghost = clause.ghost
+        if clause.ghost then c.contract_olds = ghost_olds
         if clause.guarantee && result_local is None
             val x = c.body.locals.len()
             c.body.locals.push(TLocal("result", c.symbols[id].result.unwrap_or(ErrorType), false, id))
@@ -21867,7 +21895,12 @@ private check_contract(c: *Checker, id: usize)
             if !fits(c, typed.ty, Str) then c.note(clause_unit, m.span, s"the message of a contract clause is a string, not ${type_name_quoted(typed.ty)}")
             message = Some(typed)
         var shown: Buf[TShown] = buf()
-        if message is None then condition = compared_values(c, id, clause_unit, clause, condition, &shown)
+        if message is None && !clause.ghost then condition = compared_values(c, id, clause_unit, clause, condition, &shown)
+        c.ghost = outer_ghost
+        if clause.ghost
+            ghost_olds = c.contract_olds
+            c.contract_olds = checked_olds
+            c.body.uses.truncate(uses_before)
         if inherited
             c.muted -= 1
             c.contract_names = outer_names
@@ -21878,12 +21911,15 @@ private check_contract(c: *Checker, id: usize)
                 c.note(unit, decl.name_span, s"`${decl.name}` takes the clause `${clause.text}` of `${member_label(c, source)}`, which does not read the same from here; a clause a member is overridden under reads only what every implementation can reach")
                 continue
         val checked = TCondition(clause.span, clause_unit, condition, message, clause.text, source, shown)
-        if clause.guarantee then ensures.push(checked) else requires.push(checked)
+        if clause.ghost
+            if clause.guarantee then ghost_ensures.push(checked) else ghost_requires.push(checked)
+        elif clause.guarantee then ensures.push(checked)
+        else requires.push(checked)
     c.contract_source = outer_source
     c.contract_word = outer_word
     c.clause_mark = outer_mark
     c.body.visible.truncate(mark)
-    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local, c.invariant_types.get(id).unwrap_or("")))
+    c.contracts.put(id, TContract(requires, c.contract_olds, ensures, result_local, c.invariant_types.get(id).unwrap_or(""), ghost_requires, ghost_olds, ghost_ensures))
     c.contract_mode = outer_mode
     c.contract_olds = outer_olds
     c.contract_owner = outer_owner
@@ -24168,6 +24204,9 @@ private checked_parts(c: *Checker, id: usize) -> Buf[&TExpr]
         for r in contract.requires do parts.push(r.condition)
         for o in contract.olds do parts.push(o.value)
         for r in contract.ensures do parts.push(r.condition)
+        for r in contract.ghost_requires do parts.push(r.condition)
+        for o in contract.ghost_olds do parts.push(o.value)
+        for r in contract.ghost_ensures do parts.push(r.condition)
     parts
 
 private find_sure_tests(c: *Checker, root: usize, unit: usize, e: &TExpr, read: Map[string, bool])

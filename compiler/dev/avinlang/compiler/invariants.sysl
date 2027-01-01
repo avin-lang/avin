@@ -38,9 +38,11 @@ declare_class_invariants(c: *Checker)
             for clause in decl.invariants
                 c.note(c.classes[id].unit, clause.span, "a handle's objects are made by the code it is a handle on, which checks no invariant of Avin's; check the condition with `require` in the methods that rely on it")
             continue
+        if clauses_written(decl.invariants, true).len() > 0 then c.classes[id].ghost_invariant = Some(invariant_function(c, id, InvariantGhost))
+        if clauses_written(decl.invariants, false).len() == 0 then continue
         any = true
-        c.classes[id].invariant = Some(invariant_function(c, id, false))
-        c.classes[id].broken = Some(invariant_function(c, id, true))
+        c.classes[id].invariant = Some(invariant_function(c, id, InvariantCheck))
+        c.classes[id].broken = Some(invariant_function(c, id, InvariantAnswer))
     if !any then return
     for id in 0..<c.classes.len()
         for a in ancestors_furthest_first(c, id)
@@ -77,11 +79,25 @@ private ancestors_furthest_first(c: *Checker, id: usize) -> Buf[usize]
         if !contains_id(out, k) then out.push(k)
     out
 
-// The function of the clauses class `id` declares, which takes the object and yields nothing, or, if it
-// `answers`, a string: what a failure would say, and "" where every clause holds.
-private invariant_function(c: *Checker, id: usize, answers: bool) -> usize
+/** What a function made of `invariant` clauses is for: to trap where one fails, to answer what that trap
+ * would say, or to have the clauses written `ghost`, which are proved and never run. */
+const InvariantCheck: u8 = 0
+const InvariantAnswer: u8 = 1
+const InvariantGhost: u8 = 2
+
+/** Those of `clauses` written `ghost`, or those that are not. */
+clauses_written(clauses: Buf[ContractClause], ghost: bool) -> Buf[ContractClause]
+    var out: Buf[ContractClause] = buf()
+    for clause in clauses
+        if clause.ghost == ghost then out.push(clause)
+    out
+
+// The function of the clauses class `id` declares for `purpose`, which takes the object and yields
+// nothing, or, if it answers, a string: what a failure would say, and "" where every clause holds.
+private invariant_function(c: *Checker, id: usize, purpose: u8) -> usize
+    val answers = purpose == InvariantAnswer
     val k = c.classes[id]
-    val clauses = k.decl.invariants
+    val clauses = clauses_written(k.decl.invariants, purpose == InvariantGhost)
     val at = clauses[0].span.to(clauses[clauses.len() - 1].span)
     val body = if answers then Expr(at, StringLit("")) else Expr(at, UnitLit)
     val decl = Function(buf(), at, at, "invariant", buf(), buf(), None, Some(body), buf(), false, clauses)
@@ -93,12 +109,13 @@ private invariant_function(c: *Checker, id: usize, answers: bool) -> usize
     var defaults: Buf[Option[usize]] = buf()
     defaults.push(None)
     val f = c.symbols.len()
-    c.symbols.push(FunctionSymbol(k.unit, k.module_name, k.name + (if answers then ".<broken>" else ".<invariant>"), decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, class_owner(id), k.decl.type_params, Some(id), false, false, "", None, false))
+    c.symbols.push(FunctionSymbol(k.unit, k.module_name, k.name + (if answers then ".<broken>" elif purpose == InvariantGhost then ".<ghost>" else ".<invariant>"), decl, params, names, Some(result), None, None, buf(), buf(), buf(), false, false, false, defaults, None, class_owner(id), k.decl.type_params, Some(id), false, false, "", None, false))
     c.states.push(0)
     c.bodies.push(None)
     c.locals.push(buf())
     c.invariant_types.put(f, if is_actor_state(c, id) then k.name[ActorClassPrefix.bytes.len..] else k.name)
     if answers then c.invariant_answers.put(f, true)
+    if purpose == InvariantGhost then c.invariant_ghosts.put(f, true)
     f
 
 /** `value`, which makes an object for a derived `build`, with its invariants not checked: the local it is
