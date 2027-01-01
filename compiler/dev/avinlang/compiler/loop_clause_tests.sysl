@@ -1,0 +1,88 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// The `invariant` and `variant` clauses of a loop: how the head of its body is read, where the two
+// words are names, and what a loop without clauses costs.
+
+/** The functions of the program `text`, shown, one to a line; it must parse. */
+private clauses_shown(text: string) -> string
+    val src = source_of("test.avin", text)
+    val parsed = parse(src)
+    if parsed.report.has_errors() then panic(parsed.report.render(src))
+    var out = ""
+    for item in parsed.file.items
+        if item is FunctionItem(f) then out = out + show_function(f) + "\n"
+    out
+
+private clauses_ir(text: string) -> string = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(p) -> emit_llvm(p)
+    Err(d) -> panic(d)
+
+@test("the clauses at the head of a loop's body are the loop's, for each kind of loop, with the message of an invariant")
+loop_heads_parse()
+    for (head, tail) in [("while n > 0", ""), ("loop", ""), ("for i in 0..<n", ""), ("do", "  while n > 0\n")]
+        val out = clauses_shown(s"f(n: int)\n  $head\n    invariant n > 0, \"low\"\n    invariant n < 9\n    variant n\n    g()\n$tail")
+        assert_eq(out.split("(clauses ").len, 2usize, out)
+        assert_eq(out.split("(invariant ").len, 3usize, out)
+        assert_eq(out.split("(variant ").len, 2usize, out)
+        assert(out.contains("\"low\""), out)
+        assert(out.index_of("(invariant ").unwrap() < out.index_of("(variant ").unwrap(), out)
+
+@test("a clause continues on deeper lines, takes a comment between it and the next, and a tuple for a measure")
+loop_clauses_continue()
+    val out = clauses_shown("f(a: int, b: int)\n  while a > 0\n    // What holds.\n    invariant a\n      <= b, \"over\"\n    // Why it stops.\n    variant (a, b)\n    g()\n")
+    assert_eq(out.split("(invariant ").len, 2usize, out)
+    assert(out.contains("\"over\""), out)
+    assert(out.contains("(variant (tuple "), out)
+
+@test("the clauses of a `for` with several generators are the innermost loop's, outside its guard")
+generators_clauses()
+    val out = clauses_shown("f(n: int)\n  for i in 0..<n, j in 0..<n if i != j\n    invariant n > 0\n    g()\n")
+    assert_eq(out.split("(for ").len, 3usize, out)
+    assert(out.index_of("(clauses ").unwrap() > out.replace("(for i", "(FOR i").index_of("(for ").unwrap(), out)
+    assert(out.index_of("(clauses ").unwrap() < out.index_of("(if ").unwrap(), out)
+
+@test("`invariant` and `variant` at the head of a loop's body are names where no condition follows them")
+words_as_names_in_loops()
+    for line in ["variant(n)", "variant += 1", "variant = 2", "variant.clear()", "variant append 3", "invariant append n",
+        "invariant(n)", "invariant -= 1", "invariant match\n      _ -> ()", "variant and g()", "variant in xs", "variant"]
+        for head in ["while n > 0", "loop", "for i in 0..<n"]
+            val out = clauses_shown(s"f(n: int)\n  $head\n    $line\n    g()\n")
+            assert(!out.contains("(clauses "), line + "\n" + out)
+    // An infix call as a condition has one name more.
+    for line in ["invariant seen contains n", "variant total minus n", "invariant not done", "variant -n", "variant (n)"]
+        val out = clauses_shown(s"f(n: int)\n  loop\n    $line\n    g()\n")
+        assert(out.contains("(clauses "), line + "\n" + out)
+
+@test("a loop's clauses cost only the loop that states them: a program with a loop beside one with clauses emits the loop as alone")
+plain_loop_unchanged()
+    val plain = "plain(n: int) -> int\n  var k = 0\n  while k < n\n    k += 1\n  for i in 0..<n\n    k += i\n  k\n"
+    val alone = clauses_ir(plain + "main()\n  println(plain(3))\n")
+    val beside = clauses_ir(plain + "other(n: int)\n  while false\n    invariant n > 0\n    variant n\n    ()\nmain()\n  println(plain(3))\n  other(1)\n")
+    val one = function_text(alone, "plain")
+    assert(one.len > 0)
+    assert_eq(function_text(beside, "plain").len, one.len)
+    assert(!alone.contains("loop invariant failed"))
+    assert(beside.contains("loop invariant failed"))
+
+private function_text(ir: string, name: string) -> string
+    val from = ir.index_of("@\"<program>." + name + "\"(").unwrap()
+    val rest = ir[from..]
+    rest[0..<rest.index_of("\n}").unwrap()]
+
+private clauses_formatted(text: string) -> string = format_text("test.avin", text) match
+    Ok(out) -> out
+    Err(why) -> panic(why)
+
+@test("fmt: a loop's clauses are laid out as a function's: spaces set right, a tuple measure apart from its word, a call of the name joined to its argument, comments and continued lines kept")
+loop_clauses_formatted()
+    val want = "f(n: int, m: int)\n  while n > 0\n    // What holds.\n    invariant 0 <= n <= m, s\"at $n\"\n    invariant old(n)\n      <= m\n    variant (n, m)\n    variant(n)\n    g()\n"
+    assert_eq(clauses_formatted("f(n: int, m: int)\n  while n>0\n    // What holds.\n    invariant   0<=n  <= m ,s\"at $n\"\n    invariant old( n )\n      <= m\n    variant  (n,m)\n    variant(n)\n    g()\n"), want)
+    assert_eq(clauses_formatted(want), want)
+    for head in ["loop", "for i in 0..<n"]
+        val one = s"f(n: int)\n  $head\n    invariant n > 0\n    g()\n"
+        assert_eq(clauses_formatted(one), one)
+    val post = "f(n: int)\n  do\n    invariant n > 0\n    variant n\n    g()\n  while n > 0\n"
+    assert_eq(clauses_formatted(post), post)
