@@ -906,12 +906,21 @@ four steps:
   field holding references is a slot of reference type; two variants with fields of different machine
   types at one offset have a slot each), and one for the descriptor where its
   objects are made with more than one descriptor and the descriptor is read. Each `Alloc` becomes
-  stores of zero to the group's fields (and of its descriptor), each field access a plain load or
+  stores of zero to the group's fields (and of its descriptor), but none to a field stored to right
+  after, each field access a plain load or
   store of the slot, a read of the descriptor the constant descriptor, and a null test a constant.
   The fields that hold references are local slots of reference type, so the frame plan roots them
   wherever they are live across a collection point, as it does any local variable, and a sequence
   only an iterator holds stays alive; the object itself has no header, no root and no atomic
   access, since no other thread can reach it.
+- **Objects held by others.** An object stored into a field of another escapes, as the inner tuple of
+  `((a, b), c)` does, but only while the outer one is an object. So the groups made by allocations
+  alone that hold such objects are replaced first, which leaves what they held in local slots; then
+  calls are inlined again, within the same 2000 added instructions, and the next such groups are
+  replaced, from the outermost in, until none is left. Replacement as above then runs once over what
+  remains. A slot set to null, as the field of an outer object may be before it is stored to, holds no
+  object: a read of it that may come before the next store keeps the group as objects, so an
+  `Option` of a tuple that is `None` on one path still makes the tuple on the other.
 - **Closures.** A call of a function value reads the code to run from the value's descriptor. Once
   the methods a lambda is handed to are inlined and the objects that held it are slots, the function
   that makes the lambda often calls it too. Where everything the called value can be was allocated in
@@ -947,23 +956,18 @@ position whose every word the block returns at its own place is made as a tail c
 result returned; inlining stores each later word of a return to a slot of its own, which the
 `CallWord`s load; devirtualization makes such a call direct but never guards it.
 
-Lowering uses them for tuples taken apart from calls: `val (a, b) = f(x)`, where `f` is one of the
-program's functions with a body (no constructor, trait method or binding) and the tuple has at least
-two parts with runtime values, calls `f#words`, a copy of `f` answering with the tuple's parts. Each
-of its returns reads the parts out of the tuple, which scalar replacement then keeps as its parts, and
-a call in its tail position of a function yielding a tuple of the same words calls that function's
-copy and hands its words on. A caller that keeps the tuple calls `f`, which still makes it.
-
-Scalar replacement uses them for small `data` values and options of scalars (`result_words.sysl`).
+Scalar replacement uses them for tuples, small `data` values and options of scalars
+(`result_words.sysl`).
 Where a call is not inlined and the group its result belongs to would otherwise be kept as its
 fields, the call is made to `f#words`, a copy answering with the object's words, which are stored to
 the group's slots: a word for each field and, for a type of several variants, the variant's
 descriptor first, whose tag a `match` reads. Variants share a word where they have a field of one
 machine type at one offset, and a variant answers zero or null for a word it has no field for. So
-`f(x) match`, `f(x)?`, `f(x) is Some(v)` and `f(x).getOrElse(0)`, whose library method is inlined,
+`val (a, b) = f(x)`, `val t = f(x)` whose parts alone are read, `f(x) match`, `f(x)?`,
+`f(x) is Some(v)` and `f(x).getOrElse(0)`, whose library method is inlined,
 make no object. Since the decision is made on the finished code, it does not matter how the value is
-taken apart. The type must be a `data` type of at most three words, the three every machine returns
-in registers, with no union among its fields and no variant hiding types; an option kept as a pointer
+taken apart. The type must be a tuple, of any number of words, or a `data` type of at most three, the
+three every machine returns in registers, with no union among its fields and no variant hiding types; an option kept as a pointer
 is one word already. The function must return an object it makes on some path, or one that such a
 function answers with: a copy of any other would save nothing. And every call it makes in tail
 position must be of a function that can answer with the same words, whose copy the copy calls, so
@@ -1032,8 +1036,8 @@ filled never yields a null reference. A module-level union keeps its tag and bit
 storage and its reference word in a module-level reference of its own, among the roots
 (`global_reference`, named `#reference`, after the `lazy val` state words). An `Atomic`'s field
 alone stays a reference to a cell (descriptors `union cell` and `union cell of scalars`), one word
-its operations access indivisibly. A tuple with a union part is never answered as words
-(`tuple_words`): the call makes the tuple. An integer member wider than 64 bits is no scalar of
+its operations access indivisibly. A tuple with a union part is never answered as words: the
+call makes the tuple. An integer member wider than 64 bits is no scalar of
 the bits (`is_boxed_member`): it is boxed and kept in the reference word under tag 0, its type
 tested by its box's record, so such a union has a reference word. The checker converts a union with a scalar member to
 an `Any` or a trait with `Box`, as it does a scalar; a member call through such a trait boxes the

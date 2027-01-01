@@ -160,6 +160,9 @@ struct Compilation
     /** The warnings of the program's own files, rendered, for a compilation that succeeded; a
      * compilation that failed renders its warnings among its diagnostics. */
     warnings: string = ""
+    /** The libraries the program's C libraries would link twice, which the link finds out
+     * (`second_copy`). */
+    copies: Buf[SecondCopy] = buf()
 
 /** A test a program holds: its name, which is its description or else its function's name; the
  * name of its `@test` function, and the file and line of that function; what its annotation says
@@ -352,7 +355,7 @@ private compile_with(tc: Toolchain, files: Buf[ProgramFile], testing: bool, sysl
     if caching
         val written = store_entries(lowered, emitted)
         _ = phase_done("store", began, s"written=${written.written} kept=${written.kept} trimmed=${written.trimmed}")
-    Compilation("", Some(ll), archive, lowered.tests, lowered.c_link, lowered.warnings)
+    Compilation("", Some(ll), archive, lowered.tests, lowered.c_link, lowered.warnings, lowered.copies)
 
 /** Writes the instance cache's entries of a build: each function's lowered entry and its text entry,
  * in the file of its module. */
@@ -429,6 +432,7 @@ private struct Lowered
     modules: Buf[string]
     /** The warnings of the program's own files, rendered. */
     warnings: string
+    copies: Buf[SecondCopy]
 
 /** A file of the standard library, found before it is read: its path and the module its directory
  * names. */
@@ -883,7 +887,7 @@ private lower_units(tc: Toolchain, files: Buf[ProgramFile], testing: bool, c: Bu
     var modules: Buf[string] = buf()
     for inst in mir.key_inputs.instances
         modules.push(if inst.generated == Written then module_prefix(program.symbols[inst.function].module_name) else "<generated>")
-    Ok(Lowered(mir, front.units, tests, c_link, c_unit.system_used, store, modules, front.warnings))
+    Ok(Lowered(mir, front.units, tests, c_link, c_unit.system_used, store, modules, front.warnings, possible_copies(c, c_unit.by_library)))
 
 /** A program through checking and its C unit: the diagnostics of a program that is wrong, or "" for a
  * program that checks. The C unit is built, as a build builds it, so a binding its headers refuse is
@@ -1094,8 +1098,11 @@ runtime_archive_name(target: string, key: string) -> string = "libavinrt-" + tar
  * an entry gone from under it (removed while the build ran, by a person or a disk being cleared) is
  * answered as `VanishedEntry` and the entry's path, never as clang's error, so the caller compiles
  * again, which builds the entry anew (`link_compiled`). A shim archive without the record of the
- * libraries it needs beside it is not whole, and is answered the same way. */
-link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimization: string, c_link: Buf[string], units: int = 0, keep_units: bool = true, debug: bool = false) -> Result[unit, string]
+ * libraries it needs beside it is not whole, and is answered the same way.
+ *
+ * `copies` are the C libraries the program may link twice: where there are any, the linker tells
+ * which archives it took code from, and a program that holds and loads one is an error. */
+link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimization: string, c_link: Buf[string], units: int = 0, keep_units: bool = true, debug: bool = false, copies: Buf[SecondCopy] = buf()) -> Result[unit, string]
     var cached: Buf[string] = buf()
     val archive = shims match
         Some(a) ->
@@ -1138,12 +1145,14 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
         args.push(flag)
     for a in ["-lm", "-o", pending]
         args.push(a)
+    if copies.len() > 0 then args.push("-Wl,-t")
     began = phase_start()
     val result = capture(tc.clang, args.view(), stderr = true).map_err(e -> missing_tool(tc.clang, e.to_string()))?
     if !result.status.ok()
         for p in cached
             if !exists(p) then return Err(VanishedEntry + p)
         return Err("clang failed: " + result.status.to_string() + "\n" + result.err.unwrap_or("") + result.text)
+    if second_copy(copies, result.text + "\n" + result.err.unwrap_or(""), pending) is Some(message) then return Err(message)
     publish_file(pending, output).map_err(e -> e.to_string())?
     _ = phase_done("link", began)
     // On macOS the linker leaves the debug information in the objects, which are gone once the
@@ -1164,14 +1173,14 @@ const VanishedEntry: string = "an entry of the build cache is gone: "
  * (`VanishedEntry`), compiles again with `recompile`, which builds that entry anew, and links that,
  * once: a cache emptied under a build costs the build its time and not its result. */
 link_compiled(tc: Toolchain, compiled: Compilation, recompile: &Fn() -> Compilation, output: string, optimization: string, keep_units: bool = true, debug: bool = false) -> Result[unit, string]
-    val first = link(tc, compiled.llvm.unwrap_or(""), compiled.archive, output, optimization, compiled.c_link, keep_units = keep_units, debug = debug)
+    val first = link(tc, compiled.llvm.unwrap_or(""), compiled.archive, output, optimization, compiled.c_link, keep_units = keep_units, debug = debug, copies = compiled.copies)
     val message = first match
         Ok(_) -> return Ok(())
         Err(m) -> m
     if !message.starts_with(VanishedEntry) then return Err(message)
     val again = recompile()
     if again.diagnostics != "" then return Err(again.diagnostics)
-    link(tc, again.llvm.unwrap_or(""), again.archive, output, optimization, again.c_link, keep_units = keep_units, debug = debug)
+    link(tc, again.llvm.unwrap_or(""), again.archive, output, optimization, again.c_link, keep_units = keep_units, debug = debug, copies = again.copies)
 
 /** The tool that gathers an executable's debug information on macOS. */
 const DsymUtil: string = "dsymutil"
