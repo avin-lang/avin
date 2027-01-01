@@ -226,6 +226,9 @@ struct CUnit
     link: Buf[string]
     /** The names of the program's `static-system` its C libraries link. */
     system_used: Buf[string] = buf()
+    /** The link flags of each C library of the program, in the libraries' order: what `link` holds,
+     * by the library it is for. */
+    by_library: Buf[Buf[string]] = buf()
 
 /** The enum mirrors of a checked program, in the order of its data types. */
 c_unit_enums(program: TProgram, files: Buf[ProgramFile], library: usize) -> Buf[CUnitEnum]
@@ -576,13 +579,15 @@ ensure_c_unit_of(tc: Toolchain, parts: CUnitParts, libraries: Buf[CLibrary], sou
     var link: Buf[string] = buf()
     var answered = ""
     var system_used: Buf[string] = buf()
+    var by_library: Buf[Buf[string]] = buf()
     for library in libraries
+        var own: Buf[string] = buf()
         for d in library.include
             add_flag(&cflags, "-I" + library_path(library, d))
         for d in library.search
             if !is_dir(library_path(library, d)) then return Err(listed_error(library.src, library.listed, "search", d, s"the search directory `$d` of the C library `${library.label}` of package `${library.package}` is not a directory"))
         for file in library.files
-            add_flag(&link, linked_file(library, file)?)
+            own.push(linked_file(library, file)?)
         // Its sources are compiled by the build (`ensure_c_sources`); here, as `avin check` too, each
         // is only found.
         _ = c_source_files(library)?
@@ -593,22 +598,25 @@ ensure_c_unit_of(tc: Toolchain, parts: CUnitParts, libraries: Buf[CLibrary], sou
                 answered = answered + m + "\n" + c + "\n" + l + "\n"
                 for flag in c.fields()
                     add_flag(&cflags, flag)
-                add_link_flags(&link, linked_flags(library, words_of(l), s"`pkg-config --static --libs $m`", &system_used)?)
+                add_link_flags(&own, linked_flags(library, words_of(l), s"`pkg-config --static --libs $m`", &system_used)?)
             None ->
                 var names: Buf[string] = buf()
                 for d in library.search
                     if !library.linked_statically then names.push("-L" + library_path(library, d))
                 for name in library.link
                     names.push("-l" + name)
-                add_link_flags(&link, linked_flags(library, names, "`link`", &system_used)?)
+                add_link_flags(&own, linked_flags(library, names, "`link`", &system_used)?)
         for name in library.frameworks
             var pair: Buf[string] = buf()
             pair.push("-framework")
             pair.push(name)
-            add_link_flags(&link, pair)
+            add_link_flags(&own, pair)
+        add_link_flags(&link, own)
         for flag in library.flags
             link.push(flag)
-    if bindings.len() == 0 && handles.len() == 0 && parts.enums.len() == 0 && parts.constants.len() == 0 && parts.structs.len() == 0 && parts.values.len() == 0 then return Ok(CUnit(None, false, map(), map(), link, system_used))
+            own.push(flag)
+        by_library.push(own)
+    if bindings.len() == 0 && handles.len() == 0 && parts.enums.len() == 0 && parts.constants.len() == 0 && parts.structs.len() == 0 && parts.values.len() == 0 then return Ok(CUnit(None, false, map(), map(), link, system_used, by_library))
     val unit = c_unit_source_of(parts, libraries)
     val version = clang_identity(tc.clang).map_err(message -> "avin: " + message + "\n")?
     var flags_text = ""
@@ -629,7 +637,7 @@ ensure_c_unit_of(tc: Toolchain, parts: CUnitParts, libraries: Buf[CLibrary], sou
         None -> return Err(s"avin: the C unit $object holds no values\n")
     val troubles = c_constant_troubles(parts.constants, values, sources)
     if troubles != "" then return Err(troubles)
-    Ok(CUnit(Some(object), built, measures, values, link, system_used))
+    Ok(CUnit(Some(object), built, measures, values, link, system_used, by_library))
 
 private package_headers(libraries: Buf[CLibrary], package: string) -> usize
     var headers = 0usize
