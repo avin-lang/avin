@@ -72,7 +72,7 @@ A command is run on Linux, over a copy of the worktree, by
 scripts/linux/run.zsh <command> [<argument>...]
 ```
 
-in a container of the image `scripts/linux/Dockerfile` describes: Ubuntu 24.04 with its clang, lld,
+in a container of the image `scripts/linux/Dockerfile` describes: Debian 13 with its clang, lld,
 LLVM tools, `pkg-config` and OpenSSL, and the Sysl release for the machine, checked against its
 release's sums. The container is run by a virtual machine of Avin's own, a colima profile named
 `avin` of 4 processors, 6 GB of memory and 30 GB of disk, which the script makes if there is none,

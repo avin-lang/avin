@@ -1,6 +1,7 @@
-# Linux as Avin is built and tested on: a stock Ubuntu, its clang, and the Sysl release for the
-# image's architecture. `run.zsh` builds it and runs commands in it.
-FROM ubuntu:24.04
+# Linux as Avin is built and tested on: a stock Debian 13, its clang, and the Sysl release for the
+# image's architecture. `run.zsh` builds it and runs commands in it. The library's TLS binds names
+# OpenSSL has from 3.5 on, which Debian 13 is the first release to carry.
+FROM debian:13
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
