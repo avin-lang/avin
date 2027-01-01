@@ -1,0 +1,119 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+
+// Small data values as the words of a call's result.
+//
+// A function yielding a small data value, such as an `Option[int]`, answers a caller that only takes
+// the value apart with the value's words instead of an object: for a type of several variants the
+// descriptor of the variant, whose tag says which it is, and then a word for each field. Where two
+// variants keep fields of one machine type at one place, they share a word. A word the variant has no
+// field for is zero or null, so a reference among the words is always one the collector may follow.
+//
+// Lowering finds which instances yield such a type (`result_shapes`), and scalar replacement makes
+// the copy of a function that answers so, `f#words`, for the calls whose object would otherwise be
+// the only one left to make (see `scalar.sysl`). A call through a table or of a function value keeps
+// the object, since what it runs is not known.
+
+/** The most words a data value may have as a result: the three that every machine returns in
+ * registers. A result of more would go through the caller's memory, and a value of more words is
+ * more often kept than taken apart. */
+const MaxResultWords: usize = 3
+
+/** Where a descriptor's tag is: after the collector's kind, five words. */
+const DescriptorTag: usize = 40
+
+/** A word holding a field: where the field is in the object, and the tags of the variants having it. */
+struct ResultWord
+    offset: usize
+    ty: MirType
+    tags: Buf[usize]
+
+/** The words a function's result may be answered as; none where it may not. */
+struct ResultWords
+    /** Whether the first word is the object's descriptor: the type has several variants. */
+    described: bool
+    fields: Buf[ResultWord]
+
+no_result_words() -> ResultWords = ResultWords(false, buf())
+
+/** Whether a result can be answered as words. */
+has_words(w: ResultWords) -> bool = w.fields.len() > 0
+
+/** Adds the field of machine type `ty` at `offset` that the variant of tag `tag` has. */
+add_result_word(w: *ResultWords, tag: usize, offset: usize, ty: MirType)
+    for i in 0..<w.fields.len()
+        val f = w.fields[i]
+        if f.offset == offset && machine_letter(f.ty) == machine_letter(ty)
+            var tags = f.tags
+            tags.push(tag)
+            w.fields[i] = ResultWord(offset, f.ty, tags)
+            return
+    var tags: Buf[usize] = buf()
+    tags.push(tag)
+    w.fields.push(ResultWord(offset, ty, tags))
+
+/** The machine types of the words, in order. */
+result_word_types(w: ResultWords) -> Buf[MirType]
+    var out: Buf[MirType] = buf()
+    if w.described then out.push(MPtr)
+    for f in w.fields do out.push(f.ty)
+    out
+
+/** `s` answering with the words `w`. */
+result_words_signature(s: MirSignature, w: ResultWords) -> MirSignature
+    val types = result_word_types(w)
+    var rest: Buf[MirType] = buf()
+    for k in 1..<types.len() do rest.push(types[k])
+    MirSignature(s.params, Some(types[0]), rest)
+
+private machine_letter(t: MirType) -> string = t match
+    MInt(bits) -> s"i$bits"
+    MBool -> "b"
+    MReal -> "r"
+    MPtr -> "p"
+    MRef -> "R"
+    MCell(_) -> "C"
+
+/** Text that tells `w` from every other list of words, for an instance's key. */
+result_words_text(w: ResultWords) -> string
+    var out = if w.described then "d" else "-"
+    for f in w.fields
+        out = out + s" ${machine_letter(f.ty)}@${f.offset}"
+        for t in f.tags do out = out + s",$t"
+    out
+
+/** Whether two results are the same words, so that one function may return another's as they come. */
+same_result_words(a: ResultWords, b: ResultWords) -> bool = result_words_text(a) == result_words_text(b)
+
+/** The function whose result `block` returns as soon as its call has made it, in tail position. */
+tail_callee(block: MirBlock) -> Option[Callee]
+    if block.insts.len() == 0 then return None
+    block.insts[block.insts.len() - 1] match
+        Call(Some(d), callee, _) ->
+            if block.term is Return(Some(Value(v)))
+                if v == d then return Some(callee)
+            None
+        _ -> None
+
+/** For each function, whether a copy of it could answer with the words `words` gives it and leave the
+ * stack as deep as it was: each call it makes in tail position is of a function that could, with the
+ * same words, whose copy it then calls in tail position. */
+words_in_place(functions: Buf[MirFunction], words: Buf[ResultWords]) -> Buf[bool]
+    var out: Buf[bool] = buf()
+    for w in words do out.push(has_words(w))
+    var changed = true
+    while changed
+        changed = false
+        for i in 0..<functions.len()
+            if !out[i] then continue
+            for block in functions[i].blocks
+                val kept = tail_callee(block) match
+                    Some(Direct(g)) -> out[g] && same_result_words(words[i], words[g])
+                    Some(Indirect(_, _)) -> false
+                    _ -> true
+                if !kept
+                    out[i] = false
+                    changed = true
+                    break
+    out

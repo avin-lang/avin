@@ -280,6 +280,46 @@ words_copies_cached()
     assert(!holds(fresh, "<program>.main"))
     assert_eq(third.llvm, clean(changed))
 
+// Two functions in a cycle yielding an option of a scalar, and a caller taking it apart, which calls
+// the copy answering with its words; and a data type that answers so.
+private const OptionExtra: string = "module extra\n\ndata Span(from: int, to: int)\n\nhelper(n: int) -> int = n + 100\n\nseek(n: int) -> Option[int] = if n > 9 then hunt(n - 1) elif n == 0 then None else Some(n)\n\nhunt(n: int) -> Option[int] = if n > 9 then seek(n - 1) else Some(n)\n\nspan(n: int) -> Span = if n > 9 then wide(n - 1) else Span(n, n)\n\nwide(n: int) -> Span = if n > 9 then span(n - 1) else Span(n, 1)\n"
+
+private const OptionMain: string = "import extra.{helper, seek, span}\n\nmain()\n    println(seek(3).getOrElse(0))\n    println(span(30).to)\n    println(helper(1))\n"
+
+/** Whether `c`'s program has a function of the symbol `name`. */
+private has_symbol(c: CachedLowering, name: string) -> bool
+    for f in c.program.functions
+        if f.symbol == name then return true
+    false
+
+@test("copies answering with a data value's words are read back with a clean build's text, and made again when the function, the type or what its tail calls answer with changes")
+result_words_cached()
+    val dir = make_temp_dir("avin-ic").unwrap()
+    defer _ = remove_dir_all(dir)
+    val files = program_of(dir, OptionMain, Geo, OptionExtra)
+    val first = cached(files, dir + "/cache")
+    assert(has_symbol(first, "extra.seek#words"))
+    assert(has_symbol(first, "extra.span#words"))
+    assert_eq(first.llvm, clean(files))
+    val second = cached(files, dir + "/cache")
+    assert_eq(second.llvm, first.llvm)
+    assert(second.texts_reused > 0)
+    val edits = [
+        ("else Some(n)\n\nhunt", "else Some(n + 7)\n\nhunt"),
+        ("else Some(n)\n\nspan", "else None\n\nspan"),
+        ("data Span(from: int, to: int)", "data Span(from: int, to: int, by: int = 4)"),
+        ("data Span(from: int, to: int)", "data Span(from: int, to: int, by: int = 4, at: int = 5)"),
+        ("hunt(n: int) -> Option[int] = if n > 9 then seek(n - 1)", "hunt(n: int, f: (int) -> Option[int] = x -> Some(x)) -> Option[int] = if n > 9 then f(n - 1)")]
+    for (from, to) in edits
+        val changed = program_of(dir, OptionMain, Geo, edited(OptionExtra, from, to))
+        val built = cached(changed, dir + "/cache")
+        assert_eq(built.llvm, clean(changed), to)
+    // A caller that now keeps the value calls the function itself.
+    val kept = program_of(dir, edited(OptionMain, "seek(3).getOrElse(0)", "[seek(3)]"), Geo, OptionExtra)
+    val again = cached(kept, dir + "/cache")
+    assert(!has_symbol(again, "extra.seek#words"))
+    assert_eq(again.llvm, clean(kept))
+
 // A function answering with a tuple whose parts have names, and a caller in another module reading one.
 private const NamedExtra: string = "module extra\n\nhelper(n: int) -> int = n + 100\n\nspan(n: int) -> (low: int, high: int) = (n, n + 1)\n"
 

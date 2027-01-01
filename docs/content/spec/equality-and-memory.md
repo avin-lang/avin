@@ -181,7 +181,10 @@ pads the whole. A collection displays only when its elements do.
 | Reference | class instances, `object`s, `Array`, `Buffer`, closures, boxes | Yes | A pointer to a heap object whose header names its exact type |
 
 Because `data` values are immutable and have no identity, sharing, copying, inlining and boxing them
-all give the same observable behaviour, so the compiler is free to choose among them.
+all give the same observable behaviour, so the compiler is free to choose among them. A small `data`
+value or an option of a scalar that a function answers with is no object where the caller takes it
+apart at once, as with a `match`, a `?` or `getOrElse`; where the call goes through a trait or a
+function value, or the caller keeps the value, it is one.
 
 ## The heap
 

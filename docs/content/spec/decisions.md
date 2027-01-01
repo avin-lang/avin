@@ -22938,6 +22938,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `Vector` it wraps it in end the filling: the array may still reach the heap when its wrapper does not. ALTERNATIVES:
   the library ending every filling with `publish`, a second fence for every wrapper that does stay an object; working
   out from the stores between them which object a fence ends, which leaves many in place.
+- **Proposed** (branch `result-words`; [compiler](/compiler/)): **a call whose small `data` value or option of a scalar the caller
+  only takes apart is answered with the value's words, by a copy of the function, `f#words`.** The choices:
+  (1) **Scalar replacement decides it, on the finished code**, not lowering by the shape of the call. WHY: a `match`, a
+  `?`, an `is` test and a library method such as `getOrElse`, once inlined, are then one case, and a call devirtualized
+  is as good as one written directly. ALTERNATIVE: as for tuples, in lowering, which would see no library method's use.
+  (2) **The first word is the variant's descriptor**, for a type of several variants. WHY: whatever reads the object's
+  tag or type reads the same as from the object, with no table from tags to descriptors. ALTERNATIVE: the tag, a
+  constant to compare with where the descriptor's is loaded.
+  (3) **At most three words.** WHY: that is what every machine the compiler builds for returns in registers; a larger
+  result would go through the caller's memory. It holds an `Option` of any scalar, a `Result` of a scalar and a
+  reference, and a `data` value of three fields and one variant.
+  (4) **Only a function that makes the object it returns on some path is copied**, and only for a caller that would
+  then make none. WHY: any other copy is code that saves nothing. There is no limit on the function's size: where every
+  caller takes the value apart, the copy replaces the function.
+  (5) **A function that tail calls through a table or a function value is not copied.** WHY: its copy would have to read
+  the words out after that call, and the program's stack would be deeper than it is with the object.
 
 ## Open
 

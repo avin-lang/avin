@@ -1,0 +1,154 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// Which calls are answered with the words of a small data value: those whose object the caller only
+// takes apart, of a function that makes the object it returns. Every other call keeps the object.
+// The functions here are recursive or in a cycle, so their calls are made rather than copied in.
+
+private lowered(text: string) -> MirProgram = lower_source(repository_toolchain(), source_of("probe.avin", text)) match
+    Ok(p) -> p
+    Err(d) -> panic(d)
+
+private function_named(program: MirProgram, name: string) -> Option[MirFunction]
+    for f in program.functions
+        if f.symbol == "<program>." + name then return Some(f)
+    None
+
+/** What a function does that costs an object, and the program's functions it calls directly. */
+private struct Work
+    allocations: int
+    calls: string
+
+private work(program: MirProgram, name: string) -> Work
+    val f = function_named(program, name).unwrap()
+    var allocations = 0
+    var calls = ""
+    for block in f.blocks
+        for inst in block.insts
+            inst match
+                Alloc(_, _) -> allocations = allocations + 1
+                Call(_, Direct(g), _) ->
+                    val symbol = program.functions[g].symbol
+                    if symbol.starts_with("<program>.") then calls = calls + symbol["<program>.".bytes.len..] + ";"
+                _ -> ()
+    Work(allocations, calls)
+
+/** Whether the function `name` calls `callee`. */
+private has_call(program: MirProgram, name: string, callee: string) -> bool = (";" + work(program, name).calls).contains(";" + callee + ";")
+
+private llvm_of(program: MirProgram, name: string) -> string
+    var out = ""
+    var inside = false
+    for line in emit_llvm(program).split("\n")
+        if line.starts_with("define ") && line.contains("@\"<program>." + name + "\"(") then inside = true
+        if inside
+            out = out + line + "\n"
+            if line == "}" then return out
+    out
+
+private const Find: string = "find(n: int) -> Option[int]\n    if n > 100 then return find(n - 100)\n    if n rem 3 == 0 then None else Some(n)\n\nseek(n: int) -> Option[int] = if n > 100 then hunt(n - 100) elif n rem 3 == 0 then None else Some(n)\n\nhunt(n: int) -> Option[int] = if n > 100 then seek(n - 100) elif n rem 5 == 0 then None else Some(n)\n\n"
+
+private takes(body: string) -> MirProgram = lowered(Find + "take(n: int) -> int\n" + body + "\nmain()\n    println(take(7))\n")
+
+@test("a call answering an option of a scalar that a `match`, an `is`, a `?` or a library method takes apart makes no object")
+taken_apart_answers_words()
+    val bodies = [
+        "    seek(n) match\n        Some(v) -> v\n        None -> 0\n",
+        "    if seek(n) is Some(v) then v else 0\n",
+        "    if seek(n) is not Some(_) then 1 else 0\n",
+        "    seek(n).getOrElse(5)\n",
+        "    if seek(n).isDefined then 1 else 0\n",
+        "    seek(n).map(x -> x + 1).getOrElse(0)\n",
+        "    val o = seek(n)\n    if o.isEmpty then 0 else o.getOrElse(1)\n"]
+    for body in bodies
+        val program = takes(body)
+        assert(has_call(program, "take", "seek#words"), body)
+        assert(!has_call(program, "take", "seek"), body)
+        assert_eq(work(program, "take").allocations, 0, body)
+
+@test("the copy of a function answers with the descriptor and the field, and makes no object")
+copy_makes_no_object()
+    val program = takes("    seek(n).getOrElse(5)\n")
+    val f = function_named(program, "seek#words").unwrap()
+    assert(f.signature.result is Some(MPtr))
+    assert_eq(f.signature.rest.len(), 1usize)
+    assert(f.signature.rest[0] is MInt(32))
+    assert_eq(work(program, "seek#words").allocations, 0)
+    // The function itself still makes it, for a caller that keeps it.
+    assert_eq(work(program, "seek").allocations, 1)
+
+@test("a call in tail position between functions answering with the same words stays a tail call")
+tail_calls_stay()
+    val program = takes("    seek(n).getOrElse(5)\n")
+    assert(llvm_of(program, "seek#words").contains("musttail call tailcc { ptr, i32 } @\"<program>.hunt#words\""))
+    assert(llvm_of(program, "hunt#words").contains("musttail call tailcc { ptr, i32 } @\"<program>.seek#words\""))
+
+@test("a caller that returns, stores, passes on or shows the value calls the function itself")
+kept_values_call_the_function()
+    val bodies = [
+        "    held = seek(n)\n    1\n",
+        "    val a: Any = seek(n)\n    a.hash\n",
+        "    use(seek(n))\n",
+        "    val all = [seek(n)]\n    all.length\n"]
+    for body in bodies
+        val program = lowered(Find + "var held: Option[int] = None\n\nuse(o: Option[int]) -> int = if o == held then use(None) else 2\n\ntake(n: int) -> int\n" + body + "\nmain()\n    println(take(7))\n")
+        assert(has_call(program, "take", "seek"), body)
+        assert(function_named(program, "seek#words") is None, body)
+    // Two values of one variable in use at once are two objects.
+    val best = takes("    var best = seek(1)\n    for i in 2..n\n        val o = seek(i)\n        if o.getOrElse(0) > best.getOrElse(0) then best = o\n    best.getOrElse(0)\n")
+    assert(has_call(best, "take", "seek"))
+
+@test("a function that only returns objects made elsewhere is called itself")
+nothing_made_nothing_saved()
+    val program = lowered("class Box(var o: Option[int])\n\nlast(b: Box, n: int) -> Option[int] = if n > 9 then prior(b, n - 1) else b.o\n\nprior(b: Box, n: int) -> Option[int] = if n > 9 then last(b, n - 2) elif n == 3 then None else b.o\n\nmain()\n    println(last(Box(Some(1)), 30).getOrElse(0))\n")
+    assert(function_named(program, "last#words") is None)
+    assert(function_named(program, "prior#words") is None)
+
+@test("a value returned from a parameter, a field or an array is read where one made on another path is not")
+returned_from_elsewhere()
+    val program = lowered("class Box(var o: Option[int])\n\nlast(b: Box, p: Option[int], n: int) -> Option[int] = if n > 9 then prior(b, p, n - 1) elif n == 1 then p elif n == 2 then b.o else Some(n)\n\nprior(b: Box, p: Option[int], n: int) -> Option[int] = if n > 9 then last(b, p, n - 2) else p\n\nmain()\n    println(last(Box(Some(1)), None, 30).getOrElse(0))\n")
+    assert(function_named(program, "last#words") is Some(_))
+    // What it calls in tail position answers so too, so that call stays one.
+    assert(function_named(program, "prior#words") is Some(_))
+    assert_eq(work(program, "last#words").allocations, 0)
+
+private const Two: string = "data Span(from: int, to: int)\n\ndata Wide(a: int, b: int, c: int, d: int)\n\ndata Tree\n    Leaf\n    Node(left: Tree, right: Tree)\n\ndata Fault\n    Low(n: int)\n    High\n\n"
+
+private results(body: string) -> MirProgram = lowered(Two + body)
+
+@test("a data value of one variant answers with its fields alone, one of several with its descriptor first")
+data_values_answer_words()
+    val span = results("a(n: int) -> Span = if n > 9 then b(n - 1) else Span(n, n)\n\nb(n: int) -> Span = if n > 9 then a(n - 1) else Span(n, 1)\n\nmain()\n    val Span(x, y) = a(20)\n    println(x + y + a(3).to)\n")
+    val f = function_named(span, "a#words").unwrap()
+    assert(f.signature.result is Some(MInt(32)))
+    assert_eq(f.signature.rest.len(), 1usize)
+    assert(!has_call(span, "main", "a"))
+    val failed = results("a(n: int) -> Result[int, Fault] = if n > 9 then b(n - 1) elif n == 0 then Err(High) else Ok(n)\n\nb(n: int) -> Result[int, Fault] = if n > 9 then a(n - 1) elif n == 0 then Err(Low(n)) else Ok(n)\n\nc(n: int) -> Result[int, Fault] = if n > 99 then d(n) else Ok(a(n)? + 1)\n\nd(n: int) -> Result[int, Fault] = if n > 99 then c(n - 9) else Ok(a(n)? + 2)\n\nmain()\n    c(20) match\n        Ok(v) -> println(v)\n        Err(_) -> println(0)\n")
+    val g = function_named(failed, "a#words").unwrap()
+    // Two variants with fields of two machine types at one place have a word each.
+    assert(g.signature.result is Some(MPtr))
+    assert_eq(g.signature.rest.len(), 2usize)
+    assert(has_call(failed, "main", "c#words"))
+    assert(has_call(failed, "c#words", "a#words"))
+    assert_eq(work(failed, "c#words").allocations, 0)
+
+@test("a value of more words than the registers hold, a tree's node and an option kept as a pointer keep their results")
+wide_values_keep_their_results()
+    val wide = results("a(n: int) -> Wide = if n > 9 then b(n - 1) else Wide(n, n, n, n)\n\nb(n: int) -> Wide = if n > 9 then a(n - 1) else Wide(n, 1, 2, 3)\n\nmain()\n    println(a(20).c)\n")
+    assert(function_named(wide, "a#words") is None)
+    val text = results("a(n: int) -> Option[string] = if n > 9 then b(n - 1) else Some(n.toString)\n\nb(n: int) -> Option[string] = if n > 9 then a(n - 1) else None\n\nmain()\n    println(a(20).getOrElse(\"\"))\n")
+    assert(function_named(text, "a#words") is None)
+
+@test("a function whose tail call goes through a table or a function value keeps its result, and so its stack")
+unknown_tail_calls_keep_the_object()
+    val program = lowered("a(f: (int) -> Option[int], n: int) -> Option[int] = if n > 9 then b(f, n - 1) elif n == 1 then f(n) else Some(n)\n\nb(f: (int) -> Option[int], n: int) -> Option[int] = if n > 9 then a(f, n - 1) else Some(n)\n\nmain()\n    println(a(x -> Some(x), 20).getOrElse(0))\n")
+    assert(function_named(program, "a#words") is None)
+    assert(function_named(program, "b#words") is None)
+
+@test("a constant object beside one a function makes is kept as its fields too")
+constant_beside_made()
+    val program = lowered("pick(n: int) -> int\n    val o = if n > 3 then Some(n) else None\n    val p = if n > 4 then Some(n + 1) else Some(7)\n    o.getOrElse(1) + p.getOrElse(2)\n\nmain()\n    println(pick(7))\n")
+    assert_eq(work(program, "pick").allocations, 0)

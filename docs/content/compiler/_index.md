@@ -874,7 +874,7 @@ four steps:
   most 80 MIR instructions and cannot recur through direct calls. Two summaries of each function,
   solved for the whole program from "no" upward until nothing changes, decide which calls those
   are: whether everything it returns is an object it makes (or one an inlined call of its own
-  makes), and, for each parameter, whether the function lets the object go anywhere but into its
+  makes, or one a call answers with as words, below) or a constant one, and, for each parameter, whether the function lets the object go anywhere but into its
   fields, its descriptor, a null test, its own return and the parameters of functions with the same
   property. A third summary marks the functions that return only parameters they are handed, a
   visitor's methods returning the visitor: a call of one is not a source the object could not be
@@ -887,7 +887,8 @@ four steps:
 - **Replacement.** The references of a function are grouped: a value, the local slots it is stored
   to (slots whose address is only loaded and stored), the values loaded back from them, and both
   operands of a `select`. A group is kept as its fields when every reference in it comes from an
-  `Alloc` in the function and every use reaches a field (an `Offset` used only as the address of a
+  `Alloc` in the function, from a call that can answer with the object's words (below) or from a
+  constant object, `None` or `Some(0)`, with one of the first two among them, and every use reaches a field (an `Offset` used only as the address of a
   load or store or as the start of another such `Offset`, as each word of a union in a field is, or
   the object's own address for its first field), reads the descriptor, or
   compares with null, and its `Alloc` is not of a handle, Sysl or C: a handle's finalizer gives
@@ -898,11 +899,12 @@ four steps:
   return, a capture (a store into a closure), boxing as `Any`, a call through a table or a function
   value, a comparison by identity, and so any hand-over to another thread. A group's objects must
   also never be in use two at a time: a forward pass over the blocks takes every reference of the
-  group as current from where it is made until the next `Alloc` of the group, and current again
+  group as current from where it is made until the next `Alloc`, answering call or constant of the group, and current again
   where it is stored to or loaded from a current one; a use that may not be current on some path
   (an older object kept beside a newer one made by the same `Alloc` in a loop) keeps the whole group
   as objects. A kept group gets one local slot per field offset, of the field's machine type (a
-  field holding references is a slot of reference type), and one for the descriptor where its
+  field holding references is a slot of reference type; two variants with fields of different machine
+  types at one offset have a slot each), and one for the descriptor where its
   objects are made with more than one descriptor and the descriptor is read. Each `Alloc` becomes
   stores of zero to the group's fields (and of its descriptor), each field access a plain load or
   store of the slot, a read of the descriptor the constant descriptor, and a null test a constant.
@@ -951,6 +953,27 @@ two parts with runtime values, calls `f#words`, a copy of `f` answering with the
 of its returns reads the parts out of the tuple, which scalar replacement then keeps as its parts, and
 a call in its tail position of a function yielding a tuple of the same words calls that function's
 copy and hands its words on. A caller that keeps the tuple calls `f`, which still makes it.
+
+Scalar replacement uses them for small `data` values and options of scalars (`result_words.sysl`).
+Where a call is not inlined and the group its result belongs to would otherwise be kept as its
+fields, the call is made to `f#words`, a copy answering with the object's words, which are stored to
+the group's slots: a word for each field and, for a type of several variants, the variant's
+descriptor first, whose tag a `match` reads. Variants share a word where they have a field of one
+machine type at one offset, and a variant answers zero or null for a word it has no field for. So
+`f(x) match`, `f(x)?`, `f(x) is Some(v)` and `f(x).getOrElse(0)`, whose library method is inlined,
+make no object. Since the decision is made on the finished code, it does not matter how the value is
+taken apart. The type must be a `data` type of at most three words, the three every machine returns
+in registers, with no union among its fields and no variant hiding types; an option kept as a pointer
+is one word already. The function must return an object it makes on some path, or one that such a
+function answers with: a copy of any other would save nothing. And every call it makes in tail
+position must be of a function that can answer with the same words, whose copy the copy calls, so
+the stack is as deep as it was: a function that tail calls through a table or a function value keeps
+its result. A copy reads the words out of what each path returns: the slots of an object it made,
+a constant's fields, or, for an object from a parameter, a field or an array, the object itself, by
+its tag. A caller that stores, returns or passes on the value, compares it with `==` in a function
+not inlined, or holds two of them at once calls `f`, and so does every call through a method table or of a
+function value, whose code is not known. A copy is an instance of its own: its key is its function's
+with the words it answers with.
 
 **Unions of references.** `concrete` gives the type a value is laid out as (`laid_out_as`): `Any` for a
 union of references, and any other type as it is. A union inside a type, a type argument or a tuple's

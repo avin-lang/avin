@@ -98,7 +98,8 @@ private struct Instance
      * record's equality entries, or the comparison and hash of values of unknown type. */
     generated: u8
     /** Whether this copy of a function answering with a tuple answers with the tuple's parts instead,
-     * one machine word each, for a call that takes the tuple apart (see `words_call`). */
+     * one machine word each, for a call that takes the tuple apart (see `words_call`), or the copy of
+     * one answering with a small data value answers with its words (see `result_words.sysl`). */
     words: bool
 
 /** The layout of a closure of one function: its descriptor, and where each captured value is kept,
@@ -829,10 +830,18 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     for h in l.handles do finalized[h.descriptor] = true
     for h in l.c_handles do finalized[h.descriptor] = true
     var scalar_facts: Buf[ScalarFacts] = buf()
-    functions = scalar_replace(functions, l.descriptors, finalized, &scalar_facts)
+    var copied: Buf[usize] = buf()
+    functions = scalar_replace(functions, l.descriptors, l.constants, finalized, result_shapes(&l, functions), &scalar_facts, &copied)
     while l.instance_facts.len() < l.instances.len()
         l.instance_facts.push("")
     note_packs(&l)
+    // A copy answering with its result's words is an instance of its own, made from what the function
+    // it copies is made from.
+    for g in copied
+        val inst = l.instances[g]
+        l.instances.push(Instance(inst.function, inst.type_args, false, Written, true))
+        l.instance_facts.push(l.instance_facts[g])
+        devirt_facts.push(devirt_facts[g])
     var keyed: Buf[KeyedInstance] = buf()
     for k in 0..<l.instances.len()
         keyed.push(keyed_instance(&l, k))
@@ -843,6 +852,45 @@ lower_program_cached(program: TProgram, cached: Map[string, string], caching: bo
     val inputs = KeyInputs(keyed, l.local_ordinals, l.instance_facts, devirt_facts, scalar_facts, constant_globals, world, l.own_keys, bodies_fingerprinted(l.keyer), l.asked)
     var mir = MirProgram(functions,l.strings, l.descriptors, l.records, l.closures, l.constants, l.traps, l.global_types, entry, init, l.bound, l.handles, tests, program.testing, entry_arguments, entry_answer, strings, l.c_handles, l.trampolines, l.global_list, string_names(l.strings), inputs, buf(), l.stored, l.reused, if debug then functions_debug(&l) else buf(), profile, l.profile_rows, l.record_invariants)
     mir
+
+/** For each function, the words its result may be answered as (see `result_words.sysl`): those of a
+ * data type each of whose fields is one machine word, of at most `MaxResultWords` words in all. A type
+ * hiding types in a variant lays its fields out by the pack, and an option kept as a pointer is one
+ * word already; neither has any. Nor does a type nothing has laid out, whose values nothing takes
+ * apart. */
+private result_shapes(l: *Lowering, functions: Buf[MirFunction]) -> Buf[ResultWords]
+    var out: Buf[ResultWords] = buf()
+    for k in 0..<functions.len()
+        out.push(result_shape(l, l.instances[k], functions[k].signature))
+    out
+
+private result_shape(l: *Lowering, inst: Instance, signature: MirSignature) -> ResultWords
+    val none = no_result_words()
+    if inst.generated != Written || inst.entry || inst.words then return none
+    if !(signature.result is Some(MRef)) || signature.rest.len() > 0 then return none
+    val f = l.program.functions[inst.function]
+    val symbol = l.program.symbols[f.symbol]
+    l.subst = inst.type_args
+    l.subst_owner = l.program.symbols[symbol.root.unwrap_or(inst.function)].type_owner
+    set_self(l, symbol.root.unwrap_or(inst.function))
+    l.refined = function_refinements(l, f.symbol)
+    val t = concrete(l, symbol.result.unwrap_or(Unit))
+    val id = *t match
+        Data(id, _, _) -> id
+        _ -> return none
+    if pointer_option(l, t) then return none
+    val variants = l.layout_index.get(type_key(t)) match
+        Some(index) -> l.layouts[index].variants
+        None -> return none
+    var words = ResultWords(variants.len() > 1, buf())
+    for v in 0..<variants.len()
+        if hides(l, id, v) then return none
+        for field in variants[v].fields
+            if field is Some(slot)
+                if slot.ty is MCell(_) || slot.ty is MPtr then return none
+                add_result_word(&words, v, slot.offset, slot.ty)
+    if result_word_types(words).len() > MaxResultWords then return none
+    words
 
 /** The classes and traits with invariants, and what each is held to, as an instance's key tells them: the
  * code of any call may check one. Empty in a program without them. */
@@ -997,8 +1045,6 @@ private never_compiled(program: TProgram, id: usize) -> bool
 
 // An object is its fields in order, each at a multiple of 8 bytes; its descriptor is in the header
 // the collector keeps before it.
-/** Where a descriptor's tag is: after the collector's kind, five words. */
-private const DescriptorTag: usize = 40
 
 private field_size(t: MirType) -> usize = t match
     MInt(bits) -> usize((bits + 63) / 64) * 8
