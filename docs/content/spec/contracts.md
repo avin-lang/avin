@@ -74,7 +74,7 @@ the clause and at the call that passed `-1`.
   head to hold clauses, so a contract turns it into the indented form.
 
 `require`, `ensure` and `invariant` are keywords only where they begin a clause, at the start of a
-line in the places this chapter gives, followed by a space and the condition. Everywhere else they
+line in the places this chapter and [loops](/spec/verification/#loops) give, followed by a space and the condition. Everywhere else they
 are ordinary names: a field `ensure`, a method `require(x)` and a local `invariant` stay legal. A
 condition may begin with a sign, written against its operand: `require -5 <= n` is a clause, and
 `require - 5` takes 5 from a value called `require`.
@@ -117,8 +117,8 @@ class Counter(private var n: int)
   collections), the compiler warns and names the measure to take instead.
 - Every `old` of a function is evaluated on every call, whichever return is taken later, in the
   order the clauses are written.
-- `old` is a keyword only directly before `(` inside an `ensure`; elsewhere it is an ordinary name,
-  and inside an `ensure` a function named `old` is reached through its module.
+- `old` is a keyword only directly before `(` inside an `ensure` or a [loop's
+  clause](/spec/verification/#loops); elsewhere it is an ordinary name, and inside one a function named `old` is reached through its module.
 
 ### When the clauses run
 

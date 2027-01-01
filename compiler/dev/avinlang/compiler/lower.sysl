@@ -375,6 +375,9 @@ private struct Lowering
      * place, the call that owes it or the way out taken; otherwise empty. */
     clause: string = ""
     clause_second: Option[Place] = None
+    /** What an overflow is reported as where the sum is a value the compiler takes, not one the program
+     * writes: one past the end of a `for`'s range; otherwise empty. */
+    overflow_says: string = ""
     /** While an inherited contract clause is lowered, the function whose declaration it was written
      * in, which its places, and so its trap sites, belong to (`trap_site`). */
     site_owner: Option[usize] = None
@@ -9429,7 +9432,7 @@ private checked(l: *Lowering, bits: u32, op: MirChecked, a: Operand, b: Operand,
     val dest = fresh(l, MInt(bits))
     val overflow = fresh(l, MBool)
     l.insts.push(Checked(dest, overflow, op, a, b))
-    trap_if(l, Value(overflow), "integer overflow", at)
+    trap_if(l, Value(overflow), if l.overflow_says == "" then "integer overflow" else l.overflow_says, at)
     Value(dest)
 
 /** Lowers an expression for its value; `None` for an expression with no runtime value, or one in
@@ -9727,7 +9730,7 @@ private lower_kind(l: *Lowering, e: &TExpr, tail: bool) -> Option[Operand] = e.k
     Quantifier(_, _, _) -> lower_kind(l, evaluated_form(e), tail)
     Compare(operands, ops, methods) -> compare_chain(l, operands, ops, methods)
     If(condition, yes, no) -> lower_if(l, e, condition, yes, no, tail)
-    While(label, condition, body, otherwise) -> lower_while(l, e, label, condition, body, otherwise)
+    While(label, condition, body, otherwise, contract) -> lower_while(l, e, label, condition, body, otherwise, contract)
     Break(label, value) ->
         val target = loop_target(l, label)
         var v: Option[Operand] = None
@@ -10264,11 +10267,121 @@ private lower_if(l: *Lowering, e: &TExpr, condition: &TExpr, yes: &TExpr, no: Op
     l.current = join
     load(l, slot)
 
-private lower_while(l: *Lowering, e: &TExpr, label: usize, condition: &TExpr, body: &TExpr, otherwise: Option[&TExpr]) -> Option[Operand]
+// The invariants of a loop, checked where its condition is about to be tested. Over a range, its `for`'s
+// variable is given its value first, where a clause reads it and the range has one.
+private check_loop_invariants(l: *Lowering, contract: TLoopContract)
+    var reads = false
+    for i in contract.invariants
+        if i.of_variable then reads = true
+    var has_value: Option[Operand] = None
+    if reads && contract.variable is Some(v)
+        has_value = lower_expr(l, v.counted)
+        if has_value is Some(has)
+            val reading = new_block(l)
+            val next = new_block(l)
+            finish_into(l, Branch(has, reading, next), reading)
+            l.overflow_says = s"after the last pass `${v.name}` reads one past the end of its range, which no `${type_name(v.value.ty)}` is"
+            bind_local(l, v.local, lower_expr(l, v.value))
+            l.overflow_says = ""
+            finish_into(l, Jump(next), next)
+    for i in contract.invariants
+        val next = new_block(l)
+        if i.of_variable && has_value is Some(has)
+            val checking = new_block(l)
+            finish_into(l, Branch(has, checking, next), checking)
+        loop_clause_check(l, i.clause)
+        finish_into(l, Jump(next), next)
+
+private loop_clause_check(l: *Lowering, clause: TCondition)
+    if !l.library then l.clause = "invariant " + clause.text
+    val holds = lower_expr(l, clause.condition)
+    if holds is Some(c)
+        val failing = new_block(l)
+        val next = new_block(l)
+        finish_into(l, Branch(c, next, failing), failing)
+        val prefix = "loop invariant failed: "
+        val reason: Option[Operand] = clause.message match
+            Some(m) -> lower_expr(l, m).map(text -> runtime_call(l, "avin_rt_string_concat", [MRef, MRef], MRef, [string_constant(l, prefix), text]))
+            None -> Some(string_constant(l, prefix + s"`${clause.text}`"))
+        if reason is Some(r)
+            if clause.shown.len() > 0 then show_compared(l, r, clause.shown)
+            stop_at_clause(l, clause.condition.span, if clause.shown.len() > 0 then NullAddress else r)
+        finish_into(l, Unreachable, next)
+    l.clause = ""
+
+// The trap of a failed loop clause at `at`, for `reason`, or null for the one the runtime has built.
+private stop_at_clause(l: *Lowering, at: Span, reason: Operand)
+    l.clause = ""
+    var types: Buf[MirType] = buf()
+    var values: Buf[Operand] = buf()
+    types.push(MPtr)
+    types.push(MRef)
+    values.push(TrapSiteAddress(trap_site(l, "", at)))
+    values.push(reason)
+    if !l.library
+        types.push(MPtr)
+        values.push(NullAddress)
+    val entry = if l.library then "avin_rt_caller_trap_message" else "avin_rt_requirement_trap"
+    l.insts.push(Call(None, Runtime(entry, l.signatures.plain(types, None)), values))
+
+// A loop's variant, at the head of a pass: each part is measured and never negative, and together they
+// are smaller than at the pass before, whose parts the `last` locals hold.
+private check_loop_variant(l: *Lowering, m: TMeasure)
+    val long_type: &Type = Int(64)
+    if !l.library then l.clause = "variant " + m.text
+    for k in 0..<m.parts.len()
+        bind_local(l, m.now[k], lower_expr(l, m.parts[k]))
+        val now = TExpr(m.parts[k].span, long_type, Local(m.now[k]))
+        val zero = TExpr(m.span, long_type, IntConst("0"))
+        val failing = new_block(l)
+        val next = new_block(l)
+        finish_into(l, Branch(lower_expr(l, link_of(m.span, zero, LessEqual, now)).unwrap(), next, failing), failing)
+        failure_call(l, "avin_rt_begin_failure", MRef, string_constant(l, s"variant failed: `${m.texts[k]}`"), None)
+        failure_call(l, "avin_rt_show_int", MRef, string_constant(l, " is "), Some((MInt(64), lower_expr(l, now).unwrap())))
+        stop_at_clause(l, m.parts[k].span, NullAddress)
+        finish_into(l, Unreachable, next)
+    l.clause = ""
+    // Built from the last part back: a part decides where those before it are equal.
+    var smaller: &TExpr = TExpr(m.span, Bool, BoolConst(false))
+    for j in 0..<m.parts.len()
+        val k = m.parts.len() - 1 - j
+        val now = TExpr(m.span, long_type, Local(m.now[k]))
+        val last = TExpr(m.span, long_type, Local(m.last[k]))
+        val later = TExpr(m.span, Bool, Logic(true, link_of(m.span, now, Equal, last), smaller))
+        smaller = if j == 0 then link_of(m.span, now, Less, last) else TExpr(m.span, Bool, Logic(false, link_of(m.span, now, Less, last), later))
+    val first = link_of(m.span, TExpr(m.span, long_type, Local(m.last[0])), Less, TExpr(m.span, long_type, IntConst("0")))
+    val failing = new_block(l)
+    val next = new_block(l)
+    finish_into(l, Branch(lower_expr(l, TExpr(m.span, Bool, Logic(false, first, smaller))).unwrap(), next, failing), failing)
+    failure_call(l, "avin_rt_begin_failure", MRef, string_constant(l, s"variant failed: `${m.text}`"), None)
+    for k in 0..<m.parts.len()
+        failure_call(l, "avin_rt_show_int", MRef, string_constant(l, if k == 0 then " was " else ", "), Some((MInt(64), lower_expr(l, TExpr(m.span, long_type, Local(m.last[k]))).unwrap())))
+    for k in 0..<m.parts.len()
+        failure_call(l, "avin_rt_show_int", MRef, string_constant(l, if k == 0 then " and is now " else ", "), Some((MInt(64), lower_expr(l, TExpr(m.span, long_type, Local(m.now[k]))).unwrap())))
+    stop_at_clause(l, m.span, NullAddress)
+    finish_into(l, Unreachable, next)
+    for k in 0..<m.parts.len()
+        lower_expr(l, TExpr(m.span, Unit, Store(m.last[k], TExpr(m.span, long_type, Local(m.now[k])), false)))
+
+private link_of(at: Span, left: &TExpr, op: CompareOp, right: &TExpr) -> &TExpr
+    var operands: Buf[&TExpr] = buf()
+    operands.push(left)
+    operands.push(right)
+    var ops: Buf[CompareOp] = buf()
+    ops.push(op)
+    var methods: Buf[Option[LinkMethod]] = buf()
+    methods.push(None)
+    TExpr(at, Bool, Compare(operands, ops, methods))
+
+private lower_while(l: *Lowering, e: &TExpr, label: usize, condition: &TExpr, body: &TExpr, otherwise: Option[&TExpr], contract: TLoopContract) -> Option[Operand]
     val slot = new_slot(l, e.ty)
+    // Below zero, which no measure is: the first pass has none before it.
+    if contract.variant is Some(m)
+        for x in m.last do lower_expr(l, TExpr(m.span, Unit, Let(x, TExpr(m.span, Int(64), IntConst("-1")))))
     val head = new_block(l)
     val exit = new_block(l)
     finish_into(l, Jump(head), head)
+    check_loop_invariants(l, contract)
     l.refuted = false
     val c = lower_expr(l, condition)?
     val decided = l.refuted
@@ -10284,6 +10397,7 @@ private lower_while(l: *Lowering, e: &TExpr, label: usize, condition: &TExpr, bo
     val body_block = new_block(l)
     val else_block = if otherwise is Some(_) then new_block(l) else exit
     finish_into(l, Branch(c, body_block, else_block), body_block)
+    if contract.variant is Some(m) then check_loop_variant(l, m)
     l.loops.push(LoopTarget(label, head, exit, slot, l.defers.len()))
     lower_expr(l, body)
     l.dead = false
