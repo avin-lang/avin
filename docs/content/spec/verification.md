@@ -49,13 +49,13 @@ search.avin:15:16: cannot prove that `lo + hi` stays within int
 A run with an array that long traps there, as every overflow in Avin does; the proof finds it with no
 such array and no test that builds one.
 
-[Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else, a
+[Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else. A
 loop's [`invariant` and `variant`](#loops) and a [recursive function's `variant`](#recursion) are
-checked when the program runs, as every contract is, and
-`avin prove` proves [functions over integers and `bool`](#what-avin-prove-covers), without quantifiers
-or loops so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and `avin prove`
-reports a declaration that has or relies on one as not supported. The other forms on this page are the
-design of what the compiler will accept, and do not run until it does.
+checked when the program runs, as every contract is. `avin prove` proves
+[functions over integers, `bool`, tuples, data types and `Vector`](#what-avin-prove-covers), without
+loops or variants so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and
+`avin prove` reports a declaration that has or relies on one as not supported. The other forms on this
+page are the design of what the compiler will accept, and do not run until it does.
 
 ## One meaning, checked or proved
 
@@ -663,11 +663,16 @@ never: not proved: its `require` clauses cannot all hold, so nothing was shown o
 A function is proved when its parameters, its result and everything in its body are among these:
 
 - `int`, `long`, `bool` and `unit`, and ranged types over `int` and `long`;
-- `val` and `var` locals, assignment, `if`, `match` on those types, clausal definitions, early
+- tuples, `Option`, and the program's own `data` types (see below);
+- `Vector` of any type covered;
+- `val` and `var` locals, assignment, `if`, `match` and `is` on those types, clausal definitions, early
   `return`, `assert` and `fail`;
 - the integer, comparison and logical operators, the wrapping, saturating and bitwise ones included,
   and the conversions between `int` and `long`;
 - `require` and `ensure`, with `result` and `old`;
+- `implies`, and `for all` and `for some` over ranges, stepped ones included, and over the elements of a
+  `Vector` or an `Option`, in clauses and in running code;
+- the members of `Vector`, `Option` and ranges listed below;
 - calls of functions, by their contracts. A function that calls itself is proved by its own contract,
   which shows what holds if the call returns; the report then adds that termination is not proved.
 
@@ -692,6 +697,43 @@ main()
 half: proved, 7 conditions
 ```
 
+**A data type** is covered when it is no more than its parts: each of them is of a type covered, and the
+type has no `invariant`, no `Eq` or `Hash` of its own and no variant that fixes its type arguments. It
+may hold itself directly, as a chain does, but not inside a `Vector` or another type.
+
+**These members** may stand in running code and in clauses:
+
+| On | Members |
+|---|---|
+| `Vector` | `length`, `size`, indexing, `==`, literals, `isEmpty`, `nonEmpty`, `head`, `last`, `contains`, `forall`, `exists`, `map`, `filter`, `distinct`, `take`, `drop`, `slice`, `updated`, `:+`, `++`; `indices` as the domain of a quantifier; `sum` of `int` or `long` |
+| `Option` | `isDefined`, `isEmpty`, `nonEmpty`, `get`, `getOrElse`, `contains`, `forall`, `exists`, `==` |
+| a range written in place | `forall`, `exists`, `by` |
+
+The function given to `forall`, `exists`, `map` or `filter` is written in place, and its body is a
+contract expression. A call of another function of the program in a clause is not covered, nor is a range
+or a function kept in a name.
+
+```avin run
+// The first of `xs` above `limit`, and how many there are.
+above(xs: Vector[int], limit: int) -> (Option[int], int)
+  ensure result.0.forall(x -> x > limit and xs.contains(x))
+  ensure result.1 <= xs.length
+  val found = xs.filter(x -> x > limit)
+  if found.isEmpty then (None, 0) else (Some(found.head), found.length)
+
+main()
+  println(above([3, 8, 9], 5))
+```
+
+```text output
+(Some(8), 2)
+```
+
+An index, a slice, the `head` or `last` of a vector, the `get` of an option and the step of a range are
+conditions, and so is every partial total of a `sum`, which traps where one leaves the type. What a
+quantifier or a function written in place does must be shown not to trap **for every element**, even for
+one that a run stopping sooner would not reach.
+
 Any other construct makes the function **not supported**. The report names the first one and its
 place, the function counts as not proved, and the others are proved as usual:
 
@@ -700,7 +742,9 @@ total: not supported: a loop, at sum.avin:3:3
 ```
 
 The contract of a function that is not supported or not proved may still be used by its callers, as
-an assumption that their lines show: `assuming the contract of `total`, which is not supported`.
+an assumption that their lines show: `assuming the contract of `total`, which is not supported`. A line
+also names the contracts that the functions it calls rest on in their turn: `assuming the contract of
+`total`, which a function it calls rests on and which is not supported`.
 
 ### Finding Why3
 
@@ -773,7 +817,7 @@ methods they call.
 | a data type, `Option`, `Result`, a union | an algebraic type; a data invariant is the type's invariant |
 | a ranged or predicate type | its base, with the rule as a condition at every entry and a fact at every read |
 | a distinct type | a new abstract type with its conversion to and from the base |
-| `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets |
+| `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets; an integer inside one, or inside a data type, is an `int` known to lie within its type |
 | a class, `Array`, `Buffer`, a mutable collection | a reference into a heap: one map per field from references to values, so two names may be one object and a write through one is seen through the other |
 | a pure function | a `function` or `predicate` with its definition, or with its contract where its body is not seen |
 | another function | a `let` function with its contract; with its frame as `writes` on the heap maps it may change |
@@ -799,7 +843,11 @@ A proof rests on what it is not asked to prove, and Avin keeps that list short a
   given at every call and lists the declaration as trusted in its report. Its own checks stay.
 - **The core library's pure members** are given to Why3 by a hand-written theory that says what
   `length`, indexing and the rest mean; its correctness is the library's, tested as every claim of
-  this specification is.
+  this specification is. Most members are defined over sequences. `distinct` and `filter` are given by
+  their properties, each of which is proved of a function defined as the library defines it, so the
+  theory cannot contradict itself. A module that uses no vector is not given it.
+- **A vector has at most 2147483647 elements**, since its `length` is an `int`. An operation that would
+  make a longer one does not answer, as one does not where memory is used up, and a proof shows neither.
 
 ## Threads
 

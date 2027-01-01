@@ -17231,6 +17231,32 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   proved and a trusted binding are noted and leave the exit status alone.**
   WHY: a model from a prover that gave up may satisfy the condition; partial correctness and the
   trust in bindings are what the design says a proof rests on. ALTERNATIVES: show every model.
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a value made of others is a term of logic in running code and in clauses alike, its integers
+  mathematical ones known to lie within their types; each instance of a tuple or data type is an
+  algebraic type of its own.**
+  WHY: one meaning for both, and `Some(a + 1)` can be said in a clause. ALTERNATIVES: machine integers
+  inside values (a clause could not build one).
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **what a quantifier, or the function given to `forall`, `exists`, `map` or `filter`, does must be shown
+  not to trap for every element of the domain.**
+  WHY: a clause's meaning does not hang on where a run stops. ALTERNATIVES: only for the elements before
+  the one that decides (`for all i in 0..n: i < n and xs(i) > 0` would then need less, and each condition
+  would carry a second quantifier).
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#trust)):
+  **that a vector would pass 2147483647 elements is no condition; it is left unshown, as running out of
+  memory is.**
+  WHY: nearly every function that builds a vector would need a clause about its length. ALTERNATIVES: a
+  condition at each `:+`, `++` and `map`. Review with the user: a length that overflows is a trap a
+  proof does not rule out.
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a data type with an `invariant`, or with an `Eq` or `Hash` of its own, is not covered.**
+  WHY: its equality is not that of its parts, and its invariant is a condition at every value made.
+  ALTERNATIVES: cover the type and refuse only `==` (`contains` and `distinct` use it unseen).
+- Proposed 2027-01-01 (branch `prove-data`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a proved function's line names every contract not proved that its proof rests on, through the
+  functions it calls too.**
+  WHY: "proved" with no remark must mean that nothing under it is open. ALTERNATIVES: direct calls only.
 - Proposed 2026-12-19 (branch `verification-design`; [verification](/spec/verification/#finding-why3)):
   **Why3 (1.7 or later) is a separate program found through `--why3`, `AVIN_WHY3`, then `PATH`; its
   provers are Why3's configured ones, tried CVC5, Z3, Alt-Ergo; nothing of Why3 is linked or shipped;

@@ -1,0 +1,253 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+
+// The types of values made of other values, as `avin prove` gives them to Why3: tuples, `Option`, the
+// program's own `data` types, and `Vector`.
+//
+// Such a value is the same in running code and in a clause: a term of logic, in which an integer is the
+// mathematical integer it stands for, a `bool` a `bool`, and a vector a finite sequence. Every instance
+// of a tuple or a data type is an algebraic type of its own (`type_texts`), with, for each variant, a
+// predicate telling whether a value is of it and a function for each part. A part asked of a value of
+// another variant is `unknown`: a value, of which nothing is said.
+//
+// A data type is covered where it is **plain**: it has no `invariant`, no `equals` or `hash` of its own,
+// no refined variant, and only parts of covered types; it may hold itself, directly, in some of its
+// variants. So two values are equal where their terms are.
+
+/** A type of values in logic: its WhyML, and the word names made from it are given. */
+struct LogicType
+    id: string
+    text: string
+
+/** A type's declaration in WhyML, with its predicates and functions. */
+struct WhyType
+    id: string
+    text: string
+
+/** How many data types deep a type's parts are read. */
+private const DeepestType: usize = 8
+
+/** The type of logic the values of `t` are kept in, or `None` where they are not covered. `within` are
+ * the types whose parts are being read. */
+logic_type(program: TProgram, t: &Type, within: Buf[string]) -> Option[LogicType] = *solved(program, t) match
+    Int(bits) -> if bits == 32 || bits == 64 then Some(LogicType("int", "int")) else None
+    Bool -> Some(LogicType("bool", "bool"))
+    Unit -> Some(LogicType("unit", "unit"))
+    Opaque(id, _, _, repr) -> if ranged_only(program, id) then logic_type(program, repr, within) else None
+    Tuple(items) ->
+        var id = s"tuple${items.len()}"
+        for x in items
+            id = id + "_" + logic_type(program, x, within)?.id
+        Some(LogicType(id, id))
+    Class(k, _, args) ->
+        if !is_vector_class(program, k) then return None
+        val element = logic_type(program, args[0], within)?
+        Some(LogicType("seq_" + element.id, s"(Seq.seq ${element.text})"))
+    Data(d, _, args) ->
+        // The core library's types mean what its theory says of them, and only `Option` has one here.
+        if program.data[d].module_name == "avin" && program.data[d].name != "Option" then return None
+        val id = data_word(program, d, args, within)?
+        // A type that is reached again other than as a part of its own would need declaring with it.
+        for outer in within
+            if outer == id then return None
+        if within.len() >= DeepestType || !plain_data(program, d) then return None
+        var inside: Buf[string] = buf()
+        for outer in within
+            inside.push(outer)
+        inside.push(id)
+        var ends = false
+        for fields in shapes(program, t)
+            var holds_itself = false
+            for f in fields
+                if is_itself(program, f, d, id, within) then holds_itself = true
+                elif logic_type(program, f, inside) is None then return None
+            if !holds_itself then ends = true
+        if ends then Some(LogicType(id, id)) else None
+    _ -> None
+
+// The word for data type `d` at `args`: its number says how many words of arguments follow.
+private data_word(program: TProgram, d: usize, args: Buf[&Type], within: Buf[string]) -> Option[string]
+    var id = s"d${d}_${why_word(program.data[d].name)}"
+    for a in args
+        id = id + "_" + logic_type(program, a, within)?.id
+    Some(id)
+
+private is_itself(program: TProgram, t: &Type, d: usize, id: string, within: Buf[string]) -> bool = *solved(program, t) match
+    Data(k, _, args) -> k == d && data_word(program, d, args, within).unwrap_or("") == id
+    _ -> false
+
+/** Whether class `k` is the core library's `Vector`, whose equality is the library's own. */
+is_vector_class(program: TProgram, k: usize) -> bool
+    if program.classes[k].module_name != "avin" || program.classes[k].name != "Vector" || program.classes[k].decl.object then return false
+    for i in program.instances
+        if *i.ty is Class(c, _, _) && c == k && has_own_equality(program, i.methods) then return false
+    true
+
+/** Whether the values of data type `d` are the trees they are written as, and nothing more. */
+private plain_data(program: TProgram, d: usize) -> bool
+    val data = program.data[d]
+    if data.variants.len() == 0 || data.decl.invariants.len() > 0 || has_own_equality(program, data.methods) then return false
+    for x in data.table
+        if x is Some(f) && is_equality(program, f) && program.functions[f].body is Some(_) then return false
+    for i in program.instances
+        if *i.ty is Data(k, _, _) && k == d && has_own_equality(program, i.methods) then return false
+    // A clause written `ghost` is no check, and is one more thing a proof would have to show.
+    for v in data.decl.variants
+        if v.invariants.len() > 0 then return false
+    for v in data.variants
+        if v.result is Some(_) || v.params.len() != data.decl.type_params.len() then return false
+    true
+
+private has_own_equality(program: TProgram, methods: Buf[usize]) -> bool
+    for m in methods
+        if is_equality(program, m) then return true
+    false
+
+private is_equality(program: TProgram, f: usize) -> bool = member_name(program, f) == "equals" || member_name(program, f) == "hash"
+
+/** The name of the member `f`, without that of the type that declares it, which stands before it in a
+ * symbol's name. */
+member_name(program: TProgram, f: usize) -> string
+    val name = program.symbols[f].name
+    for i in 0..<name.bytes.len
+        if name.bytes[i] == u8('.') then return name[i + 1..]
+    name
+
+/** The types of the parts of each variant of `t`, a tuple having one variant. */
+shapes(program: TProgram, t: &Type) -> Buf[Buf[&Type]]
+    var out: Buf[Buf[&Type]] = buf()
+    *solved(program, t) match
+        Tuple(items) -> out.push(items)
+        Data(d, _, args) ->
+            for v in 0..<program.data[d].variants.len()
+                out.push(variant_fields(program.data[d], d, v, args))
+        _ -> ()
+    out
+
+// The word names made of the covered type `t` are given.
+private word_of(program: TProgram, t: &Type) -> string = logic_type(program, t, buf()) match
+    Some(l) -> l.id
+    None -> ""
+
+private text_of(program: TProgram, t: &Type) -> string = logic_type(program, t, buf()) match
+    Some(l) -> l.text
+    None -> "unit"
+
+/** The value of type `t` made by variant `v` of `parts`. */
+made(program: TProgram, t: &Type, v: usize, parts: Buf[string]) -> string
+    var out = s"V${v}_${word_of(program, t)}"
+    for p in parts
+        out = out + " " + p
+    if parts.len() == 0 then out else s"($out)"
+
+/** Whether `term`, of type `t`, is of variant `v`. */
+made_by(program: TProgram, t: &Type, v: usize, term: string) -> string =
+    if shapes(program, t).len() == 1 then "true" else s"(is${v}_${word_of(program, t)} $term)"
+
+/** Part `i` of `term`, of type `t` and variant `v`. */
+part_of(program: TProgram, t: &Type, v: usize, i: usize, term: string) -> string = s"(part${v}_${i}_${word_of(program, t)} $term)"
+
+/** The position of the variant `name` of data type `t`. */
+variant_named(program: TProgram, t: &Type, name: string) -> usize
+    if *solved(program, t) is Data(d, _, _)
+        for v in 0..<program.data[d].variants.len()
+            if program.data[d].variants[v].name == name then return v
+    0
+
+/** Adds to `out` the declarations `t` needs, each after those it names. */
+type_texts(program: TProgram, t: &Type, out: *Buf[WhyType])
+    if *solved(program, t) is Class(_, _, args)
+        type_texts(program, args[0], out)
+        return
+    val variants = shapes(program, t)
+    if variants.len() == 0 then return
+    val id = word_of(program, t)
+    if id == "" || declares(*out, id) then return
+    for fields in variants
+        for f in fields
+            if word_of(program, f) != id then type_texts(program, f, out)
+    var made_of = ""
+    var tools = ""
+    for v in 0..<variants.len()
+        val fields = variants[v]
+        val rest = if variants.len() == 1 then "" else " | _ -> unknown"
+        made_of = made_of + (if v == 0 then " " else " | ") + s"V${v}_$id"
+        var any = ""
+        for i in 0..<fields.len()
+            val text = text_of(program, fields[i])
+            made_of = made_of + " " + text
+            any = any + " _"
+            var taken = ""
+            for k in 0..<fields.len()
+                taken = taken + (if k == i then " a" else " _")
+            tools = tools + s"  function part${v}_${i}_$id (x: $id) : $text = match x with V${v}_$id$taken -> a$rest end\n"
+        if variants.len() > 1 then tools = tools + s"  predicate is${v}_$id (x: $id) = match x with V${v}_$id$any -> true | _ -> false end\n"
+    out.push(WhyType(id, s"  type $id =$made_of\n$tools"))
+
+private declares(types: Buf[WhyType], id: string) -> bool
+    for t in types
+        if t.id == id then return true
+    false
+
+/** Adds to `out` the declarations of `types` it lacks. */
+add_types(out: *Buf[WhyType], types: Buf[WhyType])
+    for t in types
+        if !declares(*out, t.id) then out.push(t)
+
+/** What is known of every value of type `t`, said of the logical term `term`; "" where nothing is: an
+ * integer lies within its type, and a vector's length within `int`. Of a data type that holds itself it
+ * says nothing of the values inside. */
+known_of_value(program: TProgram, t: &Type, term: string, depth: int) -> string = *solved(program, t) match
+    Int(bits) -> s"${integer(min_digits(bits))} <= $term <= ${integer(max_digits(bits))}"
+    Opaque(id, _, _, _) ->
+        val i = program.narrow_rules[id].interval.unwrap()
+        s"${integer(i.low.to_string())} <= $term <= ${integer(i.high.to_string())}"
+    Class(_, _, args) ->
+        val k = s"k$depth"
+        val each = known_of_value(program, args[0], s"(Seq.get $term $k)", depth + 1)
+        val elements = if each == "" then "" else s" /\\ (forall $k: int. 0 <= $k < Seq.length $term -> ($each))"
+        s"Seq.length $term <= $MostElements$elements"
+    Tuple(_) -> known_of_parts(program, t, term, depth)
+    Data(_, _, _) -> known_of_parts(program, t, term, depth)
+    _ -> ""
+
+private known_of_parts(program: TProgram, t: &Type, term: string, depth: int) -> string
+    val id = word_of(program, t)
+    var out = ""
+    val variants = shapes(program, t)
+    for v in 0..<variants.len()
+        var parts = ""
+        for i in 0..<variants[v].len()
+            if word_of(program, variants[v][i]) == id then continue
+            val said = known_of_value(program, variants[v][i], part_of(program, t, v, i, term), depth)
+            if said != "" then parts = parts + (if parts == "" then "" else " /\\ ") + s"($said)"
+        if parts == "" then continue
+        val whole = if variants.len() == 1 then parts else s"(${made_by(program, t, v, term)} -> ($parts))"
+        out = out + (if out == "" then "" else " /\\ ") + whole
+    out
+
+/** That two terms of type `t` are equal. Sequences are compared element by element, which is how a
+ * prover shows them equal. */
+equal_terms(program: TProgram, t: &Type, a: string, b: string) -> string = *solved(program, t) match
+    Class(_, _, _) -> s"(Seq.(==) $a $b)"
+    _ ->
+        if !holds_vector(program, t) then return s"($a = $b)"
+        val id = word_of(program, t)
+        val variants = shapes(program, t)
+        var out = ""
+        for v in 0..<variants.len()
+            var same = if variants.len() == 1 then "true" else s"${made_by(program, t, v, a)} /\\ ${made_by(program, t, v, b)}"
+            for i in 0..<variants[v].len()
+                val (x, y) = (part_of(program, t, v, i, a), part_of(program, t, v, i, b))
+                same = same + " /\\ " + (if word_of(program, variants[v][i]) == id then s"($x = $y)" else equal_terms(program, variants[v][i], x, y))
+            out = out + (if v == 0 then "" else " \\/ ") + s"($same)"
+        s"($out)"
+
+private holds_vector(program: TProgram, t: &Type) -> bool
+    val id = word_of(program, t)
+    for fields in shapes(program, t)
+        for f in fields
+            if word_of(program, f) == id then continue
+            if *solved(program, f) is Class(_, _, _) || holds_vector(program, f) then return true
+    false
