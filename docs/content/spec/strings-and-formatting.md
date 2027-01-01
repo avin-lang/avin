@@ -266,6 +266,9 @@ val suffix = "s"
 "$$suffix"         // no warning: `$$` is stepped over as an `s` literal steps over it
 ```
 
+A literal with a quotation mark in it, `"[ -L \"$p\" ]"`, is not warned of whatever is in scope: such
+text is nearly always a shell's or another language's own, where `$p` is that language's variable.
+
 A hole naming something not in scope is text meant as written: a shell command, a regular
 expression's `$` and its replacement's `${name}`, a password hash's `$argon2i$`. A string written as a `match` pattern
 or a clause's parameter is matched as written and cannot interpolate, so it is not warned of; a
