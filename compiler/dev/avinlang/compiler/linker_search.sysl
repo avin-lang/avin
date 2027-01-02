@@ -1,7 +1,7 @@
 module dev.avinlang.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{entries, exists, make_temp_dir, remove_dir_all}
+import sysl.fs.{entries, exists, is_dir, make_temp_dir, remove_dir_all}
 import sysl.process.capture
 import sysl.text.str_builder
 
@@ -145,15 +145,26 @@ linker_finds(search: *LinkerSearch, name: string) -> Result[LinkerFinds, string]
         if exists(d + "/lib" + name + ".a") then return Ok(AnArchive(d + "/lib" + name + ".a"))
     Ok(NoArchive(shared_library_in(dirs, name)))
 
-/** The error for `-l<name>` of `library`, which `source` names, linked statically where the linker of
- * `search` finds no archive of it; `shared` is the shared library it would take. It says what to
- * install, or, where the library's development files are there without an archive, what else to do. */
-no_archive_error(search: *LinkerSearch, library: CLibrary, name: string, source: string, shared: Option[string]) -> Result[string, string]
-    val start = s"error: the C library ${library_owner(library)} is linked statically (${library.linked_why}), but `-l$name`, which $source names, has no static archive: "
-    shared match
-        Some(file) -> return Ok(start + s"`$file` has no `lib$name.a` beside it; install its archive, or link `${library.label}` dynamically\n")
-        None -> ()
-    Ok(start + s"no `lib$name.a` is in the directories the linker searches (${quoted_list(library_directories(search)?)}); install the package that holds it, on Debian and Ubuntu with `sudo apt install ${debian_package(name)}`\n")
+/** The error for `-l<name>` of `library`, which `source` names, linked statically where the linker
+ * would take the shared library `file` for it, with no archive anywhere it looks. */
+no_archive_error(library: CLibrary, name: string, source: string, file: string) -> string = s"error: the C library ${library_owner(library)} is linked statically (${library.linked_why}), but `-l$name`, which $source names, has no static archive: `$file` has no `lib$name.a` beside it; install its archive, or link `${library.label}` dynamically\n"
+
+/** The error for the libraries `names` of `library`, which `source` names, linked statically where the
+ * linker of `search` finds nothing of them: all at once, with what to install. */
+not_installed_error(search: *LinkerSearch, library: CLibrary, names: Buf[string], source: string) -> Result[string, string]
+    var flags: Buf[string] = buf()
+    var archives: Buf[string] = buf()
+    var packages = ""
+    for n in names
+        flags.push("-l" + n)
+        archives.push("lib" + n + ".a")
+        val package = debian_package(n)
+        if !(packages + " ").contains(" " + package + " ") then packages = packages + " " + package
+    var there: Buf[string] = buf()
+    for d in library_directories(search)?
+        if is_dir(d) then there.push(d)
+    val (has, holds) = if names.len() == 1 then ("has", "the package that holds it") else ("have", "the packages that hold them")
+    Ok(s"error: the C library ${library_owner(library)} is linked statically (${library.linked_why}), but ${quoted_list(flags)}, which $source names, $has no static archive: no ${quoted_list(archives)} in the directories the linker searches (${quoted_list(there)}); install $holds, on Debian and Ubuntu with `sudo apt install$packages`\n")
 
 /** `names`, each between backquotes, with commas between them. */
 quoted_list(names: Buf[string]) -> string
@@ -169,6 +180,7 @@ debian_package(name: string) -> string = name match
     "crypto" -> "libssl-dev"
     "ssh2" -> "libssh2-1-dev"
     "uv" -> "libuv1-dev"
+    "gcrypt" -> "libgcrypt20-dev"
     "stdc++" -> "g++"
     _ -> "lib" + name + "-dev"
 

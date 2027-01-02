@@ -299,7 +299,7 @@ dependencies {
   error: the C library `libssh2` of package `ssh` is linked statically (`static-c-libraries = true`), but `-lcrypto`, which `pkg-config --static --libs libssh2` names, has no static archive: `/opt/homebrew/opt/openssl@4/lib/libcrypto.dylib` has no `libcrypto.a` beside it
   ```
 
-  A name found nowhere on Linux is an error naming the package to install. Debian's OpenSSL is linked
+  Names found nowhere on Linux are one error, with the packages to install. Debian's OpenSSL is linked
   with zstd, whose archive is a package of its own:
 
   ```text
