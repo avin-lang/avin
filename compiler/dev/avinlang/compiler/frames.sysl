@@ -95,6 +95,8 @@ private struct FrameTable
     library: Map[usize, Option[Known]] = map()
     /** Whether an operator of one of the program's types is known to change something. */
     harmful: Option[bool] = None
+    /** Whether a binding of the program's may keep what it is given (`has_keeping_binding`). */
+    keeping: Option[bool] = None
     /** The operators of the program's types, once they are asked for. */
     operators: Option[Buf[usize]] = None
     /** The names of the methods that the traits of collections declare, once they are asked for. */
@@ -548,27 +550,36 @@ private puts(t: *FrameTable, m: *Trace, n: usize, step: Option[usize]) -> Buf[us
         Some(s) -> m.stored_at.get(pair(at, s)).unwrap_or(buf())
         None -> m.stored_in.get(at).unwrap_or(buf())
 
-private may_be(t: *FrameTable, s: Stored, n: usize) -> bool = if is_site(t, n) then s.node == n else !is_site(t, s.node) && ((s.node == ModuleRoot) == (n == ModuleRoot)) && ((s.node == AroundRoot) == (n == AroundRoot))
+/** Whether what was put into the object at `s.node` may be found in the one at `n`: new objects are told apart
+ * by where they were made, and others by their types. */
+private may_be(c: *Checker, t: *FrameTable, m: *Trace, s: Stored, n: usize) -> bool
+    if is_site(t, n) then return s.node == n
+    if is_site(t, s.node) || (s.node == ModuleRoot) != (n == ModuleRoot) || (s.node == AroundRoot) != (n == AroundRoot) then return false
+    if s.node == n then return true
+    if type_at(c, t, m, n) is Some(own) then return may_have_type(c, t, m, s.node, own)
+    type_at(c, t, m, s.node) match
+        Some(own) -> may_have_type(c, t, m, n, own)
+        None -> true
 
 /** What `step` of the objects `objects` may be. */
-private read(t: *FrameTable, m: *Trace, objects: Buf[usize], step: usize) -> Buf[usize]
+private read(c: *Checker, t: *FrameTable, m: *Trace, objects: Buf[usize], step: usize) -> Buf[usize]
     var out: Buf[usize] = buf()
     for n in objects
         if n == Unknown then return one(Unknown)
         if !is_site(t, n) then _ = add_all(&out, one(onward(t, n, step)))
         for i in puts(t, m, n, if step == AnyStep then None else Some(step))
-            if may_be(t, m.known.stores[i], n) then _ = add_all(&out, m.known.stores[i].values)
+            if may_be(c, t, m, m.known.stores[i], n) then _ = add_all(&out, m.known.stores[i].values)
         if step != AnyStep
             for i in puts(t, m, n, Some(AnyStep))
-                if may_be(t, m.known.stores[i], n) then _ = add_all(&out, m.known.stores[i].values)
+                if may_be(c, t, m, m.known.stores[i], n) then _ = add_all(&out, m.known.stores[i].values)
             if n != AroundRoot && t.steps[step].held && step != AnyHeld
                 for i in puts(t, m, n, Some(AnyHeld))
-                    if may_be(t, m.known.stores[i], n) then _ = add_all(&out, m.known.stores[i].values)
+                    if may_be(c, t, m, m.known.stores[i], n) then _ = add_all(&out, m.known.stores[i].values)
     out
 
 /** The objects `objects` and their parts, and with `held` what they hold too: a path stands for its own
  * parts, so only what the body put there is added to it. */
-private reached(t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> Buf[usize]
+private reached(c: *Checker, t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> Buf[usize]
     var out: Buf[usize] = buf()
     _ = add_all(&out, objects)
     var i = 0usize
@@ -578,14 +589,14 @@ private reached(t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> B
         if n == Unknown then return one(Unknown)
         for k in puts(t, m, n, None)
             val s = m.known.stores[k]
-            if may_be(t, s, n) && (held || s.step == AnyStep || !t.steps[s.step].held) then _ = add_all(&out, s.values)
+            if may_be(c, t, m, s, n) && (held || s.step == AnyStep || !t.steps[s.step].held) then _ = add_all(&out, s.values)
     if out.len() > 0 && out[0] == Unknown then return one(Unknown)
     out
 
 /** Everything there is from `objects`, themselves included, by the parts alone or also by what is held. */
-private all_from(t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> Buf[usize]
+private all_from(c: *Checker, t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> Buf[usize]
     var out: Buf[usize] = buf()
-    for n in reached(t, m, objects, held)
+    for n in reached(c, t, m, objects, held)
         _ = add_all(&out, one(n))
         if n == Unknown || is_site(t, n) then continue
         if is_tail(t, n)
@@ -595,34 +606,34 @@ private all_from(t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> 
 
 /** What `objects` and their parts hold for others, and all there is from that. A new object is among it: where
  * a collection holds pairs of what it was given, only that it holds what is in them is known. */
-private held_in(t: *FrameTable, m: *Trace, objects: Buf[usize]) -> Buf[usize]
+private held_in(c: *Checker, t: *FrameTable, m: *Trace, objects: Buf[usize]) -> Buf[usize]
     var out: Buf[usize] = buf()
     var inside: Buf[usize] = buf()
-    for n in reached(t, m, objects, false)
+    for n in reached(c, t, m, objects, false)
         if n == Unknown then return one(Unknown)
         if is_site(t, n) then _ = add_all(&out, one(n))
         elif is_tail(t, n) then _ = add_all(&out, one(node(t, t.nodes[n].parent, Everything)))
         else _ = add_all(&out, one(node(t, n, Everything)))
         for k in puts(t, m, n, None)
             val s = m.known.stores[k]
-            if may_be(t, s, n) && (s.step == AnyStep || t.steps[s.step].held) then _ = add_all(&inside, s.values)
-    _ = add_all(&out, all_from(t, m, inside, true))
+            if may_be(c, t, m, s, n) && (s.step == AnyStep || t.steps[s.step].held) then _ = add_all(&inside, s.values)
+    _ = add_all(&out, all_from(c, t, m, inside, true))
     if out.len() > 0 && out[0] == Unknown then one(Unknown) else out
 
 /** The place `n` of a callee's among the objects of the function calling it. */
-private at_caller(t: *FrameTable, m: *Trace, n: usize, args: Buf[Buf[usize]], site: usize) -> Buf[usize]
+private at_caller(c: *Checker, t: *FrameTable, m: *Trace, n: usize, args: Buf[Buf[usize]], site: usize) -> Buf[usize]
     if n == Unknown then return one(Unknown)
     if n == Fresh then return one(site)
     if is_root(n) then return one(n)
     val p = t.nodes[n]
     if p.parent == ParamRoot then return if p.step < args.len() then args[p.step] else one(Unknown)
-    if p.parent == AroundRoot then return read(t, m, one(AroundRoot), p.step)
-    val before = at_caller(t, m, p.parent, args, site)
-    if p.step == Everything then held_in(t, m, before) elif p.step == Parts then all_from(t, m, before, false) else read(t, m, before, p.step)
+    if p.parent == AroundRoot then return read(c, t, m, one(AroundRoot), p.step)
+    val before = at_caller(c, t, m, p.parent, args, site)
+    if p.step == Everything then held_in(c, t, m, before) elif p.step == Parts then all_from(c, t, m, before, false) else read(c, t, m, before, p.step)
 
-private all_at_caller(t: *FrameTable, m: *Trace, ns: Buf[usize], args: Buf[Buf[usize]], site: usize) -> Buf[usize]
+private all_at_caller(c: *Checker, t: *FrameTable, m: *Trace, ns: Buf[usize], args: Buf[Buf[usize]], site: usize) -> Buf[usize]
     var out: Buf[usize] = buf()
-    for n in ns do _ = add_all(&out, at_caller(t, m, n, args, site))
+    for n in ns do _ = add_all(&out, at_caller(c, t, m, n, args, site))
     out
 
 /** The body's sites are the callee's new objects to whoever calls it. */
@@ -828,7 +839,7 @@ private changes_anything(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, call
     note_write(c, t, m, e, Written(Unknown, Whole), callee)
 
 private changes_whole(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, objects: Buf[usize], callee: string)
-    for n in reached(t, m, objects, false) do note_write(c, t, m, e, Written(n, Whole), callee)
+    for n in reached(c, t, m, objects, false) do note_write(c, t, m, e, Written(n, Whole), callee)
 
 // ---- clauses ----
 
@@ -945,17 +956,35 @@ private object_frame(c: *Checker, t: *FrameTable, f: usize) -> Option[Known]
     k.stores.push(Stored(atomic, AnyHeld, one(param_node(t, c.symbols[f].params.len() - 1))))
     Some(k)
 
-/** Whether `f` is the core library's and its code is not Avin's: the system's, or the compiler's own where
- * that is known to do what the types of its parameters say. */
-private is_outside_code(c: *Checker, f: usize) -> bool
+/** Whether the code of `f` is not Avin's: bound to the system's, or the compiler's own where that is known to
+ * do what the types of its parameters say. */
+private is_outside_code(c: *Checker, t: *FrameTable, f: usize) -> bool
     val s = c.symbols[f]
-    if !is_library(s.module_name) || c.bodies[f] is Some(_) || c.frames.get(f) is Some(_) then return false
-    if s.intrinsic is Some(name) then return is_told_by_types(name)
-    for a in s.decl.annotations
-        if a.name == "sysl" then return true
+    if c.bodies[f] is Some(_) || c.frames.get(f) is Some(_) then return false
+    if s.intrinsic is Some(name) then return is_library(s.module_name) && is_told_by_types(name)
+    if !is_library(s.module_name) then return is_bound(c, f) && !has_keeping_binding(c, t)
+    if is_bound(c, f) then return true
     s.owner_class match
         Some(k) -> handle_target(c.classes[k].decl) is Some(_)
         None -> true
+
+private is_bound(c: *Checker, f: usize) -> bool
+    for a in c.symbols[f].decl.annotations
+        if a.name == "sysl" || a.name == "c" then return true
+    false
+
+/** Whether the program or a package binds a function that is given a function value or memory of C's, either
+ * of which the code bound may keep and use when another is called. */
+private has_keeping_binding(c: *Checker, t: *FrameTable) -> bool
+    if t.keeping is Some(known) then return known
+    var found = false
+    for g in 0..<c.symbols.len()
+        if c.bodies[g] is Some(_) || is_library(c.symbols[g].module_name) || !is_bound(c, g) then continue
+        for p in c.symbols[g].params
+            if is_function_type(c, p) then found = true
+            if *zonk(c, p) is Class(k, _, _) && c.classes[k].module_name == "avin.c" then found = true
+    t.keeping = Some(found)
+    found
 
 /** Whether it is written here what intrinsic `name` writes. */
 is_known_intrinsic(name: string) -> bool
@@ -986,7 +1015,7 @@ private unseen_frame(c: *Checker, t: *FrameTable, f: usize) -> Known
         if is_function_type(c, c.symbols[f].params[i])
             k.runs.push(i)
             k.unfed.push(i)
-    if is_outside_code(c, f)
+    if is_outside_code(c, t, f)
         k.result.push(Fresh)
         for i in 0..<c.symbols[f].params.len()
             if !can_be_written(c, c.symbols[f].params[i]) || is_function_type(c, c.symbols[f].params[i]) then continue
@@ -1118,13 +1147,13 @@ private frame_at_call(c: *Checker, t: *FrameTable, f: usize) -> Known
 
 private apply_known(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, k: Known, args: Buf[Buf[usize]], site: usize, callee: string) -> Buf[usize]
     for s in k.stores
-        val values = all_at_caller(t, m, s.values, args, site)
-        for n in at_caller(t, m, s.node, args, site) do put(t, m, n, s.step, values)
+        val values = all_at_caller(c, t, m, s.values, args, site)
+        for n in at_caller(c, t, m, s.node, args, site) do put(t, m, n, s.step, values)
     for w in k.writes
-        val objects = at_caller(t, m, w.node, args, site)
+        val objects = at_caller(c, t, m, w.node, args, site)
         if w.step == Whole then changes_whole(c, t, m, e, objects, callee)
         else for n in objects do note_write(c, t, m, e, Written(n, w.step), callee)
-    all_at_caller(t, m, k.result, args, site)
+    all_at_caller(c, t, m, k.result, args, site)
 
 private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, args: Buf[&TExpr], type_args: Buf[&Type], named: bool) -> Buf[usize]
     val site = new_object(t, m)
@@ -1145,12 +1174,12 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
         return m.results.get(f).unwrap_or(buf())
     if walks_collection(c, &m.base, f, args)
         val walk = quiet_object(t, m)
-        put(t, m, walk, AnyHeld, held_in(t, m, vs[0]))
+        put(t, m, walk, AnyHeld, held_in(c, t, m, vs[0]))
         return one(walk)
-    if is_walk_step(c, &m.base, f, args) then return held_in(t, m, vs[0])
+    if is_walk_step(c, &m.base, f, args) then return held_in(c, t, m, vs[0])
     val name = shown_function(c, f)
     if t.reading.len() > 0
-        if vs.len() == 1 && field_read_by(c, t, f) is Some(step) then return read(t, m, vs[0], step)
+        if vs.len() == 1 && field_read_by(c, t, f) is Some(step) then return read(c, t, m, vs[0], step)
         if vs.len() == 2 && t.assigning.get(f) is Some(step)
             for n in vs[0]
                 put(t, m, n, step, vs[1])
@@ -1164,14 +1193,14 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
             return buf()
         if name == "result" then return vs[0]
     val shared = part_between_threads(c, f, args)
-    if shared != NoPart then return shared_answer(c, t, m, e, f, args, vs, site, shared, name)
+    if shared != NoPart && !is_iterator_or_view(c, e.ty) then return shared_answer(c, t, m, e, f, args, vs, site, shared, name)
     val part = part_in_collections(c, t, m, f, args, vs)
     if part != NoPart && (part == Asks || is_own_reader(c, args[0].ty) || is_given_functions(c, f, args) || library_frame(c, t, f) is None) then return collection_answer(c, t, m, e, f, args, vs, site, part, name)
     if c.symbols[f].owner_class is Some(k) && !c.symbols[f].static_member then meet_guards(c, t, m, e, k)
     if named
         val k = frame_at_call(c, t, f)
         for b in k.bounds do meet_operator(c, t, m, e, b, type_args, name)
-        run_given(c, t, m, e, k, args, vs, site)
+        run_given(c, t, m, e, f, k, args, vs, site)
         return apply_known(c, t, m, e, k, vs, site, name)
     if clause_holder(c, f, 0) is None && !is_pure(c, f) && !is_writer_member(c, f)
         if operator_member(c, f, 0) is Some(base)
@@ -1190,7 +1219,7 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
         for g in candidates(c, t, f, args)
             val k = frame_at_call(c, t, g)
             for b in k.bounds do meet_operator(c, t, m, e, b, type_args, name)
-            run_given(c, t, m, e, k, args, vs, site)
+            run_given(c, t, m, e, g, k, args, vs, site)
             _ = add_all(&out, apply_known(c, t, m, e, k, vs, site, name))
         return out
     // The clause says what is written; where a value goes, and what the result is, is what the
@@ -1209,7 +1238,7 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
     for g in all
         if t.reading.get(g) is Some(step) && vs.len() == 1 && g != f
             any = true
-            _ = add_all(&out, read(t, m, vs[0], step))
+            _ = add_all(&out, read(c, t, m, vs[0], step))
             continue
         if c.bodies[g] is None then continue
         any = true
@@ -1243,8 +1272,8 @@ private part_between_threads(c: *Checker, f: usize, args: Buf[&TExpr]) -> u8
 /** What a call of such a method does, and the objects its result may be: what was put into the value it is
  * called on, by any thread, and what the functions it is given answer. */
 private shared_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, args: Buf[&TExpr], vs: Buf[Buf[usize]], site: usize, part: u8, name: string) -> Buf[usize]
-    var out = held_in(t, m, vs[0])
-    val inside = held_in(t, m, vs[0])
+    var out = held_in(c, t, m, vs[0])
+    val inside = held_in(c, t, m, vs[0])
     for i in 1..<args.len()
         if !takes_function(c, f, i, args[i])
             _ = add_all(&out, vs[i])
@@ -1424,7 +1453,7 @@ private collection_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: 
     for i in 0..<vs.len()
         if takes_function(c, f, i, args[i]) then continue
         if (is_core_collection(c, m, args[i].ty) || is_own_reader(c, args[i].ty)) && !(*zonk(c, c.symbols[f].params[i]) is TypeVar(_, _, _)) || is_quiet(t, vs[i])
-            _ = add_all(&given, held_in(t, m, vs[i]))
+            _ = add_all(&given, held_in(c, t, m, vs[i]))
             _ = add_all(&whole, vs[i])
         else _ = add_all(&given, vs[i])
     for i in 0..<args.len()
@@ -1432,7 +1461,7 @@ private collection_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: 
         run_value(c, t, m, e, args[i])
         _ = add_all(&given, answered_by(c, t, m, args[i]))
     put(t, m, made, AnyHeld, given)
-    var elements = held_in(t, m, one(made))
+    var elements = held_in(c, t, m, one(made))
     for i in 0..<args.len()
         if !takes_function(c, f, i, args[i]) || !is_named_function(m, args[i]) then continue
         if args[i].kind is FunctionValue(g, _)
@@ -1440,7 +1469,7 @@ private collection_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: 
             for _ in c.symbols[g].params do each.push(elements)
             _ = add_all(&given, run_named(c, t, m, e, args[i], each))
             put(t, m, made, AnyHeld, given)
-            elements = held_in(t, m, one(made))
+            elements = held_in(c, t, m, one(made))
     for i in 0..<args.len()
         if takes_function(c, f, i, args[i]) then feed(c, m, args[i], elements)
     if part == Changes
@@ -1587,31 +1616,31 @@ private unfed(m: *Trace, i: usize)
     m.known.unfed.push(i)
     m.grew = true
 
-/** Runs the function values that a call of what does `k` is given. A lambda written there has what it is
+/** Runs the function values that a call of `f`, which does `k`, is given. A lambda written there has what it is
  * called with for its parameters, where `k` tells it. */
-private run_given(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, k: Known, args: Buf[&TExpr], vs: Buf[Buf[usize]], site: usize)
+private run_given(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, k: Known, args: Buf[&TExpr], vs: Buf[Buf[usize]], site: usize)
     for i in 0..<args.len()
         val runs = contains_id(k.runs, i)
-        val told = !contains_id(k.unfed, i)
+        val told = !contains_id(k.unfed, i) && i < c.symbols[f].params.len() && is_function_type(c, c.symbols[f].params[i])
         if own_function(c, m, args[i]) is Some(p)
             if runs then note_run(m, p)
             if !told then unfed(m, p)
             for s in k.gives
-                if s.node == i && add_given(&m.known, p, s.step, all_at_caller(t, m, s.values, vs, site)) then m.grew = true
+                if s.node == i && add_given(&m.known, p, s.step, all_at_caller(c, t, m, s.values, vs, site)) then m.grew = true
             continue
-        if !runs then continue
         if told && args[i].kind is FunctionValue(g, _) && m.base.inside.get(g) is Some(_)
             val own = c.symbols[g].param_locals
             for s in k.gives
                 if s.node != i || s.step >= own.len() || !can_be_written(c, c.locals[m.base.root][own[s.step]].ty) then continue
-                keep(m, own[s.step], all_at_caller(t, m, s.values, vs, site))
+                keep(m, own[s.step], all_at_caller(c, t, m, s.values, vs, site))
             m.fed.put(g, true)
+        if !runs then continue
         if told && is_named_function(m, args[i]) && args[i].kind is FunctionValue(g, _)
             var given: Buf[Buf[usize]] = buf()
             for j in 0..<c.symbols[g].params.len()
                 var v: Buf[usize] = buf()
                 for s in k.gives
-                    if s.node == i && s.step == j then v = all_at_caller(t, m, s.values, vs, site)
+                    if s.node == i && s.step == j then v = all_at_caller(c, t, m, s.values, vs, site)
                 given.push(v)
             _ = run_named(c, t, m, e, args[i], given)
         else run_value(c, t, m, e, args[i])
@@ -1751,13 +1780,13 @@ private bind(c: *Checker, t: *FrameTable, m: *Trace, p: &TPattern, v: Buf[usize]
         PNamed(x, inner) ->
             if can_be_written(c, c.locals[m.base.root][x].ty) then keep(m, x, v)
             bind(c, t, m, inner, v)
-        PVariant(_, fields, _) -> for i in 0..<fields.len() do bind(c, t, m, fields[i], read(t, m, v, part_step(t, i)))
+        PVariant(_, fields, _) -> for i in 0..<fields.len() do bind(c, t, m, fields[i], read(c, t, m, v, part_step(t, i)))
         _ -> bind_any(c, t, m, p, v)
 
 /** Binds the names of a pattern that is not followed part by part to all there is in `v`. */
 private bind_any(c: *Checker, t: *FrameTable, m: *Trace, p: &TPattern, v: Buf[usize])
-    var inner = all_from(t, m, v, true)
-    for test in pattern_tests(p) do _ = add_all(&inner, all_from(t, m, places(c, t, m, test), true))
+    var inner = all_from(c, t, m, v, true)
+    for test in pattern_tests(p) do _ = add_all(&inner, all_from(c, t, m, places(c, t, m, test), true))
     var bound: Buf[usize] = buf()
     pattern_binds(p, &bound)
     for x in bound
@@ -1782,14 +1811,14 @@ private places_of(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr) -> Buf[usiz
     e.kind match
         Param(i) ->
             if own_function(c, m, e) is Some(own) then unfed(m, own)
-            if m.base.function == m.base.root then one(param_node(t, i)) else read(t, m, one(AroundRoot), AroundParams + i)
+            if m.base.function == m.base.root then one(param_node(t, i)) else read(c, t, m, one(AroundRoot), AroundParams + i)
         Local(x) ->
             if own_function(c, m, e) is Some(own) then unfed(m, own)
-            if local_in(c, &m.base, x) then m.locals.get(x).unwrap_or(none) else read(t, m, one(AroundRoot), x)
-        Global(g) -> read(t, m, one(ModuleRoot), global_step(c, t, g))
+            if local_in(c, &m.base, x) then m.locals.get(x).unwrap_or(none) else read(c, t, m, one(AroundRoot), x)
+        Global(g) -> read(c, t, m, one(ModuleRoot), global_step(c, t, g))
         LazyGlobal(g, initialize, _) ->
             _ = places(c, t, m, initialize)
-            read(t, m, one(ModuleRoot), global_step(c, t, g))
+            read(c, t, m, one(ModuleRoot), global_step(c, t, g))
         LazyField(object, index, initialize, name) ->
             val of = places(c, t, m, object)
             lazy_initializer_of(c, object.ty, index) match
@@ -1799,7 +1828,7 @@ private places_of(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr) -> Buf[usiz
                     val step = field_step(c, t, object.ty, index)
                     val made = apply_known(c, t, m, e, lazy_frame(c, t, i), given, new_object(t, m), s"the initializer of $name")
                     for n in of do put(t, m, n, step, made)
-                    read(t, m, of, step)
+                    read(c, t, m, of, step)
                 None ->
                     _ = places(c, t, m, initialize)
                     one(Unknown)
@@ -1843,7 +1872,7 @@ private places_of(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr) -> Buf[usiz
             if !of_library then return places(c, t, m, built)
             for x in elements do put(t, m, made, AnyHeld, places(c, t, m, x))
             one(made)
-        Field(object, index) -> read(t, m, places(c, t, m, object), field_step(c, t, object.ty, index))
+        Field(object, index) -> read(c, t, m, places(c, t, m, object), field_step(c, t, object.ty, index))
         StoreField(object, index, stored, _) ->
             val into = places(c, t, m, object)
             val v = places(c, t, m, stored)
@@ -1883,7 +1912,7 @@ private places_of(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr) -> Buf[usiz
             store_local(c, t, m, e, x, none)
             none
         MultiStore(locals, stored) ->
-            val v = all_from(t, m, places(c, t, m, stored), true)
+            val v = all_from(c, t, m, places(c, t, m, stored), true)
             for x in locals
                 if x is Some(l) then store_local(c, t, m, e, l, if can_be_written(c, c.locals[m.base.root][l].ty) then v else none)
             none
