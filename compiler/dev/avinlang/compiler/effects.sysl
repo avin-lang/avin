@@ -120,6 +120,8 @@ struct Following
     unmeasured: bool = false
     /** The collections each function inside may change the length of. */
     grown: Map[usize, Places] = map()
+    /** As the table's (`EffectTable.in_this_program`). */
+    in_this_program: bool = false
     /** The loops over a collection around what is followed. */
     walking: Buf[Walk] = buf()
     given_away: Buf[Given] = buf()
@@ -139,6 +141,10 @@ struct EffectTable
     implementations: Map[usize, Buf[usize]] = map()
     /** Whether every recursion a call of each function reaches is measured. */
     stopping: Map[usize, bool] = map()
+    /** Whether the core library's functions are judged by the types this program has: a call through one of
+     * its traits then does what the types below that trait do, where all of them are the library's. What the
+     * library declares pure is so in every program, and is not judged this way. */
+    in_this_program: bool = false
 
 private nowhere() -> Places = Places()
 private somewhere() -> Places = Places(0u64, 0u64, 0u64, 0u64, true)
@@ -290,6 +296,7 @@ private settle(c: *Checker, t: *EffectTable)
         t.asking = g
         val before = t.known.get(g).unwrap()
         var m = trail_of(c, g, copied_effects(before))
+        m.in_this_program = t.in_this_program
         follow(c, t, &m)
         if same_effects(before, m.effects) then continue
         t.known.put(g, m.effects)
@@ -769,7 +776,7 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
         lengthened(c, m, e, m.grown.get(f).unwrap_or(nowhere()), None)
         return m.results.get(f).unwrap_or(nowhere())
     if walks_collection(c, m, f, args) || is_walk_step(c, m, f, args) then return held_by(m, vs[0])
-    val seen = if !named then (if is_writer_member(c, f) then Some(writer_effects(c, f)) else None) elif f == m.function then Some(copied_effects(m.effects)) else known_of(c, t, m, f)
+    val seen = if !named then (if is_writer_member(c, f) then Some(writer_effects(c, f)) else effects_of_any(c, t, m, f, args)) elif f == m.function then Some(copied_effects(m.effects)) else known_of(c, t, m, f)
     val pure = is_pure(c, f)
     var allowed = pure
     if pure && !named then meet_hidden(c, t, m, e, f)
@@ -822,6 +829,40 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
             put_into(m, made, at_call(m, known.result_held, vs), true)
             joined(made, at_call(m, known.result, vs))
         None -> somewhere()
+
+/** What a call that chooses its method when it runs does, whichever it chooses: `None` where one of them is
+ * not the core library's, or has no body to follow. */
+private effects_of_any(c: *Checker, t: *EffectTable, m: *Following, f: usize, args: Buf[&TExpr]) -> Option[Effects]
+    if !t.in_this_program || args.len() == 0 || !is_library(c.symbols[f].module_name) then return None
+    val k = *zonk(c, args[0].ty) match
+        Class(k, _, _) -> k
+        _ -> return None
+    var out = no_effects(c.symbols[f].params.len())
+    var any = false
+    var all = overriding(t, f)
+    all.push(f)
+    for g in all
+        if c.symbols[g].owner_class is Some(o) && !share_objects(c, k, o) then continue
+        if !is_library(c.symbols[g].module_name) then return None
+        if c.bodies[g] is None && c.symbols[g].intrinsic is None && binding_target(c.symbols[g].decl) is None then continue
+        val known = known_of(c, t, m, g)?
+        if known.into_parts.len() != out.into_parts.len() then return None
+        // The types its own operators are called at are not named here, so they may be any.
+        for b in known.bounds
+            if first_harmful(c, t, m, implementations(c, t, b)) is Some(_) then return None
+        any = true
+        out.writes = joined(out.writes, known.writes)
+        out.result = joined(out.result, known.result)
+        out.result_parts = joined(out.result_parts, known.result_parts)
+        out.result_held = joined(out.result_held, known.result_held)
+        out.grows = joined(out.grows, known.grows)
+        for i in 0..<out.into_parts.len()
+            out.into_parts[i] = joined(out.into_parts[i], known.into_parts[i])
+            out.into_held[i] = joined(out.into_held[i], known.into_held[i])
+        out.calls = out.calls | known.calls
+        out.endless = out.endless || known.endless
+        out.around = out.around || known.around
+    if any then Some(out) else None
 
 private known_of(c: *Checker, t: *EffectTable, m: *Following, f: usize) -> Option[Effects] = if m.telling then settled_effects(c, t, f) else effects_of(c, t, f)
 
@@ -1191,7 +1232,7 @@ private is_library_collection(c: *Checker, m: *Following, t: &Type) -> bool
     if !found then return false
     if *zonk(c, t) is Class(k, _, _)
         // What the library declares pure is so in every program, whatever types the program has.
-        if is_library(c.symbols[m.function].module_name) then return c.classes[k].decl.modifier != "open" && !is_trait(c, k)
+        if !m.in_this_program && is_library(c.symbols[m.function].module_name) then return c.classes[k].decl.modifier != "open" && !is_trait(c, k)
         for j in 0..<c.classes.len()
             if !is_library(c.classes[j].module_name) && is_below(c, j, k) then return false
     true
