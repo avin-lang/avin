@@ -23287,10 +23287,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   generic pure function using one is pure at the types whose own is.** WHY: it is the rule for function
   values, and declaring them pure would refuse every `equals` that loops or calls a helper.
   ALTERNATIVES: declare them pure and hold every implementation.
-- Proposed 2027-01-01 (branch `pure`; same section): **a `for` over a collection of the core library is
-  pure; over a program's own, the iterator's methods must be seen to write only the iterator.** WHY: a
-  walk changes only the iterator the loop made. ALTERNATIVES: trust every `Iterable`, whose iterator may
-  do anything.
+- Proposed 2027-01-01 (branch `pure`; same section): **a `for` in a pure function walks a range, an array
+  or one of the core library's collections, which the compiler lists by name, and nothing else.** WHY: a
+  `for` takes no variant, and a program's iterator may go on without end. ALTERNATIVES: a rule on the
+  shape of a class's name, which a new class falls into unseen; a `variant` on a `for`.
+- Proposed 2027-01-01 (branch `pure`; same section): **a function value given to a pure function changes
+  nothing outside itself, the variables of the function it is written in included.** WHY: a proof takes it
+  as a mathematical function, and `map` of a lambda that counts its calls is not `map` of one.
+  ALTERNATIVES: allow what no caller can see, which a proof would then read wrongly.
+- Proposed 2027-01-01 (branch `pure`; same section): **what a pure function calls without its being pure,
+  a constructor or a method of an object it made, must be seen to stop; the core library's own loops are
+  trusted to.** WHY: a pure function that calls what never returns has no value. ALTERNATIVES: a variant on
+  every loop of the library, which each run would pay for.
+- Proposed 2027-01-01 (branch `pure`; same section): **every function around a cycle a pure function is in
+  needs a variant, and a function named as a value may not come back to where it is named.** WHY: a cycle
+  with one unmeasured call in it is not measured. ALTERNATIVES: ask it of one function of the cycle.
+- Proposed 2027-01-01 (branch `pure`; same section): **a pure function's ghost clauses, and the invariants
+  of the classes it uses, call only pure functions.** WHY: the first are read by a proof as its contract,
+  and the second run when it makes or changes an object. ALTERNATIVES: check only what runs.
 - Settled on the user's delegation 2027-01-01 (branch `quoted-dollars`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal with a quotation mark in it is not warned of as a missing `s`.** WHY: a package that
   writes shell scripts had 125 warnings and no mistake among those read, since a script's variables often

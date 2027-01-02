@@ -22,8 +22,13 @@ import sysl.text.from_utf8_lossy
 // site, for the whole function at once: the order of statements is not followed, which only adds
 // places. Anything not followed is `elsewhere`, which no function made.
 //
-// The body of a lambda or a local function is taken as run by the function it is written in. Functions
-// that call each other are followed again until what is known of them stops growing.
+// The body of a lambda or a local function is taken as run by the function it is written in, and what a
+// function used as a value is given is anything at all. Functions that call each other are followed
+// again until what is known of them stops growing.
+//
+// Whether a call returns is asked of every function a pure one calls: each loop ends by itself or has a
+// variant, and each call around a cycle is one a variant measures. A method a call finds by the type of
+// an argument is a callee of the function that names the type.
 //
 // `check_pure` then goes over the body of each pure function once more and reports what it may not do.
 
@@ -58,12 +63,30 @@ struct Effects
     /** The methods it calls through the bounds of its type parameters, which are those of the types
      * it is called at. */
     bounds: Buf[usize]
+    /** The collections it may change the length of. */
+    grows: Places = Places()
+    /** Whether it has a loop nothing shows to end, or calls a function that has. */
+    endless: bool = false
+    /** For a local function or a lambda, whether it calls a function value of the function around it,
+     * which that function answers for. */
+    around: bool = false
 
 private const LastBit: usize = 62
 
 private struct Site
     parts: Places
     held: Places
+
+/** A function written in the one followed and given to a pure function, which takes it as pure. */
+private struct Given
+    span: Span
+    to: string
+    function: usize
+
+/** A collection a loop walks. */
+private struct Walk
+    source: Places
+    ty: &Type
 
 /** One function being followed, with the lambdas and local functions written in it. */
 private struct Following
@@ -89,6 +112,17 @@ private struct Following
     telling: bool
     unit: usize
     subject: string
+    /** Whether the function is held to being pure, and its ghost clauses with it. */
+    held: bool = false
+    /** Whether anything was reported. */
+    told: bool = false
+    /** Whether what is followed is a clause in which no call is measured. */
+    unmeasured: bool = false
+    /** The collections each function inside may change the length of. */
+    grown: Map[usize, Places] = map()
+    /** The loops over a collection around what is followed. */
+    walking: Buf[Walk] = buf()
+    given_away: Buf[Given] = buf()
 
 private struct EffectTable
     known: Map[usize, Effects]
@@ -101,8 +135,10 @@ private struct EffectTable
     /** The methods overriding or implementing each, directly. */
     overrides: Map[usize, Buf[usize]]
     callees: Map[usize, Buf[usize]]
-    /** Whether calls lead from each function back to it. */
-    recursive: Map[usize, bool]
+    /** The program's own methods that a call of each method through a type may run. */
+    implementations: Map[usize, Buf[usize]] = map()
+    /** Whether every recursion a call of each function reaches is measured. */
+    stopping: Map[usize, bool] = map()
 
 private nowhere() -> Places = Places()
 private somewhere() -> Places = Places(0u64, 0u64, 0u64, 0u64, true)
@@ -217,7 +253,7 @@ private effects_of(c: *Checker, t: *EffectTable, f: usize) -> Option[Effects]
         if t.settling then note_asker(t, f)
         return Some(e)
     if c.bodies[f] is None && is_writer_member(c, f) then return Some(writer_effects(c, f))
-    if c.bodies[f] is None || c.symbols[f].root is Some(_) then return intrinsic_effects(c, f)
+    if c.bodies[f] is None then return intrinsic_effects(c, f)
     val e = no_effects(c.symbols[f].params.len())
     t.known.put(f, e)
     t.waiting.push(f)
@@ -269,12 +305,15 @@ private copied_effects(e: Effects) -> Effects
     out.result_parts = e.result_parts
     out.result_held = e.result_held
     out.calls = e.calls
+    out.grows = e.grows
+    out.endless = e.endless
+    out.around = e.around
     out
 
 private same_effects(a: Effects, b: Effects) -> bool
     for i in 0..<a.into_parts.len()
         if !same_places(a.into_parts[i], b.into_parts[i]) || !same_places(a.into_held[i], b.into_held[i]) then return false
-    same_places(a.writes, b.writes) && same_places(a.result, b.result) && same_places(a.result_parts, b.result_parts) && same_places(a.result_held, b.result_held) && a.calls == b.calls && a.bounds.len() == b.bounds.len()
+    same_places(a.writes, b.writes) && same_places(a.result, b.result) && same_places(a.result_parts, b.result_parts) && same_places(a.result_held, b.result_held) && a.calls == b.calls && a.bounds.len() == b.bounds.len() && same_places(a.grows, b.grows) && a.endless == b.endless && a.around == b.around
 
 private following(c: *Checker, f: usize, effects: Effects) -> Following
     val root = c.symbols[f].root.unwrap_or(f)
@@ -306,13 +345,46 @@ private pass(c: *Checker, t: *EffectTable, m: *Following)
 
 private pass_function(c: *Checker, t: *EffectTable, m: *Following, g: usize)
     m.current = g
+    // Whoever calls a function value gives it what it likes.
+    if g != m.function && (c.symbols[g].lambda || c.symbols[g].value)
+        for x in c.symbols[g].param_locals
+            if can_be_written(c, c.locals[m.root][x].ty) then put_local(m, x, somewhere())
     if c.bodies[g] is Some(body) then returned(m, value(c, t, m, body))
     if c.contracts.get(g) is Some(contract)
-        for old in contract.olds do put_local(m, old.local, value(c, t, m, old.value))
-        for clauses in [contract.requires, contract.ensures]
-            for clause in clauses
-                _ = value(c, t, m, clause.condition)
-                if clause.message is Some(text) then _ = value(c, t, m, text)
+        pass_olds(c, t, m, contract.olds)
+        pass_clauses(c, t, m, contract.requires, true)
+        pass_clauses(c, t, m, contract.ensures, false)
+        if contract.variant is Some(v) then pass_measure(c, t, m, v)
+        if m.held
+            // Nothing runs these, and a proof reads them.
+            pass_olds(c, t, m, contract.ghost_olds)
+            pass_clauses(c, t, m, contract.ghost_requires, true)
+            pass_clauses(c, t, m, contract.ghost_ensures, false)
+
+private pass_olds(c: *Checker, t: *EffectTable, m: *Following, olds: Buf[TOld])
+    for old in olds do put_local(m, old.local, pass_clause(c, t, m, old.value, old.unit, old.declared_in, false))
+
+private pass_clauses(c: *Checker, t: *EffectTable, m: *Following, clauses: Buf[TCondition], unmeasured: bool)
+    for clause in clauses
+        _ = pass_clause(c, t, m, clause.condition, clause.unit, clause.declared_in, unmeasured)
+        if clause.message is Some(text) then _ = pass_clause(c, t, m, text, clause.unit, clause.declared_in, unmeasured)
+
+private pass_measure(c: *Checker, t: *EffectTable, m: *Following, v: TVariant)
+    for part in v.measure.parts do _ = pass_clause(c, t, m, part, v.unit, v.declared_in, true)
+
+/** Follows an expression of a clause written in `unit`, in the declaration of `declared_in`. What is
+ * wrong with the clause of a pure member is said there, and not again at each override. */
+private pass_clause(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, unit: usize, declared_in: usize, unmeasured: bool) -> Places
+    val telling = m.telling
+    val own_unit = m.unit
+    if declared_in != m.current && is_pure(c, declared_in) then m.telling = false
+    m.unit = unit
+    m.unmeasured = unmeasured
+    val v = value(c, t, m, e)
+    m.unmeasured = false
+    m.unit = own_unit
+    m.telling = telling
+    v
 
 private grow(m: *Following, into: *Places, more: Places)
     val sum = joined(*into, more)
@@ -392,6 +464,35 @@ private put_into(m: *Following, into: Places, v: Places, held: bool)
 private written(m: *Following, v: Places)
     grow(m, &m.effects.writes, without_sites(v))
 
+private overlap(a: Places, b: Places) -> bool = (a.params & b.params) != 0u64 || (a.parts & b.parts) != 0u64 || (a.held & b.held) != 0u64 || (a.sites & b.sites) != 0u64
+
+/** The lengths of the collections `v` may change at `e`, `ty` being the collection's type where it is
+ * one. A loop walking one of them may then never reach its end. */
+private lengthened(c: *Checker, m: *Following, e: &TExpr, v: Places, ty: Option[&Type])
+    if is_nowhere(v) then return
+    grow(m, &m.effects.grows, without_sites(v))
+    val before = m.grown.get(m.current).unwrap_or(nowhere())
+    if !same_places(joined(before, v), before)
+        m.grown.put(m.current, joined(before, v))
+        m.grew = true
+    for w in m.walking
+        if !overlap(w.source, v) then continue
+        if ty is Some(x) && type_name(zonk(c, x)) != type_name(zonk(c, w.ty)) then continue
+        unending(c, m)
+        if m.telling then tell_stop(c, m, e.span, "this may add to the collection the `for` around it walks")
+        return
+
+/** Notes that the function followed may not end. The core library's own loops are trusted to. */
+private unending(c: *Checker, m: *Following)
+    if m.effects.endless || is_library(c.symbols[m.function].module_name) then return
+    m.effects.endless = true
+    m.grew = true
+
+private note_around(m: *Following)
+    if m.effects.around then return
+    m.effects.around = true
+    m.grew = true
+
 /** What `p`, said of a callee's parameters, is among the caller's own objects. */
 private at_call(m: *Following, p: Places, args: Buf[Places]) -> Places
     var out = if p.elsewhere then somewhere() else nowhere()
@@ -415,7 +516,11 @@ private value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Places
 private followed(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Places
     e.kind match
         Param(i) -> if m.function == m.root then param_places(i) else somewhere()
-        Local(x) -> if local_in(c, m, x) then m.locals.get(x).unwrap_or(nowhere()) else somewhere()
+        Local(x) ->
+            if !local_in(c, m, x) then return somewhere()
+            val v = m.locals.get(x).unwrap_or(nowhere())
+            // Nothing known of an object is not that it was made here.
+            if m.telling && is_nowhere(v) then somewhere() else v
         Global(_) -> somewhere()
         LazyGlobal(_, initialize, _) ->
             _ = value(c, t, m, initialize)
@@ -432,17 +537,34 @@ private followed(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Plac
             somewhere()
         Call(f, args, type_args) -> called(c, t, m, e, f, args, type_args, true)
         Dispatch(f, _, args, type_args) -> called(c, t, m, e, f, args, type_args, false)
-        BoundCall(f, _, args, _) ->
+        BoundCall(f, _, args, type_args) ->
             for a in args do _ = value(c, t, m, a)
-            if !is_pure(c, f) && !is_walk_step(c, m, f, args)
-                if is_operator_member(c, f) then note_bound(m, f) else unseen(c, m, e, f)
+            if is_walk_step(c, m, f, args) then return somewhere()
+            if m.telling then check_recursive_call(c, t, m, e, f, type_args, false)
+            if is_pure(c, f)
+                note_bound(m, f)
+                meet_hidden(c, t, m, e, f)
+                for i in 0..<args.len()
+                    if takes_function(c, f, i, args[i]) then give(c, t, m, shown_function(c, f), args[i], true)
+            elif is_operator_member(c, f) then note_bound(m, f)
+            else unseen(c, m, e, f)
             somewhere()
+        FunctionValue(f, type_args) ->
+            if m.inside.get(f) is Some(_)
+                lengthened(c, m, e, m.grown.get(f).unwrap_or(nowhere()), None)
+                for b in copied(m.effects.bounds) do meet_bound(c, t, m, e, f, b, type_args)
+            elif is_pure(c, f) && known_of(c, t, m, f) is Some(known)
+                for b in known.bounds do meet_bound(c, t, m, e, f, b, type_args)
+            if m.telling && !c.symbols[f].lambda then check_recursive_value(c, t, m, e, f, type_args)
+            nowhere()
         CallValue(callee, args) ->
             _ = value(c, t, m, callee)
             for a in args do _ = value(c, t, m, a)
             if !pure_function_value(c, t, m, callee)
-                written(m, somewhere())
+                if is_around(c, m, callee) then note_around(m) else written(m, somewhere())
                 if m.telling then tell(c, m, e.span, "cannot call a function value it was not given as a parameter, which may change anything")
+            for a in args
+                if is_function_type(c, a.ty) then give(c, t, m, "a function value", a, true)
             somewhere()
         Construct(_, args, _) ->
             val made = new_site(m)
@@ -474,6 +596,7 @@ private followed(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Plac
                 if index < c.classes[k].fields.len() then name = s"`${c.classes[k].fields[index].name}`"
             put_into(m, into, v, held)
             written(m, into)
+            if *zonk(c, object.ty) is Class(k, _, args) then _ = hold_invariants(c, t, m, e, k, args)
             if m.telling && !is_own(into) then tell(c, m, e.span, s"cannot assign $name")
             v
         StoreGlobal(g, stored, _) ->
@@ -540,14 +663,37 @@ private followed(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Plac
         While(_, condition, body, otherwise, contract) ->
             for x in loop_contract_parts(contract) do _ = value(c, t, m, x)
             _ = value(c, t, m, condition)
+            val walk = walk_of(c, m, condition)
+            if walk is Some(w) then m.walking.push(w)
             _ = value(c, t, m, body)
-            if m.telling && !is_for_loop(c, m, condition) && !states_variant(c, m.current, Some(e))
-                tell_stop(c, m, e.span, s"this `${loop_word(c, m, e)}` needs a `variant`")
+            if walk is Some(_) then _ = m.walking.pop()
+            if !ends(c, m, condition) && contract.variant is None
+                unending(c, m)
+                if m.telling
+                    if walk_step_of(condition) is Some(it) && reads_named(c, m, it, "for iterator") then tell_stop(c, m, e.span, EndlessWalk)
+                    else tell_stop(c, m, e.span, s"this `${loop_word(c, m, e)}` needs a `variant`")
             if otherwise is Some(x) then joined(m.breaks, value(c, t, m, x)) else m.breaks
+        Quantifier(_, binders, condition) ->
+            var walks = 0
+            for b in binders
+                for x in b.setup do _ = value(c, t, m, x)
+                _ = value(c, t, m, b.test)
+                for x in b.step do _ = value(c, t, m, x)
+                if walk_of(c, m, b.test) is Some(w)
+                    m.walking.push(w)
+                    walks += 1
+                if !(b.domain is TypeDomain(_, _)) && !ends(c, m, b.test)
+                    unending(c, m)
+                    if m.telling then tell_stop(c, m, b.span, EndlessWalk)
+            _ = value(c, t, m, condition)
+            for _ in 0..<walks do _ = m.walking.pop()
+            nowhere()
         _ ->
             var out = nowhere()
             for x in texpr_children(e) do out = joined(out, value(c, t, m, x))
             out
+
+private const EndlessWalk: string = "this walks an iterator that may have no end; a range and a collection of the core library have one"
 
 /** A local is given `v`. One of a function around the one followed is not its own. */
 private stores(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, x: usize, v: Places, assigned: bool)
@@ -558,12 +704,15 @@ private stores(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, x: usize,
     if assigned && m.telling then tell(c, m, e.span, s"cannot assign `${c.locals[m.root][x].name}`")
 
 private bind_pattern(c: *Checker, t: *EffectTable, m: *Following, p: &TPattern, v: Places)
-    val inner = if is_nowhere(v) then v else everything_in(m, v)
+    // What an extractor or an indexing answers is its own, and may be from anywhere.
+    var inner = if is_nowhere(v) then v else everything_in(m, v)
+    for test in pattern_tests(p)
+        val made = value(c, t, m, test)
+        if !is_nowhere(made) then inner = joined(inner, everything_in(m, made))
     var bound: Buf[usize] = buf()
     pattern_binds(p, &bound)
     for x in bound
         if can_be_written(c, c.locals[m.root][x].ty) then put_local(m, x, inner)
-    for test in pattern_tests(p) do _ = value(c, t, m, test)
 
 /** The expressions pattern `p` evaluates. */
 private pattern_tests(p: &TPattern) -> Buf[&TExpr]
@@ -597,19 +746,22 @@ private add_pattern_tests(p: &TPattern, out: *Buf[&TExpr])
 private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, args: Buf[&TExpr], type_args: Buf[&Type], named: bool) -> Places
     var vs: Buf[Places] = buf()
     for a in args do vs.push(value(c, t, m, a))
-    if m.inside.get(f) is Some(_)
+    if m.telling then check_recursive_call(c, t, m, e, f, type_args, named)
+    if m.inside.get(f) is Some(_) && f != m.root
         val s = c.symbols[f]
         for i in 0..<vs.len()
-            if f != m.root && i < s.param_locals.len() then put_local(m, s.param_locals[i], vs[i])
-            elif f == m.root then put_into(m, param_places(i), vs[i], true)
-        if m.telling then check_recursive_call(c, t, m, e, f, named)
+            if i < s.param_locals.len() then put_local(m, s.param_locals[i], vs[i])
+            if takes_function(c, f, i, args[i]) then give(c, t, m, shown_function(c, f), args[i], is_pure(c, f))
+        for b in copied(m.effects.bounds) do meet_bound(c, t, m, e, f, b, type_args)
+        lengthened(c, m, e, m.grown.get(f).unwrap_or(nowhere()), None)
         return m.results.get(f).unwrap_or(nowhere())
     if walks_collection(c, m, f, args) || is_walk_step(c, m, f, args) then return held_by(m, vs[0])
-    val seen = if !named then (if is_writer_member(c, f) then Some(writer_effects(c, f)) else None) elif m.telling then settled_effects(c, t, f) else effects_of(c, t, f)
+    val seen = if !named then (if is_writer_member(c, f) then Some(writer_effects(c, f)) else None) elif f == m.function then Some(copied_effects(m.effects)) else known_of(c, t, m, f)
     val pure = is_pure(c, f)
-    if m.telling then check_recursive_call(c, t, m, e, f, named)
     var allowed = pure
-    if !pure && operators_settled(c, t, f, type_args, args)
+    if pure && !named then meet_hidden(c, t, m, e, f)
+    if c.symbols[f].owner_class is Some(k) && !c.symbols[f].static_member && !hold_invariants(c, t, m, e, k, type_args) then return somewhere()
+    if !pure && operators_settled(c, t, m, f, type_args, args)
         // Rendering a value writes the writer it is given, and no more.
         allowed = !is_rendering(c, f) || vs.len() < 2 || is_own(vs[1]) && is_string_writer(c, args[1].ty)
         if !allowed then written(m, if vs.len() > 1 && is_string_writer(c, args[1].ty) then vs[1] else somewhere())
@@ -622,22 +774,33 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
             val all = at_call(m, known.writes, vs)
             written(m, all)
             val own_receiver = is_method(c, f) && is_own(vs[0]) && !is_nowhere(vs[0]) && writes_only_receiver(known.writes)
-            allowed = is_own(all) && (judged_by_body(c, f) || own_receiver)
+            allowed = is_own(all) && !known.around && (judged_by_body(c, f) || own_receiver)
+            if known.around then note_around(m)
+            val of_library = is_library(c.symbols[f].module_name)
+            lengthened(c, m, e, if of_library then all else at_call(m, known.grows, vs), if of_library && vs.len() > 0 then Some(args[0].ty) else None)
+            if known.endless
+                unending(c, m)
+                if m.telling && allowed
+                    tell_stop(c, m, e.span, s"`${shown_function(c, f)}`, called here, has a loop that needs a `variant`")
+                    return somewhere()
     elif !pure then written(m, somewhere())
     if m.telling && !allowed
         if seen is Some(known) && is_method(c, f) && writes_only_receiver(known.writes) && !is_nowhere(known.writes)
             tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` on an object it did not make: that changes the object")
         else tell(c, m, e.span, s"cannot call `${shown_function(c, f)}`, which is not")
         return somewhere()
+    if m.telling && !pure
+        for g in targets_of(c, t, f, type_args, named, m.current)
+            if !stops(c, t, g) && !leads_back(c, t, g, home_of(c, m.current))
+                tell_stop(c, m, e.span, s"this call of `${shown_function(c, f)}` reaches functions that call each other with no `variant`")
+                break
     // What a pure function does is settled by the functions it is given; so is what one does whose
     // body calls them.
     for i in 0..<args.len()
-        val runs = if pure then is_function_type(c, args[i].ty) else seen match
+        val runs = if pure then takes_function(c, f, i, args[i]) else seen match
             Some(known) -> (known.calls & bit(i)) != 0u64
             None -> false
-        if runs && !pure_function_value(c, t, m, args[i])
-            written(m, somewhere())
-            if m.telling then tell(c, m, args[i].span, s"cannot give `${shown_function(c, f)}` ${impure_value(c, m, args[i])}")
+        if runs then give(c, t, m, shown_function(c, f), args[i], pure)
     if !can_be_written(c, e.ty) then return nowhere()
     seen match
         Some(known) ->
@@ -646,6 +809,60 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
             put_into(m, made, at_call(m, known.result_held, vs), true)
             joined(made, at_call(m, known.result, vs))
         None -> somewhere()
+
+private known_of(c: *Checker, t: *EffectTable, m: *Following, f: usize) -> Option[Effects] = if m.telling then settled_effects(c, t, f) else effects_of(c, t, f)
+
+private copied(ids: Buf[usize]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for x in ids do out.push(x)
+    out
+
+/** Whether argument `a` of a call of `f` is a function for parameter `i` to run: an object of a class
+ * that is a function too. */
+private takes_function(c: *Checker, f: usize, i: usize, a: &TExpr) -> bool
+    is_function_type(c, a.ty) || i < c.symbols[f].params.len() && is_function_type(c, c.symbols[f].params[i])
+
+/** The function value `a` is given to `to`, which may run it, and with `pure` takes it as pure. */
+private give(c: *Checker, t: *EffectTable, m: *Following, to: string, a: &TExpr, pure: bool)
+    if !pure_function_value(c, t, m, a)
+        if is_around(c, m, a) then note_around(m) else written(m, somewhere())
+        if m.telling then tell(c, m, a.span, s"cannot give ${quoted_callee(to)} ${impure_value(c, m, a)}")
+    elif pure && m.telling then note_given(m, a, a.span, to)
+
+private quoted_callee(to: string) -> string = if to == "a function value" then to else s"`$to`"
+
+private note_given(m: *Following, e: &TExpr, at: Span, to: string) -> unit = e.kind match
+    FunctionValue(f, _) -> if m.inside.get(f) is Some(_) then m.given_away.push(Given(at, to, f))
+    Local(x) -> if m.given.get(x) is Some(given) then note_given(m, given, at, to)
+    Block(items) -> if items.len() > 0 then note_given(m, items[items.len() - 1], at, to)
+    If(_, yes, Some(no)) ->
+        note_given(m, yes, at, to)
+        note_given(m, no, at, to)
+    _ -> ()
+
+/** Whether `e` is a function value of the function around the one followed. */
+private is_around(c: *Checker, m: *Following, e: &TExpr) -> bool = m.function != m.root && (e.kind match
+    Param(_) -> true
+    Local(x) -> !local_in(c, m, x)
+    _ -> false)
+
+/** The clauses an object of class `k`, or of a class below it, is held to run when it is made, changed or
+ * called, and must be pure as the rest is. Answers whether they are. */
+private hold_invariants(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, k: usize, type_args: Buf[&Type]) -> bool
+    for j in 0..<c.classes.len()
+        if c.classes[j].guards.len() == 0 || !is_below(c, j, k) then continue
+        for f in c.classes[j].guards
+            if f == m.function || known_of(c, t, m, f) is None then continue
+            val known = known_of(c, t, m, f).unwrap()
+            for b in known.bounds do meet_bound(c, t, m, e, f, b, type_args)
+            if is_nowhere(known.writes) && !known.endless && (!m.telling || stops(c, t, f)) then continue
+            written(m, somewhere())
+            if m.telling then tell(c, m, e.span, s"cannot use a `${c.classes[j].name}`, whose invariant is not")
+            return false
+    true
+
+/** Whether class `j` is `k`, extends it or has it as a trait. */
+private is_below(c: *Checker, j: usize, k: usize) -> bool = j == k || descends(c, j, k) || is_trait(c, k) && contains_id(conformed_traits(c, j), k)
 
 private unseen(c: *Checker, m: *Following, e: &TExpr, f: usize)
     written(m, somewhere())
@@ -660,13 +877,12 @@ private writes_only_receiver(w: Places) -> bool = !w.elsewhere && ((w.params | w
 /** Whether the function value `e` is one a pure function may run: one written in the function itself,
  * whose body is checked with it, a pure function, or one the function was given, which is as pure as
  * its caller's argument. */
-private pure_function_value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> bool = e.kind match
+private pure_function_value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> bool = is_indexed(c, e.ty) || (e.kind match
     FunctionValue(f, _) ->
         if m.inside.get(f) is Some(_) || is_pure(c, f) then return true
         if !judged_by_body(c, f) then return false
-        val seen = if m.telling then settled_effects(c, t, f) else effects_of(c, t, f)
-        seen match
-            Some(known) -> is_nowhere(known.writes) && known.calls == 0u64
+        known_of(c, t, m, f) match
+            Some(known) -> is_nowhere(known.writes) && known.calls == 0u64 && !known.endless && !known.around
             None -> false
     Param(i) ->
         if m.function != m.root || i >= LastBit then return false
@@ -688,6 +904,17 @@ private pure_function_value(c: *Checker, t: *EffectTable, m: *Following, e: &TEx
             None -> false
     Block(items) -> items.len() > 0 && pure_function_value(c, t, m, items[items.len() - 1])
     If(_, yes, Some(no)) -> pure_function_value(c, t, m, yes) && pure_function_value(c, t, m, no)
+    _ -> false)
+
+/** Whether `t` is a sequence of the core library, which is a function from an index to its element. */
+private is_indexed(c: *Checker, t: &Type) -> bool
+    for name in ["Vector", "ArraySeq", "List", "Range"]
+        if is_core_type(c, t, "avin", name) then return true
+    false
+
+private is_core_type(c: *Checker, t: &Type, home: string, name: string) -> bool = *zonk(c, t) match
+    Class(k, _, _) -> c.classes[k].module_name == home && c.classes[k].name == name
+    Data(d, _, _) -> c.data[d].module_name == home && c.data[d].name == name
     _ -> false
 
 private note_called(m: *Following, i: usize)
@@ -748,82 +975,146 @@ private equated(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, a: &Type
     val equals = c.core.method_named("equals") match
         Some(f) -> f
         None -> return
-    if *zonk(c, a) is TypeVar(_, _, _)
-        note_bound(m, equals)
-        return
-    var found = impure_operator(c, t, equals, a, 0)
-    if found is None && may_have_subtypes(c, a)
-        // The value may be of any type below this one.
-        for g in t.overrides.get(equals).unwrap_or(buf())
-            if !is_harmless_operator(c, t, g) then found = Some(g)
-    if found is Some(g)
+    var found: Buf[usize] = buf()
+    if methods_at(c, t, equals, a, &found) then note_bound(m, equals)
+    if m.telling then check_targets(c, t, m, e, equals, found)
+    if first_harmful(c, t, m, found) is Some(g)
         written(m, somewhere())
         if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, g)}`, which is not")
 
 /** What a type parameter's method `b`, which the callee `f` calls, is at the types of this call. */
 private meet_bound(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, b: usize, type_args: Buf[&Type])
+    var found: Buf[usize] = buf()
     for a in type_args
-        if *zonk(c, a) is TypeVar(_, _, _)
-            note_bound(m, b)
-            continue
-        if impure_operator(c, t, b, a, 0) is Some(g)
-            written(m, somewhere())
-            if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` here: it calls `${shown_function(c, g)}`, which is not")
+        if methods_at(c, t, b, a, &found) then note_bound(m, b)
+    if first_harmful(c, t, m, found) is Some(g)
+        written(m, somewhere())
+        if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` here: it calls `${shown_function(c, g)}`, which is not")
+
+/** A call of the pure member `f` that chooses its method when it runs may run one that calls methods of
+ * types the call does not name, and those may be any in the program. */
+private meet_hidden(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize)
+    for g in overriding(t, f)
+        if is_library(c.symbols[g].module_name) then continue
+        if known_of(c, t, m, g) is Some(known)
+            for b in known.bounds
+                if first_harmful(c, t, m, implementations(c, t, b)) is Some(h)
+                    written(m, somewhere())
+                    if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` here: it may call `${shown_function(c, h)}`, which is not")
+                    return
+
+private first_harmful(c: *Checker, t: *EffectTable, m: *Following, found: Buf[usize]) -> Option[usize]
+    for g in found
+        if !is_harmless_operator(c, t, m, g) then return Some(g)
+    None
 
 /** Whether `f` is an operator of a type, and changes nothing at the types of its arguments. */
-private operators_settled(c: *Checker, t: *EffectTable, f: usize, type_args: Buf[&Type], args: Buf[&TExpr]) -> bool
+private operators_settled(c: *Checker, t: *EffectTable, m: *Following, f: usize, type_args: Buf[&Type], args: Buf[&TExpr]) -> bool
     val base = operator_member(c, f, 0) match
         Some(b) -> b
         None -> return false
-    if args.len() == 0 || may_have_subtypes(c, args[0].ty) then return false
-    if f != base && !is_harmless_operator(c, t, f) then return false
+    if args.len() == 0 || f != base && !is_harmless_operator(c, t, m, f) then return false
+    var found: Buf[usize] = buf()
     for a in type_args
-        if impure_operator(c, t, base, a, 0) is Some(_) then return false
-    impure_operator(c, t, base, args[0].ty, 0) is None
+        if methods_at(c, t, base, a, &found) then note_bound(m, base)
+    if methods_at(c, t, base, args[0].ty, &found) then note_bound(m, base)
+    first_harmful(c, t, m, found) is None
 
-/** Whether `g`, a type's own operator, changes nothing: declared pure, the library's or the
- * compiler's, or one that renders and writes its writer alone. */
-private is_harmless_operator(c: *Checker, t: *EffectTable, g: usize) -> bool
-    if is_pure(c, g) || judged_by_body(c, g) || is_library(c.symbols[g].module_name) then return true
-    if !is_rendering(c, g) then return false
-    effects_of(c, t, g) match
-        Some(e) -> !e.writes.elsewhere && ((e.writes.params | e.writes.parts | e.writes.held) & ~bit(1)) == 0u64
+/** Whether `f` is an operator of a program's type that the compiler or one of the core library's `derive`
+ * templates wrote, which does what the operators of the value's parts do, one after another, and no more. */
+private is_derived(c: *Checker, f: usize) -> bool
+    val s = c.symbols[f]
+    !is_library(s.module_name) && is_operator_member(c, f) && (is_library(c.units[s.unit].file.module_name) || is_written_by_compiler(c, f))
+
+/** `is_derived` of a data type: its parts are all there is to it, and no value is a part of itself. */
+private is_derived_for_data(c: *Checker, f: usize) -> bool = c.symbols[f].owner_class is None && c.symbols[f].receiver is Some(_) && is_derived(c, f)
+
+/** Whether `g`, a type's own operator, changes nothing and returns: declared pure, the library's, one the
+ * compiler wrote of operators that do, or one that renders and writes its writer alone. */
+private is_harmless_operator(c: *Checker, t: *EffectTable, m: *Following, g: usize) -> bool
+    if is_pure(c, g) || is_library(c.symbols[g].module_name) || is_derived_for_data(c, g) then return true
+    val renders = is_rendering(c, g)
+    if !renders && !judged_by_body(c, g) && !is_derived(c, g) then return false
+    val allowed = if renders then bit(1) else 0u64
+    known_of(c, t, m, g) match
+        Some(e) -> !e.writes.elsewhere && ((e.writes.params | e.writes.parts | e.writes.held) & ~allowed) == 0u64 && !e.endless && !e.around && (!m.telling || stops(c, t, g))
         None -> false
+
+/** The program's own methods a call of `b` through a type may run. The members of an operator's trait
+ * call one another, and a value inside another is rendered by either of `display` and `debug`, so each of
+ * them stands for all. */
+private implementations(c: *Checker, t: *EffectTable, b: usize) -> Buf[usize]
+    if t.implementations.get(b) is Some(known) then return known
+    var members: Buf[usize] = buf()
+    members.push(b)
+    if operator_member(c, b, 0) is Some(base) && c.symbols[base].owner_class is Some(k)
+        for j in 0..<c.classes.len()
+            val kin = j == k || contains_id(conformed_traits(c, k), j) || names_rendering_trait(c.core, k) && names_rendering_trait(c.core, j)
+            if kin then for f in c.classes[j].methods do members.push(f)
+    var out: Buf[usize] = buf()
+    for f in members
+        for g in overriding(t, f)
+            if !is_library(c.symbols[g].module_name) && !contains_id(out, g) then out.push(g)
+    t.implementations.put(b, out)
+    out
+
+/** Adds to `out` the program's own methods a call of `b` may run at type `a` or at a type it is made of.
+ * Answers whether `a` names a type parameter, whose methods the caller's caller knows. */
+private methods_at(c: *Checker, t: *EffectTable, b: usize, a: &Type, out: *Buf[usize]) -> bool
+    var seen: Map[usize, bool] = map()
+    add_methods_at(c, t, b, a, out, &seen)
+
+private add_methods_at(c: *Checker, t: *EffectTable, b: usize, a: &Type, out: *Buf[usize], seen: *Map[usize, bool]) -> bool
+    val known = implementations(c, t, b)
+    *zonk(c, a) match
+        TypeVar(_, _, _) -> true
+        Applied(_, _) -> true
+        AnyType ->
+            for g in known do add_id(out, g)
+            false
+        Class(k, _, args) ->
+            for g in known
+                if c.symbols[g].owner_class is Some(o) && (is_below(c, k, o) || is_below(c, o, k)) then add_id(out, g)
+            add_methods_of(c, t, b, args, out, seen)
+        Data(d, _, args) ->
+            var own = false
+            for g in known
+                if !is_derived_for_data(c, g) && c.symbols[g].receiver is Some(r) && *r is Data(x, _, _) && x == d
+                    add_id(out, g)
+                    own = true
+            if !own && seen.get(d) is None && is_operator_member(c, b)
+                // Its parts are compared, and its own type parameters are among `args`.
+                seen.put(d, true)
+                for v in c.data[d].variants do _ = add_methods_of(c, t, b, v.fields, out, seen)
+            add_methods_of(c, t, b, args, out, seen)
+        Tuple(items) -> add_methods_of(c, t, b, items, out, seen)
+        Labeled(_, tuple) -> add_methods_at(c, t, b, tuple, out, seen)
+        Union(members) -> add_methods_of(c, t, b, members, out, seen)
+        ByName(inner) -> add_methods_at(c, t, b, inner, out, seen)
+        Opaque(_, _, args, repr) ->
+            add_builtin_methods(c, known, out)
+            val inside = add_methods_at(c, t, b, repr, out, seen)
+            add_methods_of(c, t, b, args, out, seen) || inside
+        Function(_, _, _) -> false
+        _ ->
+            add_builtin_methods(c, known, out)
+            false
+
+private add_methods_of(c: *Checker, t: *EffectTable, b: usize, types: Buf[&Type], out: *Buf[usize], seen: *Map[usize, bool]) -> bool
+    var any = false
+    for x in types
+        if add_methods_at(c, t, b, x, out, seen) then any = true
+    any
+
+/** The methods the program adds to types that are neither classes nor data. */
+private add_builtin_methods(c: *Checker, known: Buf[usize], out: *Buf[usize])
+    for g in known
+        if c.symbols[g].owner_class is None && c.symbols[g].receiver is Some(r) && !(*r is Data(_, _, _)) then add_id(out, g)
+
+private add_id(out: *Buf[usize], f: usize)
+    if !contains_id(*out, f) then out.push(f)
 
 private is_library(name: string) -> bool = name == "avin" || name.starts_with("avin.")
-
-private may_have_subtypes(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
-    Class(k, _, _) -> !is_library(c.classes[k].module_name) && (c.classes[k].decl.modifier == "open" || is_abstract_class(c, k))
-    AnyType -> true
-    _ -> false
-
-/** The method by which type `a`, or a type it is made of, has operator member `b`, where a program
- * wrote it and did not declare it pure. */
-private impure_operator(c: *Checker, t: *EffectTable, b: usize, a: &Type, depth: usize) -> Option[usize]
-    if depth > 8 then return None
-    var parts: Buf[&Type] = buf()
-    val ty = zonk(c, a)
-    *ty match
-        Class(_, _, args) -> parts = args
-        Data(_, _, args) -> parts = args
-        Tuple(items) -> parts = items
-        _ -> ()
-    for g in t.overrides.get(b).unwrap_or(buf())
-        val s = c.symbols[g]
-        if receives(s, ty) && !is_harmless_operator(c, t, g) then return Some(g)
-    for p in parts
-        if impure_operator(c, t, b, p, depth + 1) is Some(g) then return Some(g)
-    None
-
-/** Whether the receiver of method `s` is of the class or data type `t` is. */
-private receives(s: FunctionSymbol, t: &Type) -> bool = *t match
-    Class(x, _, _) -> s.owner_class == Some(x)
-    Data(x, _, _) -> s.receiver match
-        Some(r) -> *r match
-            Data(y, _, _) -> x == y
-            _ -> false
-        None -> false
-    _ -> false
 
 // ---- loops and recursion ----
 
@@ -832,13 +1123,38 @@ private reads_named(c: *Checker, m: *Following, e: &TExpr, prefix: string) -> bo
     Local(x) -> c.locals[m.root][x].name.starts_with(prefix)
     _ -> false
 
-/** Whether the loop testing `condition` is a `for`, or a quantifier's: each keeps its place in a local
- * of a name no program can write. */
-private is_for_loop(c: *Checker, m: *Following, condition: &TExpr) -> bool
-    if reads_named(c, m, condition, "for ") then return true
-    for x in texpr_children(condition)
-        if is_for_loop(c, m, x) then return true
-    false
+/** Whether the loop testing `condition` ends by itself: a `for`, or the loop of a quantifier, over a range,
+ * an array or a collection of the core library. Each keeps its place in a local of a name no program
+ * can write, and tests that. */
+private ends(c: *Checker, m: *Following, condition: &TExpr) -> bool = condition.kind match
+    Local(_) -> reads_named(c, m, condition, "for ")
+    Compare(operands, _, _) -> operands.len() > 0 && reads_named(c, m, operands[0], "for ")
+    Call(f, args, _) -> is_walk_step(c, m, f, args)
+    Dispatch(f, _, args, _) -> is_walk_step(c, m, f, args)
+    BoundCall(f, _, args, _) -> is_walk_step(c, m, f, args)
+    _ -> false
+
+/** The iterator a loop testing `condition` asks for its next element. */
+private walk_step_of(condition: &TExpr) -> Option[&TExpr]
+    val args = condition.kind match
+        Call(_, args, _) -> args
+        Dispatch(_, _, args, _) -> args
+        BoundCall(_, _, args, _) -> args
+        _ -> return None
+    if args.len() == 1 then Some(args[0]) else None
+
+/** The collection a loop testing `condition` walks with an iterator. */
+private walk_of(c: *Checker, m: *Following, condition: &TExpr) -> Option[Walk]
+    val it = walk_step_of(condition)?
+    if !reads_named(c, m, it, "for iterator") then return None
+    val x = it.kind match
+        Local(l) -> l
+        _ -> return None
+    val source = walk_step_of(m.given.get(x)?)?
+    val from = source.kind match
+        Local(l) -> m.locals.get(l).unwrap_or(nowhere())
+        _ -> return None
+    Some(Walk(from, source.ty))
 
 private loop_word(c: *Checker, m: *Following, e: &TExpr) -> string
     if from_utf8_lossy(c.units[m.unit].src.text(e.span)).starts_with("loop") then "loop" else "while"
@@ -850,12 +1166,20 @@ private walks_collection(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]
     if !reads_named(c, m, args[0], "for source") then return false
     is_library_collection(c, args[0].ty)
 
-private is_library_collection(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
-    Class(k, _, _) ->
-        val name = c.classes[k].name
-        val home = c.classes[k].module_name
-        (home == "avin" || home.starts_with("avin.collections")) && !name.ends_with("Iterable") && !name.ends_with("Iterator") && !name.ends_with("View") && !name.ends_with("LazyList")
-    _ -> false
+/** Whether `t` is a collection of the core library that is walked from one end to the other, running no code
+ * of the program's: these, and no type is one for its name or for what it is like. A trait and a class
+ * that can be extended are such a collection only where the program has no type of its own below it. */
+private is_library_collection(c: *Checker, t: &Type) -> bool
+    var found = false
+    for name in ["Vector", "ArraySeq", "Buffer", "Deque", "Queue", "List", "Range", "NumericRange", "BitSet", "HashMap", "HashSet", "OrderedMap", "OrderedSet", "TreeMap", "TreeSet", "Seq", "Map", "Set", "SeqMap", "SeqSet", "SortedMap", "SortedSet"]
+        if is_core_type(c, t, "avin", name) then found = true
+    for name in ["BitSet", "LinkedMap", "LinkedSet", "Map", "Set", "TreeMap", "TreeSet"]
+        if is_core_type(c, t, "avin.collections.mutable", name) then found = true
+    if !found then return false
+    if *zonk(c, t) is Class(k, _, _)
+        for j in 0..<c.classes.len()
+            if !is_library(c.classes[j].module_name) && is_below(c, j, k) then return false
+    true
 
 /** Whether this is a step of a `for` over such a collection. */
 private is_walk_step(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]) -> bool
@@ -878,41 +1202,55 @@ private is_walk_step(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]) ->
     m.walks.put(x, made)
     made
 
-/** Whether a `variant` measures `loop_expr`, a loop in function `f`, or `f` itself where there is no
- * loop: the one place that says what stops a pure function. */
-private states_variant(c: *Checker, f: usize, loop_expr: Option[&TExpr]) -> bool = loop_expr match
-    Some(e) -> e.kind match
-        While(_, _, _, _, contract) -> contract.variant is Some(_)
-        _ -> false
-    None -> variant_of(c, f) is Some(_)
+/** Reports the call `e` of `f` where it can come back to the function making it and is not measured. */
+private check_recursive_call(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, type_args: Buf[&Type], named: bool)
+    check_targets(c, t, m, e, f, targets_of(c, t, f, type_args, named, m.current))
 
-/** Reports the call `e` of `f` where it can come back to the function making it and nothing measures
- * the recursion. */
-private check_recursive_call(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, named: bool)
-    val home = if m.inside.get(f) is Some(_) && f != m.function then f else m.function
-    if !is_recursive(c, t, home) || states_variant(c, home, None) then return
-    if !(leads_back(c, t, f, home, named) && (home == m.function || nested_in(c, m.current, home) || m.current == home)) then return
+/** `check_recursive_call` of a call that may run each of `targets`. */
+private check_targets(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, targets: Buf[usize])
+    val home = home_of(c, m.current)
     val who = shown_function(c, home)
-    if f == home then tell_stop(c, m, e.span, s"it calls itself here and needs a `variant`")
-    else tell_stop(c, m, e.span, s"this call of `${shown_function(c, f)}` comes back to `$who`, which needs a `variant`")
+    val what = shown_function(c, f)
+    var back = false
+    for g in targets
+        if leads_back(c, t, g, home) then back = true
+    if !back then return
+    if m.unmeasured then tell_stop(c, m, e.span, s"this call of `$what` comes back to `$who`, and no `variant` measures a call in this clause")
+    elif variant_of(c, home) is None
+        if f == home then tell_stop(c, m, e.span, s"it calls itself here and needs a `variant`")
+        else tell_stop(c, m, e.span, s"this call of `$what` comes back to `$who`, which needs a `variant`")
+    elif variant_of(c, f) is None then tell_stop(c, m, e.span, s"this call of `$what` comes back to `$who`, and `$what` has no `variant` to measure it")
 
-/** Whether a call `f` makes can lead to a call of `f`. */
-private is_recursive(c: *Checker, t: *EffectTable, f: usize) -> bool
-    if t.recursive.get(f) is Some(known) then return known
-    var found = false
-    for g in callees_of(c, t, f)
-        if leads_back(c, t, g, f, true)
-            found = true
-            break
-    t.recursive.put(f, found)
-    found
+/** Reports a function named as a value where calls of it can come back: no `variant` measures those. */
+private check_recursive_value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, type_args: Buf[&Type])
+    val home = home_of(c, m.current)
+    for g in targets_of(c, t, f, type_args, true, m.current)
+        if leads_back(c, t, g, home)
+            tell_stop(c, m, e.span, s"`${shown_function(c, f)}`, a value here, comes back to `${shown_function(c, home)}`, and no `variant` measures a call of a value")
+            return
 
-/** Whether a call of `f` can lead to a call of `home`. */
-private leads_back(c: *Checker, t: *EffectTable, f: usize, home: usize, named: bool) -> bool
+/** Whether every recursion a call of `f` reaches is measured. A pure function is held to that by itself,
+ * and the core library's own recursion is trusted. */
+private stops(c: *Checker, t: *EffectTable, f: usize) -> bool
+    if t.stopping.get(f) is Some(known) then return known
+    var all = true
     var seen: Map[usize, bool] = map()
     var waiting: Buf[usize] = buf()
     waiting.push(f)
-    if !named then add_overrides(t, &waiting, f)
+    while waiting.pop() is Some(g)
+        if seen.get(g) is Some(_) || is_pure(c, g) then continue
+        seen.put(g, true)
+        for h in callees_of(c, t, g)
+            if !is_library(c.symbols[g].module_name) && (variant_of(c, g) is None || variant_of(c, h) is None) && leads_back(c, t, h, g) then all = false
+            waiting.push(h)
+    t.stopping.put(f, all)
+    all
+
+/** Whether a call of `f` can lead to a call of `home`. */
+private leads_back(c: *Checker, t: *EffectTable, f: usize, home: usize) -> bool
+    var seen: Map[usize, bool] = map()
+    var waiting: Buf[usize] = buf()
+    waiting.push(f)
     while waiting.pop() is Some(g)
         if g == home then return true
         if seen.get(g) is Some(_) then continue
@@ -920,42 +1258,96 @@ private leads_back(c: *Checker, t: *EffectTable, f: usize, home: usize, named: b
         for h in callees_of(c, t, g) do waiting.push(h)
     false
 
-private add_overrides(t: *EffectTable, out: *Buf[usize], f: usize)
-    for g in t.overrides.get(f).unwrap_or(buf())
-        if contains_id(*out, g) then continue
-        out.push(g)
-        add_overrides(t, out, g)
+/** The methods overriding or implementing `f`, at any depth. */
+private overriding(t: *EffectTable, f: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    var waiting: Buf[usize] = buf()
+    waiting.push(f)
+    while waiting.pop() is Some(g)
+        for h in t.overrides.get(g).unwrap_or(buf())
+            if contains_id(out, h) then continue
+            out.push(h)
+            waiting.push(h)
+    out
+
+/** The functions a call of `f` in the body of `by` may run, and the methods `f` calls through the types it
+ * is called at. Only the program names its own types, so a call in the core library adds none of those:
+ * they are added where the program calls the library. */
+private targets_of(c: *Checker, t: *EffectTable, f: usize, type_args: Buf[&Type], named: bool, by: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    out.push(f)
+    if !named then for g in overriding(t, f) do add_id(&out, g)
+    if is_library(c.symbols[by].module_name) then return out
+    val reached = copied(out)
+    for i in 0..<reached.len()
+        val known = settled_effects(c, t, reached[i]) match
+            Some(known) -> known
+            None -> continue
+        for b in known.bounds
+            var found: Buf[usize] = buf()
+            var open = i > 0
+            for a in type_args
+                if methods_at(c, t, b, a, &found) then open = true
+            if open then found = implementations(c, t, b)
+            for g in found do add_id(&out, g)
+    out
 
 private callees_of(c: *Checker, t: *EffectTable, f: usize) -> Buf[usize]
     if t.callees.get(f) is Some(known) then return known
     var out: Buf[usize] = buf()
-    if c.bodies[f] is Some(body) then add_callees(c, t, body, &out)
+    add_function_callees(c, t, f, f, &out)
     t.callees.put(f, out)
     out
 
-private add_callees(c: *Checker, t: *EffectTable, e: &TExpr, out: *Buf[usize])
+/** The calls of `f`, its clauses' among them, each made by `by`. */
+private add_function_callees(c: *Checker, t: *EffectTable, f: usize, by: usize, out: *Buf[usize])
+    if is_derived(c, f)
+        if c.symbols[f].owner_class is Some(k)
+            for x in c.classes[k].fields
+                if x.ty is Some(part) then _ = methods_at(c, t, f, part, out)
+        elif c.symbols[f].receiver is Some(whole) then _ = methods_at(c, t, f, whole, out)
+        return
+    if c.bodies[f] is Some(body) then add_callees(c, t, body, by, out)
+    if c.contracts.get(f) is Some(contract)
+        for old in contract.olds do add_callees(c, t, old.value, by, out)
+        for clauses in [contract.requires, contract.ensures]
+            for clause in clauses
+                add_callees(c, t, clause.condition, by, out)
+                if clause.message is Some(text) then add_callees(c, t, text, by, out)
+        if contract.variant is Some(v)
+            for part in v.measure.parts do add_callees(c, t, part, by, out)
+
+private add_callees(c: *Checker, t: *EffectTable, e: &TExpr, by: usize, out: *Buf[usize])
     e.kind match
-        Call(f, _, _) -> if !contains_id(*out, f) then out.push(f)
-        Dispatch(f, _, _, _) ->
-            if !contains_id(*out, f)
-                out.push(f)
-                add_overrides(t, out, f)
+        Call(f, _, type_args) -> for g in targets_of(c, t, f, type_args, true, by) do add_id(out, g)
+        Dispatch(f, _, _, type_args) -> for g in targets_of(c, t, f, type_args, false, by) do add_id(out, g)
         // A lambda's calls are made by the function it is written in.
-        FunctionValue(f, _) -> if c.symbols[f].root is Some(_) && !contains_id(*out, f) then out.push(f)
+        FunctionValue(f, type_args) ->
+            if c.symbols[f].lambda then add_function_callees(c, t, f, by, out)
+            else for g in targets_of(c, t, f, type_args, true, by) do add_id(out, g)
+        Compare(operands, ops, methods) ->
+            if !is_library(c.symbols[by].module_name) && c.core.method_named("equals") is Some(equals)
+                for i in 0..<ops.len()
+                    if (i >= methods.len() || methods[i] is None) && (ops[i] is Equal || ops[i] is NotEqual) then _ = methods_at(c, t, equals, operands[i].ty, out)
+        LazyGlobal(_, initialize, _) -> add_callees(c, t, initialize, by, out)
         _ -> ()
-    for x in texpr_children(e) do add_callees(c, t, x, out)
+    for x in recursive_children(e) do add_callees(c, t, x, by, out)
 
 // ---- the check ----
 
 private tell(c: *Checker, m: *Following, at: Span, what: string)
+    m.told = true
     c.note(m.unit, at, s"${m.subject} and $what")
 
 private tell_stop(c: *Checker, m: *Following, at: Span, what: string)
+    m.told = true
     c.note(m.unit, at, s"${m.subject}, so it must stop: $what")
 
 private shown_function(c: *Checker, f: usize) -> string
     val s = c.symbols[f]
-    if s.constructor && s.owner_class is Some(k) then c.classes[k].name else s.decl.name
+    if s.constructor && s.owner_class is Some(k) then c.classes[k].name
+    elif s.default_param is Some(p) then s"the default of $p"
+    else s.decl.name
 
 private pure_subject(c: *Checker, f: usize) -> string
     val s = c.symbols[f]
@@ -975,7 +1367,7 @@ check_pure(c: *Checker)
     if !any then return
     for u in c.units
         if u.report.has_errors() then return
-    var t = EffectTable(map(), buf(), map(), false, 0, map(), map(), map())
+    var t = EffectTable(map(), buf(), map(), false, 0, map(), map())
     for id in 0..<c.symbols.len()
         for b in contract_bases_of(c, id)
             t.overrides.get(b) match
@@ -988,6 +1380,7 @@ check_pure(c: *Checker)
         if c.bodies[id] is None || c.symbols[id].lambda || !is_pure(c, id) then continue
         // What a function calls is settled before it, as far as it can be.
         var m = following(c, id, no_effects(c.symbols[id].params.len()))
+        m.held = true
         loop
             follow(c, &t, &m)
             if t.waiting.len() == 0 then break
@@ -995,3 +1388,10 @@ check_pure(c: *Checker)
         m.subject = pure_subject(c, id)
         m.telling = true
         pass(c, &t, &m)
+        if m.told then continue
+        // A function takes a function value as pure: one that changes what is around it is not, although
+        // all it changes is the function's own.
+        for g in m.given_away
+            if settled_effects(c, &t, g.function) is Some(known) && !is_nowhere(known.writes)
+                tell(c, &m, g.span, s"cannot give ${quoted_callee(g.to)} a function that changes what is outside it")
+                break

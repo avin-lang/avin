@@ -431,9 +431,28 @@ element read back out of a `Buffer` is whatever was put in. Where the compiler c
 object is the function's own, it is not. What a function writes is worked out from its body, so a
 constructor and a parameter's default, which no declaration calls pure, are judged by what they do.
 
-A `for` over a collection of the core library is pure. A binding, an intrinsic and an abstract member
+A lambda's parameter, or that of a local function used as a value, may be any object, so nothing is
+assigned through it. A function value given to a pure function is taken as pure, so it assigns no
+variable outside itself and changes no object made outside it, the function's own among them.
+
+A `for` over a range, an array or a collection of the core library is pure, while it adds nothing to the
+collection it walks. An iterator of any other kind may have no end, so a pure function does not walk one.
+The same holds for a trait of the core library, such as `Seq` or `Map`, once the program has a type of
+its own that is one. A binding, an intrinsic and an abstract member
 have no body to check: declared pure, a binding's word is trusted as the rest of its contract is, and
 an abstract member holds every override.
+
+**What a pure function calls must stop as well.** A constructor, a default, or a method called on an
+object the function made has a variant on each of its loops and recursions, or the call is an error; the
+core library's own loops are trusted. A call comes back to its function through a method chosen when the
+program runs, through a method of a type argument (`sizeOf(node)` calls `Node.size`), and through a
+comparison of a type with its own `equals`. Each function around such a cycle needs a variant, and one
+with no variant to declare, a constructor or a library function, cannot be part of it. A function named
+as a value where it can come back to itself, `twice(f, n)` in `f`, is an error, since a call of a value
+is measured by nothing, and so is a call that comes back from the function's own `require` or `variant`.
+
+The ghost clauses of a pure function call only pure functions, although nothing runs them, since a proof
+reads them. The `invariant` of a class whose objects it makes or uses is held to the same.
 
 A generic pure function that compares, hashes or renders a value of a type parameter is pure at the
 types whose own `equals`, `hash` or `display` is; a `display` is, for this, when it writes its writer
