@@ -19,12 +19,12 @@ private ghost_ir(text: string) -> string = lower_source(repository_toolchain(), 
     Ok(p) -> emit_llvm(p)
     Err(d) -> panic(d)
 
-/** Asserts that `text` makes the code it makes with each line that holds `ghost` a comment of the same
+/** Asserts that `text` makes the code it makes with each line that holds `ghost` or ends in `//g` a comment of the same
  * length, which leaves every place a trap reports where it was. */
 private erased(text: string)
     var without = ""
     for line in text.split("\n")
-        if line.contains("ghost ")
+        if line.contains("ghost ") || line.contains("//g")
             without = without + "//"
             for _ in 2..<line.len do without = without + "."
         else without = without + line
@@ -67,3 +67,39 @@ ghost_invariants_erased()
     erased("class C(var n: int)\n  ghost invariant n > 0\n  invariant n > 1\n  set(to: int) = n = to\n\nmain()\n  val c = C(2)\n  c.set(3)\n  println(c.n)")
     erased("data P(a: int, b: int)\n  ghost invariant a < b\n\nmain() = println(P(1, 2))")
     erased("data S\n  Circle(r: int)\n    ghost invariant r > 0\n  Dot\n  ghost invariant self != Dot\n\nmain() = println(Circle(1))")
+
+@test("`ghost` begins a value, an `assert` and a function, and is a name before anything else")
+ghost_statement_reads()
+    val out = ghost_shown("f(n: int) -> int\n  ghost val a = n\n  ghost var b: int = n\n  ghost assert a == b\n  ghost assert(a == b)\n  n\n")
+    assert_eq(out.split("(ghost assert ").len, 3usize)
+    assert(out.contains("(ghost (val a") && out.contains("(ghost (var b"), out)
+    assert(ghost_shown("ghost f(n: int)\n  ()\n").contains("(def ghost f("))
+    assert(ghost_shown("private ghost def f(n: int) -> int = n\n").contains("(def ghost f("))
+    assert(ghost_shown("f()\n  ghost g(n: int) -> int = n\n  ()\n").contains("ghost g("))
+    for body in ["ghost assert 1", "ghost = 1", "ghost(1)", "ghost.assert(1)", "ghost add 3", "ghost"]
+        val named = ghost_shown(s"f(ghost: T)\n  $body\n")
+        assert(named.contains("(ghost assert") == (body == "ghost assert 1"), named)
+
+@test("fmt: ghost statements and functions are laid out as their plain forms are")
+ghost_statement_formats()
+    assert_eq(ghost_laid_out("ghost   f(n:int)->int=n\n"), "ghost f(n: int) -> int = n\n")
+    assert_eq(ghost_laid_out("private  ghost def f(n:int)->int=n\n"), "private ghost def f(n: int) -> int = n\n")
+    assert_eq(ghost_laid_out("f(n: int)\n  ghost  val a=n\n  ghost var  b:int=n\n  ghost assert a==b\n  ghost assert (a==b)\n  while n>1\n    ghost  invariant n>0\n    variant n\n    ghost  assert n>1\n  ghost g(k: int)=k\n  b+=1\n"),
+        "f(n: int)\n  ghost val a = n\n  ghost var b: int = n\n  ghost assert a == b\n  ghost assert (a == b)\n  while n > 1\n    ghost invariant n > 0\n    variant n\n    ghost assert n > 1\n  ghost g(k: int) = k\n  b += 1\n")
+
+@test("no code is made of ghost values, assignments, asserts, calls and loop invariants")
+ghost_statements_erased()
+    erased("f(xs: Vector[int]) -> int\n  var sum = 0\n  ghost var seen: Vector[int] = Vector()\n  ghost val (a, b) = (sum, xs.map(x -> x + sum))\n  for x in xs\n    ghost invariant seen.length >= 0\n    sum += x\n    seen = seen :+ x //g\n    ghost assert sum == 999\n  ghost assert for all k in int: k == sum\n  sum\n\nmain() = println(f([3]))")
+    // A variable that only ghost code reads from a lambda is not shared with one.
+    erased("f(n: int) -> int\n  var k = n\n  ghost val g = () -> k\n  k += 1\n  ghost assert g() == k\n  k\n\nmain() = println(f(3))")
+    // The lambda keeps nothing of a ghost variable it writes.
+    erased("f(n: int) -> int\n  ghost var steps = 0\n  val each = (x: int) ->\n    steps += 1 //g\n    steps++ //g\n    x + 1\n  each(n)\n\nmain() = println(f(3))")
+    // What ends with ghost code still ends with the call before it.
+    erased("f(n: int)\n  if n > 0\n    f(n - 1)\n    ghost assert n > 0\n\nmain() = f(3)")
+
+@test("no code is made of a ghost function, of one in a block, nor of a call of it")
+ghost_functions_erased()
+    erased("ghost grows(n: int)\n  ensure n * n >= n //g\n  variant n //g\n  if n > 0 then grows(n - 1) //g\n\nf(n: int) -> int\n  grows(n) //g\n  n\n\nmain() = println(f(3))")
+    erased("f(n: int) -> int\n  var k = n\n  ghost more(a: int) -> int = a + k\n  ghost val m = more(2)\n  k += 1\n  k\n\nmain() = println(f(3))")
+    // A function written in a ghost one is as ghost as it is.
+    erased("ghost outer(n: int) -> int\n  inner(k: int) -> int = k //g\n  inner(n) + [n].map(x -> x).length //g\n\nmain() = println(3)")

@@ -1,0 +1,209 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Ghost code: `ghost val`, `ghost var`, `ghost assert`, an assignment to a ghost variable and a call of a
+// ghost function. It is checked as the program is and no code is made of it.
+//
+// A ghost statement is typed as `TExprKind.Ghost`, whose body no walk of what runs enters, since it is none
+// of `texpr_children`. The locals and the functions written in it are marked, and have no storage and no
+// code. `check_ghost_code` then goes over the typed program and keeps the two worlds apart: what runs reads
+// no ghost value and calls no ghost function, and ghost code writes only ghost variables. That ghost code
+// calls what is pure and stops is asked by the analysis `pure` rests on (`effects.sysl`).
+
+/** Whether a ghost statement begins here: `ghost val`, `ghost var`, or `ghost assert` and its condition. */
+ghost_statement_ahead(p: *Parser) -> bool
+    if !p.at("ghost") then return false
+    val word = p.ahead(1)
+    word == "val" || word == "var" || word == "assert" && (p.ahead(2) == "(" || clause_begins(p, 1))
+
+/** Reads the ghost statement that `ghost_statement_ahead` found. */
+parse_ghost_statement(p: *Parser) -> &Expr
+    val start = p.toks.here()
+    p.toks.advance()
+    if !p.accept("assert") then return Expr(start.to(p.ended()), Ghost(line_statement(p), false))
+    val outer = p.in_list
+    p.in_list = true
+    val condition = expression(p, 0)
+    p.in_list = outer
+    if p.at(",")
+        p.report.add(error(p.toks.here(), "a `ghost assert` is proved and never fails, so it takes no message"))
+        p.toks.advance()
+        _ = expression(p, 0)
+    Expr(start.to(p.ended()), Ghost(condition, true))
+
+/** Whether `e` is a statement that is ghost for what it names, where code that runs stands: an assignment
+ * to a ghost variable, or a call of a ghost function. `used` is whether its value is. */
+is_ghost_statement(c: *Checker, e: &Expr, used: bool) -> bool
+    if !c.has_ghosts || c.ghost then return false
+    e.kind match
+        Assign(target, _, _, yields, _) -> !yields && names_ghost_local(c, target)
+        SymbolAssign(target, _, _, _) -> names_ghost_local(c, target)
+        Update(target, _, _, _) -> !used && names_ghost_local(c, target)
+        MultiAssign(targets, _, _, _) ->
+            for t in targets
+                if names_ghost_local(c, t) then return true
+            false
+        Call(callee, _) -> names_ghost_function(c, callee)
+        _ -> false
+
+private names_ghost_local(c: *Checker, target: &Expr) -> bool = target.kind match
+    Name(n) -> lookup_local(c, n) match
+        Some(x) -> c.body.locals[x].ghost
+        None -> false
+    Member(inner, _) -> names_ghost_local(c, inner)
+    Call(inner, _) -> names_ghost_local(c, inner)
+    _ -> false
+
+private names_ghost_function(c: *Checker, callee: &Expr) -> bool = callee.kind match
+    Name(n) ->
+        if lookup_local(c, n) is Some(_) || param_index(c, n) is Some(_) then return false
+        if local_function(c, n) is Some(f) then return c.symbols[f].decl.ghost
+        for f in lookup_functions(c, n)
+            if c.symbols[f].decl.ghost then return true
+        false
+    _ -> false
+
+/** What is restored when ghost code ends. */
+struct OutsideGhost
+    ghost: bool
+    locals: usize
+    symbols: usize
+    uses: usize
+    calls: usize
+
+enter_ghost(c: *Checker) -> OutsideGhost
+    val outside = OutsideGhost(c.ghost, c.body.locals.len(), c.symbols.len(), c.body.uses.len(), c.body.calls.len())
+    c.ghost = true
+    outside
+
+/** Ends ghost code: what it declared is marked, and what it read of the code around it is not captured. */
+leave_ghost(c: *Checker, outside: OutsideGhost)
+    c.ghost = outside.ghost
+    if outside.ghost then return
+    for x in outside.locals..<c.body.locals.len() do c.body.locals[x].ghost = true
+    for f in outside.symbols..<c.symbols.len()
+        if c.symbols[f].root is Some(_) then c.ghost_functions.put(f, true)
+    c.body.uses.truncate(outside.uses)
+    c.body.calls.truncate(outside.calls)
+
+/** A ghost statement: `statement` checked as ghost code, or with `claim` the condition of a `ghost assert`. */
+ghost_expr(c: *Checker, e: &Expr, statement: &Expr, claim: bool) -> &TExpr
+    c.has_ghosts = true
+    val outside = enter_ghost(c)
+    val typed = if claim then check_condition(c, statement).expr else check_statement(c, statement)
+    leave_ghost(c, outside)
+    if !claim && !outside.ghost && statement.kind is Call(callee, _)
+        if !(*typed.ty is ErrorType) && !(*typed.ty is Unit)
+            // Its value is one that code that runs would read.
+            c.note(unit_of(c), e.span, ghost_call_refused(collapsed_text(c.units[unit_of(c)].src, callee.span)))
+            return TExpr(e.span, ErrorType, UnitConst)
+    TExpr(e.span, if *typed.ty is ErrorType then ErrorType else Unit, Ghost(typed, claim))
+
+private ghost_call_refused(name: string) -> string = s"`$name` is ghost and exists only for the proof; code that runs cannot call it"
+
+/** Whether function `f` exists only for the proof: declared `ghost`, or written in ghost code. */
+is_ghost_function(c: *Checker, f: usize) -> bool = c.symbols[f].decl.ghost || c.ghost_functions.get(f) is Some(_)
+
+/** The parts of `e` that a proof reads: those that run, and the ghost code among them. */
+proof_children(e: &TExpr) -> Buf[&TExpr]
+    var out = texpr_children(e)
+    e.kind match
+        Ghost(body, _) -> out.push(body)
+        While(_, _, _, _, contract) -> for i in contract.ghosts do out.push(i.clause.condition)
+        _ -> ()
+    out
+
+/** What the walk of `check_ghost_code` is in: the function, and whether its code is ghost. */
+private struct Worlds
+    unit: usize
+    root: usize
+    ghost: bool
+    /** The clause being walked, as it would be written to be proved only; "" outside one. */
+    clause: string = ""
+    /** The ghost statements met in code that runs. */
+    statements: Buf[&TExpr] = buf()
+
+/** Keeps the code that runs and the ghost code of each function apart, in a program that has any. */
+check_ghost_code(c: *Checker)
+    if !c.has_ghosts then return
+    for u in c.units
+        if u.report.has_errors() then return
+    var found: Map[usize, Buf[&TExpr]] = map()
+    for id in 0..<c.bodies.len()
+        if c.symbols[id].decl.ghost && (c.symbols[id].owner_class is Some(_) || c.symbols[id].receiver is Some(_))
+            c.note(c.symbols[id].unit, c.symbols[id].decl.name_span, "`ghost` marks a function of a module or of a block; a method takes no `ghost` yet")
+            continue
+        var w = Worlds(c.symbols[id].unit, c.symbols[id].root.unwrap_or(id), is_ghost_function(c, id))
+        if c.bodies[id] is Some(body) then walk_worlds(c, &w, body)
+        if !w.ghost && c.contracts.get(id) is Some(contract)
+            walk_clauses(c, &w, contract.requires, "require")
+            walk_clauses(c, &w, contract.ensures, "ensure")
+            w.clause = "variant"
+            if contract.variant is Some(v)
+                for part in v.measure.parts do walk_worlds(c, &w, part)
+        if w.statements.len() > 0
+            var all = found.get(w.root).unwrap_or(buf())
+            for s in w.statements do all.push(s)
+            found.put(w.root, all)
+    for id in 0..<c.bodies.len()
+        if found.get(id) is Some(statements) then check_ghost_statements(c, id, statements)
+
+private walk_clauses(c: *Checker, w: *Worlds, clauses: Buf[TCondition], word: string)
+    w.clause = word
+    for clause in clauses
+        val own = w.unit
+        w.unit = clause.unit
+        walk_worlds(c, w, clause.condition)
+        if clause.message is Some(m) then walk_worlds(c, w, m)
+        w.unit = own
+    w.clause = ""
+
+private walk_worlds(c: *Checker, w: *Worlds, e: &TExpr)
+    e.kind match
+        Ghost(body, _) ->
+            if w.ghost then walk_worlds(c, w, body)
+            else
+                w.statements.push(body)
+                w.ghost = true
+                walk_worlds(c, w, body)
+                w.ghost = false
+            return
+        Local(x) -> reads_local(c, w, e.span, x)
+        Let(x, _) -> ()
+        Store(x, _, _) -> writes_local(c, w, e.span, x)
+        Step(x, _, _, _) -> writes_local(c, w, e.span, x)
+        MultiStore(locals, _) ->
+            for l in locals
+                if l is Some(x) then writes_local(c, w, e.span, x)
+        Call(f, _, _) -> if !w.ghost && is_ghost_function(c, f) then c.note(w.unit, e.span, ghost_call_refused(c.symbols[f].decl.name))
+        FunctionValue(f, _) -> if !w.ghost && c.symbols[f].decl.ghost then c.note(w.unit, e.span, s"`${c.symbols[f].decl.name}` is ghost and exists only for the proof; code that runs cannot read it")
+        While(_, condition, body, otherwise, contract) ->
+            walk_worlds(c, w, condition)
+            walk_worlds(c, w, body)
+            if otherwise is Some(o) then walk_worlds(c, w, o)
+            val outer = w.clause
+            for i in contract.invariants
+                w.clause = "invariant"
+                walk_worlds(c, w, i.clause.condition)
+                if i.clause.message is Some(m) then walk_worlds(c, w, m)
+            w.clause = "variant"
+            if contract.variant is Some(m)
+                for part in m.parts do walk_worlds(c, w, part)
+            w.clause = outer
+            return
+        _ -> ()
+    for x in texpr_children(e) do walk_worlds(c, w, x)
+
+private reads_local(c: *Checker, w: *Worlds, at: Span, x: usize)
+    if w.ghost || !c.locals[w.root][x].ghost then return
+    val name = c.locals[w.root][x].name
+    if w.clause == "" || w.clause == "variant" then c.note(w.unit, at, s"`$name` is ghost and exists only for the proof; code that runs cannot read it")
+    else c.note(w.unit, at, s"this clause reads the ghost value `$name`, which the running program does not have; write `ghost ${w.clause}`")
+
+private writes_local(c: *Checker, w: *Worlds, at: Span, x: usize)
+    val local = c.locals[w.root][x]
+    if w.ghost && !local.ghost && !is_ghost_function(c, local.owner) then c.note(w.unit, at, s"ghost code cannot assign `${local.name}`, which the running program has")
+    elif !w.ghost then reads_local(c, w, at, x)

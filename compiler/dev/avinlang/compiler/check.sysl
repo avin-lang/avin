@@ -1204,6 +1204,10 @@ struct Checker
     /** Whether what is being checked is never run: a ghost clause, value or function, where a
      * quantifier may range over a type. */
     ghost: bool = false
+    /** Whether the program has a ghost function or statement. */
+    has_ghosts: bool = false
+    /** The lambdas and local functions written in ghost code. */
+    ghost_functions: Map[usize, bool] = map()
     /** How many locals were in scope where the clause being checked begins: those after them are the
      * clause's own, its quantifiers' variables and its lambdas' parameters. */
     clause_mark: usize = 0
@@ -2219,6 +2223,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
         settle_global(&c, g)
     check_tests_impls(&c)
     check_tests_files(&c)
+    check_ghost_code(&c)
     check_pure(&c)
     check_frames(&c)
     mark_invariants(&c)
@@ -2671,6 +2676,7 @@ private declare_unit(c: *Checker, unit: usize)
     for i in 0..<file.items.len()
         file.items[i] match
             FunctionItem(f) ->
+                if f.ghost then c.has_ghosts = true
                 // A module's functions of a name overload one another, in whichever of its files
                 // each is declared, and hide the core library's.
                 val key = qualified(file.module_name, f.name)
@@ -13259,7 +13265,7 @@ private set_sendable_val_type(c: *Checker, v: SendableVal, sendable: bool)
                 Class(id, head, made)
             _ -> t
     else t = sendable_form(t, sendable)
-    locals[v.local] = TLocal(l.name, t, l.mutable, l.owner)
+    locals[v.local] = TLocal(l.name, t, l.mutable, l.owner, l.ghost)
     c.locals[v.root] = locals
 
 private sendable_form(t: &Type, sendable: bool) -> &Type = *t match
@@ -21933,6 +21939,12 @@ private check_function(c: *Checker, id: usize)
         val forwarding = forwarder_of(c, id)
         val muted_before = c.muted_notes
         if forwarding is Some(_) then c.muted += 1
+        val outside_ghost = c.ghost
+        val functions_before = c.symbols.len()
+        val uses_before = c.body.uses.len()
+        if symbol.decl.ghost
+            c.ghost = true
+            c.has_ghosts = true
         if symbol.constructor then check_constructor(c, id, None)
         else check_definition(c, id, subjects)
         // A type's invariants are checked, and their mistakes reported, in the function that traps; the
@@ -21948,6 +21960,11 @@ private check_function(c: *Checker, id: usize)
             // Nothing runs the clauses that are only proved.
             if c.invariant_ghosts.get(id) is Some(_) then c.bodies[id] = None
         keep_loop_olds(c, id)
+        c.ghost = outside_ghost
+        if symbol.decl.ghost
+            for f in functions_before..<c.symbols.len()
+                if c.symbols[f].root is Some(_) then c.ghost_functions.put(f, true)
+            if symbol.root is Some(_) then c.body.uses.truncate(uses_before)
         if forwarding is Some(w)
             c.muted -= 1
             if c.muted_notes > muted_before then report_forwarder_mismatch(c, w)
@@ -22132,7 +22149,7 @@ private check_contract(c: *Checker, id: usize)
         // What a ghost clause captures, no code reads.
         val checked_olds = c.contract_olds
         val uses_before = c.body.uses.len()
-        c.ghost = clause.ghost
+        c.ghost = clause.ghost || outer_ghost
         if clause.ghost then c.contract_olds = ghost_olds
         if clause.guarantee && result_local is None
             val x = c.body.locals.len()
@@ -23320,6 +23337,7 @@ private declare_local_functions(c: *Checker, items: Buf[&Expr])
     val start = c.body.functions.len()
     for item in items
         if item.kind is LocalFunction(decl)
+            if decl.ghost then c.has_ghosts = true
             settle_applies(c)
             val enclosing = c.symbols[c.current]
             var set: Buf[usize] = buf()
@@ -23672,6 +23690,8 @@ private check_local_function(c: *Checker, decl: &Function) -> usize
             id = c.body.functions[i]
             found = true
     if !found || c.states[id] != 0 then return id
+    // A function written in ghost code is there for the proof alone, as that code is.
+    if c.ghost then decl.ghost = true
     check_local_symbol(c, id)
     // Its defaults are checked where it is declared too, seeing what it sees.
     for d in c.symbols[id].defaults
@@ -24878,6 +24898,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
         elif variant_use(c, e.span, target, name) is Some((found, explicit)) then qualified_variant_value(c, e, found, explicit, expected)
         elif static_read(c, e, target, name, expected) is Some(v) then v
         else member_expr(c, e, target, name, expected)
+    _ if is_ghost_statement(c, e, used) -> ghost_expr(c, e, e, false)
     Call(callee, args) ->
         if c.contract_mode >= ContractEnsure && callee.kind is Name("old") && args.len() == 1 && args[0].name is None then old_expr(c, e.span, args[0].value)
         elif bare_placeholder(args) is Some(blank)
@@ -24887,6 +24908,7 @@ private check_kind(c: *Checker, e: &Expr, expected: Option[&Type], used: bool) -
     InfixCall(target, name, name_span, arg) -> infix_call(c, e.span, target, name, name_span, own_operand(c, target, name, arg), expected)
     GroupedOperand(value) -> check_expr(c, value, expected)
     Block(items, discard) -> block_expr(c, e, items, discard, expected, used)
+    Ghost(statement, claim) -> ghost_expr(c, e, statement, claim)
     Binding(name, declared, value, mutable) -> binding_expr(c, e, name, declared, value, mutable)
     GivenBinding(name, declared, value) -> given_binding_expr(c, e, name, declared, value)
     Destructure(pattern, declared, value, mutable) -> destructure_expr(c, e, pattern, declared, value, mutable)
@@ -33914,9 +33936,11 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
         for x in c.loop_variables do c.body.visible.push(x)
     c.contract_mode = ContractLoop
     var invariants: Buf[TLoopInvariant] = buf()
+    var ghosts: Buf[TLoopInvariant] = buf()
     for clause in head.invariants
         c.loop_variable_read = false
         refuse_effects(c, unit, clause.condition, "an `invariant` clause")
+        val outside = if clause.ghost then Some(enter_ghost(c)) else None
         var condition = check_expr(c, clause.condition, Some(Bool))
         if !fits(c, condition.ty, Bool)
             c.note(unit, clause.condition.span, s"expected `bool` for the condition of this `invariant` clause, found ${type_name_quoted(zonk(c, condition.ty))}")
@@ -33931,15 +33955,19 @@ private loop_contract(c: *Checker, body: &Expr) -> TLoopContract
             if of_variable && v.reading is None
                 c.note(unit, clause.condition.span, s"between passes of a loop over `${v.source}` no element is current; ${position_hint(c, v)}")
         var shown: Buf[TShown] = buf()
-        if message is None then condition = compared_values(c, c.current, unit, clause, condition, &shown)
-        invariants.push(TLoopInvariant(TCondition(clause.span, unit, condition, message, clause.text, c.current, shown), of_variable))
+        if message is None && !clause.ghost then condition = compared_values(c, c.current, unit, clause, condition, &shown)
+        if outside is Some(o)
+            leave_ghost(c, o)
+            c.has_ghosts = true
+        val stated = TLoopInvariant(TCondition(clause.span, unit, condition, message, clause.text, c.current, shown), of_variable)
+        if clause.ghost then ghosts.push(stated) else invariants.push(stated)
     c.body.visible.truncate(mark)
     c.loop_variables = outer_variables
     c.loop_variable_read = outer_read
     var variant: Option[TMeasure] = None
     if head.variant is Some(clause) then variant = variant_measure(c, unit, clause)
     c.contract_mode = outer_mode
-    TLoopContract(invariants, variant, bound)
+    TLoopContract(invariants, variant, bound, ghosts)
 
 // How an invariant of the `for` whose variable is `v`, over a collection, names a position: by looping
 // over the collection's `indices`, where it has them.
@@ -35454,6 +35482,7 @@ private gather_names(e: &Expr, out: *Buf[string]) -> bool = e.kind match
     Continue -> true
     Return(value) -> gather_option_names(value, out)
     Defer(body) -> gather_names(body, out)
+    Ghost(statement, _) -> gather_names(statement, out)
     Match(subject, arms) -> gather_names(subject, out) && gather_arm_names(arms, out)
     MatchFunction(arms) -> gather_arm_names(arms, out)
     Unary(_, operand) -> gather_names(operand, out)
@@ -42276,6 +42305,7 @@ private exits_lambda(e: &Expr) -> bool = e.kind match
         exits_lambda(condition)
     Break(value) -> exits_option(value)
     Defer(body) -> exits_lambda(body)
+    Ghost(statement, _) -> exits_lambda(statement)
     Match(subject, arms) ->
         if exits_lambda(subject) then return true
         for a in arms
@@ -49728,7 +49758,7 @@ private generic_value(c: *Checker, at: Span, scope: GenericScope, own: Buf[TypeP
     val ty = shape_type(c, unit, at, scope.owner, from, own, function)
     var symbol = c.symbols[f]
     val d = symbol.decl
-    symbol.decl = Function(d.annotations, d.span, d.name_span, d.name, own, d.params, d.result, d.body, d.clauses, d.parameterless, d.contract, d.pure, d.frame)
+    symbol.decl = Function(d.annotations, d.span, d.name_span, d.name, own, d.params, d.result, d.body, d.clauses, d.parameterless, d.contract, d.pure, d.frame, d.ghost)
     symbol.type_owner = scope.owner
     symbol.type_params = scope.params
     symbol.made_class = Some(value_class(c, unit, at, f, scope, own, function, ty))

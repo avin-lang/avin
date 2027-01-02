@@ -123,6 +123,9 @@ struct Following
     /** The loops over a collection around what is followed. */
     walking: Buf[Walk] = buf()
     given_away: Buf[Given] = buf()
+    /** The ghost statements followed in place of the function's body, to which every value of the code
+     * that runs is an object made elsewhere. */
+    statements: Buf[&TExpr] = buf()
 
 struct EffectTable
     known: Map[usize, Effects]
@@ -339,6 +342,12 @@ private follow(c: *Checker, t: *EffectTable, m: *Following)
 
 private pass(c: *Checker, t: *EffectTable, m: *Following)
     m.next_site = 0
+    if m.statements.len() > 0
+        m.current = m.function
+        for s in m.statements do _ = value(c, t, m, s)
+        for g in local_functions_of(c, m.root)
+            if c.ghost_functions.get(g) is Some(_) then pass_function(c, t, m, g)
+        return
     pass_function(c, t, m, m.function)
     for g in local_functions_of(c, m.root)
         if g != m.function && m.inside.get(g) is Some(_) then pass_function(c, t, m, g)
@@ -519,9 +528,13 @@ private value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Places
 
 private followed(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr) -> Places
     e.kind match
-        Param(i) -> if m.function == m.root then param_places(i) else somewhere()
+        Param(i) -> if m.function == m.root && m.statements.len() == 0 then param_places(i) else somewhere()
+        Ghost(body, _) ->
+            // Code that runs does none of this, and it is followed by itself (`check_ghost_statements`).
+            if m.statements.len() > 0 || c.symbols[m.function].decl.ghost then _ = value(c, t, m, body)
+            nowhere()
         Local(x) ->
-            if !local_in(c, m, x) then return somewhere()
+            if !local_in(c, m, x) || m.statements.len() > 0 && !c.locals[m.root][x].ghost then return somewhere()
             val v = m.locals.get(x).unwrap_or(nowhere())
             // Nothing known of an object is not that it was made here.
             if m.telling && is_nowhere(v) then somewhere() else v
@@ -800,7 +813,7 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
     if m.telling && !allowed
         if seen is Some(known) && is_method(c, f) && writes_only_receiver(known.writes) && !is_nowhere(known.writes)
             tell(c, m, e.span, s"cannot call `${shown_function(c, f)}` on an object it did not make: that changes the object")
-        else tell(c, m, e.span, s"cannot call `${shown_function(c, f)}`, which is not")
+        else tell_call(c, m, e.span, f)
         return somewhere()
     if m.telling && !pure
         for g in targets_of(c, t, f, type_args, named, m.current, called_on(c, e))
@@ -879,7 +892,7 @@ is_below(c: *Checker, j: usize, k: usize) -> bool = j == k || descends(c, j, k) 
 
 private unseen(c: *Checker, m: *Following, e: &TExpr, f: usize)
     written(m, somewhere())
-    if m.telling then tell(c, m, e.span, s"cannot call `${shown_function(c, f)}`, which is not")
+    if m.telling then tell_call(c, m, e.span, f)
 
 private is_method(c: *Checker, f: usize) -> bool
     val s = c.symbols[f]
@@ -1371,7 +1384,32 @@ private add_callees(c: *Checker, t: *EffectTable, e: &TExpr, by: usize, out: *Bu
 
 private tell(c: *Checker, m: *Following, at: Span, what: string)
     m.told = true
-    c.note(m.unit, at, s"${m.subject} and $what")
+    c.note(m.unit, at, if m.subject == GhostCode then s"ghost code $what" else s"${m.subject} and $what")
+
+/** Reports a call of `f`, which changes something or may not stop. */
+private tell_call(c: *Checker, m: *Following, at: Span, f: usize)
+    if m.subject != GhostCode && !c.symbols[m.function].decl.ghost
+        tell(c, m, at, s"cannot call `${shown_function(c, f)}`, which is not")
+        return
+    m.told = true
+    c.note(m.unit, at, s"ghost code calls only pure and ghost functions, and `${shown_function(c, f)}` is neither")
+
+private const GhostCode: string = "this is ghost code"
+
+/** Holds the ghost `statements` of function `f`, and of the functions written in it, to what ghost code
+ * may do: it writes no object of the code around it, calls what is pure, and stops. */
+check_ghost_statements(c: *Checker, f: usize, statements: Buf[&TExpr])
+    var t = effect_table(c)
+    var m = trail_of(c, f, no_effects(c.symbols[f].params.len()))
+    m.statements = statements
+    m.held = true
+    loop
+        follow(c, &t, &m)
+        if t.waiting.len() == 0 then break
+        settle(c, &t)
+    m.subject = GhostCode
+    m.telling = true
+    pass(c, &t, &m)
 
 private tell_stop(c: *Checker, m: *Following, at: Span, what: string)
     m.told = true
@@ -1385,6 +1423,7 @@ shown_function(c: *Checker, f: usize) -> string
 
 private pure_subject(c: *Checker, f: usize) -> string
     val s = c.symbols[f]
+    if s.decl.ghost then return s"`${s.decl.name}` is ghost"
     if s.decl.pure then return s"`${s.decl.name}` is pure"
     val base = pure_declaration(c, f, 0).unwrap_or(f)
     val owner = c.symbols[base].owner_class match
