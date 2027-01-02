@@ -597,7 +597,7 @@ object is written, it is an error and never a pass. So these are errors under a 
 
 - a call of a function value that is no parameter, and a call of a method with no body seen and no clause;
 - a write through an element of a collection the function was given, which no target names;
-- a step of an iterator the function was given, which may run anything, and a call that writes a file.
+- a step of an iterator the function was given, which may run anything.
 
 A collection of the core library is followed to what is put in it: after `val b = Buffer(x)`,
 `b(0).cents = 1` is a write of `x`. Making one, a query of one, `xs.sortBy(…)` or `xs.zipWithIndex`, and a
@@ -605,7 +605,48 @@ step of an iterator of one, `xs.iterator().map(…)`, write what the functions t
 more; `xs ++= ys` writes `xs`. That holds while no type of the program compares, hashes or renders its values
 by changing something, and for the library's own collections: one that walks an `Iterable` of the program
 runs its code. What the types say has nothing to change in it, a `Vector[int]` or a class of `val`s alone, is
-never written. Printing is no write.
+never written.
+
+**A frame speaks of the program's own objects and variables. What goes on outside the program, in the clock,
+the file system, the environment, the network and the terminal, is in no frame**: no target could name it,
+and no proof holds a fact about it. So reading the clock, writing a file and printing are allowed under
+`writes nothing`. A call that reaches outside writes the objects it is given that it does change, and nothing
+else of the program: closing a `File` writes the `File`, `n.add(1)` writes the `Atomic`, `c.send(x)` writes the
+`Channel`, and `m.with(…)` writes the `Mutex`.
+
+```avin run
+import avin.fs.{exists, readText}
+import avin.process.env
+import avin.threads.{Atomic, spawn}
+import avin.time.monotonic
+
+settings(name: string) -> string
+  writes nothing
+  val file = env("SETTINGS").getOrElse(name)
+  val from = monotonic()
+  val text = if exists(file) then readText(file).getOrElse("") else "none"
+  if monotonic() >= from then text else ""
+
+counted(hits: Atomic[int]) -> int
+  writes hits
+  val t = spawn(() -> hits.add(1))
+  t.join()
+  hits.load()
+
+main() = println(settings("/no/such/file"), counted(Atomic(1)))
+```
+
+```text output
+none, 2
+```
+
+A function given to the library, to run now, later, or on another thread, as `spawn`, `scope`, `Future` and
+`onExit` do, is counted where it is given: `counted` without `writes hits` is an error at `hits.add(1)`. A call
+that runs what cannot be followed there, as a message to an actor does, may write anything.
+
+The first read of a `lazy val`, of a module, a class or a function, runs its initializer, so every read counts
+what the initializer writes. Keeping the value is no write, since nobody can tell that it happened; the value
+is a place as a `val`'s is.
 
 A function parameter a body calls is no write of its own: what the function given does is counted where
 it is given. `pure` with a `writes` clause that names something is an error.

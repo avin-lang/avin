@@ -1,0 +1,138 @@
+// What goes on outside the program is in no frame: a function that reads the clock, a file or the
+// environment has a clause of the objects it changes.
+import avin.fs.{File, appendText, createTempDir, exists, isDir, lines, metadata, open, readText, removeDirAll, writeText}
+import avin.process.{env, homeDir, pid}
+import avin.random.Random
+import avin.threads.{Atomic, Channel, Executor, Future, Mutex, scope, sleep, spawn}
+import avin.time.{micros, monotonic, now}
+
+class Account(var cents: int)
+  lazy val doubled: int = cents * 2
+  lazy val twin: Account = Account(cents)
+
+private lazy val limit: int = 40 + 2
+private lazy val names: Buffer[string] = Buffer("a")
+
+elapsed() -> bool
+  writes nothing
+  val t = monotonic()
+  sleep(micros(10))
+  monotonic() > t and now() >= now() - micros(0)
+
+settings() -> bool
+  writes nothing
+  env("NO SUCH VARIABLE").isEmpty and homeDir().isDefined and pid() > 0
+
+text(file: string) -> string
+  writes nothing
+  if exists(file) and not isDir(file) then readText(file).getOrElse("") else "none"
+
+saved(file: string, text: string) -> bool
+  writes nothing
+  writeText(file, text).isOk and appendText(file, text).isOk
+
+counted(file: string) -> int
+  writes nothing
+  lines(file) match
+    Ok(all) -> all.count(_.isOk)
+    Err(_) -> 0
+
+listed(file: string) -> Vector[string]
+  writes nothing
+  val out = Buffer[string]()
+  if lines(file) is Ok(all)
+    for line in all do out.append(line.getOrElse("?"))
+  out.toVector
+
+sized(file: string) -> long
+  writes nothing
+  open(file) match
+    Ok(f) ->
+      defer _ = f.close()
+      f.size().getOrElse(long(0)) + metadata(file).map(_.size).getOrElse(long(0))
+    Err(_) -> 0
+
+closed(f: File)
+  writes f
+  _ = f.close()
+
+tally(n: Atomic[int]) -> int
+  writes n
+  n.store(n.load() + 1)
+  n.add(1)
+
+locked(m: Mutex[Buffer[int]]) -> int
+  writes m
+  m.with(b ->
+    b.append(1)
+    b.size)
+
+channelled() -> int
+  writes nothing
+  val c = Channel[int]()
+  c.send(1)
+  c.send(2)
+  c.close()
+  var sum = 0
+  for x in c do sum += x
+  sum
+
+sent(c: Channel[int])
+  writes c
+  c.send(1)
+
+spawned(n: Atomic[int]) -> int
+  writes n
+  val t = spawn(() -> n.add(1))
+  _ = t.join()
+  n.load()
+
+ahead() -> int
+  writes nothing
+  Future(20 + 1).map(x -> x * 2).await()
+
+aside(e: Executor, n: Atomic[int]) -> int
+  writes e, n
+  e.future(n.add(1)).await()
+
+scoped(n: Atomic[int]) -> int
+  writes n
+  scope(s -> s.spawn(() -> n.add(1)).join())
+
+drawn() -> bool
+  writes nothing
+  0 <= Random.nextInt(4) < 4
+
+lazyValues(a: Account, n: int) -> int
+  writes nothing
+  lazy val x = n * 2
+  limit + names.size + a.doubled + a.twin.cents + x + x
+
+twinned(a: Account)
+  writes a
+  a.twin.cents += 1
+
+prefixes(n: int) -> int
+  writes nothing
+  val short = (1..n).takeWhile(x -> x < 5)
+  short.sum + short.toVector.size + (1..n).iterator().takeWhile(x -> x < 5).sum + LazyList.from(1).map(x -> x * 2).takeWhile(x -> x < n).sum
+
+main()
+  val dir = createTempDir("writes").getOrElse("")
+  val file = s"$dir/a.txt"
+  println(elapsed(), settings(), text(file), saved(file, "one\ntwo\n"))
+  println(text(file).byteLength, counted(file), listed(file), sized(file))
+  if open(file) is Ok(f) then closed(f)
+  _ = removeDirAll(dir)
+  val n = Atomic(1)
+  val m = Mutex(Buffer[int]())
+  val c = Channel[int]()
+  sent(c)
+  println(tally(n), locked(m), locked(m), channelled(), c.receive(), spawned(n), ahead(), scoped(n), drawn())
+  val e = Executor.fixed(1)
+  println(aside(e, n))
+  e.shutdown()
+  val a = Account(3)
+  println(lazyValues(a, 5), prefixes(9))
+  twinned(a)
+  println(a.twin.cents)

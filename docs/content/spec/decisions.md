@@ -23448,6 +23448,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   not written.** An object is not one of a class it shares no object with, and a value of types with no
   `var`, `lazy val` or changing element in them, at any depth, is in no frame. WHY: a lambda given a
   `Vector[(int, int)]` was refused. ALTERNATIVES: paths alone, which cannot tell.
+- Proposed 2027-01-02 (branch `writes-outside`; same section): **a frame speaks of the program's own objects and
+  variables; what goes on outside the program, in the clock, the file system, the environment, the network
+  and the terminal, is in no frame.** A call that reaches outside writes the objects it is given that it does
+  change, a `File`, an `Atomic`, a `Channel`, and nothing else of the program. WHY: no program can name the
+  clock as a place, and no proof holds a fact about it; a function that read a file could have no clause at
+  all. ALTERNATIVES: a target `outside`, which every caller would have to repeat and no proof could use; an
+  error, as before.
+- Proposed 2027-01-02 (branch `writes-outside`; same section): **a binding of the core library to the system's code
+  does what the types of its parameters say**: it changes the objects it is given at most, answers one of them
+  or a new one, and runs the functions it is given. WHY: that code cannot keep or reach an object it is not
+  given, so no list of bindings can fall behind; the compiler's own intrinsics are listed, one in no list may
+  write anything, and a test names it. ALTERNATIVES: a clause on each binding.
+- Proposed 2027-01-02 (branch `writes-outside`; same section): **every function given to the core library is
+  counted where it is given, whether the call runs it, keeps it or hands it to another thread**, and the
+  pool's threads that run it later count it no more. WHY: nobody else could tell whose it is.
+  ALTERNATIVES: a write of anything wherever the library runs what it kept, which refuses every `Future`.
+- Proposed 2027-01-02 (branch `writes-outside`; same section): **a read of a `lazy val` counts what its
+  initializer writes, at every read, and keeping the value is no write.** WHY: any read may be the first, and
+  nobody can tell that the value was kept. ALTERNATIVES: count it at the first read a body makes, which
+  depends on the path taken; the value as a write of the object.
 - Proposed 2027-01-02 (branch `prove-heap`; [verification](/spec/verification/#collections-that-change)): **every
   `Buffer` and `Array` is a reference into a heap, also where it is made in the function and never leaves
   it.** WHY: one model for all of them is one to get right, and the proofs of whole programs take seconds.
