@@ -495,6 +495,7 @@ Some members are not declared pure, and a pure function does not call them:
   function, such as `collect`;
 - those that answer an iterator or another object that changes, `iterator()`, `toBuffer()`, `toArray()`;
 - `foreach`, whose function is called for what it changes;
+- `max` and `min` of a collection, for which `maxOption` and `minOption` stand;
 - a few whose own loop has no variant, such as a list's `dropWhile`: a variant is evaluated when the
   program runs, and these would be slower for it.
 
