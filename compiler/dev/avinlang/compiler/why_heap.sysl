@@ -29,7 +29,7 @@ import sysl.container.{Map, map}
 //   write (`heap_contract`). Which those are is `heap_frame_of`'s answer, and only its.
 
 /** The heap's own operations. What they store is a value already named. */
-const WhyHeapTheory: string = "\nmodule AvinHeap\n  use int.Int\n  use ref.Ref\n  use map.Map as Map\n  use seq.Seq\n\n  (* the number of the next object made *)\n  val clock : ref int\n\n  val heap_put (h: ref (Map.map int (seq 'a))) (r: int) (s: seq 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r s }\n\n  val heap_make (h: ref (Map.map int (seq 'a))) (s: seq 'a) : int\n    writes { h, clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 /\\ !h = Map.set (old !h) result s }\n\n  (* a new object for each of `s`, in order *)\n  val heap_make_each (h: ref (Map.map int (seq 'a))) (s: seq (seq 'a)) : seq int\n    writes { h, clock }\n    ensures { length result = length s /\\ !clock = old !clock + length s }\n    ensures { forall i: int. 0 <= i < length s -> result[i] = old !clock + i }\n    ensures { forall i: int. 0 <= i < length s -> Map.get !h (old !clock + i) = s[i] }\n    ensures { forall r: int [Map.get !h r]. r < old !clock \\/ old !clock + length s <= r -> Map.get !h r = Map.get (old !h) r }\n\n  val next_number () : int\n    writes { clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 }\n\n  val field_put (h: ref (Map.map int 'a)) (r: int) (x: 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r x }\nend\n"
+const WhyHeapTheory: string = "\nmodule AvinHeap\n  use int.Int\n  use ref.Ref\n  use map.Map as Map\n  use seq.Seq\n\n  (* the number of the next object made *)\n  val clock : ref int\n\n  val heap_put (h: ref (Map.map int (seq 'a))) (r: int) (s: seq 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r s }\n\n  val heap_make (h: ref (Map.map int (seq 'a))) (s: seq 'a) : int\n    writes { h, clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 /\\ !h = Map.set (old !h) result s }\n\n  (* adds an element: each element of each object is the one added or one there was *)\n  let heap_add (h: ref (Map.map int (seq 'a))) (r: int) (x: 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r (snoc (Map.get (old !h) r) x) }\n    ensures { forall o i: int [(Map.get !h o)[i]]. 0 <= i < length (Map.get !h o) -> (o = r /\\ (Map.get !h o)[i] = x) \\/ (i < length (Map.get (old !h) o) /\\ (Map.get !h o)[i] = (Map.get (old !h) o)[i]) }\n  = heap_put h r (snoc (Map.get !h r) x)\n\n  (* a new object for each of `s`, in order *)\n  val heap_make_each (h: ref (Map.map int (seq 'a))) (s: seq (seq 'a)) : seq int\n    writes { h, clock }\n    ensures { length result = length s /\\ !clock = old !clock + length s }\n    ensures { forall i: int. 0 <= i < length s -> result[i] = old !clock + i }\n    ensures { forall i: int. 0 <= i < length s -> Map.get !h (old !clock + i) = s[i] }\n    ensures { forall r: int [Map.get !h r]. r < old !clock \\/ old !clock + length s <= r -> Map.get !h r = Map.get (old !h) r }\n\n  val next_number () : int\n    writes { clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 }\n\n  val field_put (h: ref (Map.map int 'a)) (r: int) (x: 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r x }\nend\n"
 
 /** What stands in the contract of a function that may write anything, until the heaps of its module are
  * known. */
@@ -223,7 +223,8 @@ emit_heap_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[
     val known = known_within(w, e.span)
     name match
         "addOne" | "append" | "+=" ->
-            val x = store_contents(w, own, v[0], s"(Seq.snoc $before ${v[1]})")
+            w.lines.push(s"heap_add ${objects(heap_word(w.program, own).unwrap())} ${v[0]} ${v[1]};")
+            val x = contents_named(w, own, v[0])
             w.lines.push(s"assume { Seq.length $x = Seq.length $before + 1 /\\ Seq.length $x <= $MostElements };")
         "clear" ->
             _ = store_contents(w, own, v[0], empty_sequence(w, own))
@@ -376,11 +377,16 @@ private emit_each(w: *WhyWriter, e: &TExpr, length: &TExpr, function: &TExpr) ->
         Ok(Some(x)) -> Ok(x)
         Ok(None) -> say(w, body).map(x -> term_said(scalar_of(w.program, body.ty).unwrap_or(Nil), x))
     w.reading = before
-    val each = s"(Seq.create $count (fun ($k: int) -> ${said?}))"
+    val one = said?
+    val each = s"(Seq.create $count (fun ($k: int) -> $one))"
     val elements = if made? is Some(_)
         val contents = taken(w, Held(s"(Seq.seq ${sequence_text(w.program, body.ty)})"), each)
+        say_each(w, contents, k, one)
         named(w, s"heap_make_each ${objects(heap_word(w.program, body.ty).unwrap())} $contents")
-    else taken(w, Held(sequence_text(w.program, e.ty)), each)
+    else
+        val x = taken(w, Held(sequence_text(w.program, e.ty)), each)
+        say_each(w, x, k, one)
+        x
     Ok(Atom(new_object(w, e.ty, elements)))
 
 // The value of `e`, past steps that only name an object of the core library, as `Array(1)` does of `Array`.
