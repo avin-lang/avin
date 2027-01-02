@@ -2,11 +2,12 @@
 // tests/fixtures/compress were made by the system's gzip, and what this codec writes is read back by
 // the system's gzip, so each direction is checked against a codec that is not this one. Streams go
 // in pieces from one byte to 64 KiB; decompression is held to its limit (a bomb of zeros), and
-// truncated and corrupt input, trailing bytes, members, and failing readers and writers are each an
+// truncated and corrupt input, trailing bytes (and the stream before them), members, and failing readers and writers are each an
 // `Err` that every later call repeats.
 import avin.compress.{
-  CompressError, Corrupt, Decoder, Encoder, Format, Gzip, RawDeflate, TooLarge, Truncated, Zlib,
-  compress, decompress, defaultLevel, defaultMaxBytes, gunzip, gzip
+  CompressError, Corrupt, Decoder, Decompressed, Encoder, Format, Gzip, RawDeflate, TooLarge,
+  Trailing, Truncated, Zlib, compress, decompress, decompressPrefix, defaultLevel, defaultMaxBytes,
+  gunzip, gzip
 }
 
 import avin.fs
@@ -348,7 +349,7 @@ isCorrupt(r: Result[Array[byte], CompressError]) -> bool = r match
   Err(Corrupt(_)) -> true
   _ -> false
 
-@test("gzip members decompress joined, an empty one among them; bytes after a stream are Corrupt")
+@test("gzip members decompress joined, an empty one among them; bytes after a stream are Trailing, at its end")
 membersAndTrailing()
   val a = "first member\n".utf8
   val b = "second member\n".utf8
@@ -363,15 +364,113 @@ membersAndTrailing()
     )
   // A second member cut short is Truncated.
   assertEq(gunzip(two.slice(0, two.length - 3)).map(x -> x.length), Err(Truncated))
-  // Junk, or zero padding, after a member is Corrupt.
-  assertEq(isCorrupt(gunzip(joined(gzip(a), "junk".utf8))), true)
-  assertEq(isCorrupt(gunzip(joined(gzip(a), Array.fill(8, byte(0))))), true)
-  // A zlib or raw stream has no members: anything after it is Corrupt.
+  // Junk, or zero padding, after a member is Trailing, and so is a byte 1f that no 8b follows.
+  val one = long(gzip(a).length)
+  for after in [
+    "junk".utf8,
+    Array.fill(8, byte(0)),
+    [byte(0x1f), byte(0)],
+    [byte(0x1f), byte(0x1f), byte(0x8b)],
+  ]
+    assertEq(gunzip(joined(gzip(a), after)).map(x -> x.length), Err(Trailing(one)))
+  assertEq(gunzip(joined(two, "\n".utf8)).map(x -> x.length), Err(Trailing(long(two.length))))
+  // What begins as a member does and is none is Corrupt, and one that stops after a byte Truncated.
+  assertEq(isCorrupt(gunzip(joined(gzip(a), [byte(0x1f), byte(0x8b), byte(0xff), byte(0)]))), true)
+  assertEq(gunzip(joined(gzip(a), [byte(0x1f)])).map(x -> x.length), Err(Truncated))
+  // A zlib or raw stream has no members: anything after it is Trailing.
   assertEq(
     decompress(joined(compress(a, Zlib), compress(b, Zlib)), Zlib).mapErr(e -> e.message),
     Err("the compressed data is corrupt: bytes follow the end of the stream"),
   )
-  assertEq(isCorrupt(decompress(joined(compress(a, RawDeflate), [byte(1)]), RawDeflate)), true)
+  for format in [Zlib, RawDeflate]
+    val packed = compress(a, format)
+    assertEq(
+      decompress(joined(packed, [byte(1)]), format).map(x -> x.length),
+      Err(Trailing(long(packed.length))),
+    )
+
+@test(
+  "a decoder answers the whole stream before it fails as Trailing, whatever the pieces it reads"
+)
+trailingStreams()
+  val data = repetitive(5000)
+  for format in formats
+    val packed = compress(data, format)
+    for size in [1, 2, 7, packed.length - 1, packed.length, packed.length + 1, 65536]
+      val d = Decoder(Dribble(joined(packed, "\r\nendstream".utf8), size), format)
+      val out = Buffer[byte]()
+      while d.read(900) is Ok(piece) do out.addAll(piece)
+      assert(same(out.toArray(), data))
+      assertEq(d.failure, Some(Trailing(long(packed.length))))
+  // A byte 1f at the end of one piece and the 8b that makes a member of it at the start of the next.
+  val members = joined(gzip("a".utf8), gzip("b".utf8))
+  val split = Decoder(Dribble(members, gzip("a".utf8).length + 1))
+  assertEq(string.fromUtf8Lossy(drain(split, 10).unwrap()), "ab")
+  // A failing reader met while that is found out is answered as it failed.
+  val broken = IoError(Other("the wire broke"), "read", "a socket")
+  val cut = Decoder(Dribble(joined(gzip("a".utf8), [byte(0x1f)]), 1000, Some(broken)))
+  assertEq(drain(cut, 10).map(b -> b.length), Err(broken))
+  assertEq(cut.failure, None)
+
+// What `decompressPrefix` answers, as text and the count of bytes it took.
+prefix(r: Result[Decompressed, CompressError]) -> Result[(string, int), CompressError] =
+  r.map(got -> (string.fromUtf8Lossy(got.bytes), got.consumed))
+
+@test("decompressPrefix answers the stream's data and the bytes it took, whatever follows it")
+prefixes()
+  for format in formats
+    for text in ["", "hello", "café 日本 " repeat 40]
+      val packed = compress(text.utf8, format)
+      for after in [[], [byte(10)], [byte(13), byte(10)], noise(40000)]
+        assertEq(prefix(decompressPrefix(joined(packed, after), format)), Ok((text, packed.length)))
+  // Members that follow one another are one stream, up to what is no member.
+  val two = joined(gzip("a".utf8), gzip("b".utf8))
+  assertEq(prefix(decompressPrefix(joined(two, "junk".utf8))), Ok(("ab", two.length)))
+  // A second zlib stream is read from where the first ended.
+  val first = compress("one".utf8, Zlib)
+  val both = joined(first, compress("two".utf8, Zlib))
+  assertEq(prefix(decompressPrefix(both, Zlib)), Ok(("one", first.length)))
+  assertEq(
+    prefix(decompressPrefix(both.slice(first.length, both.length), Zlib)),
+    Ok(("two", both.length - first.length)),
+  )
+
+@test("decompressPrefix is as strict as decompress within the stream: cut short, corrupt, over the limit")
+prefixRefusals()
+  for format in formats
+    val packed = compress(repetitive(300), format)
+    for n in 0..<packed.length
+      assertEq(prefix(decompressPrefix(packed.slice(0, n), format)), Err(Truncated))
+    val more = joined(packed, "\n".utf8)
+    assertEq(decompressPrefix(more, format, maxBytes = 300).map(_.consumed), Ok(packed.length))
+    assertEq(decompressPrefix(more, format, maxBytes = 299).map(_.consumed), Err(TooLarge(299)))
+  assertEq(
+    prefix(decompressPrefix("plain text".utf8, Zlib)).mapErr(e -> e.message),
+    Err("the compressed data is corrupt: incorrect header check"),
+  )
+
+@test("zlib data whose checksum is wrong, cut short or missing is refused, and read as raw deflate after the header")
+wrongChecksum()
+  val packed = compress("hello, hello".utf8, Zlib)
+  val wrong = packed.slice(0, packed.length)
+  wrong(packed.length - 1) = wrong(packed.length - 1) ^ byte(1)
+  assertEq(
+    prefix(decompressPrefix(wrong, Zlib)).mapErr(e -> e.message),
+    Err("the compressed data is corrupt: incorrect data check"),
+  )
+  // A wrong checksum is not Trailing, with or without bytes after it.
+  assertEq(isCorrupt(decompress(joined(wrong, "\n".utf8), Zlib)), true)
+  for damaged in [
+    wrong,
+    packed.slice(0, packed.length - 1),
+    packed.slice(0, packed.length - 4),
+    joined(wrong, "\n".utf8),
+  ]
+    assertEq(decompressPrefix(damaged, Zlib).isErr, true)
+    assertEq(
+      prefix(decompressPrefix(damaged.slice(2, damaged.length), RawDeflate)),
+      Ok(("hello, hello", packed.length - 6)),
+    )
 
 @test("a decoder's failure is sticky, a failing reader's error is answered as it is, and a decoder ends for good")
 decoderStates()
@@ -428,5 +527,9 @@ encoderStates()
 @test("CompressError says what went wrong")
 compressErrorMessages()
   assertEq(Corrupt("x").message, "the compressed data is corrupt: x")
+  assertEq(
+    Trailing(5).message,
+    "the compressed data is corrupt: bytes follow the end of the stream",
+  )
   assertEq(Truncated.message, "the compressed data ends before its stream does")
   assertEq(TooLarge(5).message, "the decompressed data is longer than its limit of 5 bytes")
