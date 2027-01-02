@@ -218,6 +218,45 @@ only_valid_proves()
     assert(good[1].verdict is OutOfTime)
     assert_eq(good[1].goal, "f_proof'vc")
 
+@test("a prover stopped for its memory has answered nothing, and the report says what stopped it")
+stopped_for_memory()
+    val killed = answer_json("High failure (signaled)", 3, "k").replace_all("exited with status 0", "killed by signal 9")
+    for text in [killed, answer_json("Out of memory", 3, "k"), answer_json("OutOfMemory", 3, "k")]
+        assert(read_answers(text).unwrap()[0].verdict is OutOfMemory, text)
+    // Nothing else a prover may fail of is taken for that.
+    assert(read_answers(answer_json("High failure (signaled)", 3, "k").replace_all("exited with status 0", "killed by signal 11")).unwrap()[0].verdict is Unknown)
+    val (program, proofs) = translated("sum(lo: int, hi: int) -> int = lo + hi\n")
+    var list: Buf[GoalAnswer] = buf()
+    list.push(GoalAnswer("g", ReadKey, Proved, buf()))
+    list.push(GoalAnswer("g", goal_key(1, 31, 1, 38, "integer overflow"), OutOfMemory, buf()))
+    val p = with_answers(proofs[0], "Z3", Ok(list))
+    assert(p.state is Open)
+    var all: Buf[FunctionProof] = buf()
+    all.push(p)
+    val (text, code) = proof_report(program, all, ProverLimits(5, 300), ".")
+    assert(text.contains("  (Z3: stopped at 300 MiB of memory)\n0 conditions proved, 1 not proved, 0 timed out"), text)
+    assert_eq(code, 1)
+
+@test("each prover of Why3's configuration is run by the program that limits it, and nothing else of it is changed")
+configuration_with_a_limit()
+    val given = "[editor e]\ncommand = \"emacs %f\"\n\n[prover]\ncommand = \"'/bin/z3' -T:%t %f\"\ncommand_steps = \"'/bin/z3' %f\"\nname = \"Z3\"\n\n[strategy]\ncommand = \"x\"\n"
+    val limited = "[editor e]\ncommand = \"emacs %f\"\n\n[prover]\ncommand = \"'/d/limited' 307200 '/bin/z3' -T:%t %f\"\ncommand_steps = \"'/bin/z3' %f\"\nname = \"Z3\"\n\n[strategy]\ncommand = \"x\"\n\n"
+    assert_eq(limited_config(given, "/d/limited", 300), limited)
+
+@test("the program that limits a prover stops one that holds too much, and is the prover otherwise")
+program_that_limits()
+    in_directory("a.avin", "", dir ->
+        val why3 = Why3(false_why3(dir, "1.8.2", "", "exit 0"), "1.8.2", buf(), "")
+        assert_eq(with_memory_limit(why3, 1000, dir).unwrap().config, dir + "/why3.conf")
+        val limiter = dir + "/limited"
+        assert_eq(capture(limiter, ["1", "sleep", "20"], timeout = 15000).unwrap().status.to_string(), "killed by signal 9")
+        val whole = capture(limiter, ["1000000", "/bin/sh", "-c", "sleep 1; echo \"$1\"; exit 3", "x", "a  b"]).unwrap()
+        assert_eq(whole.text, "a  b\n")
+        assert_eq(whole.status.to_string(), "exited 3")
+        // A Why3 that does not say how it runs its provers leaves them without a limit, so none is run.
+        val dumb = Why3("false", "1.8.2", buf(), "")
+        assert(with_memory_limit(dumb, 1000, dir).is_err()))
+
 @test("output that is not Why3's answers is an error, not an empty proof")
 unreadable_answers()
     assert(read_answers("File \"a.mlw\", line 1: syntax error\n").is_err())
@@ -301,7 +340,7 @@ report_text()
     p.goals[1].example_from = "Z3"
     var all: Buf[FunctionProof] = buf()
     all.push(p)
-    val (text, code) = proof_report(program, all, 5, ".")
+    val (text, code) = proof_report(program, all, ProverLimits(5, 1000), ".")
     assert_eq(text, "sum: not proved, 1 of 1 condition\nprobe.avin:1:32: cannot prove that `lo + hi` stays within int\n  for example: lo = 2147483647, hi = 1\n  (Z3: unknown; Z3 gave the example)\n0 conditions proved, 1 not proved, 0 timed out")
     assert_eq(code, 1)
 
@@ -331,7 +370,7 @@ private false_why3(dir: string, version: string, provers: string, script: string
 
 @test("a usage mistake, a missing or old Why3, no prover, and a program that does not compile all exit with 2")
 could_not_start()
-    for args in [["--timeout", "0"], ["--timeout", "x"], ["--jobs", "0"], ["--prover", ","], ["--status", "x"], ["--why3", ""], ["--emit", ""]]
+    for args in [["--timeout", "0"], ["--timeout", "x"], ["--memory", "0"], ["--memory", "1G"], ["--jobs", "0"], ["--prover", ","], ["--status", "x"], ["--why3", ""], ["--emit", ""]]
         val run = prove(args)
         assert_eq(run.status, 2)
         assert_eq(run.noted, ProveUsage + "\n")
@@ -359,7 +398,7 @@ could_not_start()
 
 @test("a flag with no value is a usage mistake")
 flag_without_value()
-    for flag in ["--prover", "--timeout", "--jobs", "--why3", "--emit", "--status"]
+    for flag in ["--prover", "--timeout", "--memory", "--jobs", "--why3", "--emit", "--status"]
         val run = prove([flag])
         assert_eq(run.status, 2)
         assert_eq(run.noted, ProveUsage + "\n")
@@ -386,10 +425,11 @@ private with_why3(run: string -> unit) = installed_why3() match
     Some(w) -> run(w)
     None -> println("skipped: no Why3 with a prover is installed, so no whole proof was run")
 
-/** The report on `text`, with each prover given `seconds`. */
+/** The report on `text`, with each prover given `seconds`, and no more functions proved at once than keep the
+ * tests to a few GB of memory. */
 private report_on(why3: string, text: string, seconds: string) -> Proving
     var out = Proving(0, "", "")
-    in_directory("a.avin", text, dir -> out = prove([dir + "/a.avin", "--why3", why3, "--timeout", seconds]))
+    in_directory("a.avin", text, dir -> out = prove([dir + "/a.avin", "--why3", why3, "--timeout", seconds, "--jobs", "4"]))
     if out.noted != "" then panic(out.noted)
     out
 
@@ -416,6 +456,15 @@ private pairs_but(why3: string, right: string, wrong: string, helpers: []const s
         for h in helpers
             if line.starts_with(h + ": ") then helps = true
         if !helps then panic(s"a wrong program was proved: $line\n${bad.said}")
+
+@test("whole proofs: a condition whose provers are stopped for their memory is not proved")
+proofs_short_of_memory()
+    with_why3(why3 ->
+        in_directory("a.avin", "cubes(x: int, y: int, z: int) -> bool\n  require 0 < x < 1000 and 0 < y < 1000 and 0 < z < 1000\n  ensure result\n  x * x * x + y * y * y != z * z * z\n", dir ->
+            val run = prove([dir + "/a.avin", "--why3", why3, "--timeout", "10", "--memory", "10"])
+            assert_eq(run.status, 1)
+            assert(run.said.contains("cubes: not proved, 1 of "), run.said)
+            assert(run.said.contains("stopped at 10 MiB of memory"), run.said)))
 
 @test("whole proofs: every construct is proved where it is right and refused where it is nearly right")
 proofs_of_each_construct()
@@ -489,7 +538,7 @@ proofs_of_classes()
         val bad = report_by_two(why3, "classes_wrong.avin", "2")
         assert_eq(bad.status, 1)
         // What these do is right, and only the functions that call them are not.
-        val helpers: []const string = ["spoil", "spoilDeep", "kept", "Account.balance", "Account.check", "Viewer.look", "Top.first", "Passed.bump"]
+        val helpers: []const string = ["spoil", "spoilDeep", "kept", "Account.balance", "Account.check", "Viewer.look", "Top.first", "Passed.bump", "watch", "Gauge.lower", "Gauge.peek"]
         for line in bad.said.split("\n")
             if !line.contains(": proved") then continue
             var helps = false
@@ -498,8 +547,23 @@ proofs_of_classes()
             if !helps then panic(s"a wrong program was proved: $line\n${bad.said}")
         assert(bad.said.contains("kept: proved, 3 conditions, assuming the contract of `anything`, which is not supported"), bad.said)
         // Each of these is read whole, so that what fails is what is wrong with it.
-        for name in ["perhapsOne", "perhapsSame", "twice", "emptied", "emptiedUnseen", "badTop", "overfill", "throughCallee", "throughField", "madeInLoop", "madeAndHeld", "writtenInLoop", "equalFields", "earlySeen", "earlyTotal", "passedStart", "lost", "Account.spend", "Account.spendOwn", "Account.leaveBroken", "Counter.up"]
+        for name in ["perhapsOne", "perhapsSame", "twice", "emptied", "emptiedUnseen", "badTop", "overfill", "throughCallee", "throughField", "madeInLoop", "madeAndHeld", "writtenInLoop", "equalFields", "earlySeen", "earlyTotal", "passedStart", "lost", "Account.spend", "Account.spendOwn", "Account.leaveBroken", "Counter.up", "Gauge.pass", "Gauge.itself", "Gauge.ask", "Gauge.keep", "Gauge.held"]
             assert(bad.said.contains("\n" + name + ": not proved, ") || bad.said.starts_with(name + ": not proved, "), name + "\n" + bad.said))
+
+@test("whole proofs: a search for cycles in a graph that works out its neighbours when it is made")
+proofs_of_a_graph()
+    with_why3(why3 ->
+        val good = report_by_two(why3, "threecolor", "20")
+        for f in ["isCycle", "closes", "findCycle", "findCycleAmong", "Graph.adjacent", "Graph.degree"]
+            val line = line_of(good.said, f)
+            assert(line.starts_with(f + ": proved, ") && !line.contains("assuming") && !line.contains("termination"), good.said)
+        // How the neighbours are worked out is not covered, and the program is not proved while that is so.
+        assert(line_of(good.said, "adjacency").contains("not supported: a call of the generic function `Array.tabulate`"), good.said)
+        assert_eq(good.status, 1)
+        val bad = report_by_two(why3, "cycles_wrong.avin", "2")
+        assert_eq(bad.status, 1)
+        for f in ["unordered", "sameTwice", "outside", "anyVertices", "isPath", "keepsLast", "comesBack", "staysOpen"]
+            assert(line_of(bad.said, f).starts_with(f + ": not proved, "), bad.said))
 
 @test("a collection that changes is refused inside another value, and so is each member of it not covered")
 refusals_of_collections()
@@ -645,7 +709,7 @@ private const TheoryModel: string = "\nmodule AvinModel\n  use int.Int\n  use se
 private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> (usize, usize)
     var shown: Buf[bool] = buf()
     for prover in why3.provers
-        val args = why3_arguments(file, name, buf(), prover, false, seconds)
+        val args = why3_arguments(why3.config, file, name, buf(), prover, false, seconds)
         val ran = capture(why3.program, args.view()).unwrap()
         val answers = goal_answers(ran) match
             Ok(a) -> a
@@ -661,12 +725,14 @@ private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> 
 @test("the theories state nothing of `distinct`, `filter` and `sum` that functions defined as the library's do not have")
 theories_hold()
     with_why3(program ->
-        val why3 = find_why3(Some(program), buf()).unwrap()
-        in_directory("model.mlw", WhyPrelude + WhyVectorTheory + WhyDistinctTheory + WhyFilterTheory + WhyTotalTheory + TheoryModel, dir ->
+        val found = find_why3(Some(program), buf()).unwrap()
+        in_directory("model.mlw", WhyPrelude + WhyRemainderTheory + WhyVectorTheory + WhyDistinctTheory + WhyFilterTheory + WhyTotalTheory + TheoryModel, dir ->
+            val why3 = with_memory_limit(found, 1000, dir).unwrap()
             val file = dir + "/model.mlw"
             for name in ["AvinVector", "AvinTotalModel", "AvinTotalHolds", "AvinModel", "AvinDistinctHolds", "AvinFilterHolds"]
                 val (all, open) = unproved_goals(why3, file, name, 20)
                 assert(all >= 4 && open == 0, s"$name: $open of $all not proved")
+            assert_eq(unproved_goals(why3, file, "AvinRemainder", 20), (2, 0))
             // And no prover finds a contradiction in them.
             val (all, open) = unproved_goals(why3, file, "AvinAbsurd", 10)
             assert(all == 1 && open == 1, "the theories prove false")))
@@ -720,7 +786,7 @@ proofs_of_declarations()
     with_why3(why3 ->
         pairs(why3, "type Percent = int within 0..100\ntype Small = Percent within 0..9\nval Limit = 10 / 2\ndouble(p: Percent) -> int\n  ensure 0 <= result <= 200\n  p * 2\nclip(n: int) -> Percent = if n < 0 then 0 elif n > 100 then 100 else n\nwiden(s: Small) -> Percent\n  ensure result < 10\n  s\nshare(n: int, by: int = 5) -> int\n  require by > 0\n  ensure result == n / by\n  n / by\nuse(n: int) -> int\n  ensure result == n / 5\n  share(n)\n", "type Percent = int within 0..100\nval Limit = 10 / (3 - 3)\ndouble(p: Percent) -> int\n  ensure 0 <= result <= 199\n  p * 2\nclip(n: int) -> Percent = if n < 0 then 0 else n\nlow(n: int, by: int = 5 / 0) -> int\n  ensure result == n + 1\n  n\nuse(n: int) -> int = low(n)\n")
         in_directory("a.avin", "one(n: int) -> int\n  ensure result == 1\n  1\ntwo(n: int) -> int\n  ensure result == 1\n  one(n)\nbad(n: int) -> int = 1 / n\n", dir ->
-            val run = prove([dir + "/a.avin", "two", "--why3", why3, "--emit", dir + "/out"])
+            val run = prove([dir + "/a.avin", "two", "--why3", why3, "--emit", dir + "/out", "--jobs", "4"])
             assert_eq(run.status, 0)
             assert(line_of(run.said, "one (called)").contains(": proved"), run.said)
             assert(!run.said.contains("bad"), run.said)

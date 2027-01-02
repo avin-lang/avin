@@ -3,12 +3,18 @@ module dev.avinlang.compiler
 import sysl.buf.{Buf, buf}
 import sysl.encoding.json.{Json, parse as parse_json}
 import sysl.env.get
+import sysl.fs.write_text
 import sysl.process.{Exited, Output, capture}
 import sysl.text.parse_int
 
 // Why3, run as a separate program: finding it and its provers, giving it WhyML, and reading the answers
 // it prints as JSON. Nothing here trusts an answer that is not word for word `Valid`, and a run that did
 // not read everything it was given proves nothing (`goal_answers`).
+//
+// Each prover has a limit of memory, which a small program keeps (`LimitedProver`): Why3's own limit is the
+// system's limit on addresses, which macOS does not have, and which elsewhere counts what a prover reserves
+// and never touches. Why3 runs that program in the prover's place by a copy of its configuration, made for
+// the run, so the user's is only read.
 
 /** The environment variable naming the `why3` executable. */
 const Why3Variable: string = "AVIN_WHY3"
@@ -28,6 +34,13 @@ struct Why3
     program: string
     version: string
     provers: Buf[WhyProver]
+    /** The file of the configuration it is run with, or "" for its own. */
+    config: string
+
+/** What each prover is given for one goal: seconds, and MiB of memory. */
+struct ProverLimits
+    seconds: int
+    memory: int
 
 /** The `why3` to run: the one named on the command line, by `AVIN_WHY3`, or on the `PATH`. */
 why3_program(named: Option[string], variable: Option[string]) -> string = named match
@@ -45,11 +58,37 @@ find_why3(named: Option[string], wanted: Buf[string]) -> Result[Why3, string]
     if !version_is_enough(version) then return Err(s"avin: proving needs Why3 1.7 or later, and `$program` is ${if version == "" then "not Why3, or does not say its version" else "Why3 " + version}")
     val listed = listed_provers(why3_says(program, ["config", "list-provers"]).unwrap_or(""))
     val provers = chosen_provers(listed, wanted)?
-    Ok(Why3(program, version, provers))
+    Ok(Why3(program, version, provers, ""))
 
 private no_why3(program: string, given: bool) -> string
     val what = if given then s"cannot run `$program`" else "there is no `why3` on the PATH"
     s"avin: proving needs Why3 1.7 or later, and $what: install it (`opam install why3`, or see https://www.why3.org) with a prover, such as Z3, CVC5 or Alt-Ergo, and run `why3 config detect`; `--why3 <path>` and $Why3Variable name one that is not on the PATH"
+
+// Runs the prover its arguments say after the limit, in KiB, and stops it once it holds more. It becomes the
+// prover, so that whoever stops this stops that; what watches is a child, which ends when the prover does.
+private const LimitedProver: string = "#!/bin/sh\nmost=$1\nshift\nprover=$$\nheld() {\n  if [ -r /proc/$prover/status ]\n  then sed -n 's/^VmRSS:[^0-9]*\\([0-9]*\\).*/\\1/p' /proc/$prover/status\n  else ps -o rss= -p $prover\n  fi\n}\n(\n  while sleep 0.2\n  do\n    now=$(held)\n    [ -n \"$now\" ] || exit 0\n    if [ $now -gt $most ]\n    then\n      kill -9 $prover\n      exit 0\n    fi\n  done\n) < /dev/null > /dev/null 2>&1 &\nexec \"$@\"\n"
+
+/** Why3's configuration `text` with each of its provers run by the program `limiter`, kept to `memory` MiB. */
+limited_config(text: string, limiter: string, memory: int) -> string
+    val command = "command = \""
+    var out = ""
+    var of_prover = false
+    for line in text.split("\n")
+        if line.starts_with("[") then of_prover = line.starts_with("[prover]")
+        out = out + (if of_prover && line.starts_with(command) then s"$command'$limiter' ${memory * 1024} ${line[command.bytes.len..]}" else line) + "\n"
+    out
+
+/** `why3` with each prover kept to `memory` MiB, by files written into `dir`. */
+with_memory_limit(why3: Why3, memory: int, dir: string) -> Result[Why3, string]
+    val text = why3_says(why3.program, ["config", "show"]) match
+        Some(t) -> t
+        None -> return Err(s"avin: `${why3.program} config show` does not say how Why3 runs its provers, which limiting their memory needs")
+    val limiter = dir + "/limited"
+    val config = dir + "/why3.conf"
+    for file in [(limiter, LimitedProver), (config, limited_config(text, limiter, memory))]
+        if write_text(file.0, file.1) is Err(e) then return Err(s"avin: ${e.to_string()}")
+    if why3_says("chmod", ["+x", limiter]) is None then return Err(s"avin: cannot make `$limiter` a program")
+    Ok(Why3(why3.program, why3.version, why3.provers, config))
 
 /** What `program` prints when it runs and succeeds. */
 private why3_says(program: string, args: []const string) -> Option[string] = capture(program, args, stderr = true, timeout = 60000) match
@@ -154,11 +193,14 @@ spoken_list(names: Buf[string]) -> string
         out = out + (if i == 0 then "" elif i + 1 == names.len() then " and " else ", ") + names[i]
     out
 
-/** The arguments asking `prover` for the goals `goals` of `module_name` in `file`, each split into one
+/** The arguments asking `prover`, by Why3 with the configuration `config`, for the goals `goals` of `module_name` in `file`, each split into one
  * goal per condition; with `examples`, for counterexamples too. */
-why3_arguments(file: string, module_name: string, goals: Buf[string], prover: WhyProver, examples: bool, timeout: int) -> Buf[string]
+why3_arguments(config: string, file: string, module_name: string, goals: Buf[string], prover: WhyProver, examples: bool, timeout: int) -> Buf[string]
     var out: Buf[string] = buf()
     out.push("prove")
+    if config != ""
+        out.push("-C")
+        out.push(config)
     out.push("--warn-off=unused_variable")
     out.push(file)
     out.push("-T")
@@ -179,6 +221,8 @@ why3_arguments(file: string, module_name: string, goals: Buf[string], prover: Wh
 enum Verdict
     Proved
     OutOfTime
+    /** It was stopped for the memory it took. */
+    OutOfMemory
     /** The prover stopped without an answer, or answered that the goal does not hold. */
     Unknown
 
@@ -238,7 +282,8 @@ private read_answer(text: string) -> Result[GoalAnswer, string]
     val key = loc match
         Some(l) -> goal_key(json_int(l, "start-line"), json_int(l, "start-char"), json_int(l, "end-line"), json_int(l, "end-char"), explanation)
         None -> explanation
-    val verdict = if answer == "Valid" then Proved elif answer == "Timeout" then OutOfTime else Unknown
+    val killed = json_text(json_at(json, ["prover-result", "status"])) == "killed by signal 9"
+    val verdict = if answer == "Valid" then Proved elif answer == "Timeout" then OutOfTime elif killed || answer.to_lower().contains("memory") then OutOfMemory else Unknown
     // A model of a goal the prover could not decide may satisfy only the part of it that it looked at.
     val example: Buf[(int, string)] = if answer == "Unknown\n(sat)" || answer == "Invalid" then read_example(json) else buf()
     Ok(GoalAnswer(json_text(goal), key, verdict, example))

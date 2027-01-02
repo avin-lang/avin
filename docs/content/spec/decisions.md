@@ -23485,6 +23485,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   `val` field is a function of logic, and an object has its number only when its last field is set.** WHY: no
   call can then lose what a `val` holds, and none is read before it has its value. ALTERNATIVES: a map for it
   too, kept by every contract (one more fact for each call and loop).
+- **Proposed** (branch `prove-graph`; [verification](/spec/verification/#avin-prove)): **`avin prove` keeps each
+  prover to 1000 MiB of memory it holds (`--memory`), and proves half as many functions at once as the machine
+  has cores.** WHY: provers took many gigabytes at once, and one that needs that much for a condition seldom
+  answers. A small shell program started in the prover's place watches it, since Why3's own limit is the
+  system's on addresses: macOS refuses to set it, and elsewhere it counts what a prover reserves and never
+  touches. ALTERNATIVES: Why3's limit (does nothing on macOS); each prover's own option (Alt-Ergo has none).
 - Proposed 2027-01-02 (branch `loop-else-warning`; [loops](/spec/operators-and-control-flow/#an-else-that-always-runs-is-warned-of)):
   **an `else` on a loop that no `break` leaves is warned of, and so is one on a `while true` that never ends.**
   WHY: in `if c then for x in xs do f(x)` with `else g()` on the next line, the `else` is the `for`'s, runs

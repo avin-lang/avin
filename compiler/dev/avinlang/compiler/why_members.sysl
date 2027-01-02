@@ -15,6 +15,10 @@ import sysl.buf.{Buf, buf}
 // but that the domain has it (`emit_passes`), on a path that leads nowhere: an empty domain has no such
 // element, so what follows from there being one must not be known after it.
 
+/** What provers do not find by themselves of a remainder: of a number that goes no time into the other,
+ * and of a number and itself. Each follows from its definition (`theories_hold`). */
+const WhyRemainderTheory: string = "\nmodule AvinRemainder\n  use int.Int\n  use int.ComputerDivision as C\n\n  lemma rem_small: forall a b: int. 0 <= a < b -> C.mod a b = a\n  lemma rem_whole: forall a: int. 0 < a -> C.mod a a = 0\nend\n"
+
 /** The theory of vectors, over Why3's finite sequences. Every function here is defined, or has the
  * properties of a defined one, which prove_tests.sysl proves. */
 const WhyVectorTheory: string = "\nmodule AvinVector\n  use int.Int\n  use seq.Seq\n\n  (* a count held within 0 and a length *)\n  function held_within (n limit: int) : int = if n < 0 then 0 else if n > limit then limit else n\n\n  function slice_of (s: seq 'a) (i j: int) : seq 'a = s[i..j]\n  function take_of (s: seq 'a) (n: int) : seq 'a = s[0..held_within n (length s)]\n  function drop_of (s: seq 'a) (n: int) : seq 'a = s[held_within n (length s)..length s]\n\n  predicate has (s: seq 'a) (x: 'a) = exists i. 0 <= i < length s /\\ s[i] = x\n  predicate all_different (s: seq 'a) = forall i j. 0 <= i < j < length s -> s[i] <> s[j]\n\n  lemma has_at: forall s: seq 'a, i. 0 <= i < length s -> has s s[i]\n  lemma has_empty: forall x: 'a. not (has empty x)\n  lemma has_added: forall s: seq 'a, x y. has (snoc s x) y <-> has s y \\/ y = x\nend\n"
@@ -34,9 +38,10 @@ struct WhyTheory
     sign: string
     text: string
 
-/** The theories of vectors, each after those it uses. */
+/** The theories of remainders and of vectors, each after those it uses. */
 vector_theories() -> Buf[WhyTheory]
     var out: Buf[WhyTheory] = buf()
+    out.push(WhyTheory("AvinRemainder", "(C.mod ", WhyRemainderTheory))
     out.push(WhyTheory("AvinVector", "Seq.", WhyVectorTheory))
     out.push(WhyTheory("AvinDistinct", "(distinct_of ", WhyDistinctTheory))
     out.push(WhyTheory("AvinFilter", "(filter_of ", WhyFilterTheory))
@@ -418,12 +423,33 @@ say_terms(w: *WhyWriter, args: Buf[&TExpr]) -> Result[Buf[string], Untranslated]
         out.push(term_said(scalar_at(w, a.span, a.ty)?, say(w, a)?))
     Ok(out)
 
-/** Whether two compound values of type `t` stand in the relation `op`, which is equality or its
- * negation. */
+/** Whether two compound values of type `t` stand in the relation `op`; `None` where that is an order the
+ * type has of its own. */
 held_link(w: *WhyWriter, t: &Type, op: CompareOp, a: string, b: string) -> Option[string] = op match
     Equal -> Some(equal_terms(w.program, t, a, b))
     NotEqual -> Some(s"(not ${equal_terms(w.program, t, a, b)})")
+    Less -> ordered_terms(w.program, t, a, b, false)
+    LessEqual -> ordered_terms(w.program, t, a, b, true)
+    Greater -> ordered_terms(w.program, t, b, a, false)
+    GreaterEqual -> ordered_terms(w.program, t, b, a, true)
     _ -> None
+
+// That `a` comes before `b`, or with `or_same` may be it: of two tuples, the first part in which they
+// differ tells, and `false` comes before `true`.
+private ordered_terms(program: TProgram, t: &Type, a: string, b: string, or_same: bool) -> Option[string]
+    if scalar_of(program, t) is Some(kind)
+        if kind is Whole(_) then return Some(if or_same then s"($a <= $b)" else s"($a < $b)")
+        if kind is Truth then return Some(if or_same then s"($a = False \\/ $b = True)" else s"($a = False /\\ $b = True)")
+    val items = *solved(program, t) match
+        Tuple(items) -> items
+        _ -> return None
+    var out = if or_same then "true" else "false"
+    for back in 0..<items.len()
+        val i = items.len() - 1 - back
+        val (x, y) = (part_of(program, t, 0, i, a), part_of(program, t, 0, i, b))
+        val before = ordered_terms(program, items[i], x, y, false)?
+        out = s"($before \\/ (${equal_terms(program, items[i], x, y)} /\\ $out))"
+    Some(out)
 
 /** The vector of `elements`. */
 vector_term(w: *WhyWriter, e: &TExpr, elements: Buf[string]) -> Result[string, Untranslated]

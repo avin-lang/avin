@@ -783,7 +783,8 @@ run and shown as `inc (called)`, since the proof rests on its contract.
 |---|---|
 | `--prover names` | the provers to try, in order, as Why3 names them; default: each of CVC5, Z3 and Alt-Ergo that Why3 has configured, in that order |
 | `--timeout seconds` | per condition and prover; default 5 |
-| `--jobs n` | functions proved at once, each by one run of Why3; default the machine's cores |
+| `--memory MiB` | per prover at work; default 1000. One that holds more is stopped, and has not answered |
+| `--jobs n` | functions proved at once, each by one run of Why3; default half the machine's cores |
 | `--why3 path` | the `why3` executable |
 | `--status` | which declarations the [proof record](#the-proof-record) holds and whether each is current, without running Why3 |
 | `--emit dir` | write the WhyML it gives Why3 into `dir`, to read or to prove by hand in Why3's own tools |
@@ -796,6 +797,13 @@ condition, or a ghost clause unproved), and **2** when proving could not start: 
 old, no prover is configured, or the program does not compile. A selected declaration that is not
 supported, and a proof that assumes a contract not proved in the same run, also make it 1, so 0 always
 means that everything selected was proved.
+
+What a prover said of a condition not proved stands below it, and one stopped for time or for memory has
+said nothing of whether it holds:
+
+```text
+  (Z3: timed out after 5 s, Alt-Ergo: stopped at 1000 MiB of memory)
+```
 
 A counterexample is shown only when a prover answers that the condition is false, never when it gives
 up; of CVC5, Z3 and Alt-Ergo, the last never answers so.
@@ -819,7 +827,8 @@ A function is proved when its parameters, its result and everything in its body 
   [collections that change](#collections-that-change));
 - `val` and `var` locals, assignment, `if`, `match` and `is` on those types, clausal definitions, early
   `return`, `assert` and `fail`;
-- the integer, comparison and logical operators, the wrapping, saturating and bitwise ones included,
+- the integer, comparison and logical operators, `<`, `<=`, `>` and `>=` of tuples of integers and `bool`s
+  among them, the wrapping, saturating and bitwise ones included,
   and the conversions between `int` and `long`;
 - `require` and `ensure`, with `result` and `old`;
 - `implies`, and `for all` and `for some` over ranges, stepped ones included, and over the elements of a
@@ -1080,7 +1089,8 @@ kept over a call or a loop as a collection is: where the object is none that the
 **An invariant is part of a contract**, never taken to hold of every object there is. A function requires the
 invariants of each object it is given, and promises them again of each and of the object it answers, with those
 of the objects their fields hold. So they are shown at every call, a method's call of a public method of its own
-among them, where the running program checks nothing. A private method is given its own object as it is:
+among them, where the running program checks nothing. A clause that reads only `val`s cannot stop holding,
+so of an object the function was given it is not shown again after a call or at the end. A private method is given its own object as it is:
 what it needs of it stands in a `require`, and what it leaves in an `ensure`.
 
 **A constructor** can state nothing of what it is given, so its steps and its class's invariants are shown at
@@ -1122,7 +1132,8 @@ compiler or shipped with it. It looks for, in order: `--why3 path`, the `AVIN_WH
 variable, and `why3` on `PATH`. It needs Why3 1.7 or later, asked with `why3 --version`, and at least
 one prover that Why3 has detected (`why3 config detect`). The provers are found by Why3 and
 configured in Why3's own file; `avin prove` reads which ones Why3 knows and tries them in the order
-above.
+above. It runs them by a copy of that configuration, in which each is started by a small program that
+watches its memory, and never changes the file.
 
 **Without Why3**, every other command is unchanged: `avin build`, `avin check`, `avin test` and
 `avin doc` need no prover, a proof record already in the package is honoured, and `avin prove`
