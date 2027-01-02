@@ -1085,7 +1085,8 @@ kept over a call or a loop as a collection is: where the object is none that the
 **An invariant is part of a contract**, never taken to hold of every object there is. A function requires the
 invariants of each object it is given, and promises them again of each and of the object it answers, with those
 of the objects their fields hold. So they are shown at every call, a method's call of a public method of its own
-among them, where the running program checks nothing. A private method is given its own object as it is:
+among them, where the running program checks nothing. A clause that reads only `val`s cannot stop holding,
+so of an object the function was given it is not shown again after a call or at the end. A private method is given its own object as it is:
 what it needs of it stands in a `require`, and what it leaves in an `ensure`.
 
 **A constructor** can state nothing of what it is given, so its steps and its class's invariants are shown at
