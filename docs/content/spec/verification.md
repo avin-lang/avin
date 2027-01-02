@@ -384,12 +384,25 @@ value: each of their loops and recursions has a variant or is an error.
 A function declared **`pure`** depends only on its arguments and on what it reads, changes nothing,
 and stops. A clause may call it, and a proof reads its definition:
 
-```avin
+```avin run
 pure count(xs: Vector[int], x: int) -> int =
   xs.filter(y -> y == x).length
 
 pure isPermutation(a: Vector[int], b: Vector[int]) -> bool =
   a.length == b.length and for all x in a: count(a, x) == count(b, x)
+
+largestFirst(xs: Vector[int]) -> Vector[int]
+  ensure isPermutation(xs, result)
+  xs.sortBy(x -> -x)
+
+main()
+  println(largestFirst([2, 5, 2]))
+  println(isPermutation([2, 5, 2], [5, 2, 5]))
+```
+
+```text output
+[5, 2, 2]
+false
 ```
 
 `pure` is written before the declaration's name, on a function, a method, a `def` member or a local
@@ -463,11 +476,27 @@ body is a contract expression calling pure functions, or a pure function named. 
 because `filter` is pure in its function argument and `y -> y == x` is pure.
 
 **A clause that calls a function not declared pure is still checked**, as it always was, but a proof
-does not rest on it: `avin prove` reports that clause as not provable and names the call. The core
-library declares its pure members (`length`, indexing, `take`, `slice`, `contains`, `forall`,
-`exists`, `map`, `filter`, `sum`, a string's `charCount`, the arithmetic of `BigInt`, and the rest of
-each collection's queries), so a stage-19 clause such as `xs.take(result).forall(x -> x < key)` is
-provable as written.
+does not rest on it: `avin prove` reports that clause as not provable and names the call.
+
+**The core library declares its pure members**, and its documentation shows the word. They are the
+queries of `Vector`, `List`, `ArraySeq` and ranges (`length`, indexing, `take`, `slice`, `contains`,
+`forall`, `exists`, `map`, `filter`, `sum`, `sorted` and the rest), those of `Option` and `Result`, the
+methods of strings, characters and numbers, and what `HashMap`, `TreeMap`, `OrderedMap` and the sets beside
+them answer or make. A `Buffer` or an `Array` is read by pure members too: `length`, indexing, `contains`,
+`forall`. So a clause such as `xs.take(result).forall(x -> x < key)` is one a proof can rest on.
+
+Some members are not declared pure, and a pure function does not call them:
+
+- those of a trait a program may implement, `Seq`, `Map`, `Set`, `Iterable` and `Iterator`, since a
+  program's own may do anything: a pure function takes a `Vector[int]` or a `HashMap[string, int]` where it
+  could not ask a `Seq[int]` for its `length`. `Map(…)` and `Set(…)` are of the trait's type, and
+  `HashMap(…)` and `HashSet(…)` of the class's;
+- those that take any collection, such as `from` and the `flatMap` and `++` of an `Iterable`, or a partial
+  function, such as `collect`;
+- those that answer an iterator or another object that changes, `iterator()`, `toBuffer()`, `toArray()`;
+- `foreach`, whose function is called for what it changes;
+- a few whose own loop has no variant, such as a list's `dropWhile`: a variant is evaluated when the
+  program runs, and these would be slower for it.
 
 An override of a pure member is pure; a member of a trait declared pure is pure in every
 implementation. Purity is never inferred: it is a promise a function's callers in other packages may

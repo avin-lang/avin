@@ -226,7 +226,7 @@ private intrinsic_effects(c: *Checker, f: usize) -> Option[Effects]
     val n = c.symbols[f].params.len()
     var e = no_effects(n)
     if name == "trap" || name == "missing_key" || name == "field_unset" || name == "array_new" || name == "array_length" || name == "array_all_written" || name == "format_real" then return Some(e)
-    for family in ["string_", "text_", "render_", "quote_"]
+    for family in ["text_", "render_", "quote_"]
         if name.starts_with(family) then return Some(e)
     if name == "array_apply" || name == "array_written"
         e.result = Places(0u64, 0u64, 1u64, 0u64, false)
@@ -803,7 +803,7 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
         else tell(c, m, e.span, s"cannot call `${shown_function(c, f)}`, which is not")
         return somewhere()
     if m.telling && !pure
-        for g in targets_of(c, t, f, type_args, named, m.current)
+        for g in targets_of(c, t, f, type_args, named, m.current, called_on(c, e))
             if !stops(c, t, g) && !leads_back(c, t, g, home_of(c, m.current))
                 tell_stop(c, m, e.span, s"this call of `${shown_function(c, f)}` reaches functions that call each other with no `variant`")
                 break
@@ -1219,7 +1219,7 @@ private is_walk_step(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]) ->
 
 /** Reports the call `e` of `f` where it can come back to the function making it and is not measured. */
 private check_recursive_call(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, type_args: Buf[&Type], named: bool)
-    check_targets(c, t, m, e, f, targets_of(c, t, f, type_args, named, m.current))
+    check_targets(c, t, m, e, f, targets_of(c, t, f, type_args, named, m.current, called_on(c, e)))
 
 /** `check_recursive_call` of a call that may run each of `targets`. */
 private check_targets(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, targets: Buf[usize])
@@ -1289,14 +1289,29 @@ private overriding(t: *EffectTable, f: usize) -> Buf[usize]
             waiting.push(h)
     out
 
+/** The type of the value the method call `e` is made on, where that is a built-in type with no values of any
+ * other type among its own, so that only its own method can run. */
+private called_on(c: *Checker, e: &TExpr) -> Option[&Type]
+    val args = e.kind match
+        Dispatch(_, _, args, _) -> args
+        BoundCall(_, _, args, _) -> args
+        _ -> return None
+    if args.len() == 0 || args[0].kind is TypeReceiver then return None
+    val t = zonk(c, args[0].ty)
+    if can_be_written(c, t) then None else Some(t)
+
 /** The functions a call of `f` in the body of `by` may run, and the methods `f` calls through the types it
  * is called at. Only the program names its own types, so a call in the core library adds none of those:
  * they are added where the program calls the library. */
-private targets_of(c: *Checker, t: *EffectTable, f: usize, type_args: Buf[&Type], named: bool, by: usize) -> Buf[usize]
+private targets_of(c: *Checker, t: *EffectTable, f: usize, type_args: Buf[&Type], named: bool, by: usize, on: Option[&Type] = None) -> Buf[usize]
     var out: Buf[usize] = buf()
     out.push(f)
-    if !named then for g in overriding(t, f) do add_id(&out, g)
-    if is_library(c.symbols[by].module_name) then return out
+    val in_library = is_library(c.symbols[by].module_name)
+    if !named && on is Some(receiver) then _ = methods_at(c, t, f, receiver, &out)
+    elif !named
+        for g in overriding(t, f)
+            if !in_library || is_library(c.symbols[g].module_name) then add_id(&out, g)
+    if in_library then return out
     val reached = copied(out)
     for i in 0..<reached.len()
         val known = settled_effects(c, t, reached[i]) match
@@ -1339,7 +1354,7 @@ private add_function_callees(c: *Checker, t: *EffectTable, f: usize, by: usize, 
 private add_callees(c: *Checker, t: *EffectTable, e: &TExpr, by: usize, out: *Buf[usize])
     e.kind match
         Call(f, _, type_args) -> for g in targets_of(c, t, f, type_args, true, by) do add_id(out, g)
-        Dispatch(f, _, _, type_args) -> for g in targets_of(c, t, f, type_args, false, by) do add_id(out, g)
+        Dispatch(f, _, _, type_args) -> for g in targets_of(c, t, f, type_args, false, by, called_on(c, e)) do add_id(out, g)
         // A lambda's calls are made by the function it is written in.
         FunctionValue(f, type_args) ->
             if c.symbols[f].lambda then add_function_callees(c, t, f, by, out)
