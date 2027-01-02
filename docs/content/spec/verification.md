@@ -737,7 +737,8 @@ main()
 right, and the loop stops. With `hi = mid - 1` in the last line, which passes over an element, it says
 
 ```text
-search.avin:10:15: cannot prove that `for all i in hi..<xs.length: xs(i) > k` holds after every pass, the loop's invariant
+search.avin:8:5: cannot prove that `0 <= lo <= hi <= xs.length` holds after every pass, the loop's invariant
+search.avin:10:5: cannot prove that `for all i in hi..<xs.length: xs(i) > k` holds after every pass, the loop's invariant
 ```
 
 What a `for` keeps of its own, that its variable is an element of its range, needs no invariant. Where a
