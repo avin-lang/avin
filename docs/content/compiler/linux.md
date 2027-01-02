@@ -45,7 +45,7 @@ place that assumes macOS, and each Linux branch the items below have to prove on
 | **Standard library** | | |
 | `library/avin/process/process.avin` | `os()` is Sysl's `os()` | Answers `Linux`; the tests already branch on it |
 | `library/avin/time/zone.avin` | The tz database at `TZDIR` or `/usr/share/zoneinfo`, the host's zone at `/etc/localtime` | The same paths; a minimal container has no tz database, so the Linux image installs `tzdata` |
-| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`, of OpenSSL 3.5 or newer for TLS, whose names Sysl's `openssl` package binds: Debian 13 has it, Ubuntu 24.04 (3.0) does not. The certificate store is the distribution's |
+| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`, of OpenSSL 3.0 or newer, which Debian 13 and Ubuntu 24.04 have. The certificate store is the distribution's |
 | `library/avin/signal/signal.avin` | Eight signals by number | The eight are the same numbers on Linux |
 | **Tests** | | |
 | `static_link_tests.sysl`, `sysl_libraries_tests.sysl`, `c_sources_tests.sysl`, `linked_twice_tests.sysl` | A shared library's ending, how it is made, and what lists the libraries a program loads | `make_shared`, `shared_ending` and `loaded_by` of `linker_search_tests.sysl` are of the system they run on: `.so`, `-shared`, `-Wl,-soname` and `readelf -d`. Frameworks and Mach-O files are tested on macOS only, run paths, versioned names and ELF files on Linux only |
@@ -68,7 +68,7 @@ machine**, not only at release. What it asks of Sysl:
 
 1. **A Sysl for Linux to install.** Sysl releases carry `sysl-<v>-linux-x86_64.tar.gz` and
    `sysl-<v>-linux-arm64.tar.gz` in the macOS tarball's layout, for glibc 2.35 or newer and clang 16
-   or newer. Avin builds with 0.27.0's.
+   or newer. Avin builds with 0.28.0's.
 2. **Sysl tested on Linux.** Avin needs Sysl's own gate green on both Linux targets each release,
    `sysl.fiber`, `sysl.io.poll` (epoll), `sysl.process` (`/proc`), `sysl.signal` and `sysl.threads`
    (futex) above all, since the runtime stands on them.
@@ -81,16 +81,14 @@ machine**, not only at release. What it asks of Sysl:
 4. **Sysl's Homebrew formula on Linux** (`on_linux` with the two tarballs), for Avin's formula to
    depend on, once item 1 exists.
 
-5. **The `openssl` package on OpenSSL 3.0.** It binds the constants of OpenSSL 3.5's QUIC callbacks
-   without asking for the version, so a program with TLS does not build on Ubuntu 24.04, the CI's
-   runner.
+5. **The `openssl` package on OpenSSL 3.0**, which Ubuntu 24.04, the CI's runner, has. The library
+   takes 0.7.5, which builds there.
 6. **Memory over glibc's allocator.** Building the compiler takes about 8 GB on Linux and 3 GB on
    macOS, or on Linux over jemalloc.
 7. **`llvm-ar` beside a clang named by `--cc`.** Where a distribution has only `clang-18` and
    `llvm-ar-18`, `sysl build-c --cc clang-18` finds no `llvm-ar`.
 
-Sysl's item 5 holds the TLS programs of Avin's item 10 below on Ubuntu 24.04's runners, its item 3
-only item 12, cross builds, and its item 4 the formula of item 11.
+Sysl's item 3 holds only Avin's item 12 below, cross builds, and its item 4 the formula of item 11.
 
 ## How Linux is built, tested and shipped
 

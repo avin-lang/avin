@@ -16836,8 +16836,8 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   - **`AVIN_CC` names the clang, on every system**, a command or a path, and Sysl is told of it by
     `--cc`; empty is unset. ALTERNATIVES: looking for `clang-<n>` by number, which picks a compiler
     nobody named.
-  - **The Linux image is Debian 13.** WHY: the library's TLS needs OpenSSL 3.5, which it is the first
-    stable release to carry. ALTERNATIVES: Ubuntu 24.04, as the CI's runners are, whose OpenSSL is 3.0.
+  - **The Linux image is Debian 13.** WHY: it is the current stable release, with OpenSSL
+    3.5. ALTERNATIVES: Ubuntu 24.04, as the CI's runners are, which the CI itself covers.
   - **A vendored or fetched package's record is taken only if written well after its files last
     changed.** WHY: a system may stamp files from a clock that moves every few milliseconds, so an
     edit within one step of it shows in no listing. ALTERNATIVES: hashing the files at every build.
