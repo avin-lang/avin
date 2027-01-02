@@ -182,7 +182,8 @@ struct ClassSymbol
     /** For an `open` or `abstract` class with a covariant or contravariant parameter, the positions
      * of its method table whose methods are called at the type the receiver is seen as, never through
      * the table: those of a method an impl adds taking a parameter in a value its variance forbids
-     * there, and every position of the trait such a method implements (`mark_static_impl_methods`).
+     * there, every position of the trait such a method implements, and those of a method an impl adds
+     * with a bound of its own on such a parameter (`mark_static_impl_methods`).
      * No subclass overrides them. */
     static_slots: Buf[usize]
     /** For the trait the compiler makes for a generic function type, how many of its type parameters
@@ -10312,6 +10313,11 @@ private names_union(t: &Type, u: LaidUnion) -> bool
 // is called so too, its defaults included, since they reach it through their receiver's `Self`; a
 // trait whose `equals` is decided by the value's own type is never one (`is_universal`). The class's
 // own positions are recorded before any body is checked, so its calls are made the right way.
+//
+// So is a method an impl adds with a bound of its own on such a parameter (`impl[T: Add] Shelf[T]` for
+// a `Shelf[+T]`, adding `sum`): the bound is met by the type the receiver is seen as, which its call
+// was checked at, and the object's own argument may not meet it, as `Nothing` does not, or may add
+// differently, as a ranged type does.
 private mark_static_impl_methods(c: *Checker)
     for id in 0..<c.classes.len()
         val k = c.classes[id]
@@ -10323,7 +10329,8 @@ private mark_static_impl_methods(c: *Checker)
         var slots: Buf[usize] = buf()
         for m in k.methods
             if !contains_id(c.impl_methods, m) || c.symbols[m].static_member || contains_id(c.trait_setters, m) then continue
-            if variance_free_parameters(c, id, m) then continue
+            val conditional = implemented_trait(c, id, m) is None && bounded_by_its_impl(c, id, m)
+            if !conditional && variance_free_parameters(c, id, m) then continue
             val p = table_position(c, id, m) match
                 Some(p) -> p
                 None -> continue
@@ -10338,6 +10345,18 @@ private mark_static_impl_methods(c: *Checker)
                         if !contains_id(slots, q) then slots.push(q)
                 None -> if !contains_id(slots, p) then slots.push(p)
         c.classes[id].static_slots = slots
+
+/** Whether the impl adding method `m` to class `id` bounds a covariant or contravariant parameter of
+ * the class by what the class's own bounds do not promise. */
+private bounded_by_its_impl(c: *Checker, id: usize, m: usize) -> bool
+    val params = c.classes[id].decl.type_params
+    val symbol = c.symbols[m]
+    for j in 0..<params.len()
+        if params[j].variance is Invariant || j >= symbol.type_params.len() then continue
+        val given = c.bounds.get(bound_key(class_owner(id), j, params[j])).unwrap_or(buf())
+        for b in c.bounds.get(bound_key(symbol.type_owner, j, symbol.type_params[j])).unwrap_or(buf())
+            if !bound_implied(c, given, b) then return true
+    false
 
 /** Whether method `m` of class `id` takes no value in its parameters, or the bounds of its own type
  * parameters, at a type its class's variance forbids there; checked without reporting. */
@@ -10580,7 +10599,25 @@ private check_static_overrides(c: *Checker, id: usize)
             None -> continue
         if !static_slot(c, sup, p) then continue
         val name = c.symbols[m].decl.name
-        c.note(k.unit, c.symbols[m].decl.name_span, s"`$name` cannot be overridden: a superclass's impl gives it a parameter its class's variance forbids there, so it is called at the type the receiver is seen as, never through the method table")
+        val why = if bounded_above(c, sup, p) then "adds it with a bound of its own on a parameter of the class" else "gives it a parameter its class's variance forbids there"
+        c.note(k.unit, c.symbols[m].decl.name_span, s"`$name` cannot be overridden: a superclass's impl $why, so it is called at the type the receiver is seen as, never through the method table")
+
+/** Whether the method at table position `p` of class `k` is one an impl adds to it, or to a
+ * superclass, with a bound of its own (`bounded_by_its_impl`). */
+private bounded_above(c: *Checker, k: usize, p: usize) -> bool
+    var at = k
+    var steps = 0usize
+    while steps <= c.classes.len()
+        for m in c.classes[at].methods
+            if !contains_id(c.impl_methods, m) || table_position(c, at, m) != Some(p) then continue
+            if implemented_trait(c, at, m) is None && bounded_by_its_impl(c, at, m) then return true
+        at = c.classes[at].superclass match
+            Some(s) -> *s match
+                Class(sk, _, _) -> sk
+                _ -> return false
+            None -> return false
+        steps += 1
+    false
 
 // A data type's fields are immutable, so a `+T` may appear in them and a `-T` may not; the traits
 // its impls make it conform to are parents, whose arguments follow their own variance.
@@ -39876,8 +39913,8 @@ private dispatch_slot(c: *Checker, receiver_type: &Type, m: usize) -> Option[usi
     if *zonk(c, receiver_type) is Class(r, _, _)
         if is_trait(c, r) then return Some(trait_slot(c, m))
         if is_open(c, r)
-            // A method an impl gives a parameter the class's variance forbids is the receiver's
-            // type's own, at the arguments it is seen with (`mark_static_impl_methods`).
+            // A method an impl gives a parameter the class's variance forbids, or adds with a bound
+            // of its own, is the receiver's type's own, at the arguments it is seen with (`mark_static_impl_methods`).
             val p = table_position(c, r, m)
             if p is Some(at) && static_slot(c, r, at) then return None
             return p
