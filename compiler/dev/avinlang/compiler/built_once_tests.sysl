@@ -1,0 +1,146 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{LockKind, append, current_dir, exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, rename, write_text}
+import sysl.process.{TimedOut, Var, capture, pid}
+import sysl.time.monotonic
+
+// What the module's tests build once and share: the compiler as an executable, and programs and
+// drivers made for it. Each is built by the first test that asks for it, and a run none of whose
+// tests asks builds nothing.
+//
+// Every test is a process of its own and they run side by side, so the first to ask holds a lock on a
+// file while it builds and the others wait for that lock. The system gives the lock up when its holder
+// ends, however it ends. What is built goes in a directory made new for each run of the tests, so
+// nothing an earlier run left, or is still writing, is ever used.
+//
+// A test that may be the one that builds the compiler, or may wait for it, is given 2400 seconds: the
+// 900 its build may take, and the rest for the test itself. What a test runs has a limit of its own.
+
+/** Where the shared executables of each run are, under the repository's ignored scratch directory. */
+private const BuiltDir: string = ".scratch/runner-watch-tests"
+
+@setup_all
+begin_built()
+    begin_run(BuiltDir)
+
+@teardown_all
+remove_built()
+    _ = remove_dir_all(BuiltDir)
+
+// Empties `base` and makes a directory in it for the run that starts now, with a name no other run
+// has had: a process of an earlier run that is still going may write in `base` even so.
+private begin_run(base: string)
+    _ = remove_dir_all(base)
+    val name = s"${pid()}-${monotonic().us}"
+    make_dir_all(base + "/" + name).unwrap()
+    write_text(base + "/current", name).unwrap()
+
+private current_run(base: string) -> string = base + "/" + read_text(base + "/current").unwrap()
+
+/** The directory of this run of the tests, by its full path: the shared executables are in it, and a
+ * test may make a directory of its own there. It is removed after the module's last test. */
+run_dir() -> string = current_run(current_dir().unwrap() + "/" + BuiltDir)
+
+/** The path of the compiler built from this repository. */
+built_compiler() -> string = built_once("avin", repository_toolchain().sysl, ["build", "compiler"], [], 900000)
+
+/** The path of `tests/pty/pty_drive.c`, which runs a program at a terminal. */
+pty_driver() -> string = built_once("pty_drive", "cc", ["-O1", "tests/pty/pty_drive.c", "-lutil"], [], 120000)
+
+/** The path of the file `name` of this run, made the first time it is asked for by running `program`
+ * with `args` and then `-o` and the file to write, with `env` beside this process's environment, for
+ * at most `limit` milliseconds. Where it cannot be made every test that asks fails with the reason. */
+built_once(name: string, program: string, args: []const string, env: []const Var, limit: int) -> string =
+    made_once(run_dir(), name, program, args, env, limit) match
+        Ok(file) -> file
+        Err(why) -> panic(why)
+
+// `built_once` in the directory `dir`, answering why the file could not be made.
+private made_once(dir: string, name: string, program: string, args: []const string, env: []const Var, limit: int) -> Result[string, string]
+    val file = dir + "/" + name
+    if exists(file) then return Ok(file)
+    var gate = append(file + ".lock").unwrap()
+    defer _ = gate.close()
+    gate.lock(LockKind.Exclusive).unwrap()
+    if exists(file) then return Ok(file)
+    val refused = file + ".failed"
+    if exists(refused) then return Err(read_text(refused).unwrap())
+    // Written under another name and moved into place whole, so a file that is there is complete.
+    val fresh = s"$file.${pid()}"
+    var full: Buf[string] = buf()
+    for a in args
+        full.push(a)
+    full.push("-o")
+    full.push(fresh)
+    val ran = capture(program, full.view(), env = env, stderr = true, timeout = limit).unwrap()
+    if ran.status.ok()
+        rename(fresh, file).unwrap()
+        return Ok(file)
+    val how = if ran.status is TimedOut then s"took more than ${limit}ms" else "failed"
+    val why = s"building $name $how:\n${ran.text}${ran.err.unwrap_or("")}"
+    write_text(refused, why).unwrap()
+    Err(why)
+
+// A program for `made_once` that adds a line to the file `log`, runs `then`, and writes `whole` to
+// the file it is asked for.
+private logs_and(log: string, then_run: string) -> [3]string = ["-c", "echo made >> \"$0\"; " + then_run + "; echo whole > \"$2\"", log]
+
+// Asks for a file that takes a second to make, and checks that it is whole and was made once: by this
+// test, or by one of the others that ask for the same file at the same time.
+private asks_for_the_same_file()
+    val log = run_dir() + "/shared.log"
+    val file = built_once("shared", "/bin/sh", logs_and(log, "sleep 1"), [], 60000)
+    assert_eq(read_text(file).unwrap(), "whole\n")
+    assert_eq(read_text(log).unwrap(), "made\n")
+
+@test("a file several tests ask for at once is made by one of them: the first asks")
+first_asks_for_a_shared_file() = asks_for_the_same_file()
+
+@test("a file several tests ask for at once is made by one of them: the second asks")
+second_asks_for_a_shared_file() = asks_for_the_same_file()
+
+@test("a file several tests ask for at once is made by one of them: the third asks")
+third_asks_for_a_shared_file() = asks_for_the_same_file()
+
+@test("a file that could not be made is not tried again, and every test that asks is told why")
+failed_build_is_reported_to_all()
+    val dir = make_temp_dir("avin-built").unwrap()
+    defer _ = remove_dir_all(dir)
+    val log = dir + "/log"
+    for _ in 0..<2
+        val why = made_once(dir, "broken", "/bin/sh", logs_and(log, "echo on purpose >&2; exit 3"), [], 60000).unwrap_err()
+        assert_eq(why, "building broken failed:\non purpose\n")
+    assert_eq(read_text(log).unwrap(), "made\n")
+
+@test("a build that outlasts its limit is stopped and reported as such")
+slow_build_is_stopped()
+    val dir = make_temp_dir("avin-built").unwrap()
+    defer _ = remove_dir_all(dir)
+    val why = made_once(dir, "slow", "/bin/sh", logs_and(dir + "/log", "sleep 60"), [], 300).unwrap_err()
+    assert_eq(why, "building slow took more than 300ms:\n")
+    assert(!exists(dir + "/slow"))
+
+@test("the lock file and the unfinished file of a build that was killed hold nobody up and are not used")
+killed_build_is_made_again()
+    val dir = make_temp_dir("avin-built").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/tool.lock", "").unwrap()
+    write_text(dir + "/tool.1", "half").unwrap()
+    val file = made_once(dir, "tool", "/bin/sh", logs_and(dir + "/log", ":"), [], 60000).unwrap()
+    assert_eq(read_text(file).unwrap(), "whole\n")
+
+@test("a run uses nothing an earlier run made, nor what a process of that run writes later")
+each_run_starts_empty()
+    val base = make_temp_dir("avin-built").unwrap()
+    defer _ = remove_dir_all(base)
+    begin_run(base)
+    val earlier = current_run(base)
+    write_text(earlier + "/tool", "old\n").unwrap()
+    begin_run(base)
+    assert(!exists(earlier))
+    make_dir_all(earlier).unwrap()
+    write_text(earlier + "/tool", "old\n").unwrap()
+    val file = made_once(current_run(base), "tool", "/bin/sh", logs_and(base + "/log", ":"), [], 60000).unwrap()
+    assert_eq(read_text(file).unwrap(), "whole\n")
