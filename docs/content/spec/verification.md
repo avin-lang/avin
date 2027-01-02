@@ -561,6 +561,8 @@ was before: nothing in the frame names it.
 - **`writes nothing`** is the empty frame. `nothing` stands alone in its clause, and always means this: a
   field of that name is written `self.nothing`.
 - Several targets are one clause with commas, or several clauses, which add up.
+- A `var` that a trait declares is a place as a class's own field is, `c.count` for a `c` of the trait's
+  type or of a class that has it.
 - A target is a name or a path of fields. A parameter whose value has nothing in it to change, `n: int`,
   is not one. A local function may also name a variable of the function around it.
 - `writes` is a word only where a name follows it at the head of a body. A variable, a function or a
@@ -594,14 +596,16 @@ local function, a `defer`, a default argument and a constructor. Where the compi
 object is written, it is an error and never a pass. So these are errors under a clause:
 
 - a call of a function value that is no parameter, and a call of a method with no body seen and no clause;
-- a write through a lambda's own parameter, or through an element taken out of a collection;
-- a step of an iterator, `xs.iterator().zipWithIndex`, which may run anything, and a call that writes a file;
-- an assignment or a read of a `var` that a trait declares, whose place is the class's to choose; such a
-  `var` is no target either.
+- a write through an element of a collection the function was given, which no target names;
+- a step of an iterator the function was given, which may run anything, and a call that writes a file.
 
-A query of a collection of the core library, `xs.sortBy(…)` or `xs.zipWithIndex`, writes what the
-functions it is given write, and no more, while no type of the program compares, hashes or renders its
-values by changing something. Printing is no write.
+A collection of the core library is followed to what is put in it: after `val b = Buffer(x)`,
+`b(0).cents = 1` is a write of `x`. Making one, a query of one, `xs.sortBy(…)` or `xs.zipWithIndex`, and a
+step of an iterator of one, `xs.iterator().map(…)`, write what the functions they are given write, and no
+more; `xs ++= ys` writes `xs`. That holds while no type of the program compares, hashes or renders its values
+by changing something, and for the library's own collections: one that walks an `Iterable` of the program
+runs its code. What the types say has nothing to change in it, a `Vector[int]` or a class of `val`s alone, is
+never written. Printing is no write.
 
 A function parameter a body calls is no write of its own: what the function given does is counted where
 it is given. `pure` with a `writes` clause that names something is an error.

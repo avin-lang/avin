@@ -23434,6 +23434,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   an iterator, which may run anything for a collection not known, and every `sortBy` of a `Buffer` was an error.
   ALTERNATIVES: follow each body for the type it is called at, which took over 15 seconds for one call; a
   clause on each method, which an implementation in a program would be held to.
+- Proposed 2027-01-02 (branch `writes-fit`; same section): **every function of a core collection that is given
+  only the library's own collections is known by what collections do**: it runs the functions it is given, reads
+  the collections, and changes its receiver at most. The iterators and views a function makes of them are as
+  the collections are. WHY: their bodies walk an `Iterable`, whose iterator may be a program's, so no body
+  says it; `Buffer(x)` was refused. ALTERNATIVES: a `writes` clause on each of them in the library, which
+  cannot speak of the iterator.
+- Proposed 2027-01-02 (branch `writes-fit`; same section): **a trait's `var` is a place, by the trait's name for
+  it.** WHY: every class with the trait stores that very field and none can declare another, so the trait's
+  name and the class's are one place. ALTERNATIVES: no place, as before; the accessors as calls that may
+  write anything.
+- Proposed 2027-01-02 (branch `writes-fit`; same section): **types tell places apart, and what cannot change is
+  not written.** An object is not one of a class it shares no object with, and a value of types with no
+  `var`, `lazy val` or changing element in them, at any depth, is in no frame. WHY: a lambda given a
+  `Vector[(int, int)]` was refused. ALTERNATIVES: paths alone, which cannot tell.
 - Proposed 2027-01-02 (branch `prove-heap`; [verification](/spec/verification/#collections-that-change)): **every
   `Buffer` and `Array` is a reference into a heap, also where it is made in the function and never leaves
   it.** WHY: one model for all of them is one to get right, and the proofs of whole programs take seconds.
