@@ -1,0 +1,216 @@
+module dev.avinlang.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, exists, is_dir, make_temp_dir, remove_dir_all}
+import sysl.process.capture
+import sysl.text.str_builder
+
+// Where the linker looks for a `-l<name>` no `-L` directory holds, and what it finds there. A library
+// asked for statically may live in one of those directories, as every library of a Linux
+// distribution's packages does, without `pkg-config` naming it.
+
+/** The directories the linker that `clang` runs searches by itself, in its order, asked of it the
+ * first time they are needed. `mac` is whether it links for macOS. */
+struct LinkerSearch
+    clang: string
+    mac: bool
+    asked: bool
+    dirs: Buf[string]
+
+/** The directories the linker of `tc` searches, not yet asked for. */
+linker_search(tc: Toolchain) -> LinkerSearch = LinkerSearch(tc.clang, tc.target.ends_with("-macos"), false, buf())
+
+/** A linker that searches `dirs`, on macOS if `mac`. */
+linker_searching(dirs: Buf[string], mac: bool) -> LinkerSearch = LinkerSearch("", mac, true, dirs)
+
+/** The directories `search`'s linker searches. Clang is asked with no file to link: it prints the
+ * command it gives the linker, whose `-L` directories are its own and those of `LIBRARY_PATH`, and the
+ * linker prints the ones it adds. */
+searched_directories(search: *LinkerSearch) -> Result[Buf[string], string]
+    if search.asked then return Ok(search.dirs)
+    val dir = make_temp_dir("avin-search").map_err(e -> s"avin: cannot make a temporary directory: ${e.to_string()}\n")?
+    defer _ = remove_dir_all(dir)
+    val asking: []const string = if search.mac then ["-Wl,-v", "-o", dir + "/none"] else ["-v", "-shared", "-nostdlib", "-Wl,--verbose", "-o", dir + "/none"]
+    // It links nothing, so its failing says nothing.
+    val said = capture(search.clang, asking, stderr = true, timeout = 60000).map_err(e -> "avin: " + missing_tool(search.clang, e.to_string()) + "\n")?
+    val text = said.text + "\n" + said.err.unwrap_or("")
+    search.dirs = if search.mac then listed_directories(text) else command_directories(text)
+    search.asked = true
+    Ok(search.dirs)
+
+/** The directories under `Library search paths:` in `text`, what macOS's linker says with `-v`. */
+listed_directories(text: string) -> Buf[string]
+    var dirs: Buf[string] = buf()
+    var inside = false
+    for line in text.lines()
+        if line.starts_with("Library search paths:")
+            inside = true
+        elif !line.starts_with("\t")
+            inside = false
+        elif inside
+            add_directory(&dirs, line.trim())
+    dirs
+
+/** The directories a linker for Linux searches, from `text`, what clang and it say with `-v` and
+ * `--verbose`: the `-L` of the command clang runs, then the `SEARCH_DIR`s of GNU ld's script, whose
+ * leading `=` stands for the command's `--sysroot`. */
+command_directories(text: string) -> Buf[string]
+    var dirs: Buf[string] = buf()
+    var root = ""
+    for line in text.lines()
+        if !line.starts_with(" ") then continue
+        val words = quoted_words(line)
+        for i in 0..<words.len()
+            val w = words[i]
+            if w.starts_with("-L") && w.bytes.len > 2usize then add_directory(&dirs, w[2..])
+            elif w.starts_with("--sysroot=") then root = w["--sysroot=".bytes.len..]
+    for part in text.split("SEARCH_DIR(\"")[1..]
+        val dir = part.split("\")")[0]
+        add_directory(&dirs, if dir.starts_with("=") then root + dir[1..] else dir)
+    dirs
+
+private add_directory(dirs: *Buf[string], dir: string)
+    if dir != "" && !contains_text(*dirs, dir) then dirs.push(dir)
+
+// The words of a command as clang prints it: separated by spaces, one with a space in it between
+// quotes, where a backslash stands before a quote or a backslash.
+private quoted_words(line: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    var word = str_builder()
+    var any = false
+    var quoted = false
+    var escaped = false
+    for c in line.chars
+        if escaped
+            word.push_char(c)
+            escaped = false
+        elif quoted && c == '\\'
+            escaped = true
+        elif c == '"'
+            quoted = !quoted
+            any = true
+        elif c == ' ' && !quoted
+            if any then out.push(word.finish())
+            word = str_builder()
+            any = false
+        else
+            word.push_char(c)
+            any = true
+    if any then out.push(word.finish())
+    out
+
+/** Whether `-l<name>` is the C library's own on Linux, or the compiler's support library that has no
+ * archive: glibc's libraries are parts of one whole that the system's loader belongs to, and a
+ * program always loads them. */
+is_glibc_library(name: string) -> bool
+    for own in ["c", "m", "pthread", "dl", "rt", "util", "resolv", "anl", "mvec", "BrokenLocale", "thread_db", "gcc_s"]
+        if name == own then return true
+    false
+
+// Whether `dir` holds macOS's own libraries: those of its SDK, which are in every macOS.
+private is_mac_system(dir: string) -> bool = dir.contains(".sdk/usr/lib") || dir == "/usr/lib" || dir.starts_with("/usr/lib/")
+
+/** The directories `search`'s linker searches that may hold a library other than the system's own:
+ * on macOS all but the SDK's. */
+library_directories(search: *LinkerSearch) -> Result[Buf[string], string]
+    val all = searched_directories(search)?
+    if !search.mac then return Ok(all)
+    var dirs: Buf[string] = buf()
+    for d in all
+        if !is_mac_system(d) then dirs.push(d)
+    Ok(dirs)
+
+/** What the linker finds for a `-l<name>` in the directories it searches by itself. */
+enum LinkerFinds
+    /** The system's own library, linked dynamically always. */
+    SystemsOwn
+    /** Its archive. */
+    AnArchive(file: string)
+    /** No archive, and the shared library the linker would take instead, if any. */
+    NoArchive(shared: Option[string])
+
+/** What `search`'s linker finds for `-l<name>`. On macOS a name whose first directory is the SDK's is
+ * the system's; on Linux only glibc's are. */
+linker_finds(search: *LinkerSearch, name: string) -> Result[LinkerFinds, string]
+    if !search.mac && is_glibc_library(name) then return Ok(SystemsOwn)
+    if search.mac
+        for d in searched_directories(search)?
+            var one: Buf[string] = buf()
+            one.push(d)
+            if shared_library_in(one, name) is None && !exists(d + "/lib" + name + ".a") then continue
+            if is_mac_system(d) then return Ok(SystemsOwn)
+            break
+    val dirs = library_directories(search)?
+    for d in dirs
+        if exists(d + "/lib" + name + ".a") then return Ok(AnArchive(d + "/lib" + name + ".a"))
+    Ok(NoArchive(shared_library_in(dirs, name)))
+
+/** The error for `-l<name>` of `library`, which `source` names, linked statically where the linker
+ * would take the shared library `file` for it, with no archive anywhere it looks. */
+no_archive_error(library: CLibrary, name: string, source: string, file: string) -> string = s"error: the C library ${library_owner(library)} is linked statically (${library.linked_why}), but `-l$name`, which $source names, has no static archive: `$file` has no `lib$name.a` beside it; install its archive, or link `${library.label}` dynamically\n"
+
+/** The error for the libraries `names` of `library`, which `source` names, linked statically where the
+ * linker of `search` finds nothing of them: all at once, with what to install. */
+not_installed_error(search: *LinkerSearch, library: CLibrary, names: Buf[string], source: string) -> Result[string, string]
+    var flags: Buf[string] = buf()
+    var archives: Buf[string] = buf()
+    var packages = ""
+    for n in names
+        flags.push("-l" + n)
+        archives.push("lib" + n + ".a")
+        val package = debian_package(n)
+        if !(packages + " ").contains(" " + package + " ") then packages = packages + " " + package
+    var there: Buf[string] = buf()
+    for d in library_directories(search)?
+        if is_dir(d) then there.push(d)
+    val (has, holds) = if names.len() == 1 then ("has", "the package that holds it") else ("have", "the packages that hold them")
+    Ok(s"error: the C library ${library_owner(library)} is linked statically (${library.linked_why}), but ${quoted_list(flags)}, which $source names, $has no static archive: no ${quoted_list(archives)} in the directories the linker searches (${quoted_list(there)}); install $holds, on Debian and Ubuntu with `sudo apt install$packages`\n")
+
+/** `names`, each between backquotes, with commas between them. */
+quoted_list(names: Buf[string]) -> string
+    var out = ""
+    for n in names
+        out = out + (if out == "" then "" else ", ") + "`" + n + "`"
+    out
+
+/** Debian's package holding the archive and the headers of `-l<name>`. */
+debian_package(name: string) -> string = name match
+    "z" -> "zlib1g-dev"
+    "ssl" -> "libssl-dev"
+    "crypto" -> "libssl-dev"
+    "ssh2" -> "libssh2-1-dev"
+    "uv" -> "libuv1-dev"
+    "gcrypt" -> "libgcrypt20-dev"
+    "stdc++" -> "g++"
+    _ -> "lib" + name + "-dev"
+
+/** Debian's package holding the `pkg-config` module `name`. */
+debian_module_package(name: string) -> string
+    if name == "zlib" then return debian_package("z")
+    if name == "openssl" then return debian_package("ssl")
+    debian_package(if name.starts_with("lib") then name[3..] else name)
+
+/** The name of a shared library's file without what makes it one: `libssl` for `libssl.so`,
+ * `libssl.so.3`, `libssl.dylib` and `libssl.tbd`, with its directory, or None for any other file. */
+shared_stem(file: string) -> Option[string]
+    for suffix in [".dylib", ".tbd", ".so"]
+        if file.ends_with(suffix) then return Some(file[0..<file.bytes.len - suffix.bytes.len])
+    // A version is numbers with dots between them, after the last `.so`.
+    var at = file.bytes.len
+    while at > 0usize && (file.bytes[at - 1] == '.' || file.bytes[at - 1] >= '0' && file.bytes[at - 1] <= '9')
+        at -= 1
+    if at == file.bytes.len || file.bytes[at] != '.' || file[at..].contains("..") || file.ends_with(".") || !file[0..<at].ends_with(".so") then return None
+    Some(file[0..<at - 3])
+
+/** The shared library `-l<name>` is taken from in `dir`, or the one a program loads there where only
+ * its versioned name is (`libssl.so.3`). */
+installed_shared_in(dir: string, name: string) -> Option[string]
+    var one: Buf[string] = buf()
+    one.push(dir)
+    if shared_library_in(one, name) is Some(file) then return Some(file)
+    val files = entries(dir) match
+        Ok(f) -> f
+        Err(_) -> return None
+    for f in files
+        if f.starts_with("lib" + name + ".so.") && shared_stem(f) is Some(_) then return Some(dir + "/" + f)
+    None

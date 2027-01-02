@@ -31,8 +31,8 @@ place that assumes macOS, and each Linux branch the items below have to prove on
 | `driver.sysl` (`missing_tool_on`) | A missing tool is answered with `brew install sysl-lang/tap/sysl` and `xcode-select --install` | Names Sysl's releases and the distribution's packages (`sudo apt install clang llvm pkg-config`) |
 | `driver.sysl` (`archive_command`), which builds the runtime and the shims | `sysl build-c` is run with no `--target` | Right natively; a cross build passes it |
 | `driver.sysl` (`runtime_key`, `entry_in`); `keys.sysl` | Nothing: every cache key and entry, and the archive a prefix ships, names its target | The same |
-| `cunit.sysl` (`linked_flags`) | Static linking keeps `-framework` pairs, and a name found in none of the answer's `-L` directories is the system's, linked dynamically | `-framework` never appears on Linux. A distribution's `pkg-config` gives no `-L` for its own library directory, so a library of a distribution's package reads as the system's: see item 8 |
-| `cunit.sysl` (`linked_file`, `shared_library_in`) | A shared library is `.dylib`, `.tbd` or `.so` | Also versioned names, `libssl.so.3` |
+| `cunit.sysl` (`linked_flags`), `linker_search.sysl` | The system's own libraries, which stay dynamic, are the SDK's | glibc's alone. A distribution's `pkg-config` gives no `-L` for its own library directory, so the archive is looked for where the linker searches, which clang and GNU ld's script say; lld prints only what clang gives it |
+| `linker_search.sysl` (`shared_stem`) | A shared library is `.dylib`, `.tbd` or `.so` | Also versioned names, `libssl.so.3` |
 | `sysl_libraries.sysl` | `-lc` and `-lm` from a Sysl package's needs are dropped as always linked | The same on Linux; `-lpthread`, `-ldl` are harmless and kept |
 | **Runtime** | | |
 | `runtime/avin/rt/lookup.sysl` | Nothing: the lookup's pipe is closed on exec with `FD_CLOEXEC` (1) on both systems | The same |
@@ -45,11 +45,11 @@ place that assumes macOS, and each Linux branch the items below have to prove on
 | **Standard library** | | |
 | `library/avin/process/process.avin` | `os()` is Sysl's `os()` | Answers `Linux`; the tests already branch on it |
 | `library/avin/time/zone.avin` | The tz database at `TZDIR` or `/usr/share/zoneinfo`, the host's zone at `/etc/localtime` | The same paths; a minimal container has no tz database, so the Linux image installs `tzdata` |
-| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`, of OpenSSL 3.5 or newer for TLS, whose names Sysl's `openssl` package binds: Debian 13 has it, Ubuntu 24.04 (3.0) does not. The certificate store is the distribution's |
+| `library/avin/net/tls`, `library/avin/crypto` | OpenSSL found by `pkg-config` | `libssl-dev`, of OpenSSL 3.0 or newer, which Debian 13 and Ubuntu 24.04 have. The certificate store is the distribution's |
 | `library/avin/signal/signal.avin` | Eight signals by number | The eight are the same numbers on Linux |
 | **Tests** | | |
-| `static_link_tests.sysl`, `sysl_libraries_tests.sysl`, `c_sources_tests.sysl`, `linked_twice_tests.sysl` | `.dylib`, `-dynamiclib`, `-install_name`, `otool -L`; the end-to-end cases return early off macOS | The same cases on Linux with `.so`, `-shared`, `-Wl,-soname` and `readelf -d` |
-| `debug_info_tests.sysl` | A `.dSYM` beside the executable | Already gated; Linux asserts the DWARF sections are in the executable |
+| `static_link_tests.sysl`, `sysl_libraries_tests.sysl`, `c_sources_tests.sysl`, `linked_twice_tests.sysl` | A shared library's ending, how it is made, and what lists the libraries a program loads | `make_shared`, `shared_ending` and `loaded_by` of `linker_search_tests.sysl` are of the system they run on: `.so`, `-shared`, `-Wl,-soname` and `readelf -d`. Frameworks and Mach-O files are tested on macOS only, run paths, versioned names and ELF files on Linux only |
+| `debug_info_tests.sysl` | A `.dSYM` beside the executable | The DWARF sections are in the executable |
 | `toolchain_tests.sysl` | `~/Library/Caches` | The XDG cache case |
 | `tests/programs/run/c_void_pointer_libc.out` | `uname` answers `Darwin` | A per-system expected output |
 | `tests/programs/run/c_rusage` | macOS's `proc_pid_rusage` | Read on macOS only: a `.macos.avin` file, or a case the corpus runs only on macOS |
@@ -68,7 +68,7 @@ machine**, not only at release. What it asks of Sysl:
 
 1. **A Sysl for Linux to install.** Sysl releases carry `sysl-<v>-linux-x86_64.tar.gz` and
    `sysl-<v>-linux-arm64.tar.gz` in the macOS tarball's layout, for glibc 2.35 or newer and clang 16
-   or newer. Avin builds with 0.27.0's.
+   or newer. Avin builds with 0.28.0's.
 2. **Sysl tested on Linux.** Avin needs Sysl's own gate green on both Linux targets each release,
    `sysl.fiber`, `sysl.io.poll` (epoll), `sysl.process` (`/proc`), `sysl.signal` and `sysl.threads`
    (futex) above all, since the runtime stands on them.
@@ -81,16 +81,14 @@ machine**, not only at release. What it asks of Sysl:
 4. **Sysl's Homebrew formula on Linux** (`on_linux` with the two tarballs), for Avin's formula to
    depend on, once item 1 exists.
 
-5. **The `openssl` package on OpenSSL 3.0.** It binds the constants of OpenSSL 3.5's QUIC callbacks
-   without asking for the version, so a program with TLS does not build on Ubuntu 24.04, the CI's
-   runner.
+5. **The `openssl` package on OpenSSL 3.0**, which Ubuntu 24.04, the CI's runner, has. The library
+   takes 0.7.5, which builds there.
 6. **Memory over glibc's allocator.** Building the compiler takes about 8 GB on Linux and 3 GB on
    macOS, or on Linux over jemalloc.
 7. **`llvm-ar` beside a clang named by `--cc`.** Where a distribution has only `clang-18` and
    `llvm-ar-18`, `sysl build-c --cc clang-18` finds no `llvm-ar`.
 
-Sysl's item 5 holds the TLS programs of Avin's item 10 below on Ubuntu 24.04's runners, its item 3
-only item 12, cross builds, and its item 4 the formula of item 11.
+Sysl's item 3 holds only Avin's item 12 below, cross builds, and its item 4 the formula of item 11.
 
 ## How Linux is built, tested and shipped
 
@@ -147,10 +145,11 @@ Each is one agent's, in its own worktree, in this order; an item lists what it w
    given machine files, every Linux difference found fixed. Test: the whole gate in the image, through
    marshal. Waits for 3 and 6.
 8. **`linux-native-tests`**: the macOS-only cases given Linux twins: static linking (`.so`, `-shared`,
-   `readelf -d`), and a library of the distribution's own packages, for
-   which `pkg-config` names no directory, linked from its archive where `c-linking` has it `static`,
-   while glibc's own never are; `-g` (DWARF in the executable, a gdb backtrace naming the Avin source), the XDG
-   cache. Test: they are the tests. Waits for 5.
+   `readelf -d`), and a library of the distribution's own packages, for which `pkg-config` names no
+   directory, linked from its archive where `c-linking` has it `static`, while glibc's own never are;
+   `-g` leaving its DWARF in the executable. Test: they are the tests; and a program with TLS and zlib,
+   linked from their archives, for which `ldd` lists only glibc's, running in a Debian with no package
+   installed. Waits for 5.
 9. **`target-keys`**: the target in every cache key (runtime archive, shims, C unit, codegen units,
    the run cache) and a shipped archive under `share/avin/lib/<target>/`. Test: `toolchain_tests`
    that two targets never share an entry, and that an installed prefix finds its own target's

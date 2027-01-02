@@ -280,12 +280,17 @@ dependencies {
   first directory holding one winning. **The path, because on macOS the linker takes a `.dylib` over
   a `.a` in the same directory**, and Homebrew installs both side by side. The `-L` and run-path flags
   are dropped; every other flag (`-framework`, `-pthread`) is kept.
-- **The system's own libraries stay dynamic.** A name none of the `-L` directories holds is one the
-  linker finds by itself, in the system (libSystem and libz on macOS), and stays `-l<name>`, unless
-  the program names it in [`static-system`](#the-systems-libraries).
+- **A name none of the `-L` directories holds is looked for where the linker itself searches**, which
+  is where a Linux distribution's packages install and why its `pkg-config` names no directory. The
+  linker is asked for those directories, `LIBRARY_PATH`'s among them, and the name becomes the path of
+  its archive there ([proposed](/spec/decisions/#proposed)).
+- **The system's own libraries stay dynamic**, unless the program names them in
+  [`static-system`](#the-systems-libraries). On macOS they are those of its SDK, libSystem and libz
+  among them; on Linux glibc's alone, `-lc`, `-lm`, `-lpthread`, `-ldl`, `-lrt`, `-lutil`,
+  `-lresolv` and `-lanl`, and the compiler's `-lgcc_s`. Linux's zlib is a library like any other.
 - **A library `link` names is linked the same way**, from its library's `search` directories: each
   `-l<name>` whose `lib<name>.a` is in one of them becomes the archive's path, and a name none of them
-  holds is the system's.
+  holds is looked for where the linker searches.
 - **A library with no archive stops the build.** A name whose shared library is in one of the
   search directories but whose archive is in none would be linked dynamically, the very program the
   key is there to prevent, so it is an error naming what is missing; `avin check` reports it too:
@@ -293,16 +298,26 @@ dependencies {
   ```text
   error: the C library `libssh2` of package `ssh` is linked statically (`static-c-libraries = true`), but `-lcrypto`, which `pkg-config --static --libs libssh2` names, has no static archive: `/opt/homebrew/opt/openssl@4/lib/libcrypto.dylib` has no `libcrypto.a` beside it
   ```
+
+  Names found nowhere on Linux are one error, with the packages to install. Debian's OpenSSL is linked
+  with zstd, whose archive is a package of its own:
+
+  ```text
+  error: the C library `libssl` of the program's Sysl packages is linked statically (`c-linking`'s `static = ["libssl"]`), but `-lzstd`, which `pkg-config --static --libs libssl` names, has no static archive: no `libzstd.a` in the directories the linker searches (`/usr/lib/gcc/aarch64-linux-gnu/14`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/lib`, `/usr/lib`, `/usr/local/lib`); install the package that holds it, on Debian and Ubuntu with `sudo apt install libzstd-dev`
+  ```
 - **A file named by its path is linked as named**, an archive always statically. A shared library
-  (`.dylib`, `.tbd`, `.so`) of a library linked statically is replaced by the archive of the same
-  name beside it, and is an error without one.
+  (`.dylib`, `.tbd`, `.so`, or versioned as in `.so.3`) of a library linked statically is replaced by
+  the archive of the same name beside it, and is an error without one. So is one `pkg-config` answers
+  with.
 
 - **The libraries a Sysl package needs are linked the same way**, the standard library's among them:
   OpenSSL for `avin.net.tls`, `avin.net.http` and `avin.crypto`, SQLite for `avin.sqlite`, zlib for
-  `avin.compress`. macOS's own SQLite and zlib stay dynamic, as the system's do.
+  `avin.compress`. macOS's own SQLite and zlib stay dynamic, as the system's do; on Linux they are
+  linked from their archives.
 
-`otool -L` is the check: a program binding libssh2 and built this way lists only
-`/usr/lib/libSystem.B.dylib` and `/usr/lib/libz.1.dylib`.
+The libraries a program loads are the check. On macOS `otool -L` lists for a program binding libssh2
+and built this way only `/usr/lib/libSystem.B.dylib` and `/usr/lib/libz.1.dylib`; on Linux `ldd` lists
+only glibc's, `libc.so.6`, `libm.so.6` and the loader.
 
 ### How a program links its C libraries
 
@@ -324,7 +339,7 @@ c-linking {
   name. A name that is no C library of the program is an error at the name, listing the program's
   libraries, and so is one name in both lists.
 - **A library a Sysl package needs is named by its `pkg-config` module**, `libssl`, `libcrypto`,
-  `sqlite3`: no package's `c-libraries` names it, and the module is the name its Sysl package requires
+  `sqlite3`, `zlib`: no package's `c-libraries` names it, and the module is the name its Sysl package requires
   it by ([proposed](/spec/decisions/#proposed)). A name that is both a C library's and a module's names
   both. A module any Sysl package of the program or of the standard library requires may be named,
   whether the program reaches it at the moment or not, so removing the last use of TLS does not break
@@ -339,6 +354,10 @@ c-linking {
   ```hocon
   c-linking { static = ["ssh/libssh2", "libssl", "libcrypto"] }
   ```
+
+  On Linux OpenSSL's archives bring zlib's too, so a program that also uses `avin.compress`, or
+  `avin.net.http`, which decodes `gzip`, names `zlib` beside them. On macOS that name changes nothing,
+  so one manifest serves both; so does `default = "static"`, which names nothing.
 
   ```text
   error: the program links `libssl` twice, from its archive `/opt/homebrew/opt/openssl@4/lib/libssl.a` and dynamically with `libssl`, which the program's Sysl packages need, and would run two copies of it that share nothing: name `libssl` in `c-linking`'s `static` too, or link the library whose archive that is dynamically
@@ -401,17 +420,17 @@ otherwise ship needing the library installed, and learn it on another machine.
 provides them**, an opt-in; without it the system's libraries stay dynamic. Each name is looked for
 as `lib<name>.a` in the search directories of the library that links it, then in `c-linking`'s
 `search`, each absolute or relative to the root package's directory (the program's own machine is
-its business, so absolute paths are allowed here and nowhere else). It applies however the library
+its business, so absolute paths are allowed here and nowhere else), then where the linker searches. It applies however the library
 is linked, and to the libraries of the program's Sysl packages. A name found in none of them is an
 error listing the directories searched, and a name no library of the program links is an error too,
 which a build reports where the name may be a Sysl package's.
 
 #### On Linux
 
-Linux is not built yet. The surface maps onto its linker as follows: an archive is still linked by
-its path, which needs no flag; a `-l<name>` kept for the system stays `-l<name>`; and a name
-`static-system` asks for may equally be written `-Wl,-Bstatic -l<name> -Wl,-Bdynamic`, which takes
-`lib<name>.a` from the linker's own path. `frameworks` are macOS's alone, and a package for Linux
+An archive is linked by its path, as on macOS, and a `-l<name>` kept for the system stays `-l<name>`.
+glibc is the one library whose shared copy a program always loads: its parts, the system's loader and
+what the loader opens while the program runs have to be of one version, so its archives are never
+taken, though a distribution installs them. `frameworks` are macOS's alone, and a package for Linux
 names none.
 
 ## Prototypes
