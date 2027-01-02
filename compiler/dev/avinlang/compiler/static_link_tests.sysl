@@ -12,6 +12,11 @@ import sysl.process.{Stdio, capture}
 
 private library_named(label: string) -> CLibrary = c_library("app", label, Some(label), buf(), buf(), "", true)
 
+// The flags for a linker that searches no directory by itself, of macOS, whose linker says what it lacks.
+private static_flags_of(library: CLibrary, module_name: string, answer: string) -> Result[Buf[string], string]
+    var search = linker_searching(buf(), true)
+    static_link_flags(&search, library, module_name, answer)
+
 private touch(file: string) = write_text(file, "").unwrap()
 
 private flags_text(flags: Buf[string]) -> string
@@ -30,7 +35,7 @@ archives_replace_names()
     touch(dir + "/a/libssh2.dylib")
     touch(dir + "/b/libcrypto.a")
     val answer = s"-L$dir/a -lssh2 -L$dir/b -R$dir/b -Wl,-rpath,$dir/b -lcrypto -lz"
-    val flags = static_link_flags(library_named("libssh2"), "libssh2", answer).unwrap()
+    val flags = static_flags_of(library_named("libssh2"), "libssh2", answer).unwrap()
     // libz is in neither directory: the system's own, which stays dynamic.
     assert_eq(flags_text(flags), s"$dir/a/libssh2.a $dir/b/libcrypto.a -lz")
 
@@ -44,7 +49,7 @@ first_directory_wins()
     touch(dir + "/b/libx.a")
     touch(dir + "/b/liby.a")
     // A -L after the -l still names a directory the linker searches for it.
-    val flags = static_link_flags(library_named("x"), "x", s"-lx -ly -L$dir/a -L$dir/b").unwrap()
+    val flags = static_flags_of(library_named("x"), "x", s"-lx -ly -L$dir/a -L$dir/b").unwrap()
     assert_eq(flags_text(flags), s"$dir/a/libx.a $dir/b/liby.a")
 
 @test("a library whose shared library is in a -L directory but whose archive is in none is an error naming it")
@@ -56,7 +61,7 @@ missing_archive_is_an_error()
         make_dir_all(lib).unwrap()
         touch(lib + "/libssh2.a")
         touch(lib + "/libcrypto" + suffix)
-        val e = static_link_flags(library_named("libssh2"), "libssh2", s"-L$lib -lssh2 -lcrypto")
+        val e = static_flags_of(library_named("libssh2"), "libssh2", s"-L$lib -lssh2 -lcrypto")
         assert(e is Err(_))
         val message = e match
             Err(m) -> m
@@ -66,7 +71,7 @@ missing_archive_is_an_error()
     // An archive in another directory is found, so the shared library beside nothing is no error.
     make_dir_all(dir + "/archives").unwrap()
     touch(dir + "/archives/libcrypto.a")
-    val found = static_link_flags(library_named("libssh2"), "libssh2", s"-L$dir/lib/dylib -L$dir/archives -lcrypto").unwrap()
+    val found = static_flags_of(library_named("libssh2"), "libssh2", s"-L$dir/lib/dylib -L$dir/archives -lcrypto").unwrap()
     assert_eq(flags_text(found), s"$dir/archives/libcrypto.a")
 
 @test("flags that name no library are kept as they are, and an empty answer links nothing")
@@ -74,12 +79,28 @@ other_flags_kept()
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     touch(dir + "/libq.a")
-    assert_eq(static_link_flags(library_named("q"), "q", "").unwrap().len(), 0)
-    assert_eq(static_link_flags(library_named("q"), "q", "   ").unwrap().len(), 0)
-    val flags = static_link_flags(library_named("q"), "q", s"-pthread -L$dir -lq -framework Security -framework CoreFoundation -l -Wl,-dead_strip").unwrap()
+    assert_eq(static_flags_of(library_named("q"), "q", "").unwrap().len(), 0)
+    assert_eq(static_flags_of(library_named("q"), "q", "   ").unwrap().len(), 0)
+    val flags = static_flags_of(library_named("q"), "q", s"-pthread -L$dir -lq -framework Security -framework CoreFoundation -l -Wl,-dead_strip").unwrap()
     assert_eq(flags_text(flags), s"-pthread $dir/libq.a -framework Security -framework CoreFoundation -l -Wl,-dead_strip")
     // With no -L at all, every name is the system's.
-    assert_eq(flags_text(static_link_flags(library_named("q"), "q", "-lz -lm").unwrap()), "-lz -lm")
+    assert_eq(flags_text(static_flags_of(library_named("q"), "q", "-lz -lm").unwrap()), "-lz -lm")
+
+@test("linked statically, a shared library an answer names by its path, or by its file name, is its archive, and an error without one")
+paths_in_an_answer()
+    val dir = make_temp_dir("avin-static").unwrap()
+    defer _ = remove_dir_all(dir)
+    for f in ["/libq.so.2", "/libq.a", "/libr.so", "/libs.dylib"]
+        touch(dir + f)
+    assert_eq(flags_text(static_flags_of(library_named("q"), "q", s"$dir/libq.so.2 $dir/libq.a -L$dir -l:libq.so.2 -l:libq.a").unwrap()), s"$dir/libq.a $dir/libq.a $dir/libq.a $dir/libq.a")
+    for name in ["libr.so", "libs.dylib"]
+        val message = static_flags_of(library_named("q"), "q", s"$dir/$name").unwrap_err()
+        assert(message.contains(s"but `pkg-config --static --libs q` names the shared library `$dir/$name`, which has no archive `${name[0..<4]}.a` beside it"), message)
+    // Linked dynamically, each is left as it is.
+    var search = linker_searching(buf(), true)
+    var used: Buf[string] = buf()
+    val dynamic = c_library("app", "q", Some("q"), buf(), buf(), "", false)
+    assert_eq(flags_text(linked_flags(&search, dynamic, words_of(s"$dir/libr.so -l:libq.so.2"), "`link`", &used).unwrap()), s"$dir/libr.so -l:libq.so.2")
 
 @test("link flags are added once each, and a flag taking the word after it is one flag with that word")
 link_flags_added_once()
@@ -116,11 +137,11 @@ private static_fixture(dir: string) -> Toolchain
     write_text(dir + "/static_fix.c", "int static_dep_add(int a, int b);\nint static_fix_twice(int n) { return static_dep_add(n, n); }\n").unwrap()
     write_text(dir + "/static_dep.c", "int static_dep_add(int a, int b) { return a + b; }\n").unwrap()
     for name in ["static_fix", "static_dep"]
-        clang_ok(tc, ["-c", "-O1", dir + "/" + name + ".c", "-o", dir + "/" + name + ".o"])
+        clang_ok(tc, ["-c", "-O1", "-fPIC", dir + "/" + name + ".c", "-o", dir + "/" + name + ".o"])
     ar_ok(dir + "/lib/libstaticdep.a", dir + "/static_dep.o")
     ar_ok(dir + "/lib/libstaticfix.a", dir + "/static_fix.o")
-    clang_ok(tc, ["-dynamiclib", dir + "/static_dep.o", "-install_name", dir + "/lib/libstaticdep.dylib", "-o", dir + "/lib/libstaticdep.dylib"])
-    clang_ok(tc, ["-dynamiclib", dir + "/static_fix.o", "-L" + dir + "/lib", "-lstaticdep", "-install_name", dir + "/lib/libstaticfix.dylib", "-o", dir + "/lib/libstaticfix.dylib"])
+    make_shared(tc, dir + "/lib/libstaticdep" + shared_ending(), [dir + "/static_dep.o"])
+    make_shared(tc, dir + "/lib/libstaticfix" + shared_ending(), [dir + "/static_fix.o", "-L" + dir + "/lib", "-lstaticdep"])
     write_text(dir + "/pkgconfig/static-fix.pc", "Name: static-fix\nDescription: a C library installed as an archive and as a shared library\nVersion: 1.0.0\nCflags: -I" + dir + "/include\nLibs: -L" + dir + "/lib -lstaticfix\nLibs.private: -lstaticdep -lz\n").unwrap()
     val wrapper = dir + "/pkg-config"
     write_text(wrapper, "#!/bin/sh\nPKG_CONFIG_PATH=\"" + dir + "/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}\" exec pkg-config \"$@\"\n").unwrap()
@@ -153,12 +174,6 @@ private build(tc: Toolchain, args: []const string) -> Built
     val status = run_cli(args, Some(tc), s -> (), s -> noted = noted + s + "\n")
     Built(status, unwrapped(noted))
 
-// What `otool -L` lists for `program`, the program's own path left out.
-private linked_libraries(program: string) -> string
-    val r = capture("otool", ["-L", program], stderr = true, timeout = 60000).unwrap()
-    assert(r.status.ok(), r.text)
-    r.text
-
 private runs_and_prints_42(program: string)
     val r = capture(program, [], stderr = true, timeout = 60000).unwrap()
     assert(r.status.ok(), r.err.unwrap_or("") + r.text)
@@ -166,7 +181,6 @@ private runs_and_prints_42(program: string)
 
 @test("a program saying static-c-libraries links its C library and the library's private dependencies from their archives, at -O0 and -O2, and keeps the system's dynamic")
 static_program_links_archives()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = static_fixture(dir)
@@ -175,21 +189,21 @@ static_program_links_archives()
         val program = dir + "/program" + level
         val built = build(tc, ["avin", "build", dir + "/app", "-o", program, level])
         assert_eq(built.status, 0, built.noted)
-        val libraries = linked_libraries(program)
+        val libraries = loaded_by(program)
         assert(!libraries.contains("libstaticfix"), libraries)
         assert(!libraries.contains("libstaticdep"), libraries)
-        assert(libraries.contains("/usr/lib/libSystem"), libraries)
-        assert(libraries.contains("/usr/lib/libz"), libraries)
+        // The system's own stay dynamic: on macOS libz is one of them, on Linux glibc's alone are.
+        assert(libraries.contains(if os() == MacOS then "/usr/lib/libSystem" else "libc.so.6"), libraries)
+        assert_eq(libraries.contains("libz"), os() == MacOS, libraries)
         runs_and_prints_42(program)
     // Built, the program needs nothing of the library's directory: with its shared libraries gone,
     // it still runs.
-    remove_file(dir + "/lib/libstaticfix.dylib").unwrap()
-    remove_file(dir + "/lib/libstaticdep.dylib").unwrap()
+    remove_file(dir + "/lib/libstaticfix" + shared_ending()).unwrap()
+    remove_file(dir + "/lib/libstaticdep" + shared_ending()).unwrap()
     runs_and_prints_42(dir + "/program-O2")
 
 @test("a program not saying static-c-libraries, or saying false, links its C library dynamically")
 dynamic_is_the_default()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = static_fixture(dir)
@@ -199,14 +213,13 @@ dynamic_is_the_default()
         val program = dir + "/" + name + "-program"
         val built = build(tc, ["avin", "build", dir + "/" + name, "-o", program])
         assert_eq(built.status, 0, built.noted)
-        val libraries = linked_libraries(program)
+        val libraries = loaded_by(program)
         // The temporary directory's path may be written with a doubled `/`; the name is what counts.
-        assert(libraries.contains("/lib/libstaticfix.dylib"), libraries)
+        assert(libraries.contains("/lib/libstaticfix" + shared_ending()), libraries)
         runs_and_prints_42(program)
 
 @test("a static build whose library, or a private dependency of it, has no archive stops with the error naming it; a dynamic build does not need the archive")
 missing_archive_stops_the_build()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = static_fixture(dir)
@@ -216,7 +229,7 @@ missing_archive_stops_the_build()
     val program = dir + "/program"
     val private_missing = build(tc, ["avin", "build", dir + "/app", "-o", program])
     assert_eq(private_missing.status, 1)
-    assert(private_missing.noted.contains("error: the C library `staticfix` of package `app` is linked statically (`static-c-libraries = true`), but `-lstaticdep`, which `pkg-config --static --libs static-fix` names, has no static archive: `" + dir + "/lib/libstaticdep.dylib` has no `libstaticdep.a` beside it"), private_missing.noted)
+    assert(private_missing.noted.contains("error: the C library `staticfix` of package `app` is linked statically (`static-c-libraries = true`), but `-lstaticdep`, which `pkg-config --static --libs static-fix` names, has no static archive: `" + dir + "/lib/libstaticdep" + shared_ending() + "` has no `libstaticdep.a` beside it"), private_missing.noted)
     // `check` builds the C unit and asks for the same flags, so it says the same.
     val checked = build(tc, ["avin", "check", dir + "/app"])
     assert_eq(checked.status, 1)
@@ -231,7 +244,6 @@ missing_archive_stops_the_build()
 
 @test("a C library a dependency names is linked statically when the program says so, and dynamically when only the dependency does")
 static_reaches_dependencies()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = static_fixture(dir)
@@ -246,7 +258,7 @@ static_reaches_dependencies()
         val program = dir + "/" + name + "-program"
         val built = build(tc, ["avin", "build", dir + "/" + name, "-o", program])
         assert_eq(built.status, 0, built.noted)
-        val libraries = linked_libraries(program)
+        val libraries = loaded_by(program)
         assert_eq(libraries.contains("libstaticfix"), says == "", libraries)
         runs_and_prints_42(program)
 
@@ -255,14 +267,14 @@ static_reaches_dependencies()
 // `dynamic-only`, `--static-c-libraries`).
 
 /** A C library `vend` the package at `app` vendors in `app/vendor`: `vend.h`, and `vend_twice` both as
- * `libvend.a` and as `libvend.dylib`, whose install name is its path. */
+ * `libvend.a` and as `libvend.dylib` (`.so` on Linux), whose install name is its path. */
 private vendor_fixture(tc: Toolchain, app: string)
     make_dir_all(app + "/vendor").unwrap()
     write_text(app + "/vendor/vend.h", "int vend_twice(int n);\n").unwrap()
     write_text(app + "/vendor/vend.c", "int vend_twice(int n) { return n * 2; }\n").unwrap()
-    clang_ok(tc, ["-c", "-O1", app + "/vendor/vend.c", "-o", app + "/vendor/vend.o"])
+    clang_ok(tc, ["-c", "-O1", "-fPIC", app + "/vendor/vend.c", "-o", app + "/vendor/vend.o"])
     ar_ok(app + "/vendor/libvend.a", app + "/vendor/vend.o")
-    clang_ok(tc, ["-dynamiclib", app + "/vendor/vend.o", "-install_name", app + "/vendor/libvend.dylib", "-o", app + "/vendor/libvend.dylib"])
+    make_shared(tc, app + "/vendor/libvend" + shared_ending(), [app + "/vendor/vend.o"])
 
 /** The package `name` at `dir/name`, binding `vend_twice` and printing it of 21, whose manifest holds
  * `rest` after its `package` block; with `fix`, it binds `static_fix_twice` too and prints
@@ -285,7 +297,6 @@ private noted_error(b: Built, wanted: string)
 
 @test("a library `link` names is linked from its archive in its search directories when the program links it statically, and from its shared library otherwise")
 link_libraries_static()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = repository_toolchain()
@@ -294,21 +305,20 @@ link_libraries_static()
     vend_app(tc, dir, "app", "c-linking { default = \"static\" }\n" + library, false)
     val dynamic = dir + "/dynamic"
     assert_eq(build(tc, ["avin", "build", dir + "/plain", "-o", dynamic]).status, 0)
-    assert(linked_libraries(dynamic).contains("/vendor/libvend.dylib"), linked_libraries(dynamic))
+    assert(loaded_by(dynamic).contains("/vendor/libvend" + shared_ending()), loaded_by(dynamic))
     runs_and_prints_42(dynamic)
     for level in ["-O0", "-O2"]
         val program = dir + "/static" + level
         val built = build(tc, ["avin", "build", dir + "/app", "-o", program, level])
         assert_eq(built.status, 0, built.noted)
-        assert(!linked_libraries(program).contains("libvend"), linked_libraries(program))
+        assert(!loaded_by(program).contains("libvend"), loaded_by(program))
         runs_and_prints_42(program)
     // Built, it needs no shared library.
-    remove_file(dir + "/app/vendor/libvend.dylib").unwrap()
+    remove_file(dir + "/app/vendor/libvend" + shared_ending()).unwrap()
     runs_and_prints_42(dir + "/static-O2")
 
 @test("a library `link` names with a shared library and no archive in its search directories stops a static build, which check reports too; a search directory that is not there is an error")
 link_libraries_missing_archive()
-    if os() != MacOS then return
     val dir = canonicalize(make_temp_dir("avin-static").unwrap()).unwrap()
     defer _ = remove_dir_all(dir)
     val tc = repository_toolchain()
@@ -316,7 +326,7 @@ link_libraries_missing_archive()
     remove_file(dir + "/app/vendor/libvend.a").unwrap()
     // A package's directory is named as the file system resolves it (`/private/var` on macOS).
     val real = canonicalize(dir).unwrap()
-    val wanted = "error: the C library `vend` of package `app` is linked statically (`c-linking`'s `default = \"static\"`), but `-lvend`, which `link` names, has no static archive: `" + real + "/app/vendor/libvend.dylib` has no `libvend.a` beside it"
+    val wanted = "error: the C library `vend` of package `app` is linked statically (`c-linking`'s `default = \"static\"`), but `-lvend`, which `link` names, has no static archive: `" + real + "/app/vendor/libvend" + shared_ending() + "` has no `libvend.a` beside it"
     noted_error(build(tc, ["avin", "build", dir + "/app", "-o", dir + "/program"]), wanted)
     noted_error(build(tc, ["avin", "check", dir + "/app"]), wanted)
     // Linked dynamically, it needs no archive.
@@ -330,23 +340,21 @@ link_libraries_missing_archive()
 
 @test("an archive or a shared library named by its path in the package is linked as named, and linked statically a shared library is replaced by the archive beside it")
 files_by_path()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = repository_toolchain()
     vend_app(tc, dir, "archive", vend_library("files = [\"vendor/libvend.a\"]"), false)
-    vend_app(tc, dir, "shared", vend_library("files = [\"vendor/libvend.dylib\"]"), false)
-    vend_app(tc, dir, "forced", "c-linking { static = [\"vend\"] }\n" + vend_library("files = [\"vendor/libvend.dylib\"]"), false)
+    vend_app(tc, dir, "shared", vend_library("files = [\"vendor/libvend" + shared_ending() + "\"]"), false)
+    vend_app(tc, dir, "forced", "c-linking { static = [\"vend\"] }\n" + vend_library("files = [\"vendor/libvend" + shared_ending() + "\"]"), false)
     for name in ["archive", "shared", "forced"]
         val program = dir + "/" + name + "-program"
         val built = build(tc, ["avin", "build", dir + "/" + name, "-o", program])
         assert_eq(built.status, 0, built.noted)
-        assert_eq(linked_libraries(program).contains("libvend.dylib"), name == "shared", linked_libraries(program))
+        assert_eq(loaded_by(program).contains("libvend" + shared_ending()), name == "shared", loaded_by(program))
         runs_and_prints_42(program)
 
 @test("a file named by its path that is not there, or a shared library linked statically with no archive beside it, is an error naming it")
 files_by_path_errors()
-    if os() != MacOS then return
     val dir = canonicalize(make_temp_dir("avin-static").unwrap()).unwrap()
     defer _ = remove_dir_all(dir)
     val tc = repository_toolchain()
@@ -354,15 +362,14 @@ files_by_path_errors()
     val missing = s"error: the file `vendor/libnone.a` of the C library `vend` of package `missing` is not there\n --> $dir/missing/avin.hocon:3:19\n"
     noted_error(build(tc, ["avin", "build", dir + "/missing", "-o", dir + "/program"]), missing)
     noted_error(build(tc, ["avin", "check", dir + "/missing"]), missing)
-    vend_app(tc, dir, "app", "static-c-libraries = true\n" + vend_library("files = [\"vendor/libvend.dylib\"]"), false)
+    vend_app(tc, dir, "app", "static-c-libraries = true\n" + vend_library("files = [\"vendor/libvend" + shared_ending() + "\"]"), false)
     remove_file(dir + "/app/vendor/libvend.a").unwrap()
-    val shared = s"error: the C library `vend` of package `app` is linked statically (`static-c-libraries = true`), but `vendor/libvend.dylib`, which `files` names, is a shared library with no archive `libvend.a` beside it\n --> $dir/app/avin.hocon:4:19\n"
+    val shared = s"error: the C library `vend` of package `app` is linked statically (`static-c-libraries = true`), but `vendor/libvend${shared_ending()}`, which `files` names, is a shared library with no archive `libvend.a` beside it\n --> $dir/app/avin.hocon:4:19\n"
     noted_error(build(tc, ["avin", "build", dir + "/app", "-o", dir + "/program"]), shared)
     noted_error(build(tc, ["avin", "check", dir + "/app"]), shared)
 
 @test("a program links one C library statically and another dynamically, all static but one or all dynamic but one")
 mixed_per_library()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = static_fixture(dir)
@@ -374,14 +381,13 @@ mixed_per_library()
             val program = dir + "/" + name + level
             val built = build(tc, ["avin", "build", dir + "/" + name, "-o", program, level])
             assert_eq(built.status, 0, built.noted)
-            val linked = linked_libraries(program)
+            val linked = loaded_by(program)
             assert_eq(linked.contains("libstaticfix"), name == "only-vend", linked)
             assert_eq(linked.contains("libvend"), name == "but-vend", linked)
             runs_and_prints_42(program)
 
 @test("a library its package says is dynamic-only stops a program linking it statically, and links dynamically when the program names it so")
 dynamic_only_program()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = repository_toolchain()
@@ -393,8 +399,45 @@ dynamic_only_program()
     vend_app(tc, dir, "named", "static-c-libraries = true\nc-linking { dynamic = [\"vend\"] }\n" + library, false)
     val built = build(tc, ["avin", "build", dir + "/named", "-o", dir + "/program"])
     assert_eq(built.status, 0, built.noted)
-    assert(linked_libraries(dir + "/program").contains("libvend.dylib"))
+    assert(loaded_by(dir + "/program").contains("libvend" + shared_ending()))
     runs_and_prints_42(dir + "/program")
+
+@test("a library's link-flags reach the linker as they are, on Linux among them one naming a run path")
+flags_on_linux()
+    if os() == MacOS then return
+    val dir = make_temp_dir("avin-static").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain()
+    vend_app(tc, dir, "app", vend_library("files = [\"vendor/libvend.a\"], link-flags = [\"-Wl,-rpath,/avin-run-path\"]"), false)
+    val built = build(tc, ["avin", "build", dir + "/app", "-o", dir + "/program"])
+    assert_eq(built.status, 0, built.noted)
+    val listed = capture("readelf", ["-d", dir + "/program"], timeout = 60000).unwrap().text
+    assert(listed.contains("[/avin-run-path]"), listed)
+    runs_and_prints_42(dir + "/program")
+    vend_app(tc, dir, "wrong", vend_library("files = [\"vendor/libvend.a\"], link-flags = [\"-Wl,--avin-no-such-flag\"]"), false)
+    val wrong = build(tc, ["avin", "build", dir + "/wrong", "-o", dir + "/program"])
+    assert_eq(wrong.status, 1, wrong.noted)
+    assert(wrong.noted.contains("avin-no-such-flag"), wrong.noted)
+
+@test("a shared library named by its versioned file name is replaced by the archive beside it when linked statically, and is an error without one")
+versioned_files()
+    if os() == MacOS then return
+    val dir = make_temp_dir("avin-static").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = repository_toolchain()
+    val library = vend_library("files = [\"vendor/libvend.so.3.1\"]")
+    vend_app(tc, dir, "plain", library, false)
+    vend_app(tc, dir, "app", "static-c-libraries = true\n" + library, false)
+    for name in ["plain", "app"]
+        val vendor = dir + "/" + name + "/vendor"
+        remove_file(vendor + "/libvend.so").unwrap()
+        make_shared(tc, vendor + "/libvend.so.3.1", [vendor + "/vend.o"])
+        val built = build(tc, ["avin", "build", dir + "/" + name, "-o", dir + "/program"])
+        assert_eq(built.status, 0, built.noted)
+        assert_eq(loaded_by(dir + "/program").contains("libvend.so.3.1"), name == "plain", loaded_by(dir + "/program"))
+        runs_and_prints_42(dir + "/program")
+    remove_file(dir + "/app/vendor/libvend.a").unwrap()
+    noted_error(build(tc, ["avin", "build", dir + "/app", "-o", dir + "/program"]), "but `vendor/libvend.so.3.1`, which `files` names, is a shared library with no archive `libvend.a` beside it")
 
 @test("a library's frameworks are linked, and its link-flags reach the linker as they are")
 frameworks_and_flags()
@@ -409,7 +452,7 @@ frameworks_and_flags()
         val program = dir + "/" + name + "-program"
         val built = build(tc, ["avin", "build", dir + "/" + name, "-o", program])
         assert_eq(built.status, 0, built.noted)
-        assert_eq(linked_libraries(program).contains("CoreFoundation.framework"), name == "framed", linked_libraries(program))
+        assert_eq(loaded_by(program).contains("CoreFoundation.framework"), name == "framed", loaded_by(program))
         runs_and_prints_42(program)
     vend_app(tc, dir, "wrong", vend_library("files = [\"vendor/libvend.a\"], link-flags = [\"-Wl,-avin-no-such-flag\"]"), false)
     val wrong = build(tc, ["avin", "build", dir + "/wrong", "-o", dir + "/program"])
@@ -418,7 +461,6 @@ frameworks_and_flags()
 
 @test("static-system links a name no library's search directory holds from its archive in c-linking's search, and says so when it finds none")
 static_system_names()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = repository_toolchain()
@@ -427,7 +469,7 @@ static_system_names()
     vend_app(tc, dir, "app", "c-linking {\n  static-system = [\"vend\"]\n  search = [\"vendor\"]\n}\n" + library, false)
     val built = build(tc, ["avin", "build", dir + "/app", "-o", dir + "/program"])
     assert_eq(built.status, 0, built.noted)
-    assert(!linked_libraries(dir + "/program").contains("libvend"))
+    assert(!loaded_by(dir + "/program").contains("libvend"))
     runs_and_prints_42(dir + "/program")
     // An absolute search directory is taken as it is.
     vend_app(tc, dir, "absolute", s"c-linking {\n  static-system = [\"vend\"]\n  search = [\"$dir/app/vendor\"]\n}\n" + library, false)
@@ -448,7 +490,6 @@ private session(tc: Toolchain, dir: string, args: []const string) -> Built
 
 @test("the command line's --static-c-libraries and --dynamic-c-libraries replace the manifest's default for build, run, test and check, and a library c-linking names keeps its way")
 command_line_linking()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-static").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = static_fixture(dir)
@@ -457,13 +498,13 @@ command_line_linking()
     fix_app(dir, "kept", "c-linking { dynamic = [\"staticfix\"] }\n" + FixLibrary)
     val program = dir + "/program"
     assert_eq(build(tc, ["avin", "build", dir + "/old", "-o", program, "--dynamic-c-libraries"]).status, 0)
-    assert(linked_libraries(program).contains("libstaticfix.dylib"), linked_libraries(program))
+    assert(loaded_by(program).contains("libstaticfix" + shared_ending()), loaded_by(program))
     runs_and_prints_42(program)
     assert_eq(build(tc, ["avin", "build", "--static-c-libraries", dir + "/plain", "-o", program]).status, 0)
-    assert(!linked_libraries(program).contains("libstaticfix"), linked_libraries(program))
+    assert(!loaded_by(program).contains("libstaticfix"), loaded_by(program))
     runs_and_prints_42(program)
     assert_eq(build(tc, ["avin", "build", dir + "/kept", "-o", program, "--static-c-libraries"]).status, 0)
-    assert(linked_libraries(program).contains("libstaticfix.dylib"), linked_libraries(program))
+    assert(loaded_by(program).contains("libstaticfix" + shared_ending()), loaded_by(program))
     // Both, or one twice, is a usage error.
     for pair in [["--static-c-libraries", "--dynamic-c-libraries"], ["--static-c-libraries", "--static-c-libraries"]]
         assert_eq(build(tc, ["avin", "build", dir + "/plain", "-o", program, pair[0], pair[1]]).status, 2)

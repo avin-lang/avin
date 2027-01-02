@@ -147,6 +147,21 @@ which_copy_is_called()
     _ = tool(tc.clang, ["-dynamiclib", "-flat_namespace", dir + "/b.o", "-L" + dir + "/lib", "-lx", "-o", dir + "/flat.dylib"])
     assert(!runs_shared_copy(read_bytes(dir + "/flat.dylib").unwrap(), x, x))
 
+@test("what this system's linker makes on Linux is read as its file says")
+made_on_linux()
+    if os() == MacOS then return
+    val dir = make_temp_dir("avin-twice").unwrap()
+    defer _ = remove_dir_all(dir)
+    _ = counters(dir)
+    val x = read_bytes(dir + "/lib/libx.so").unwrap()
+    val b = read_bytes(dir + "/lib/libb.so").unwrap()
+    assert_eq(listed(loaded_libraries(b)), dir + "/lib/libx.so libc.so.6")
+    for n in 0..<400usize
+        assert_eq(listed(loaded_libraries(b[0..<n])), "")
+    assert(!runs_shared_copy(b, x, x))
+    // `liba` has none of the library's names, though it takes one.
+    assert(runs_shared_copy(b, x, read_bytes(dir + "/lib/liba.so").unwrap()))
+
 @test("what a linker for Linux makes is read as its file says: what a library needs, and which copy it calls")
 linked_for_linux()
     if capture("ld.lld", ["--version"], timeout = 60000) is Err(_) then return
@@ -176,10 +191,15 @@ archives_taken_from()
     assert(took_from("/a (b)/libx.a(x.o)", "/a (b)/libx.a"))
     assert(!took_from("/a/libx.a\n/a/libx.so\n/a/libyx.a(x.o)\n/b/libx.a(x.o)\n", "/a/libx.a"))
     assert(!took_from("", "/a/libx.a"))
+    // As GNU ld writes it.
+    assert(took_from("/a/m.o\n(/a/libx.a)x.o\n", "/a/libx.a"))
+    assert(took_from("(/a (b)/libx.a)x.o", "/a (b)/libx.a"))
+    assert(!took_from("/a/libx.a\n(/a/libyx.a)x.o\n(/b/libx.a)x.o\n(\n()\n", "/a/libx.a"))
     val dir = make_temp_dir("avin-twice").unwrap()
     defer _ = remove_dir_all(dir)
     put_in(dir + "/lib", "libx.a", "")
     assert(took_from(s"$dir/lib/../lib/libx.a(x.o)", s"$dir/lib/libx.a"))
+    assert(took_from(s"($dir/lib/../lib/libx.a)x.o", s"$dir/lib/libx.a"))
 
 private library_of(package: string, label: string, statically: bool) -> CLibrary = c_library(package, label, None, buf(), buf(), "", statically)
 
@@ -195,7 +215,12 @@ private copies_between(first: []const string, second: []const string, system: []
     var flags: Buf[Buf[string]] = buf()
     flags.push(texts(first))
     flags.push(texts(second))
-    possible_copies(libraries, flags)
+    possible_copies_of(libraries, flags)
+
+// The same where the linker searches no directory by itself.
+private possible_copies_of(libraries: Buf[CLibrary], flags: Buf[Buf[string]]) -> Buf[SecondCopy]
+    var search = linker_searching(buf(), false)
+    possible_copies(&search, libraries, flags)
 
 @test("a library may be there twice where its archive is linked and a shared library loads the one beside it, itself or through another")
 copies_found()
@@ -250,29 +275,34 @@ what_to_change()
         var flags: Buf[Buf[string]] = buf()
         flags.push(texts([dir + "/libx.a"]))
         flags.push(texts([dir + "/libb.so"]))
-        val message = possible_copies(libraries, flags)[0].message
+        val message = possible_copies_of(libraries, flags)[0].message
         assert(message.ends_with(": " + said), message)
 
 /** C libraries in `dir/lib`, each an archive and a shared library: `libx` counts its calls, and `liba`
- * and `libb` each call it. `libidle`'s module says it is linked with `libx`, which it calls nothing of.
+ * and `libb` each call it, `libb` also a function of it that `liba` does not. `libidle`'s module says it is linked with `libx`, which it calls nothing of.
  * The packages `pa`, `pb`, `px` and `pidle` in `dir` bind them. Answers the repository's toolchain
  * whose `pkg-config` knows them, and whose builds are kept in `dir`. */
 private counters(dir: string) -> Toolchain
     val tc = repository_toolchain()
     make_dir_all(dir + "/lib").unwrap()
     put_in(dir, "x.c", "static int count;\nint x_next(void) { return ++count; }\n")
+    put_in(dir, "y.c", "int x_peek(void) { return 0; }\n")
     put_in(dir, "a.c", "int x_next(void);\nint a_next(void) { return x_next(); }\n")
-    put_in(dir, "b.c", "int x_next(void);\nint b_next(void) { return x_next(); }\n")
+    put_in(dir, "b.c", "int x_next(void);\nint x_peek(void);\nint b_next(void) { return x_next() + x_peek(); }\n")
     put_in(dir, "idle.c", "int idle_next(void) { return 7; }\n")
     put_in(dir, "fix.h", "int x_next(void);\nint a_next(void);\nint b_next(void);\nint idle_next(void);\n")
     put_in(dir, "pkg-config", "#!/bin/sh\nPKG_CONFIG_PATH=\"" + dir + "/pc\" exec pkg-config \"$@\"\n")
     set_permissions(dir + "/pkg-config", 493u32).unwrap()
-    for n in ["x", "a", "b", "idle"]
-        _ = tool(tc.clang, ["-c", s"$dir/$n.c", "-o", s"$dir/$n.o"])
+    for n in ["y", "x", "a", "b", "idle"]
+        _ = tool(tc.clang, ["-c", "-fPIC", s"$dir/$n.c", "-o", s"$dir/$n.o"])
+        if n == "y" then continue
         _ = tool("ar", ["rcs", s"$dir/lib/lib$n.a", s"$dir/$n.o"])
-        val file = s"$dir/lib/lib$n.dylib"
-        if n == "x" || n == "idle" then _ = tool(tc.clang, ["-dynamiclib", s"$dir/$n.o", "-install_name", file, "-o", file])
-        else _ = tool(tc.clang, ["-dynamiclib", s"$dir/$n.o", s"-L$dir/lib", "-lx", "-install_name", file, "-o", file])
+        val file = s"$dir/lib/lib$n${shared_ending()}"
+        if n == "x"
+            _ = tool("ar", ["rcs", s"$dir/lib/lib$n.a", s"$dir/y.o"])
+            make_shared(tc, file, [s"$dir/$n.o", s"$dir/y.o"])
+        elif n == "idle" then make_shared(tc, file, [s"$dir/$n.o"])
+        else make_shared(tc, file, [s"$dir/$n.o", s"-L$dir/lib", "-lx"])
         put_in(dir + "/pc", n + ".pc", s"Name: $n\nDescription: $n\nVersion: 1.0\nCflags: -I$dir\n" + (if n == "x" then "" else "Requires.private: x\n") + s"Libs: -L$dir/lib -l$n\n")
         put_in(s"$dir/p$n", ManifestName, s"package { name = \"p$n\", version = \"0.1.0\" }\nc-libraries {\n  $n { pkg-config = \"$n\", headers = [\"fix.h\"] }\n}\n")
         put_in(s"$dir/p$n/p$n", s"p$n.avin", s"module p$n\n\n@c(\"int ${n}_next(void)\")\nnext() -> int\n")
@@ -305,12 +335,16 @@ private counted(tc: Toolchain, dir: string, names: []const string, linking: stri
 
 @test("a program is refused where an archive of one package's C library and a shared library of another's each bring in a library")
 two_copies_are_refused()
-    if os() != MacOS then return
     val made = make_temp_dir("avin-twice").unwrap()
     defer _ = remove_dir_all(made)
     val dir = canonicalize(made).unwrap()
     val tc = counters(dir)
-    val twice = s"avin: the program links `libx` twice, from its archive `$dir/lib/libx.a` for the C library `a` of package `pa` and dynamically for the C library `b` of package `pb`, whose `libb.dylib` loads `$dir/lib/libx.dylib`, and would run two copies of it that share nothing: name `pb/b` in `c-linking`'s `static`, or `pa/a` in its `dynamic`"
+    // On Linux the program answers the shared library's calls from the archive, so there is a second copy
+    // only where the archive lacks a function the shared library has.
+    if os() != MacOS
+        remove_file(dir + "/lib/libx.a").unwrap()
+        _ = tool("ar", ["rcs", dir + "/lib/libx.a", dir + "/x.o"])
+    val twice = s"avin: the program links `libx` twice, from its archive `$dir/lib/libx.a` for the C library `a` of package `pa` and dynamically for the C library `b` of package `pb`, whose `libb${shared_ending()}` loads `$dir/lib/libx${shared_ending()}`, and would run two copies of it that share nothing: name `pb/b` in `c-linking`'s `static`, or `pa/a` in its `dynamic`"
     for (names, linking) in [("a b", "c-linking { static = [\"a\"] }"), ("b a", "c-linking { static = [\"a\"] }"), ("a b", "c-linking { default = \"static\", dynamic = [\"b\"] }"), ("a x b", "c-linking { static = [\"a\"] }")]
         val said = counted(tc, dir, words_of(names).view(), linking)
         assert(said.contains(twice), said)
@@ -320,13 +354,54 @@ two_copies_are_refused()
     var noted = ""
     assert_eq(run_cli(["avin", "run", dir + "/app"], Some(tc), s -> (), s -> noted = noted + s + "\n"), 1)
     assert(unwrapped(noted).contains(twice), noted)
+    _ = tool("ar", ["rcs", dir + "/lib/libx.a", dir + "/y.o"])
     // What the error says to write is what builds the program, whose one copy counts every call.
     assert_eq(counted(tc, dir, ["a", "b"], "c-linking { static = [\"pa/a\", \"pb/b\"] }"), "1\n2\n")
     assert_eq(counted(tc, dir, ["a", "b"], "c-linking { dynamic = [\"pa/a\"] }"), "1\n2\n")
 
+@test("on Linux a shared library whose every call the program's copy answers runs no second one, so the program is built")
+calls_answered_by_the_program()
+    if os() == MacOS then return
+    val dir = make_temp_dir("avin-twice").unwrap()
+    defer _ = remove_dir_all(dir)
+    val tc = counters(dir)
+    // The linker takes both functions `libb` calls from the archive, though the program calls one.
+    for (names, linking) in [("a b", "c-linking { static = [\"a\"] }"), ("b a", "c-linking { static = [\"a\"] }")]
+        assert_eq(counted(tc, dir, words_of(names).view(), linking), "1\n2\n", names)
+    // Named dynamically before `libb`, the shared library answers the other function, and is a second copy.
+    val named = counted(tc, dir, ["a", "x", "b"], "c-linking { static = [\"a\"] }")
+    assert(named.contains("the program links `libx` twice"), named)
+    // It needs no function the program has no use for.
+    remove_file(dir + "/lib/libx.a").unwrap()
+    _ = tool("ar", ["rcs", dir + "/lib/libx.a", dir + "/x.o"])
+    put_in(dir, "b.c", "int x_next(void);\nint b_next(void) { return x_next(); }\n")
+    _ = tool(tc.clang, ["-c", "-fPIC", dir + "/b.c", "-o", dir + "/b.o"])
+    make_shared(tc, dir + "/lib/libb.so", [dir + "/b.o", s"-L$dir/lib", "-lx"])
+    assert_eq(counted(tc, dir, ["a", "b"], "c-linking { static = [\"a\"] }"), "1\n2\n")
+
+@test("a library is found twice where no flag names its directory and the linker searches it, and where its shared library has only a versioned name")
+copies_the_linker_finds()
+    val made = make_temp_dir("avin-twice").unwrap()
+    defer _ = remove_dir_all(made)
+    val dir = canonicalize(made).unwrap()
+    put_in(dir, "libx.a", "")
+    put_elf(dir + "/libx.so.1", ["libc.so.6"])
+    put_elf(dir + "/libb.so", ["libx.so.1"])
+    var libraries: Buf[CLibrary] = buf()
+    libraries.push(library_of("pa", "a", true))
+    libraries.push(library_of("pb", "b", false))
+    var flags: Buf[Buf[string]] = buf()
+    flags.push(texts([dir + "/libx.a"]))
+    flags.push(texts(["-lb"]))
+    assert_eq(possible_copies_of(libraries, flags).len(), 0)
+    var search = linker_searching(texts([dir]), false)
+    val found = possible_copies(&search, libraries, flags)
+    assert_eq(found.len(), 1)
+    assert_eq(found[0].shared, dir + "/libx.so.1")
+    assert_eq(listed(found[0].users), dir + "/libb.so")
+
 @test("a program with one copy of a library at work is built, however its C libraries name it")
 one_copy_is_built()
-    if os() != MacOS then return
     val dir = make_temp_dir("avin-twice").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = counters(dir)
@@ -344,10 +419,10 @@ one_copy_is_built()
     // A module that lists a library its archive calls nothing of brings in no copy.
     assert_eq(counted(tc, dir, ["idle", "b"], "c-linking { static = [\"idle\"] }"), "7\n1\n")
     // A library named by its path in one package and by `-l` in another.
-    put_in(dir + "/px", ManifestName, s"package { name = \"px\", version = \"0.1.0\" }\nc-libraries {\n  x { files = [\"libx.dylib\"], include = [\"include\"], headers = [\"fix.h\"] }\n}\n")
+    put_in(dir + "/px", ManifestName, s"package { name = \"px\", version = \"0.1.0\" }\nc-libraries {\n  x { files = [\"libx${shared_ending()}\"], include = [\"include\"], headers = [\"fix.h\"] }\n}\n")
     put_in(dir + "/px/include", "fix.h", "int x_next(void);\nint b_next(void);\nint idle_next(void);\n")
-    write_bytes(dir + "/px/libx.dylib", read_bytes(dir + "/lib/libx.dylib").unwrap()).unwrap()
+    write_bytes(dir + "/px/libx" + shared_ending(), read_bytes(dir + "/lib/libx" + shared_ending()).unwrap()).unwrap()
     assert_eq(counted(tc, dir, ["x", "b"], ""), "1\n2\n")
     // An archive with no shared library.
-    remove_file(dir + "/lib/libidle.dylib").unwrap()
+    remove_file(dir + "/lib/libidle" + shared_ending()).unwrap()
     assert_eq(counted(tc, dir, ["idle", "b"], "c-linking { static = [\"idle\"] }"), "7\n1\n")

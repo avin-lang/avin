@@ -1,6 +1,5 @@
 # Linux as Avin is built and tested on: a stock Debian 13, its clang, and the Sysl release for the
-# image's architecture. `run.zsh` builds it and runs commands in it. The library's TLS binds names
-# OpenSSL has from 3.5 on, which Debian 13 is the first release to carry.
+# image's architecture. `run.zsh` builds it and runs commands in it.
 FROM debian:13
 
 RUN apt-get update \
@@ -10,9 +9,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # Sysl, checked against the sums its release gives.
-ARG SYSL_VERSION=0.27.0
-ARG SYSL_SHA256_ARM64=ecbbe96597764bceb75f6b69e6705241abd9e77bef897015d08809c9c3d1a284
-ARG SYSL_SHA256_X86_64=0a5fb945e884f022e44bea644972273be907b4b4d7c3bba1ce904b94a7ccc040
+ARG SYSL_VERSION=0.28.0
+ARG SYSL_SHA256_ARM64=8e1184206058442ea9094c73d3d868c37491087ea4459aedf7803ac469e3e1f1
+ARG SYSL_SHA256_X86_64=3fa48338d9592035142d9b594e230ba72343190cdf55dfa3528ed50a75e36870
 RUN set -eu; \
     case "$(uname -m)" in \
       aarch64) arch=arm64; sum=$SYSL_SHA256_ARM64 ;; \

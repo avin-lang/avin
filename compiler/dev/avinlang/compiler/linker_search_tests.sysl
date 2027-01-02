@@ -1,0 +1,217 @@
+module dev.avinlang.compiler
+@tests
+
+import sysl.{MacOS, os}
+import sysl.buf.{Buf, buf}
+import sysl.fs.{canonicalize, exists, make_dir_all, make_temp_dir, remove_dir_all, remove_file, set_permissions, write_text}
+import sysl.process.capture
+
+// What the linker finds for a library `pkg-config` names no directory for, and what the tests of
+// native linking share: shared libraries as this system makes them, and what a program loads.
+
+/** What a shared library's file ends with on this system. */
+shared_ending() -> string = if os() == MacOS then ".dylib" else ".so"
+
+/** Makes the shared library `file` of `from`, objects and flags, which a program loads by that path. */
+make_shared(tc: Toolchain, file: string, from: []const string)
+    var args: Buf[string] = buf()
+    args.push(if os() == MacOS then "-dynamiclib" else "-shared")
+    for f in from
+        args.push(f)
+    args.push((if os() == MacOS then "-Wl,-install_name," else "-Wl,-soname,") + file)
+    args.push("-o")
+    args.push(file)
+    val r = capture(tc.clang, args.view(), stderr = true, timeout = 120000).unwrap()
+    if !r.status.ok() then panic("clang failed: " + r.err.unwrap_or("") + r.text)
+
+/** The shared libraries `program` names for the system to load, each on a line after a tab. */
+loaded_by(program: string) -> string
+    val mac = os() == MacOS
+    val r = capture(if mac then "otool" else "readelf", [if mac then "-L" else "-d", program], stderr = true, timeout = 60000).unwrap()
+    assert(r.status.ok(), r.err.unwrap_or("") + r.text)
+    var out = ""
+    for line in r.text.lines()
+        if mac && line.starts_with("\t") then out = out + line + "\n"
+        elif line.contains("(NEEDED)") then out = out + "\t" + line.split("[")[1].split("]")[0] + "\n"
+    out
+
+/** `tc` whose linker also searches `dir` by itself, as the `LIBRARY_PATH` its clang is run with says;
+ * the clang is a script in `dir`. */
+searching_too(tc: Toolchain, dir: string) -> Toolchain
+    val clang = dir + "/clang"
+    write_text(clang, "#!/bin/sh\nLIBRARY_PATH=\"" + dir + "\" exec " + tc.clang + " \"$@\"\n").unwrap()
+    set_permissions(clang, 493u32).unwrap()
+    Toolchain(tc.root, tc.cache, clang, tc.sysl, tc.pkg_config, tc.builds, tc.target)
+
+private joined(words: Buf[string]) -> string
+    var out = ""
+    for w in words
+        out = out + (if out == "" then "" else " ") + w
+    out
+
+private texts_of(items: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for i in items
+        out.push(i)
+    out
+
+private put_file(file: string) = write_text(file, "").unwrap()
+
+private finds(dirs: []const string, mac: bool, name: string) -> string
+    var search = linker_searching(texts_of(dirs), mac)
+    linker_finds(&search, name).unwrap() match
+        SystemsOwn -> "system"
+        AnArchive(file) -> file
+        NoArchive(Some(file)) -> "only " + file
+        NoArchive(None) -> "none"
+
+@test("the directories macOS's linker lists are those under its library search paths")
+listed_for_macos()
+    val said = "@(#)PROGRAM:ld PROJECT:ld-1\nLibrary search paths:\n\t/opt/a b/lib\n\t/usr/local/lib\n\t/X/MacOSX.sdk/usr/lib\nFramework search paths:\n\t/X/MacOSX.sdk/System/Library/Frameworks\nld: dynamic\n"
+    val dirs = listed_directories(said)
+    assert_eq(dirs.len(), 3)
+    assert_eq(dirs[0], "/opt/a b/lib")
+    assert_eq(dirs[2], "/X/MacOSX.sdk/usr/lib")
+    assert_eq(listed_directories("").len(), 0)
+
+@test("the directories a linker for Linux searches are the -L of the command clang runs, quoted or not, then those of its script, each once, below the command's sysroot")
+commanded_for_linux()
+    val said = "Selected multilib: .;@m64\n \"/usr/bin/ld\" -shared -L/usr/lib/gcc/14 -L/usr/lib \"-L/tmp/a b\" \"-L/tmp/q\\\"\\\\r\" -L -o x\nGNU ld\nSEARCH_DIR(\"=/usr/local/lib\"); SEARCH_DIR(\"=/usr/lib\"); SEARCH_DIR(\"/own\");\n"
+    assert_eq(joined(command_directories(said)), "/usr/lib/gcc/14 /usr/lib /tmp/a b /tmp/q\"\\r /usr/local/lib /own")
+    assert_eq(joined(command_directories(" \"ld.lld\" --sysroot=/sys -L/sys/usr/lib\nSEARCH_DIR(\"=/usr/lib\"); SEARCH_DIR(\"=/lib\");")), "/sys/usr/lib /sys/lib")
+    assert_eq(command_directories("").len(), 0)
+
+@test("on Linux a name is its archive wherever the linker searches, glibc's own are the system's though their archives are there, and any other has no archive")
+found_on_linux()
+    val dir = make_temp_dir("avin-search").unwrap()
+    defer _ = remove_dir_all(dir)
+    for d in ["/a", "/b"]
+        make_dir_all(dir + d).unwrap()
+    for f in ["/a/libz.so", "/b/libz.a", "/b/libc.a", "/b/libm.a", "/b/libssl.so", "/b/libzstd.so.1", "/b/libcrypt.a"]
+        put_file(dir + f)
+    val dirs = [dir + "/a", dir + "/b"]
+    assert_eq(finds(dirs, false, "z"), dir + "/b/libz.a")
+    // libcrypt is a library of its own.
+    assert_eq(finds(dirs, false, "crypt"), dir + "/b/libcrypt.a")
+    for name in ["c", "m", "pthread", "dl", "rt", "util", "resolv", "gcc_s"]
+        assert_eq(finds(dirs, false, name), "system", name)
+    assert_eq(finds(dirs, false, "ssl"), s"only $dir/b/libssl.so")
+    // The linker takes no library by its versioned name.
+    assert_eq(finds(dirs, false, "zstd"), "none")
+    assert_eq(finds([], false, "z"), "none")
+
+@test("on macOS a name the SDK holds first is the system's, and one found before or outside it is its archive, or has none")
+found_on_macos()
+    val dir = make_temp_dir("avin-search").unwrap()
+    defer _ = remove_dir_all(dir)
+    val sdk = dir + "/MacOSX.sdk/usr/lib"
+    for d in [dir + "/a", sdk, dir + "/b"]
+        make_dir_all(d).unwrap()
+    for f in [sdk + "/libz.tbd", sdk + "/libedit.tbd", sdk + "/libbz2.tbd", dir + "/b/libz.a", dir + "/a/libedit.a", dir + "/a/libbz2.dylib", dir + "/b/libq.dylib", dir + "/b/libr.a"]
+        put_file(f)
+    val dirs = [dir + "/a", sdk, dir + "/b"]
+    assert_eq(finds(dirs, true, "z"), "system")
+    assert_eq(finds(dirs, true, "edit"), dir + "/a/libedit.a")
+    assert_eq(finds(dirs, true, "bz2"), s"only $dir/a/libbz2.dylib")
+    assert_eq(finds(dirs, true, "q"), s"only $dir/b/libq.dylib")
+    assert_eq(finds(dirs, true, "r"), dir + "/b/libr.a")
+    assert_eq(finds(dirs, true, "nope"), "none")
+
+@test("the error for a library with no archive names it and the package to install, or the shared library that is there")
+no_archive_says()
+    val dir = make_temp_dir("avin-search").unwrap()
+    defer _ = remove_dir_all(dir)
+    var search = linker_searching(texts_of([dir, dir + "/none"]), false)
+    val library = c_library("app", "tls", Some("libssl"), buf(), buf(), "", true)
+    val start = "error: the C library `tls` of package `app` is linked statically (`static-c-libraries = true`), but "
+    for (name, package) in [("zstd", "libzstd-dev"), ("z", "zlib1g-dev"), ("crypto", "libssl-dev"), ("ssh2", "libssh2-1-dev"), ("gcrypt", "libgcrypt20-dev")]
+        assert_eq(not_installed_error(&search, library, texts_of([name]), "`link`").unwrap(), start + s"`-l$name`, which `link` names, has no static archive: no `lib$name.a` in the directories the linker searches (`$dir`); install the package that holds it, on Debian and Ubuntu with `sudo apt install $package`\n")
+    // All of a library's at once, each package once, and glibc's are never among them.
+    var used: Buf[string] = buf()
+    val several = linked_flags(&search, library, words_of("-lssl -lcrypto -lz -ldl -lssl"), "`link`", &used).unwrap_err()
+    assert_eq(several, start + s"`-lssl`, `-lcrypto`, `-lz`, which `link` names, have no static archive: no `libssl.a`, `libcrypto.a`, `libz.a` in the directories the linker searches (`$dir`); install the packages that hold them, on Debian and Ubuntu with `sudo apt install libssl-dev zlib1g-dev`\n")
+    val beside = no_archive_error(library, "x", "`link`", "/lib/libx.so")
+    assert(beside.ends_with("has no static archive: `/lib/libx.so` has no `libx.a` beside it; install its archive, or link `tls` dynamically\n"), beside)
+    assert_eq(debian_module_package("zlib"), "zlib1g-dev")
+    assert_eq(debian_module_package("libcrypto"), "libssl-dev")
+    assert_eq(debian_module_package("openssl"), "libssl-dev")
+    assert_eq(debian_module_package("sqlite3"), "libsqlite3-dev")
+
+@test("a shared library's file is known by its ending, a versioned one's too")
+shared_names()
+    for file in ["/l/libssl.so", "/l/libssl.so.3", "/l/libssl.so.1.1.0", "/l/libssl.dylib", "/l/libssl.tbd"]
+        assert_eq(shared_stem(file).unwrap_or("none"), "/l/libssl", file)
+    for file in ["/l/libssl.a", "/l/libssl", "/l/libssl.so.", "/l/libssl.so.3a", "/l/libssl.3", "/l/libssl.so3", "", "3", ".3", "/l.so/3"]
+        assert(shared_stem(file) is None, file)
+    val dir = make_temp_dir("avin-search").unwrap()
+    defer _ = remove_dir_all(dir)
+    put_file(dir + "/libx.so.2")
+    put_file(dir + "/libxy.so")
+    assert_eq(installed_shared_in(dir, "x").unwrap_or("none"), dir + "/libx.so.2")
+    put_file(dir + "/libx.so")
+    assert_eq(installed_shared_in(dir, "x").unwrap_or("none"), dir + "/libx.so")
+    assert(installed_shared_in(dir, "y") is None)
+    assert(installed_shared_in(dir + "/none", "x") is None)
+
+@test("this system's linker is asked once for its directories, which hold the C library")
+this_linker()
+    var search = linker_search(repository_toolchain())
+    val dirs = searched_directories(&search).unwrap()
+    var holds = false
+    for d in dirs
+        if exists(d + (if os() == MacOS then "/libc.tbd" else "/libc.so")) then holds = true
+    assert(holds, joined(dirs))
+    search.clang = "no-such-clang"
+    assert_eq(searched_directories(&search).unwrap().len(), dirs.len())
+    var gone = linker_search(Toolchain("", "", "no-such-clang", "", "", "", "aarch64-linux"))
+    assert(searched_directories(&gone).unwrap_err().contains("cannot run `no-such-clang`"))
+
+@test("a library only the linker's own directories hold is linked from its archive when the program links it statically, and is an error where it has none")
+found_by_the_linker()
+    val dir = canonicalize(make_temp_dir("avin-search").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    val plain = repository_toolchain()
+    val tc = searching_too(plain, dir)
+    write_text(dir + "/vend.c", "int vend_twice(int n) { return n * 2; }\n").unwrap()
+    write_text(dir + "/vend.h", "int vend_twice(int n);\n").unwrap()
+    assert(capture(tc.clang, ["-c", "-fPIC", dir + "/vend.c", "-o", dir + "/vend.o"], timeout = 120000).unwrap().status.ok())
+    assert(capture("ar", ["rcs", dir + "/libvend.a", dir + "/vend.o"], timeout = 60000).unwrap().status.ok())
+    make_shared(tc, dir + "/libvend" + shared_ending(), [dir + "/vend.o"])
+    make_dir_all(dir + "/app/include").unwrap()
+    write_text(dir + "/app/include/vend.h", "int vend_twice(int n);\n").unwrap()
+    write_text(dir + "/app/main.avin", "@c(\"int vend_twice(int n)\")\ntwice(n: int) -> int\n\nmain()\n  println(twice(21))\n").unwrap()
+    write_text(dir + "/app/avin.hocon", "package { name = \"app\", version = \"0.1.0\" }\nc-libraries {\n  vend { link = [\"vend\"], include = [\"include\"], headers = [\"vend.h\"] }\n}\n").unwrap()
+    var noted = ""
+    val program = dir + "/program"
+    for way in ["--dynamic-c-libraries", "--static-c-libraries"]
+        assert_eq(run_cli(["avin", "build", dir + "/app", "-o", program, way], Some(tc), s -> (), s -> noted = noted + s + "\n"), 0, noted)
+        assert_eq(loaded_by(program).contains("libvend"), way == "--dynamic-c-libraries", loaded_by(program))
+        assert_eq(capture(program, [], timeout = 60000).unwrap().text, "42\n")
+    remove_file(dir + "/libvend.a").unwrap()
+    for command in ["build", "check"]
+        noted = ""
+        var args: Buf[string] = texts_of(["avin", command, dir + "/app", "--static-c-libraries"])
+        if command == "build"
+            args.push("-o")
+            args.push(program)
+        assert_eq(run_cli(args.view(), Some(tc), s -> (), s -> noted = noted + s + "\n"), 1)
+        val wanted = s"error: the C library `vend` of package `app` is linked statically (`--static-c-libraries`), but `-lvend`, which `link` names, has no static archive: `$dir/libvend${shared_ending()}` has no `libvend.a` beside it; install its archive, or link `vend` dynamically"
+        assert(unwrapped(noted).contains(wanted), noted)
+
+@test("a library of the distribution's own packages is linked from its archive, and glibc's own stay shared")
+distribution_library()
+    if os() == MacOS then return
+    val dir = make_temp_dir("avin-search").unwrap()
+    defer _ = remove_dir_all(dir)
+    write_text(dir + "/main.avin", "@c(\"int zlibCompileFlagsOf(int n)\")\nflags(n: int) -> int\n\nmain()\n  println(flags(21))\n").unwrap()
+    make_dir_all(dir + "/c").unwrap()
+    write_text(dir + "/c/z.h", "int zlibCompileFlagsOf(int n);\n").unwrap()
+    write_text(dir + "/c/z.c", "#include \"z.h\"\n#include <zlib.h>\n#include <math.h>\nint zlibCompileFlagsOf(int n) { volatile double d = n; return zlibCompileFlags() != 0 ? (int) (fmod(d, 1000.0) * 2) : 0; }\n").unwrap()
+    val program = dir + "/program"
+    for statically in [false, true]
+        write_text(dir + "/avin.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" + (if statically then "c-linking { static = [\"zlib\"] }\n" else "") + "c-libraries {\n  zlib { pkg-config = \"zlib\", include = [\"c\"], headers = [\"z.h\"], sources = [\"c/z.c\"] }\n}\n").unwrap()
+        var noted = ""
+        assert_eq(run_cli(["avin", "build", dir, "-o", program], Some(repository_toolchain()), s -> (), s -> noted = noted + s + "\n"), 0, noted)
+        assert_eq(loaded_by(program).contains("libz.so"), !statically, loaded_by(program))
+        assert(loaded_by(program).contains("libc.so.6"), loaded_by(program))
+        assert_eq(capture(program, [], timeout = 60000).unwrap().text, "42\n")
