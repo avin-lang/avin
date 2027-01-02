@@ -193,6 +193,10 @@ private judged_by_body(c: *Checker, f: usize) -> bool
     val s = c.symbols[f]
     s.constructor || s.lambda || s.value || s.default_param is Some(_) || s.name.ends_with(".<init>") || is_class_initializer(c, f) || is_value_initializer(c, f) || is_written_by_compiler(c, f) || is_library_builder(c, f)
 
+/** Whether `f` is called from one function of the core library to another. What the library is made of is
+ * judged by what it does, so that only the members a program calls are declared pure. */
+private is_inside_library(c: *Checker, m: *Following, f: usize) -> bool = is_library(c.symbols[m.function].module_name) && is_library(c.symbols[f].module_name)
+
 /** Whether `f` is a library collection's `newBuilder`, which a literal and a repeated parameter's
  * arguments are collected with. */
 private is_library_builder(c: *Checker, f: usize) -> bool
@@ -231,14 +235,14 @@ private intrinsic_effects(c: *Checker, f: usize) -> Option[Effects]
         e.writes = param_places(0)
         e.into_held[0] = param_places(2)
         return Some(e)
-    if name == "array_clear" || name == "array_spread" || name == "array_publish"
+    if name == "array_publish" then return Some(e)
+    if name == "array_clear" || name == "array_spread"
         e.writes = param_places(0)
         return Some(e)
     if name == "array_slice"
         e.result_held = Places(0u64, 0u64, 1u64, 0u64, false)
         return Some(e)
     if name == "array_freeze"
-        e.writes = param_places(0)
         e.result = param_places(0)
         return Some(e)
     if name == "array_copy"
@@ -712,7 +716,16 @@ private bind_pattern(c: *Checker, t: *EffectTable, m: *Following, p: &TPattern, 
     var bound: Buf[usize] = buf()
     pattern_binds(p, &bound)
     for x in bound
-        if can_be_written(c, c.locals[m.root][x].ty) then put_local(m, x, inner)
+        val ty = c.locals[m.root][x].ty
+        if can_be_written(c, ty) then put_local(m, x, if is_hidden_part(c, ty) then as_parts(inner) else inner)
+
+/** Whether `t` is a private class of the core library's, so that an object of it found in another is a part
+ * of that object and never one of a program's elements: no program can name or hold one. */
+private is_hidden_part(c: *Checker, t: &Type) -> bool = *zonk(c, t) match
+    Class(k, _, _) -> is_library(c.classes[k].module_name) && declared_private(c, c.classes[k].module_name, c.classes[k].name)
+    _ -> false
+
+private as_parts(v: Places) -> Places = Places(v.params, v.parts | v.held, 0u64, v.sites, v.elsewhere)
 
 /** The expressions pattern `p` evaluates. */
 private pattern_tests(p: &TPattern) -> Buf[&TExpr]
@@ -774,7 +787,7 @@ private called(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize,
             val all = at_call(m, known.writes, vs)
             written(m, all)
             val own_receiver = is_method(c, f) && is_own(vs[0]) && !is_nowhere(vs[0]) && writes_only_receiver(known.writes)
-            allowed = is_own(all) && !known.around && (judged_by_body(c, f) || own_receiver)
+            allowed = is_own(all) && !known.around && (judged_by_body(c, f) || own_receiver || is_inside_library(c, m, f))
             if known.around then note_around(m)
             val of_library = is_library(c.symbols[f].module_name)
             lengthened(c, m, e, if of_library then all else at_call(m, known.grows, vs), if of_library && vs.len() > 0 then Some(args[0].ty) else None)
@@ -1164,12 +1177,12 @@ private loop_word(c: *Checker, m: *Following, e: &TExpr) -> string
 private walks_collection(c: *Checker, m: *Following, f: usize, args: Buf[&TExpr]) -> bool
     if args.len() != 1 || c.symbols[f].decl.name != "iterator" then return false
     if !reads_named(c, m, args[0], "for source") then return false
-    is_library_collection(c, args[0].ty)
+    is_library_collection(c, m, args[0].ty)
 
 /** Whether `t` is a collection of the core library that is walked from one end to the other, running no code
  * of the program's: these, and no type is one for its name or for what it is like. A trait and a class
  * that can be extended are such a collection only where the program has no type of its own below it. */
-private is_library_collection(c: *Checker, t: &Type) -> bool
+private is_library_collection(c: *Checker, m: *Following, t: &Type) -> bool
     var found = false
     for name in ["Vector", "ArraySeq", "Buffer", "Deque", "Queue", "List", "Range", "NumericRange", "BitSet", "HashMap", "HashSet", "OrderedMap", "OrderedSet", "TreeMap", "TreeSet", "Seq", "Map", "Set", "SeqMap", "SeqSet", "SortedMap", "SortedSet"]
         if is_core_type(c, t, "avin", name) then found = true
@@ -1177,6 +1190,8 @@ private is_library_collection(c: *Checker, t: &Type) -> bool
         if is_core_type(c, t, "avin.collections.mutable", name) then found = true
     if !found then return false
     if *zonk(c, t) is Class(k, _, _)
+        // What the library declares pure is so in every program, whatever types the program has.
+        if is_library(c.symbols[m.function].module_name) then return c.classes[k].decl.modifier != "open" && !is_trait(c, k)
         for j in 0..<c.classes.len()
             if !is_library(c.classes[j].module_name) && is_below(c, j, k) then return false
     true
@@ -1209,6 +1224,9 @@ private check_recursive_call(c: *Checker, t: *EffectTable, m: *Following, e: &TE
 /** `check_recursive_call` of a call that may run each of `targets`. */
 private check_targets(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, targets: Buf[usize])
     val home = home_of(c, m.current)
+    // Within the library only a function's call of itself is asked about: the rest of its recursion goes
+    // through the methods of values inside other values, and is trusted as its loops are.
+    if f != home && is_library(c.symbols[home].module_name) then return
     val who = shown_function(c, home)
     val what = shown_function(c, f)
     var back = false
@@ -1224,6 +1242,7 @@ private check_targets(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f:
 /** Reports a function named as a value where calls of it can come back: no `variant` measures those. */
 private check_recursive_value(c: *Checker, t: *EffectTable, m: *Following, e: &TExpr, f: usize, type_args: Buf[&Type])
     val home = home_of(c, m.current)
+    if f != home && is_library(c.symbols[home].module_name) then return
     for g in targets_of(c, t, f, type_args, true, m.current)
         if leads_back(c, t, g, home)
             tell_stop(c, m, e.span, s"`${shown_function(c, f)}`, a value here, comes back to `${shown_function(c, home)}`, and no `variant` measures a call of a value")
@@ -1359,12 +1378,16 @@ private pure_subject(c: *Checker, f: usize) -> string
     s"`${s.decl.name}` is pure, as `$owner${c.symbols[base].decl.name}` is,"
 
 /** Holds each function that is pure, by its own declaration or one it overrides or implements, to
- * changing nothing and to stopping. */
+ * changing nothing and to stopping. The core library's own are held to it where the library itself is
+ * what is checked, and hold in every program after that. */
 check_pure(c: *Checker)
-    var any = false
-    for s in c.symbols
-        if s.decl.pure then any = true
-    if !any then return
+    var library = true
+    for u in c.units
+        if !is_library(u.file.module_name) then library = false
+    var held: Buf[usize] = buf()
+    for id in 0..<c.symbols.len()
+        if (library || !is_library(c.symbols[id].module_name)) && c.bodies[id] is Some(_) && !c.symbols[id].lambda && is_pure(c, id) then held.push(id)
+    if held.len() == 0 then return
     for u in c.units
         if u.report.has_errors() then return
     var t = EffectTable(map(), buf(), map(), false, 0, map(), map())
@@ -1376,8 +1399,7 @@ check_pure(c: *Checker)
                     var first: Buf[usize] = buf()
                     first.push(id)
                     t.overrides.put(b, first)
-    for id in 0..<c.symbols.len()
-        if c.bodies[id] is None || c.symbols[id].lambda || !is_pure(c, id) then continue
+    for id in held
         // What a function calls is settled before it, as far as it can be.
         var m = following(c, id, no_effects(c.symbols[id].params.len()))
         m.held = true
