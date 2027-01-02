@@ -1,0 +1,94 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// Each function here writes outside its `writes` clause, by way of a collection, an iterator or a field of a
+// trait, and is refused alone.
+
+private const CollectionTypes: string = "import avin.collections.mutable\nclass Cell(var n: int)\ndata Box(cell: Cell, k: int)\nclass Loud(val xs: Buffer[int]): Iterable[int]\n  override iterator() -> Iterator[int]\n    xs += 1\n    xs.iterator()\nvar total = 0\n"
+
+private const TraitTypes: string = "class Cell(var n: int)\n\ntrait Counted\n  var count: int = 0\n  var last: Option[Cell] = None\n  val cell: Cell\n\nclass K(val cell: Cell): Counted\n\ntrait Holds\n  val cell: Cell\n\nclass J(val cell: Cell): Counted, Holds\n\ntrait Pures\n  pure def cell -> Cell\n\nclass P1(val cell: Cell): Pures\n\nclass P2(x: Cell): Pures\n  override pure cell -> Cell = x\n"
+
+/** What the compiler says of `text` after the declarations `types`. */
+private said_of(types: string, text: string) -> string
+    val files = single_file(source_of("probe.avin", types + "\n" + text + "\n\nmain() = ()\n"))
+    check_typed(repository_toolchain(), files, true) match
+        Ok(_) -> "nothing"
+        Err(d) -> d
+
+/** Holds the compiler to refusing `text` with `expected`, whatever the lines it is broken over. */
+private refused(types: string, text: string, expected: string)
+    val said = said_of(types, text)
+    assert(one_line(said).contains(expected), text + "\n" + said)
+
+private one_line(text: string) -> string
+    var out = ""
+    for word in text.split(" ")
+        for part in word.split("\n")
+            if part != "" then out = if out == "" then part else s"$out $part"
+    out
+
+@test("writes: what is put in a collection is written through it")
+put_in_collections()
+    refused(CollectionTypes, "n01(x: Cell, y: Cell)\n  writes x\n  val b = Buffer(x)\n  b += y\n  b(1).n = 2", "`n01` writes only `x`, and this assigns `y.n`")
+    refused(CollectionTypes, "n02(x: Cell, y: Cell)\n  writes x\n  val b = Buffer(x)\n  b ++= [x, y]\n  b(1).n = 2", "`n02` writes only `x`, and this assigns `y.n`")
+    refused(CollectionTypes, "n03(x: Cell, y: Cell)\n  writes x\n  val b = Buffer(x)\n  b.insert(0, y)\n  b(0).n = 2", "`n03` writes only `x`, and this assigns `y.n`")
+    refused(CollectionTypes, "n04(x: Cell)\n  writes nothing\n  val a = Array.fill(3, x)\n  a(0).n = 1", "`n04` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n05(x: Cell)\n  writes nothing\n  val m = Map((\"a\", x))\n  m(\"a\").n = 1", "`n05` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n06(x: Cell)\n  writes nothing\n  val m = mutable.Map[string, Cell]()\n  m += (\"c\", x)\n  for (k, c) in m do c.n = 3", "`n06` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n07(x: Cell)\n  writes nothing\n  val b = Buffer((x, 1))\n  b(0).0.n = 1", "`n07` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n08(x: Cell)\n  writes nothing\n  val d = Buffer(Box(x, 1))\n  for e in d do e.cell.n = 5", "`n08` writes nothing, and this assigns `x.n`")
+
+@test("writes: an iterator of a collection hands on its objects, and a collection of the program runs its code")
+walked()
+    refused(CollectionTypes, "n09(x: Cell)\n  writes nothing\n  val d = Vector(x).iterator().zipWithIndex\n  for (c, i) in d do c.n = i", "`n09` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n10(xs: Buffer[int])\n  writes nothing\n  for y in Vector.from(Loud(xs)) do ()", "`n10` writes nothing, and `from` may write anything")
+    refused(CollectionTypes, "n11(xs: Buffer[int]) -> Buffer[int]\n  writes nothing\n  val b = Buffer(1)\n  b ++= Loud(xs)\n  b", "`n11` writes nothing, and `++=` may write anything")
+    refused(CollectionTypes, "n12(xs: Buffer[int]) -> Vector[int]\n  writes nothing\n  [1, 2].flatMap(_ -> Loud(xs))", "`n12` writes nothing, and `flatMap` may write anything")
+    refused(CollectionTypes, "n13(xs: Buffer[int]) -> int\n  writes nothing\n  Loud(xs).iterator().map(x -> x + 1).sum", "`n13` writes nothing, and `iterator` may write `xs`")
+    refused(CollectionTypes, "n14(xs: Vector[int]) -> int\n  writes nothing\n  xs.iterator().map(x ->\n    total += 1\n    x).sum", "`n14` writes nothing, and this assigns `total`")
+    refused(CollectionTypes, "n15(it: Iterator[int]) -> int\n  writes nothing\n  it.next()", "`n15` writes nothing, and `next` may write anything")
+    refused(CollectionTypes, "n16(xs: Buffer[Cell])\n  writes xs\n  for c in xs do c.n = 0", "`n16` writes only `xs`, and this may write an object that `xs` holds")
+    refused(CollectionTypes, "n17(xs: Buffer[Cell])\n  writes xs\n  xs.foreach(c -> c.n = 0)", "`n17` writes only `xs`, and this may write an object that `xs` holds")
+
+@test("writes: what a query of a collection answers is what was in it")
+asked()
+    refused(CollectionTypes, "n18(x: Cell)\n  writes nothing\n  [x].map(c -> c)(0).n = 1", "`n18` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n19(x: Cell)\n  writes nothing\n  [1].map(_ -> x)(0).n = 1", "`n19` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n20(xs: Buffer[int])\n  writes nothing\n  xs ++= [1]", "`n20` writes nothing, and `++=` may write `xs`")
+    refused(CollectionTypes, "n21(x: Cell)\n  writes nothing\n  val g = [x, x].groupBy(c -> c.n)\n  for (k, v) in g do v(0).n = 1", "`n21` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n22(x: Cell)\n  writes nothing\n  val m = {\"a\": x}\n  m.getOrElse(\"b\", Cell(1)).n = 1", "`n22` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n23(x: Cell)\n  writes nothing\n  val m = {\"a\": x}\n  m.values.toVector(0).n = 1", "`n23` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n24(x: Cell)\n  writes nothing\n  Some(x).foreach(c -> c.n = 1)", "`n24` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n25(x: Cell)\n  writes nothing\n  val it = [x].iterator()\n  if it.hasNext() then it.next().n = 1", "`n25` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n26(x: Cell)\n  writes nothing\n  val zs = [x].zip([2])\n  zs(0).0.n = 1", "`n26` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n27(x: Cell)\n  writes nothing\n  for c in [x] if c.n > 1 do c.n = 1", "`n27` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n28(x: Cell)\n  writes nothing\n  val s = [1, 2].foldLeft(x, (a, b) ->\n    a.n = b\n    a)", "`n28` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n29(x: Cell)\n  writes nothing\n  val s = [1, 2].foldLeft(x, (a, b) -> a)\n  s.n = 2", "`n29` writes nothing, and this assigns `x.n`")
+
+@test("writes: views, nested collections and queues are followed to what is in them")
+nested()
+    refused(CollectionTypes, "n30(xs: Buffer[int]) -> Vector[int]\n  writes nothing\n  [Loud(xs), Loud(xs)].flatten", "`n30` writes nothing, and `flatten` may write anything")
+    refused(CollectionTypes, "n31(x: Cell)\n  writes nothing\n  val b = Buffer[Cell]()\n  b += x\n  b.iterator().filter(c -> c.n > 0).toVector(0).n = 1", "`n31` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n32(xs: Buffer[Cell], x: Cell)\n  writes xs\n  xs += x\n  xs(0).n = 1", "`n32` writes only `xs`, and this may write an object that `xs` holds")
+    refused(CollectionTypes, "n33(x: Cell)\n  writes nothing\n  val vv = [[x]]\n  vv.flatten(0).n = 1", "`n33` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n34(x: Cell)\n  writes nothing\n  val p = (x, 1)\n  val b = Buffer[(Cell, int)]()\n  b += p\n  b.map(q -> q.0)(0).n = 1", "`n34` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n35(x: Cell)\n  writes nothing\n  val q = mutable.PriorityQueue[Cell]((a, b) -> a.n - b.n)\n  q += x\n  q.dequeue().n = 1", "`n35` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n36(x: Cell)\n  writes nothing\n  val q = mutable.PriorityQueue[int]((a, b) ->\n    x.n = a\n    a - b)\n  q += 1", "`n36` writes nothing, and this assigns `x.n`")
+    refused(CollectionTypes, "n37(q: mutable.PriorityQueue[int])\n  writes q\n  q += 1", "`n37` writes only `q`, and `+=` may write anything")
+    refused(CollectionTypes, "n38(a: Array[Cell], f: bool) -> Vector[Cell]\n  writes nothing\n  val g = (i: int) -> a(i)\n  val cs = [0, 1].map(g)\n  cs(0).n = 1\n  cs", "`n38` writes nothing, and this may write anything")
+
+@test("writes: a trait's field is one place by whatever type it is reached")
+trait_fields_refused()
+    refused(TraitTypes, "t1(c: Counted, d: Counted)\n  writes c.count\n  d.count += 1", "`t1` writes only `c.count`, and this assigns `d.count`")
+    refused(TraitTypes, "t2(k: K, c: Counted)\n  writes k.cell\n  c.count = 1", "`t2` writes only `k.cell`, and this assigns `c.count`")
+    refused(TraitTypes, "t3(c: Counted)\n  writes c.count\n  c.last = None", "`t3` writes only `c.count`, and this assigns `c.last`")
+    refused(TraitTypes, "t4(c: Counted)\n  writes c.count\n  c.cell.n = 1", "`t4` writes only `c.count`, and this assigns `c.cell.n`")
+    refused(TraitTypes, "t5(c: Counted, x: Cell)\n  writes c.last\n  c.last = Some(x)\n  if c.last is Some(y) then y.n = 1", "`t5` writes only `c.last`, and this may write an object that `c.last` holds")
+    refused(TraitTypes, "t6(k: K)\n  writes nothing\n  k.count = 1", "`t6` writes nothing, and this assigns `k.count`")
+    refused(TraitTypes, "t7(x: Cell)\n  writes nothing\n  val k = K(x)\n  val c: Counted = k\n  c.cell.n = 1", "`t7` writes nothing, and this assigns `x.n`")
+    refused(TraitTypes, "t8(x: Cell)\n  writes nothing\n  val k = J(x)\n  val h: Holds = k\n  h.cell.n = 1", "`t8` writes nothing, and this assigns `x.n`")
+    refused(TraitTypes, "t9(x: Cell)\n  writes nothing\n  val k = K(Cell(1))\n  val c: Counted = k\n  c.last = Some(x)\n  if k.last is Some(y) then y.n = 1", "`t9` writes nothing, and this assigns `x.n`")
+    refused(TraitTypes, "t10(x: Cell)\n  writes nothing\n  val p: Pures = P1(x)\n  p.cell.n = 1", "`t10` writes nothing, and this assigns `x.n`")
+    refused(TraitTypes, "t11(x: Cell)\n  writes nothing\n  val p: Pures = P2(x)\n  p.cell.n = 1", "`t11` writes nothing, and this assigns `x.n`")
