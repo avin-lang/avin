@@ -1,0 +1,64 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.*
+
+// The word `pure` before a function, which comes after its other modifiers and before its `def` or its
+// name: `private pure def area -> int`. It is a modifier only where a function's declaration follows
+// it, and a name everywhere else, so `pure(x)`, `pure = 1` and `pure count (x)` are what they were.
+
+/** Whether the word here is `pure` before a declaration, which is skipped. `at_top` is whether a
+ * declaration is all that may stand here, as at the top level; elsewhere a statement may. A `pure` in
+ * the wrong place, before another modifier or before what is no function, is reported and skipped. */
+accept_pure(p: *Parser, at_top: bool) -> bool
+    if !p.at("pure") || !pure_ahead(p, at_top) then return false
+    val at = p.toks.here()
+    p.documented.push(at.start)
+    p.toks.advance()
+    val next = p.ahead(0)
+    if next == "private" || next == "static" || next == "override"
+        p.report.add(error(at, s"`pure` comes after the other modifiers, as in `$next pure ${p.ahead(1)}`"))
+        loop
+            if !(p.accept("private") || p.accept("static") || p.accept("override") || p.accept("pure")) then break
+    elif next == "pure" && pure_ahead(p, at_top)
+        p.report.add(error(p.toks.here(), "`pure` is written once before a declaration"))
+        loop
+            if !(p.at("pure") && pure_ahead(p, at_top)) then break
+            p.toks.advance()
+    val what = declared_after_pure(p)
+    if what != ""
+        p.report.add(error(at, s"`pure` marks a function, a method or a `def`, and $what takes no `pure`: remove it"))
+        return false
+    true
+
+/** Whether the `pure` here is followed by a declaration. */
+private pure_ahead(p: *Parser, at_top: bool) -> bool
+    val next = p.toks.peek_at(1) match
+        Some(t) -> t
+        None -> return false
+    val word = p.ahead(1)
+    if word == "def" || word == "private" || word == "static" || word == "override" then return true
+    if word == "val" || word == "var" then return true
+    if at_top && next.value == Word && !is_keyword(word) then return true
+    // What follows is read as it would be with no `pure` before it.
+    val position = p.toks.mark()
+    p.toks.advance()
+    val found = lazy_ahead(p) || local_function_ahead(p) || signature_ahead(p) || parameterless_ahead(p) || (p.at("pure") && pure_ahead(p, at_top)) || (!at_top && symbol_method_ahead(p) && (p.ahead(3) == ":" || p.ahead(2) == ")" && p.ahead(3) == "->"))
+    p.toks.reset(position)
+    found
+
+/** What the declaration here is where it is no function, as a message names it; "" for a function. */
+private declared_after_pure(p: *Parser) -> string
+    if p.at("val") || p.at("var") then return "a value"
+    if lazy_ahead(p) then return "a value"
+    for word in ["class", "data", "object", "trait", "machine", "type", "actor", "impl", "opaque", "distinct"]
+        if declares_ahead(p, word, 0) then return if word == "impl" || word == "object" || word == "actor" || word == "opaque" then s"an `$word`" else s"a `$word`"
+    if (p.at("open") || p.at("abstract")) && declares_ahead(p, "class", 1) then return "a `class`"
+    ""
+
+/** Whether the word here is `pure` with another word after it, which no name it might be has. */
+pure_named_ahead(p: *Parser) -> bool
+    if !p.at("pure") then return false
+    val next = p.toks.peek_at(1) match
+        Some(t) -> t
+        None -> return false
+    next.value == Word
