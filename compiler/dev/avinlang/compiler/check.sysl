@@ -21995,7 +21995,7 @@ private check_targets(c: *Checker, id: usize)
             val target = check_expr(c, written, None)
             if *zonk(c, target.ty) is ErrorType then continue
             val text = collapsed_text(c.units[unit].src, written.span)
-            if !names_place(target) then c.note(unit, written.span, s"`$text` is no place a call can change: a target of `writes` is a `var`, a field, or an object whose fields or elements change")
+            if !names_place(c, target) then c.note(unit, written.span, s"`$text` is no place a call can change: a target of `writes` is a `var`, a field, or an object whose fields or elements change")
             elif !can_change(c, id, target) then c.note(unit, written.span, s"`$text` does not change: it is given its value once, and ${type_article_quoted(zonk(c, target.ty))} has nothing in it to change")
             else targets.push(target)
     c.ghost = outer_ghost
@@ -22008,13 +22008,35 @@ private check_targets(c: *Checker, id: usize)
     c.has_frames = true
 
 /** Whether `e` names a parameter, a variable, a module-level value or a field reached from one. */
-private names_place(e: &TExpr) -> bool = e.kind match
+private names_place(c: *Checker, e: &TExpr) -> bool = e.kind match
     Param(_) -> true
     Local(_) -> true
     Global(_) -> true
     LazyGlobal(_, _, _) -> true
-    Field(object, _) -> names_place(object)
-    _ -> false
+    Field(object, _) -> names_place(c, object)
+    _ -> trait_field_of(c, e) match
+        Some(read) -> names_place(c, read.object)
+        None -> false
+
+/** The reading of a field that a trait declares, through the trait: the object, and the method that is the
+ * field to the trait. */
+struct TraitFieldRead
+    object: &TExpr
+    getter: usize
+
+/** `e` as such a reading; `None` for anything else. */
+trait_field_of(c: *Checker, e: &TExpr) -> Option[TraitFieldRead]
+    val getter = e.kind match
+        Call(f, _, _) -> f
+        Dispatch(f, _, _, _) -> f
+        BoundCall(f, _, _, _) -> f
+        _ -> return None
+    val args = e.kind match
+        Call(_, given, _) -> given
+        Dispatch(_, _, given, _) -> given
+        BoundCall(_, _, given, _) -> given
+        _ -> return None
+    if args.len() != 1 || !is_trait_field(c, getter) then None else Some(TraitFieldRead(args[0], getter))
 
 /** Whether the place `e` can be assigned, or holds an object some code can change. */
 private can_change(c: *Checker, id: usize, e: &TExpr) -> bool
@@ -22024,7 +22046,11 @@ private can_change(c: *Checker, id: usize, e: &TExpr) -> bool
         Field(object, index) -> *zonk(c, object.ty) match
             Class(k, _, _) -> index < c.classes[k].fields.len() && c.classes[k].fields[index].mutable
             _ -> false
-        _ -> false
+        _ -> trait_field_of(c, e) match
+            Some(read) -> state_of_getter(c, read.getter) match
+                Some(state) -> state.setter is Some(_)
+                None -> false
+            None -> false
     assigned || (*zonk(c, e.ty) match
         Class(_, _, _) -> true
         TypeVar(_, _, _) -> true

@@ -92,6 +92,17 @@ private struct FrameTable
     library: Map[usize, Option[Known]] = map()
     /** Whether an operator of one of the program's types is known to change something. */
     harmful: Option[bool] = None
+    /** The operators of the program's types, once they are asked for. */
+    operators: Option[Buf[usize]] = None
+    /** The names of the methods that the traits of collections declare, once they are asked for. */
+    asked_names: Option[Map[string, bool]] = None
+    /** For each method that reads a field a trait declares, or assigns one, the field's step. */
+    reading: Map[usize, usize] = map()
+    assigning: Map[usize, usize] = map()
+    /** The step of each class's field that a trait declares, by the class and the name. */
+    of_traits: Map[string, usize] = map()
+    /** Whether an object of one type may have one of another in it, by the two (`may_hold`). */
+    holding: Map[string, bool] = map()
 
 /** One function being followed. */
 private struct Trace
@@ -106,6 +117,11 @@ private struct Trace
     stored_in: Map[usize, Buf[usize]]
     noted: Map[usize, bool]
     sites: usize
+    /** The iterators and views of core collections the function makes, which run no code but the
+     * library's and the functions they were given: sites too, numbered apart. */
+    quiet_sites: usize
+    /** The lambdas whose parameters are known, by what each is given to. */
+    fed: Map[usize, bool]
     grew: bool
     telling: bool
     /** The clauses the function is held to. */
@@ -166,8 +182,115 @@ private field_step(c: *Checker, t: *FrameTable, ty: &Type, index: usize) -> usiz
     Class(k, _, _) ->
         if index >= c.classes[k].fields.len() then return AnyStep
         val f = c.classes[k].fields[index]
-        step_of(t, s"field ${f.owner}.${f.name}", f.name, declared_type_parameter(c, k, index), if f.public then None else Some(f.owner), Some(f.owner), None)
+        // A field a trait declares is reached by the trait's own name for it too.
+        if t.of_traits.get(field_key(f)) is Some(step) then return step
+        own_field_step(c, t, f, declared_type_parameter(c, k, index))
     _ -> part_step(t, index)
+
+private field_key(f: FieldSymbol) -> string = s"${f.owner}.${f.name}"
+
+/** The step of field `f`, which `held` says holds its value for others: what the class that declares it
+ * says, whatever a class below it makes of the type. */
+private own_field_step(c: *Checker, t: *FrameTable, f: FieldSymbol, held: bool) -> usize
+    var for_others = held
+    if f.ty is Some(ty) && f.owner < c.classes.len()
+        for i in 0..<c.classes[f.owner].fields.len()
+            if c.classes[f.owner].fields[i].name == f.name then for_others = declared_type_parameter(c, f.owner, i)
+        for x in c.classes[f.owner].state
+            if x.field.name == f.name && x.field.ty is Some(declared) then for_others = *zonk(c, declared) is TypeVar(_, _, _)
+    step_of(t, s"field ${field_key(f)}", f.name, for_others, if f.public then None else Some(f.owner), Some(f.owner), None)
+
+/** Notes which methods read and assign the fields traits declare. A `var` of a trait is a field of every
+ * class that has the trait, which no class can declare otherwise, so its place is the trait's field. What a
+ * trait leaves to its classes, which a field of a class is, is one place with each field that is one. */
+private note_trait_fields(c: *Checker, t: *FrameTable)
+    for k in 0..<c.classes.len()
+        for x in c.classes[k].state
+            val step = own_field_step(c, t, x.field, false)
+            t.reading.put(x.getter, step)
+            if x.setter is Some(f) then t.assigning.put(f, step)
+    var left = fields_standing_in(c, t)
+    for f in c.trait_fields do add_id(&left.methods, f)
+    for f in left.methods
+        if t.reading.get(f) is Some(known)
+            // The field of a trait is every class's that has the trait.
+            for g in overriding(&t.effects, f)
+                if t.reading.get(g) is None && getter_field(c, g) is Some(_) then t.reading.put(g, known)
+            continue
+        var same: Buf[usize] = buf()
+        same.push(f)
+        var i = 0usize
+        while i < same.len()
+            for b in contract_bases_of(c, same[i])
+                if contains_id(left.methods, b) then add_id(&same, b)
+            for b in left.stands_for.get(same[i]).unwrap_or(buf()) do add_id(&same, b)
+            for g in overriding(&t.effects, same[i]) do add_id(&same, g)
+            i += 1
+        // A class may have the field from another trait, which then has a place already.
+        var step: Option[usize] = None
+        var several = false
+        for g in same
+            var known = t.reading.get(g)
+            if getter_field(c, g) is Some(x) && is_trait(c, x.owner) then known = Some(own_field_step(c, t, x, false))
+            if known is None then continue
+            if step is Some(other) && Some(other) != known then several = true
+            step = known
+        // What is two places at once is read as what is not followed.
+        if several then continue
+        val s = c.symbols[f]
+        val place = step.unwrap_or(step_of(t, s"trait $f", s.decl.name, *zonk(c, s.result.unwrap_or(ErrorType)) is TypeVar(_, _, _), None, s.owner_class, None))
+        for g in same
+            if getter_field(c, g) is Some(x) then t.of_traits.put(field_key(x), place)
+            elif !contains_id(left.methods, g) || c.bodies[g] is Some(_) then continue
+            if t.reading.get(g) is None then t.reading.put(g, place)
+
+/** The methods with no body that a class's field is, and for the method reading such a field, which. */
+private struct LeftToClasses
+    methods: Buf[usize]
+    stands_for: Map[usize, Buf[usize]]
+
+/** Finds them, and has each getter override what it stands for. */
+private fields_standing_in(c: *Checker, t: *FrameTable) -> LeftToClasses
+    var out = LeftToClasses(buf(), map())
+    if c.field_getters.len() == 0 then return out
+    var getters: Map[string, Buf[usize]] = map()
+    for g in c.field_getters
+        val name = c.symbols[g].decl.name
+        var same = getters.get(name).unwrap_or(buf())
+        same.push(g)
+        getters.put(name, same)
+    for m in 0..<c.symbols.len()
+        val s = c.symbols[m]
+        if c.bodies[m] is Some(_) || s.params.len() != 1 || contains_id(c.field_getters, m) then continue
+        val j = s.owner_class match
+            Some(k) -> k
+            None -> continue
+        for g in getters.get(s.decl.name).unwrap_or(buf())
+            if c.symbols[g].owner_class is Some(k) && k != j && is_below(c, k, j)
+                add_id(&out.methods, m)
+                var known = out.stands_for.get(g).unwrap_or(buf())
+                add_id(&known, m)
+                out.stands_for.put(g, known)
+                var over = t.effects.overrides.get(m).unwrap_or(buf())
+                add_id(&over, g)
+                t.effects.overrides.put(m, over)
+    out
+
+/** The field that `g`, a method the compiler made to read one for a trait, reads. */
+private getter_field(c: *Checker, g: usize) -> Option[FieldSymbol]
+    if !contains_id(c.field_getters, g) then return None
+    for x in c.classes[c.symbols[g].owner_class?].fields
+        if x.name == c.symbols[g].decl.name then return Some(x)
+    None
+
+/** The step of the field that `f`, a field to a trait, reads for a value of the trait's type; `None` where a
+ * class has a method of its own in its place. */
+private field_read_by(c: *Checker, t: *FrameTable, f: usize) -> Option[usize]
+    val step = t.reading.get(f)?
+    if !contains_id(c.trait_fields, f) && !contains_id(c.field_getters, f) then return None
+    for g in overriding(&t.effects, f)
+        if t.reading.get(g) is None then return None
+    Some(step)
 
 /** Part `index` of a tuple or a data value, which holds it for others. */
 private part_step(t: *FrameTable, index: usize) -> usize = step_of(t, s"part $index", "", true, None, None, None)
@@ -209,6 +332,182 @@ private is_covered(t: *FrameTable, targets: Buf[usize], w: Written) -> bool
         if w.step != Whole && !is_start(t, x) && t.nodes[x].parent == w.node && t.nodes[x].step == w.step then return true
         if w.node == AroundRoot && t.nodes[x].parent == AroundRoot && t.nodes[x].step == w.step then return true
     false
+
+// ---- what may be where ----
+
+/** Those of the objects `v` that a value of type `ty` may be. A path is left out where the types tell it
+ * apart: an object it cannot be, or all there is from an object that can have none of that type in it. */
+private of_type(c: *Checker, t: *FrameTable, m: *Trace, v: Buf[usize], ty: &Type) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for n in v
+        if may_have_type(c, t, m, n, ty) then out.push(n)
+    out
+
+private may_have_type(c: *Checker, t: *FrameTable, m: *Trace, n: usize, ty: &Type) -> bool
+    if is_root(n) || is_site(t, n) then return true
+    if type_at(c, t, m, n) is Some(own) then return may_share(c, own, ty)
+    if is_start(t, n) || t.nodes[n].step > AnyHeld then return true
+    // Something in the object before it.
+    type_at(c, t, m, t.nodes[n].parent) match
+        Some(around) -> may_hold(c, t, around, ty)
+        None -> true
+
+/** The declared type of what is at path `n`, where the path says what that is. */
+private type_at(c: *Checker, t: *FrameTable, m: *Trace, n: usize) -> Option[&Type]
+    if is_root(n) || is_site(t, n) then return None
+    val p = t.nodes[n]
+    if p.parent == ParamRoot
+        val own = c.symbols[m.base.function].params
+        return if p.step < own.len() then Some(own[p.step]) else None
+    if p.parent == AroundRoot
+        val own = c.symbols[m.base.root].params
+        if p.step >= AroundParams then return if p.step - AroundParams < own.len() then Some(own[p.step - AroundParams]) else None
+        return if p.step < c.locals[m.base.root].len() then Some(c.locals[m.base.root][p.step].ty) else None
+    val k = t.steps[p.step].class?
+    *zonk(c, type_at(c, t, m, p.parent)?) match
+        Class(j, _, args) ->
+            for f in c.classes[j].fields
+                if f.owner == k && f.name == t.steps[p.step].name then return Some(substitute(f.ty?, class_owner(j), args))
+            None
+        _ -> None
+
+/** Whether one object may be of both types. */
+private may_share(c: *Checker, a: &Type, b: &Type) -> bool = *zonk(c, a) match
+    Class(j, _, _) -> *zonk(c, b) match
+        Class(k, _, _) -> share_objects(c, j, k)
+        Data(_, _, _) -> is_trait(c, j)
+        Tuple(_) -> is_trait(c, j)
+        _ -> true
+    Data(d, _, _) -> *zonk(c, b) match
+        Class(k, _, _) -> is_trait(c, k)
+        Data(h, _, _) -> d == h
+        Tuple(_) -> false
+        _ -> true
+    Tuple(_) -> *zonk(c, b) match
+        Class(k, _, _) -> is_trait(c, k)
+        Data(_, _, _) -> false
+        _ -> true
+    _ -> true
+
+/** Whether an object of type `around` may have one of type `ty` in it, at any depth. */
+private may_hold(c: *Checker, t: *FrameTable, around: &Type, ty: &Type) -> bool
+    val key = s"${type_key(c, around, 0)}>${type_key(c, ty, 0)}"
+    if t.holding.get(key) is Some(known) then return known
+    var waiting: Buf[&Type] = buf()
+    var seen: Map[string, bool] = map()
+    waiting.push(around)
+    var found = false
+    while !found && waiting.pop() is Some(x)
+        // A type that holds itself at ever larger arguments has no end.
+        if seen.len() > 200 || !add_types_in(c, x, &waiting, &seen, Some(ty)) then found = true
+    t.holding.put(key, found)
+    found
+
+/** Adds to `waiting` the types of what an object of type `x` has in it, and answers whether all of them are
+ * known and none shares an object with `ty`, or none can change where there is no `ty`. */
+private add_types_in(c: *Checker, x: &Type, waiting: *Buf[&Type], seen: *Map[string, bool], ty: Option[&Type]) -> bool
+    var parts: Buf[&Type] = buf()
+    *zonk(c, x) match
+        Tuple(items) -> for a in items do parts.push(a)
+        Data(d, _, args) ->
+            for v in c.data[d].variants
+                // A variant with type parameters of its own holds what its type does not say.
+                if v.params.len() != args.len() || v.result is Some(_) then return false
+                for f in v.fields do parts.push(substitute(f, data_owner(d), args))
+        Class(k, _, args) ->
+            for a in args do parts.push(a)
+            if !is_walked_collection(c, k)
+                for j in 0..<c.classes.len()
+                    if j != k && !is_below(c, j, k) then continue
+                    if j != k && c.classes[j].decl.type_params.len() > 0 then return false
+                    for f in c.classes[j].fields
+                        f.ty match
+                            Some(own) -> parts.push(if j == k then substitute(own, class_owner(k), args) else own)
+                            None -> return false
+        _ -> return false
+    for p in parts
+        if !can_be_written(c, p) then continue
+        *zonk(c, p) match
+            Class(_, _, _) -> ()
+            Data(_, _, _) -> ()
+            Tuple(_) -> ()
+            _ -> return false
+        ty match
+            Some(sought) -> if may_share(c, p, sought) then return false
+            None -> if is_changeable(c, p) then return false
+        val key = type_key(c, p, 0)
+        if seen.get(key) is Some(_) then continue
+        seen.put(key, true)
+        waiting.push(p)
+    true
+
+/** Whether anything at path `n`, the object there or one in it, can change, by the types. */
+private may_change_at(c: *Checker, t: *FrameTable, m: *Trace, n: usize) -> bool
+    if n == Unknown || is_root(n) || is_site(t, n) then return true
+    if type_at(c, t, m, n) is Some(own) then return may_change(c, t, own, true)
+    if is_start(t, n) || t.nodes[n].step > AnyHeld then return true
+    type_at(c, t, m, t.nodes[n].parent) match
+        Some(around) -> may_change(c, t, around, false)
+        None -> true
+
+/** Whether an object of type `ty`, or one in it, at any depth, has a field or an element that can be assigned;
+ * without `itself`, only what is in it counts. */
+private may_change(c: *Checker, t: *FrameTable, ty: &Type, itself: bool) -> bool
+    val key = s"${if itself then "!" else "?"}${type_key(c, ty, 0)}"
+    if t.holding.get(key) is Some(known) then return known
+    var waiting: Buf[&Type] = buf()
+    var seen: Map[string, bool] = map()
+    waiting.push(ty)
+    var found = itself && is_changeable(c, ty)
+    while !found && waiting.pop() is Some(x)
+        if seen.len() > 200 || !add_types_in(c, x, &waiting, &seen, None) then found = true
+    t.holding.put(key, found)
+    found
+
+private is_changeable(c: *Checker, ty: &Type) -> bool = *zonk(c, ty) match
+    Tuple(_) -> false
+    Data(_, _, _) -> false
+    Class(k, _, _) ->
+        if is_fixed_collection(c, k) then return false
+        for j in 0..<c.classes.len()
+            if j != k && !is_below(c, j, k) then continue
+            if is_library(c.classes[j].module_name) || handle_target(c.classes[j].decl) is Some(_) then return true
+            for f in c.classes[j].fields
+                if f.mutable || f.lazy then return true
+        false
+    _ -> true
+
+/** Whether class `k` is a collection of the core library's whose elements never change. */
+private is_fixed_collection(c: *Checker, k: usize) -> bool
+    if c.classes[k].module_name != "avin" then return false
+    for name in ["Vector", "List", "ArraySeq", "HashMap", "HashSet", "Range", "NumericRange", "BitSet"]
+        if c.classes[k].name == name then return true
+    false
+
+/** Whether class `k` is a collection of the core library's that has nothing in it but its elements. */
+private is_walked_collection(c: *Checker, k: usize) -> bool
+    if c.classes[k].module_name != "avin" then return false
+    for name in ["Array", "Buffer", "Vector", "List", "Deque", "ArraySeq", "Queue", "HashMap", "HashSet", "Range", "NumericRange", "BitSet"]
+        if c.classes[k].name == name then return true
+    false
+
+private type_key(c: *Checker, x: &Type, depth: usize) -> string
+    if depth > 12 then return "…"
+    var out = ""
+    val parts = *zonk(c, x) match
+        Class(k, _, args) ->
+            out = s"c$k"
+            args
+        Data(d, _, args) ->
+            out = s"d$d"
+            args
+        Tuple(items) ->
+            out = "t"
+            items
+        TypeVar(owner, i, _) -> return s"v$owner.$i"
+        _ -> return type_name(x)
+    for a in parts do out = s"$out,${type_key(c, a, depth + 1)}"
+    s"[$out]"
 
 // ---- what is put where ----
 
@@ -284,6 +583,22 @@ private all_from(t: *FrameTable, m: *Trace, objects: Buf[usize], held: bool) -> 
         else _ = add_all(&out, one(node(t, n, if held then Everything else Parts)))
     out
 
+/** What `objects` and their parts hold for others, and all there is from that. A new object is among it: where
+ * a collection holds pairs of what it was given, only that it holds what is in them is known. */
+private held_in(t: *FrameTable, m: *Trace, objects: Buf[usize]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    var inside: Buf[usize] = buf()
+    for n in reached(t, m, objects, false)
+        if n == Unknown then return one(Unknown)
+        if is_site(t, n) then _ = add_all(&out, one(n))
+        elif is_tail(t, n) then _ = add_all(&out, one(node(t, t.nodes[n].parent, Everything)))
+        else _ = add_all(&out, one(node(t, n, Everything)))
+        for k in puts(t, m, n, None)
+            val s = m.known.stores[k]
+            if may_be(t, s, n) && (s.step == AnyStep || t.steps[s.step].held) then _ = add_all(&inside, s.values)
+    _ = add_all(&out, all_from(t, m, inside, true))
+    if out.len() > 0 && out[0] == Unknown then one(Unknown) else out
+
 /** The place `n` of a callee's among the objects of the function calling it. */
 private at_caller(t: *FrameTable, m: *Trace, n: usize, args: Buf[Buf[usize]], site: usize) -> Buf[usize]
     if n == Unknown then return one(Unknown)
@@ -293,7 +608,7 @@ private at_caller(t: *FrameTable, m: *Trace, n: usize, args: Buf[Buf[usize]], si
     if p.parent == ParamRoot then return if p.step < args.len() then args[p.step] else one(Unknown)
     if p.parent == AroundRoot then return read(t, m, one(AroundRoot), p.step)
     val before = at_caller(t, m, p.parent, args, site)
-    if p.step <= Everything then all_from(t, m, before, p.step == Everything) else read(t, m, before, p.step)
+    if p.step == Everything then held_in(t, m, before) elif p.step == Parts then all_from(t, m, before, false) else read(t, m, before, p.step)
 
 private all_at_caller(t: *FrameTable, m: *Trace, ns: Buf[usize], args: Buf[Buf[usize]], site: usize) -> Buf[usize]
     var out: Buf[usize] = buf()
@@ -363,7 +678,7 @@ private size_of(k: Known) -> usize
 
 private note_write(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, w: Written, callee: string)
     if is_site(t, w.node) || is_library_state(c, t, w) then return
-    if w.step == Whole && (w.node == ModuleRoot || w.node == AroundRoot) then return
+    if w.step == Whole && (w.node == ModuleRoot || w.node == AroundRoot || !may_change_at(c, t, m, w.node)) then return
     if m.noted.get(pair(w.node, w.step)) is None
         m.noted.put(pair(w.node, w.step), true)
         m.known.writes.push(w)
@@ -459,7 +774,13 @@ private target_place(c: *Checker, t: *FrameTable, f: usize, e: &TExpr) -> usize 
     Field(object, index) ->
         val before = target_place(c, t, f, object)
         if before == Unknown then Unknown else node(t, before, field_step(c, t, object.ty, index))
-    _ -> Unknown
+    _ -> trait_field_of(c, e) match
+        Some(read) -> t.reading.get(read.getter) match
+            Some(step) ->
+                val before = target_place(c, t, f, read.object)
+                if before == Unknown then Unknown else node(t, before, step)
+            None -> Unknown
+        None -> Unknown
 
 /** The function whose `writes` clauses hold `f`: itself, or else the nearest it overrides. */
 private clause_holder(c: *Checker, f: usize, depth: usize) -> Option[usize]
@@ -649,14 +970,27 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
             if i < s.param_locals.len() then keep(m, s.param_locals[i], vs[i])
             if takes_function(c, f, i, args[i]) then run_value(c, t, m, e, args[i])
         return m.results.get(f).unwrap_or(buf())
-    if walks_collection(c, &m.base, f, args) || is_walk_step(c, &m.base, f, args) then return all_from(t, m, vs[0], true)
+    if walks_collection(c, &m.base, f, args)
+        val walk = quiet_object(t, m)
+        put(t, m, walk, AnyHeld, held_in(t, m, vs[0]))
+        return one(walk)
+    if is_walk_step(c, &m.base, f, args) then return held_in(t, m, vs[0])
     val name = shown_function(c, f)
+    if t.reading.len() > 0
+        if vs.len() == 1 && field_read_by(c, t, f) is Some(step) then return read(t, m, vs[0], step)
+        if vs.len() == 2 && t.assigning.get(f) is Some(step)
+            for n in vs[0]
+                put(t, m, n, step, vs[1])
+                note_write(c, t, m, e, Written(n, step), "")
+            if c.symbols[f].owner_class is Some(k) then meet_guards(c, t, m, e, k)
+            return buf()
     if builds_sequence(c, m, args)
         if name == "addOne" && vs.len() == 2
             for n in vs[0] do put(t, m, n, AnyHeld, vs[1])
             return buf()
         if name == "result" then return vs[0]
-    if is_collection_query(c, t, m, f, args) then return collection_answer(c, t, m, e, f, args, vs, site)
+    val part = part_in_collections(c, t, m, f, args, vs)
+    if part != NoPart && (part == Asks || is_given_functions(c, f, args) || library_frame(c, t, f) is None) then return collection_answer(c, t, m, e, f, args, vs, site, part, name)
     if c.symbols[f].owner_class is Some(k) && !c.symbols[f].static_member then meet_guards(c, t, m, e, k)
     if named
         val k = frame_at_call(c, t, f)
@@ -696,6 +1030,10 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
     for g in overriding(&t.effects, f) do all.push(g)
     var any = false
     for g in all
+        if t.reading.get(g) is Some(step) && vs.len() == 1 && g != f
+            any = true
+            _ = add_all(&out, read(t, m, vs[0], step))
+            continue
         if c.bodies[g] is None then continue
         any = true
         val body = frame_at_call(c, t, g)
@@ -706,23 +1044,130 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
         _ = add_all(&out, apply_known(c, t, m, e, flows, vs, site, name))
     if any then out else one(Unknown)
 
-/** Whether `f` is a method that every collection of the core library has from a trait, called on one that is
- * walked with no code of the program's run: it reads the collections it is given, runs the functions it is
- * given and changes nothing else. Its body is written for the trait, whose iterators may run anything. */
-private is_collection_query(c: *Checker, t: *FrameTable, m: *Trace, f: usize, args: Buf[&TExpr]) -> bool
+/** What a function of the core library's collections is to the objects it is given (`part_in_collections`). */
+private const NoPart: u8 = 0
+/** It changes nothing. */
+private const Asks: u8 = 1
+/** It may change its receiver. */
+private const Changes: u8 = 2
+
+/** Whether `f` is a method of the core library's collections or a factory of one, called where no code of the
+ * program's can run but the functions it is given: each collection it is given is the library's own, or an
+ * iterator or view of one the function made. It then runs those functions, reads the collections, and changes
+ * its receiver at most, which a method that every collection has from a trait does not. Its body is no
+ * help there: it walks an `Iterable`, whose iterator may run anything. */
+private part_in_collections(c: *Checker, t: *FrameTable, m: *Trace, f: usize, args: Buf[&TExpr], vs: Buf[Buf[usize]]) -> u8
     val s = c.symbols[f]
-    if args.len() == 0 || s.module_name != "avin" || s.static_member || s.params.len() != args.len() then return false
-    // The receiver of a method an `impl` adds to a trait is of any type that has the trait.
-    if !is_collection_trait(c, s.params[0]) && type_name(s.params[0]) != "Self" then return false
-    if !is_library_collection(c, &m.base, args[0].ty) then return false
-    for i in 1usize..<args.len()
-        if takes_function(c, f, i, args[i]) || !can_be_written(c, args[i].ty) then continue
-        if *zonk(c, s.params[i]) is TypeVar(_, _, _) then continue
-        if !is_collection_trait(c, s.params[i]) || !is_library_collection(c, &m.base, args[i].ty) then return false
-    !has_harmful_operator(c, t)
+    if s.module_name != "avin" && s.module_name != "avin.collections.mutable" || s.params.len() != args.len() then return NoPart
+    var part = Asks
+    var first = 0usize
+    if s.static_member
+        val makes = s.result match
+            Some(r) -> is_core_collection(c, m, r) || is_priority_queue(c, r)
+            None -> false
+        if !makes then return NoPart
+    else
+        if args.len() == 0 then return NoPart
+        if !is_core_collection(c, m, args[0].ty) && !is_quiet(t, vs[0]) && !(is_priority_queue(c, args[0].ty) && all_new(t, vs[0])) then return NoPart
+        // The receiver of a method an `impl` adds to a trait is of any type that has the trait.
+        val of_trait = is_collection_trait(c, s.params[0]) || type_name(s.params[0]) == "Self"
+        if !of_trait && !is_core_collection(c, m, s.params[0]) && !is_priority_queue(c, s.params[0]) && !is_iterator_or_view(c, s.params[0]) then return NoPart
+        if !of_trait && *zonk(c, s.params[0]) is Class(_, _, _) && !is_pure(c, f) && !is_asked_of_all(c, t, f) then part = Changes
+        // An `impl` for collections of collections has them as its receiver.
+        if !is_walked_by_elements(c, m, s.decl.name, args[0].ty) then return NoPart
+        if walks_elements(c, s.params[0]) && !holds_collections(c, m, args[0].ty) then return NoPart
+        first = 1
+    for i in first..<args.len()
+        val declared = zonk(c, s.params[i])
+        if takes_function(c, f, i, args[i])
+            if !is_walked_answer(c, m, declared, args[i].ty) then return NoPart
+            continue
+        if !can_be_written(c, args[i].ty) || *declared is TypeVar(_, _, _) then continue
+        if *declared is Tuple(_) then continue
+        if !is_collection_trait(c, declared) && !is_core_collection(c, m, declared) then return NoPart
+        if !is_core_collection(c, m, args[i].ty) && !is_quiet(t, vs[i]) then return NoPart
+        if walks_elements(c, declared) && !holds_collections(c, m, args[i].ty) then return NoPart
+    if has_harmful_operator(c, t) then NoPart else part
+
+/** Whether `t` is a collection of the core library's that is walked running none of the program's code, or a
+ * value of the library's that holds another and is taken apart the same way. */
+private is_core_collection(c: *Checker, m: *Trace, t: &Type) -> bool
+    for name in ["Array", "Option", "Either", "Result"]
+        if is_core_type(c, t, "avin", name) then return true
+    is_library_collection(c, &m.base, t)
+
+/** Whether `t` is a priority queue, which runs the function it was made with: counted where the function
+ * followed made it, and not known of any other. */
+private is_priority_queue(c: *Checker, t: &Type) -> bool = is_core_type(c, t, "avin.collections.mutable", "PriorityQueue")
+
+private all_new(t: *FrameTable, v: Buf[usize]) -> bool
+    for n in v
+        if !is_site(t, n) then return false
+    v.len() > 0
+
+/** Whether `f` is a class's own of what the traits of collections have, by its name: they have nothing that
+ * changes a collection, and a class's `map` answers its own type where the trait's answers a `Vector`. */
+private is_asked_of_all(c: *Checker, t: *FrameTable, f: usize) -> bool
+    if t.asked_names is None
+        var names: Map[string, bool] = map()
+        for g in 0..<c.symbols.len()
+            val s = c.symbols[g]
+            if s.module_name == "avin" && !s.static_member && s.params.len() > 0 && is_collection_trait(c, s.params[0]) then names.put(s.decl.name, true)
+        t.asked_names = Some(names)
+    t.asked_names match
+        Some(names) -> names.get(c.symbols[f].decl.name) is Some(_)
+        None -> false
+
+private is_given_functions(c: *Checker, f: usize, args: Buf[&TExpr]) -> bool
+    for i in 0..<args.len()
+        if takes_function(c, f, i, args[i]) then return true
+    false
+
+/** Whether a parameter of type `declared` is a collection of collections, whose elements are walked too. */
+private walks_elements(c: *Checker, declared: &Type) -> bool = *zonk(c, declared) match
+    Class(_, _, args) ->
+        for a in args
+            if is_collection_trait(c, a) then return true
+        false
+    _ -> false
+
+/** Whether every element of a collection of type `t` that can be walked is the library's own. */
+private holds_collections(c: *Checker, m: *Trace, t: &Type) -> bool = *zonk(c, t) match
+    Class(_, _, args) ->
+        for a in args
+            if can_be_written(c, a) && !is_core_collection(c, m, a) then return false
+        true
+    _ -> false
+
+/** Whether a method named `name` whose receiver is of type `t` runs no code of the program's for walking
+ * the elements. */
+private is_walked_by_elements(c: *Checker, m: *Trace, name: string, t: &Type) -> bool
+    if name == "flatten" then return holds_collections(c, m, t)
+    *zonk(c, t) match
+        Class(_, _, args) ->
+            for a in args
+                if is_core_collection(c, m, a) then continue
+                if is_collection_trait(c, a) then return false
+                if *zonk(c, a) is Class(k, _, _)
+                    for j in conformed_traits(c, k)
+                        if is_collection_trait(c, own_class_type(c.classes[j], j)) then return false
+            true
+        _ -> true
+
+/** Whether what a function of type `actual` answers is the library's own collection, where a parameter of
+ * type `declared` has its answer walked. */
+private is_walked_answer(c: *Checker, m: *Trace, declared: &Type, actual: &Type) -> bool
+    val answer = *declared match
+        Function(_, r, _) -> r
+        ByName(r) -> r
+        _ -> return false
+    if !is_collection_trait(c, answer) then return true
+    *zonk(c, actual) match
+        Function(_, r, _) -> is_core_collection(c, m, r)
+        _ -> false
 
 private is_collection_trait(c: *Checker, ty: &Type) -> bool
-    for name in ["Foldable", "Iterable", "Seq", "Map", "Set", "SeqMap", "SeqSet"]
+    for name in ["Foldable", "Iterable", "Seq", "Map", "Set", "SeqMap", "SeqSet", "Iterator"]
         if is_core_type(c, ty, "avin", name) then return true
     false
 
@@ -730,8 +1175,12 @@ private is_collection_trait(c: *Checker, ty: &Type) -> bool
 private has_harmful_operator(c: *Checker, t: *FrameTable) -> bool
     if t.harmful is Some(known) then return known
     var found = false
-    for g in 0..<c.symbols.len()
-        if c.bodies[g] is None || is_library(c.symbols[g].module_name) || operator_member(c, g, 0) is None then continue
+    if t.operators is None
+        var all: Buf[usize] = buf()
+        for g in 0..<c.symbols.len()
+            if c.bodies[g] is Some(_) && !is_library(c.symbols[g].module_name) && operator_member(c, g, 0) is Some(_) then all.push(g)
+        t.operators = Some(all)
+    for g in t.operators.unwrap_or(buf())
         if !changes_nothing(c, t, g)
             found = true
             break
@@ -739,31 +1188,66 @@ private has_harmful_operator(c: *Checker, t: *FrameTable) -> bool
     if found then t.harmful = Some(true)
     found
 
-/** What a call of such a method answers: a new object holding what it was given, or a part of that. */
-private collection_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, args: Buf[&TExpr], vs: Buf[Buf[usize]], site: usize) -> Buf[usize]
-    for i in 0..<args.len()
-        if takes_function(c, f, i, args[i]) then run_value(c, t, m, e, args[i])
-    // Of a collection, what it holds; of any other value, all there is from it.
+/** What a call of such a function does, and the objects its result may be: a new one holding what it was
+ * given, or a part of that. */
+private collection_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, args: Buf[&TExpr], vs: Buf[Buf[usize]], site: usize, part: u8, name: string) -> Buf[usize]
+    val is_walk = is_iterator_or_view(c, e.ty)
+    val made = if is_walk then quiet_object(t, m) else site
     var given: Buf[usize] = buf()
     var whole: Buf[usize] = buf()
     for i in 0..<vs.len()
-        if is_library_collection(c, &m.base, args[i].ty)
-            _ = add_all(&given, read(t, m, vs[i], AnyHeld))
+        if takes_function(c, f, i, args[i]) then continue
+        if is_core_collection(c, m, args[i].ty) && !(*zonk(c, c.symbols[f].params[i]) is TypeVar(_, _, _)) || is_quiet(t, vs[i])
+            _ = add_all(&given, held_in(t, m, vs[i]))
             _ = add_all(&whole, vs[i])
-        else _ = add_all(&given, all_from(t, m, vs[i], true))
+        else _ = add_all(&given, vs[i])
     for i in 0..<args.len()
-        *zonk(c, args[i].ty) match
-            Function(_, answer, _) -> if can_be_written(c, answer) then given = one(Unknown)
-            _ -> ()
-    put(t, m, site, AnyHeld, given)
-    var out = one(site)
+        if !takes_function(c, f, i, args[i]) then continue
+        run_value(c, t, m, e, args[i])
+        _ = add_all(&given, answered_by(c, m, args[i]))
+    put(t, m, made, AnyHeld, given)
+    val elements = held_in(t, m, one(made))
+    for i in 0..<args.len()
+        if takes_function(c, f, i, args[i]) then feed(c, m, args[i], elements)
+    if part == Changes
+        for n in vs[0] do put(t, m, n, AnyHeld, given)
+        changes_whole(c, t, m, e, vs[0], name)
+    if is_walk then return one(made)
+    var out = one(made)
     val is_new = settled_effects(c, &t.effects, f) match
         Some(known) -> is_own(known.result)
         None -> false
     if !is_new
-        _ = add_all(&out, given)
+        _ = add_all(&out, elements)
         _ = add_all(&out, whole)
     out
+
+/** Whether `ty` is an iterator, or a view that a loop with a condition walks: what a method of a collection
+ * answers of such a type runs the library's code, and the functions it was given. */
+private is_iterator_or_view(c: *Checker, ty: &Type) -> bool = *zonk(c, ty) match
+    Class(k, _, _) -> c.classes[k].module_name == "avin" && (c.classes[k].name == "Iterator" || c.classes[k].name == "BufferedIterator" || c.classes[k].name.starts_with("Filtered"))
+    _ -> false
+
+/** What the function value `a` answers each time it is run. */
+private answered_by(c: *Checker, m: *Trace, a: &TExpr) -> Buf[usize]
+    val answer = *zonk(c, a.ty) match
+        Function(_, r, _) -> r
+        ByName(r) -> r
+        _ -> return one(Unknown)
+    if !can_be_written(c, answer) then return buf()
+    a.kind match
+        FunctionValue(f, _) -> if m.base.inside.get(f) is Some(_) then m.results.get(f).unwrap_or(buf()) else one(Unknown)
+        _ -> one(Unknown)
+
+/** The function value `a`, where it is a lambda written there, is given only `v` and what is in it. */
+private feed(c: *Checker, m: *Trace, a: &TExpr, v: Buf[usize])
+    a.kind match
+        FunctionValue(f, _) ->
+            if !c.symbols[f].lambda || m.base.inside.get(f) is None then return
+            m.fed.put(f, true)
+            for x in c.symbols[f].param_locals
+                if can_be_written(c, c.locals[m.base.root][x].ty) then keep(m, x, v)
+        _ -> ()
 
 /** Whether `args[0]` is the local builder that a literal, or the arguments of a repeated parameter, are
  * collected with into a sequence of the core library's: it takes each element and runs no other code. */
@@ -822,7 +1306,12 @@ private is_library_member(c: *Checker, t: *FrameTable, f: usize, args: Buf[&TExp
 
 /** The function value `a` is run, or may be, by what it is given to. What one written in the function
  * does is the function's, and what a parameter does is counted where it is given. */
-private run_value(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, a: &TExpr) -> unit = a.kind match
+private run_value(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, a: &TExpr)
+    // A collection used as a function answers an element, and a map looks a key up.
+    if is_indexed(c, a.ty) || is_core_collection(c, m, a.ty) && !has_harmful_operator(c, t) then return
+    run_function(c, t, m, e, a)
+
+private run_function(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, a: &TExpr) -> unit = a.kind match
     FunctionValue(f, type_args) ->
         if m.base.inside.get(f) is Some(_) then return
         val k = frame_at_call(c, t, f)
@@ -849,7 +1338,7 @@ private run_value(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, a: &TExpr) 
     If(_, yes, Some(no)) ->
         run_value(c, t, m, e, yes)
         run_value(c, t, m, e, no)
-    _ -> if !is_indexed(c, a.ty) then changes_anything(c, t, m, a, "")
+    _ -> changes_anything(c, t, m, a, "")
 
 private note_run(m: *Trace, i: usize)
     if contains_id(m.known.runs, i) then return
@@ -889,6 +1378,19 @@ private new_object(t: *FrameTable, m: *Trace) -> usize
     m.sites += 1
     node(t, SiteRoot, m.sites)
 
+private const Quiet: usize = 1usize << 20usize
+
+/** A new iterator or view of a core collection. */
+private quiet_object(t: *FrameTable, m: *Trace) -> usize
+    m.quiet_sites += 1
+    node(t, SiteRoot, Quiet + m.quiet_sites)
+
+/** Whether a value that may be any of `v` is an iterator or a view the function made of a core collection. */
+private is_quiet(t: *FrameTable, v: Buf[usize]) -> bool
+    for n in v
+        if is_root(n) || t.nodes[n].parent != SiteRoot || t.nodes[n].step < Quiet then return false
+    v.len() > 0
+
 private keep(m: *Trace, x: usize, v: Buf[usize])
     if v.len() == 0 then return
     var known = m.locals.get(x).unwrap_or(buf())
@@ -923,7 +1425,7 @@ private bind_any(c: *Checker, t: *FrameTable, m: *Trace, p: &TPattern, v: Buf[us
 /** Follows `e`, and answers the objects its value may be. */
 private places(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr) -> Buf[usize]
     val v = places_of(c, t, m, e)
-    if can_be_written(c, e.ty) then v else buf()
+    if can_be_written(c, e.ty) then of_type(c, t, m, v, e.ty) else buf()
 
 private places_of(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr) -> Buf[usize]
     val none: Buf[usize] = buf()
@@ -1067,24 +1569,27 @@ private answer(m: *Trace, v: Buf[usize])
 
 private trace(c: *Checker, f: usize) -> Trace
     val base = trail_of(c, f, no_effects(c.symbols[f].params.len()))
-    Trace(base, map(), map(), nothing_known(), map(), map(), map(), 0, false, false, buf(), None)
+    Trace(base, map(), map(), nothing_known(), map(), map(), map(), 0, 0, map(), false, false, buf(), None)
 
 private trace_pass(c: *Checker, t: *FrameTable, m: *Trace)
     m.sites = 0
+    m.quiet_sites = 0
+    m.fed = map()
     val f = m.base.function
     if f != m.base.root
         for i in 0..<c.symbols[f].param_locals.len() do keep(m, c.symbols[f].param_locals[i], one(param_node(t, i)))
     trace_function(c, t, m, f)
     for g in local_functions_of(c, m.base.root)
         if g != f && m.base.inside.get(g) is Some(_) then trace_function(c, t, m, g)
+    // Whoever calls a function value gives it what it likes, except where what calls it is known.
+    for g in local_functions_of(c, m.base.root)
+        if g == f || m.base.inside.get(g) is None || m.fed.get(g) is Some(_) || !(c.symbols[g].lambda || c.symbols[g].value) then continue
+        for x in c.symbols[g].param_locals
+            if can_be_written(c, c.locals[m.base.root][x].ty) then keep(m, x, one(Unknown))
     if add_all(&m.known.result, m.results.get(f).unwrap_or(buf())) then m.grew = true
 
 private trace_function(c: *Checker, t: *FrameTable, m: *Trace, g: usize)
     m.base.current = g
-    // Whoever calls a function value gives it what it likes.
-    if g != m.base.function && (c.symbols[g].lambda || c.symbols[g].value)
-        for x in c.symbols[g].param_locals
-            if can_be_written(c, c.locals[m.base.root][x].ty) then keep(m, x, one(Unknown))
     if c.bodies[g] is Some(body) then answer(m, places(c, t, m, body))
     if c.contracts.get(g) is Some(contract)
         for old in contract.olds do keep(m, old.local, trace_clause(c, t, m, old.value, old.unit))
@@ -1166,7 +1671,9 @@ private frame_table(c: *Checker) -> FrameTable
     steps.push(PathStep("", false, None, None, None))
     steps.push(PathStep("", false, None, None, None))
     steps.push(PathStep("", true, None, None, None))
-    FrameTable(nodes, map(), steps, map(), map(), buf(), map(), None, effect_table(c))
+    var t = FrameTable(nodes, map(), steps, map(), map(), buf(), map(), None, effect_table(c))
+    note_trait_fields(c, &t)
+    t
 
 /** Holds each function with a `writes` clause, its own or one of a member it overrides or implements,
  * to it, and each such clause to the one above it. Where `c.wants_frames` is set, records the frame of
