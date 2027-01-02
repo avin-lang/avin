@@ -1246,6 +1246,11 @@ struct Checker
     kept_results: Map[string, KeptResult] = map()
     /** The tests `e is x` and `e is _`, which any value passes, by `span_key`. */
     sure_tests: Map[string, SureTest] = map()
+    /** The loops with an `else` that no `break` leaves, by `span_key`. */
+    sure_elses: Map[string, SureElse] = map()
+    /** The loops whose `else` a reader may take for the `if`'s whose one-line branch holds them, by
+     * `span_key`. */
+    branch_loops: Map[string, bool] = map()
     /** The value being checked that a declaration with no type gives a name, for what is said of a `_`
      * in it. */
     untyped: Option[UntypedValue] = None
@@ -2273,6 +2278,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     warn_lost_functions(&c)
     warn_unread_results(&c)
     warn_sure_tests(&c)
+    warn_sure_elses(&c)
     val completions = finish_completion(&c)
     val references = finish_index(&c)
     val overrides = finish_ties(&c)
@@ -24441,6 +24447,68 @@ private warn_unread_results(c: *Checker)
         if checked_answer(c, zonk(c, local.ty)) is Some("Result")
             c.units[k.unit].report.add(warning(k.at, s"`${k.name}` holds a `Result` that is never read, so a failure goes unseen; handle it (`?`, `match`, `getOrElse`), or write `_ = …` to drop it on purpose"))
 
+/** A loop's `else`, at `at` in file `unit`, that no `break` skips, and what its warning says. */
+struct SureElse
+    unit: usize
+    at: Span
+    message: string
+
+// Notes the loop `e`, whose `else` is `other`: with no `break` to leave it, the loop runs its `else` each
+// time it ends, and an endless one (`while true`) never does. One whose test binds names where it fails
+// is not noted, since its `else` is where they are in scope.
+private note_sure_else(c: *Checker, e: &Expr, other: &Expr, endless: bool)
+    if c.derived_context is Some(_) then return
+    val unit = unit_of(c)
+    val said = if endless then "the test of this loop is always `true`, so its `else` never runs"
+               else "no `break` leaves this loop, so its `else` always runs when the loop ends"
+    val cure = if c.branch_loops.get(span_key(unit, e.span)) is Some(_) then "; the `else` is the loop's, not the `if`'s: to give it to the `if`, write the loop on an indented line of its own"
+               elif endless then ""
+               else "; write what it does after the loop, or leave the loop with `break` where it should not run"
+    c.sure_elses.put(span_key(unit, e.span), SureElse(unit, else_word(c.units[unit].src, other.span), said + cure))
+
+// Where the `else` before `at`, its body, is written; `at` itself where a comment stands between them.
+private else_word(src: Source, at: Span) -> Span
+    var end = at.start
+    while end > 0 && (src.bytes[end - 1] == u8(' ') || src.bytes[end - 1] == u8('\n') || src.bytes[end - 1] == u8('\r') || src.bytes[end - 1] == u8('\t')) do end -= 1
+    if end < 4 then return at
+    val word = Span(end - 4, end)
+    if from_utf8_unchecked(src.text(word)) != "else" then return at
+    // The word may be the last of a comment.
+    var start = word.start
+    while start > 0 && src.bytes[start - 1] != u8('\n') do start -= 1
+    val before = from_utf8_unchecked(src.text(Span(start, word.start)))
+    if before.contains("//") || before.contains("/*") then at else word
+
+// Notes the loop that an `if` with no `else` ends with, where it is written on the `if`'s own line: in
+// `if c then for x in xs do f(x)` and a line `else g()` after it, the `else` is the loop's.
+private note_branch_loop(c: *Checker, condition: &Expr, yes: &Expr)
+    val loop_found = trailing_loop(yes)
+    if loop_found is Some(found)
+        val unit = unit_of(c)
+        val src = c.units[unit].src
+        if found.span.start < condition.span.end || found.span.start > src.bytes.len then return
+        if from_utf8_unchecked(src.text(Span(condition.span.end, found.span.start))).contains("\n") then return
+        c.branch_loops.put(span_key(unit, found.span), true)
+
+// The loop with an `else` that `e` ends with, through the bodies of loops and of `if`s that have none.
+private trailing_loop(e: &Expr) -> Option[&Expr] = e.kind match
+    While(_, _, Some(_)) -> Some(e)
+    DoWhile(_, _, Some(_)) -> Some(e)
+    For(_, _, _, Some(_)) -> Some(e)
+    While(_, body, None) -> trailing_loop(body)
+    For(_, _, body, None) -> trailing_loop(body)
+    Loop(body) -> trailing_loop(body)
+    If(_, yes, None) -> trailing_loop(yes)
+    Block(items, _) -> if items.len() == 1 then trailing_loop(items[0]) else None
+    _ -> None
+
+// Warns of each `else` noted. A program with errors is not warned, since a `break` may be among what was
+// refused, nor is one whose loop a dependency holds.
+private warn_sure_elses(c: *Checker)
+    if c.reported_count > 0 then return
+    for (_, s) in c.sure_elses
+        if !c.units[s.unit].foreign then c.units[s.unit].report.add(warning(s.at, s.message))
+
 /** A test any value passes, `e is x` or `e is _`, at `at` in file `unit`, and what its warning says. */
 struct SureTest
     unit: usize
@@ -33575,6 +33643,7 @@ private if_expr(c: *Checker, e: &Expr, condition: &Expr, yes: &Expr, no: Option[
         None ->
             // Without `else` the branch's value is discarded and the `if` yields unit. After a
             // branch that never finishes, the code that follows runs only where the condition failed.
+            note_branch_loop(c, condition, yes)
             val y = tested_branch(c, yes, tested.yes, None, false)
             if *y.ty is Nothing then bring_into_scope(c, condition.span, tested.no)
             return TExpr(e.span, Unit, If(cond, y, None))
@@ -33712,6 +33781,7 @@ private while_expr(c: *Checker, e: &Expr, condition: &Expr, stated: &Expr, other
                 Some(t) -> ty = t
                 None -> if !either_in_error(c, ty, site.ty) then c.note(unit, site.span, s"this `break` yields ${type_name_quoted(site.ty)}, but the loop yields ${type_name_quoted(ty)}${no_single_join(c, ty, site.ty)}")
     if !used then ty = Unit
+    if !broken && tested.no.len() == 0 && otherwise is Some(o) then note_sure_else(c, e, o, cond.kind is BoolConst(true))
     if !broken && cond.kind is BoolConst(true) then ty = Nothing
     TExpr(e.span, ty, While(label, cond, b, other, contract))
 
