@@ -172,6 +172,12 @@ struct WhyWriter
     extra: Map[usize, TLocal] = map()
     /** Whether `say` is saying what was so before the call, for an `old` of a contract. */
     past: bool = false
+    /** In a constructor, the object being made, until its last field is set. */
+    making: Option[WhyMaking] = None
+    /** The object whose invariants are being shown. */
+    checking: Option[string] = None
+    /** The call a constructor's body is shown at, by its unit, its place and its text. */
+    made_at: Option[(usize, Span, string)] = None
 
 /** The name each function has in WhyML, given when it is first asked for. */
 struct WhyNames
@@ -224,7 +230,7 @@ scalar_of(program: TProgram, t: &Type) -> Option[Scalar] = *solved(program, t) m
     Class(k, _, _) if holds_nothing(program, k) -> Some(Nil)
     Tuple(_) | Data(_, _, _) | Class(_, _, _) -> logic_type(program, t, buf()) match
         Some(l) -> Some(Held(l.text))
-        None -> heap_word(program, t).map(h -> Object(h))
+        None -> object_word(program, t).map(h -> Object(h))
     _ -> None
 
 /** Whether class `k` is an `object` with no state and nothing above it, of which there is nothing to know:
@@ -276,7 +282,7 @@ facts_of(program: TProgram, t: &Type, term: string) -> string = *solved(program,
         _ -> ""
     Class(k, _, _) if holds_nothing(program, k) -> ""
     // An object there is was made before the next one.
-    Class(_, _, _) if is_changing(program, t) -> s"$term < !clock"
+    Class(_, _, _) if is_object(program, t) -> s"$term < !clock"
     Tuple(_) | Data(_, _, _) | Class(_, _, _) -> known_of_value(program, t, term, 0)
     _ -> ""
 
@@ -398,6 +404,7 @@ private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
             val trace = if local_text(w, i).contains(" ") then "" else traced(w, local_text(w, i))
             w.lines.push(s"let $now $trace = !${x.name} in")
             Ok(Atom(now))
+        Block(items) if object_made(items) is Some(_) -> emit_making(w, e, object_made(items).unwrap(), items)
         Block(items) ->
             var last = Atom("()")
             for k in 0..<items.len()
@@ -526,7 +533,12 @@ private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
             None -> emit_call(w, e, f, args, type_args)
         Dispatch(f, _, args, _) -> emit_member(w, e, f, args)? match
             Some(out) -> Ok(out)
-            None -> unsupported(w, e.span, construct_name(w, e.kind, e.ty))
+            None ->
+                // No class is below one covered, so the method is the one named.
+                if is_covered_method(w.program, f) then return emit_call(w, e, f, args, buf())
+                unsupported(w, e.span, construct_name(w, e.kind, e.ty))
+        StoreField(object, i, value, _) -> emit_store_field(w, e, object, i, value)
+        CheckInvariant(receiver, left, _) -> emit_check_invariant(w, e, receiver, left)
         Implies(left, right) ->
             val l = atom_of(emit(w, left)?) match
                 Some(l) -> l
@@ -547,6 +559,7 @@ private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
             Ok(Atom(taken(w, kind, made(w.program, e.ty, variant_named(w.program, e.ty, "None"), buf()))))
         Field(value, index) ->
             if emit_range_part(w, e)? is Some(out) then return Ok(out)
+            if emit_field(w, e, value, index)? is Some(out) then return Ok(out)
             if !(scalar_of(w.program, value.ty) is Some(Held(_))) then return unsupported(w, e.span, construct_name(w, e.kind, e.ty))
             val kind = scalar_at(w, e.span, e.ty)?
             val v = atom_of(emit(w, value)?) match
@@ -621,7 +634,9 @@ private limit_of(bits: u32, greatest: bool) -> string = if greatest then max_dig
 
 local_at(w: *WhyWriter, span: Span, i: usize) -> Result[WhyLocal, Untranslated] = w.locals.get(i) match
     Some(x) -> Ok(x)
-    None -> unsupported(w, span, s"the name `${local_text(w, i)}` of an enclosing function")
+    None ->
+        if w.making is Some(m) && m.local == i then return unsupported(w, span, "the object being made, before its last field is set")
+        unsupported(w, span, s"the name `${local_text(w, i)}` of an enclosing function")
 
 local_text(w: *WhyWriter, i: usize) -> string = local_of(w, i).name
 
@@ -634,7 +649,7 @@ local_of(w: *WhyWriter, i: usize) -> TLocal = w.extra.get(i) match
 bind(w: *WhyWriter, i: usize, v: string)
     val local = local_of(w, i)
     // One the compiler made to hold a value it reads again is no name of the program's.
-    if !local.mutable && local.name.contains(" ")
+    if !local.mutable && (local.name == "" || local.name.contains(" "))
         w.locals.put(i, WhyLocal(v, false))
         return
     val name = local_name(w, local.name)
@@ -798,7 +813,7 @@ private link_text(s: Scalar, op: CompareOp, a: string, b: string, said: bool) ->
         Equal -> Some("true")
         NotEqual -> Some("false")
         _ -> None
-    Object(_) -> same_object(op, a, b)
+    Object(heap) -> same_object(heap, op, a, b)
     Never | Held(_) -> None
 
 /** The kind the two operands of a link have, or why the link is not covered. */
@@ -835,7 +850,7 @@ private emit_links(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[Com
         Some(v) -> v
         None -> return Ok(Gone)
     var a_holds = ""
-    val whole = if kind is Held(_) then held_link(w, operands[i].ty, ops[i], a, b) elif kind is Object(_) then same_object(ops[i], a, b) else None
+    val whole = if kind is Held(_) then held_link(w, operands[i].ty, ops[i], a, b) elif kind is Object(heap) then same_object(heap, ops[i], a, b) else None
     if whole is Some(formula) then a_holds = formula
     val link = if a_holds != "" then decided(w, a_holds) else link_text(kind, ops[i], a, b, false) match
         Some(t) -> t
@@ -1075,15 +1090,20 @@ private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_ar
         return Ok(Atom(named(w, s"if Int$bits.(<) $v ${constant("0", bits)} then ($at Int$bits.(-_) $v) else $v")))
     if symbol.default_param is Some(_) then return emit_default(w, e, f, args)
     if symbol.root is Some(_) then return unsupported(w, e.span, if symbol.lambda then "a call of a function value" else s"a call of the local function `${symbol.name}`")
-    if type_args.len() > 0 || symbol.static_member || symbol.constructor || is_of_object(w.program, f) || symbol.intrinsic is Some(_)
+    val of_class = is_covered_method(w.program, f)
+    if type_args.len() > 0 || symbol.static_member || symbol.constructor && !of_class || is_of_object(w.program, f) && !of_class || symbol.intrinsic is Some(_)
         return unsupported(w, e.span, if symbol.type_params.len() > 0 && !is_of_object(w.program, f) then s"a call of the generic function `${symbol.name}`" else s"a call of `${symbol.name}`")
     var given = ""
+    var terms: Buf[string] = buf()
     for a in args
         _ = scalar_at(w, a.span, a.ty)?
         val v = atom_of(emit(w, a)?) match
             Some(v) -> v
             None -> return Ok(Gone)
         given = given + " " + v
+        terms.push(v)
+    if is_made_in_place(w.program, f) then return emit_constructed(w, e, f, terms)
+    if terms.len() > 0 && shows_in_place(w, f, terms[0]) then return emit_body(w, e, f, terms)
     val result = scalar_at(w, e.span, e.ty)?
     // A contract that cannot be said leaves the call with nothing to show or to rely on.
     if contract_text(w.program, w.names, f) is Err(u)
@@ -1101,6 +1121,13 @@ private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_ar
             for fact in known_within(w, a.span)
                 known.push(fact)
         _ = condition(w, e.span, require_explanation(k), s"`${written(w, e.span)}` meets `${r.text}`, the require of `${symbol.name}` on $place", known)
+    for i in 0..<args.len()
+        if !needs_invariants(w.program, f, i) then continue
+        val clauses = invariants_of(w, e.span, symbol.params[i], terms[i])?
+        for k in 0..<clauses.len()
+            val h = clauses[k]
+            // The object of a method is named by the call, and so is that of any other argument.
+            _ = condition(w, e.span, held_explanation(Some(i), k), s"`${h.clause.text}`, an invariant of `${h.class_name}`, holds of `${if i == 0 && symbol.owner_class is Some(_) && args[i].kind is Param(_) && !written(w, e.span).contains(".") then "self" else written(w, args[i].span)}${h.path}` where `${symbol.name}` is called", known_within(w, e.span))
     val (at, _) = placed(w, e.span, "")
     val call = s"($at ${why_name(w.program, w.names, f)}_contract${if given == "" then " ()" else given})"
     if result is Nil
@@ -1130,6 +1157,10 @@ emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Wh
             Some(v) -> v
             None -> return Ok(Gone)
         given.push(v)
+    emit_body(w, e, f, given)
+
+/** What the body of `f` does and yields, with `given` as its parameters, in the place of a call. */
+emit_body(w: *WhyWriter, e: &TExpr, f: usize, given: Buf[string]) -> Result[WhyYield, Untranslated]
     val body = w.program.functions[f].body match
         Some(b) -> b
         None -> return unsupported(w, e.span, "a default with no body")
@@ -1139,6 +1170,8 @@ emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Wh
     w.params = given
     w.locals = map()
     val (ranges, kept, walks) = (w.ranges, w.ranges_kept, w.walks)
+    val making = w.making
+    w.making = None
     w.ranges = map()
     w.ranges_kept = map()
     w.walks = map()
@@ -1150,6 +1183,7 @@ emit_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Wh
     w.ranges = ranges
     w.ranges_kept = kept
     w.walks = walks
+    w.making = making
     out
 
 // --- clauses ------------------------------------------------------------------------------------
@@ -1185,6 +1219,8 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
                 if k + 1 == items.len() then return Ok(if open == "" then say(w, items[k])? else s"($open${say(w, items[k])?})")
                 items[k].kind match
                     Let(_, _) if holds_range(w, items[k]) -> ()
+                    // It says nothing of the value, and is shown where the clause is evaluated.
+                    CheckInvariant(_, _, _) -> ()
                     CheckVariant(f, m) -> open = open + say_check_variant(w, items[k], f, m)?
                     // What keeps the program from going on says nothing of the value.
                     Call(f, _, _) if w.defining && is_assertion(w.program, f) -> ()
@@ -1268,12 +1304,13 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
             Ok(made(w.program, e.ty, variant_named(w.program, e.ty, "None"), buf()))
         Field(value, index) ->
             if say_range_part(w, e) is Some(said) then return Ok(said)
+            if say_field(w, e, value, index)? is Some(said) then return Ok(said)
             if !(scalar_of(w.program, value.ty) is Some(Held(_))) then return unsupported(w, e.span, construct_name(w, e.kind, e.ty))
             Ok(name_said(kind, part_of(w.program, value.ty, 0, index, say(w, value)?), true))
         Collection(elements, _) -> vector_term(w, e, say_terms(w, elements)?)
         Dispatch(f, _, args, _) -> say_member(w, e, f, args)? match
             Some(out) -> Ok(out)
-            None -> unsupported(w, e.span, construct_name(w, e.kind, e.ty) + " in a clause")
+            None -> if is_covered_method(w.program, f) then say_pure(w, e, f, args) else unsupported(w, e.span, construct_name(w, e.kind, e.ty) + " in a clause")
         Call(f, args, _) ->
             if say_member(w, e, f, args)? is Some(out) then return Ok(out)
             val symbol = w.program.symbols[f]
@@ -1388,6 +1425,16 @@ contract_said(program: TProgram, names: *WhyNames, f: usize) -> Result[SaidOf, U
     var out = s"  val ${why_name(program, names, f)}_contract${listed(params)} : ${why_type(result)}\n"
     for k in 0..<contract.requires.len()
         out = out + s"    requires { [@expl:${require_explanation(k)}] ${say_clause(&w, contract.requires[k])?} }\n"
+    for i in 0..<params.len()
+        if !needs_invariants(program, f, i) then continue
+        val clauses = invariants_of(&w, program.symbols[f].decl.name_span, program.symbols[f].params[i], w.params[i])?
+        for k in 0..<clauses.len()
+            val said = held_said(&w, clauses[k])?
+            out = out + s"    requires { [@expl:${held_explanation(Some(i), k)}] $said }\n"
+            if !changes_nothing(program, f) then out = out + s"    ensures { $said }\n"
+    if program.symbols[f].result is Some(r)
+        for h in invariants_of(&w, program.symbols[f].decl.name_span, r, "result")?
+            out = out + s"    ensures { ${held_said(&w, h)?} }\n"
     val facts = program.symbols[f].result match
         Some(r) -> facts_of(program, r, "result")
         None -> ""
@@ -1408,6 +1455,15 @@ contract_said(program: TProgram, names: *WhyNames, f: usize) -> Result[SaidOf, U
             value = value + " " + term_of(scalar_of(program, program.symbols[f].params[i]).unwrap(), w.params[i])
         out = out + s"    ensures { ${if result is Truth then s"${truth("result")} <-> " else s"${term_of(result, "result")} = "}($value) }\n"
         w.named.push(f)
+    elif is_said_in_place(program, f) && !(result is Object(_)) && !(result is Nil)
+        // It changes nothing, so its body says of the objects after the call what it read.
+        val body = program.functions[f].body.unwrap()
+        var terms: Buf[string] = buf()
+        for i in 0..<params.len() do terms.push(term_of(scalar_of(program, program.symbols[f].params[i]).unwrap(), w.params[i]))
+        w.params = terms
+        w.logical = true
+        w.locals = map()
+        if say(&w, body) is Ok(value) then out = out + s"    ensures { ${if result is Truth then s"${truth("result")} <-> " else s"${term_of(result, "result")} = "}($value) }\n"
     add_types(&names.types, w.types)
     Ok(SaidOf(out, w.named, w.types))
 
@@ -1450,6 +1506,13 @@ translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyF
         if facts == "" then continue
         w.lines.push(s"assume { $facts };")
         premises = premises + s"($facts) -> "
+    for i in 0..<symbol.params.len()
+        if !needs_invariants(program, f, i) then continue
+        for h in invariants_of(&w, symbol.decl.name_span, symbol.params[i], w.params[i])?
+            val formula = held_said(&w, h)?
+            w.lines.push(s"assume { $formula };")
+            premises = premises + s"($formula) -> "
+            narrowed = true
     for c in contract.requires
         emit_clause(&w, c)?
         val formula = say_clause(&w, c)?
@@ -1492,6 +1555,19 @@ translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyF
         // Any call of the body may be why its value is not known well enough.
         hold(&w, c.span, "ensure", s"`${c.text}` holds of the result, the ensure of `${symbol.name}`", formula, known_within(&w, body.span))
         w.unit = unit
+    // The objects it was given, and the one it answers, are as their invariants say.
+    val from_body = known_within(&w, body.span)
+    for i in 0..<symbol.params.len()
+        if !needs_invariants(program, f, i) || changes_nothing(program, f) then continue
+        val clauses = invariants_of(&w, symbol.decl.name_span, symbol.params[i], w.params[i])?
+        for k in 0..<clauses.len()
+            val h = clauses[k]
+            hold(&w, symbol.decl.name_span, held_explanation(Some(i), k), s"`${h.clause.text}`, an invariant of `${h.class_name}`, holds of `${symbol.param_names[i]}${h.path}` where `${symbol.name}` returns", held_said(&w, h)?, from_body)
+    if symbol.result is Some(r)
+        val clauses = invariants_of(&w, symbol.decl.name_span, r, out)?
+        for k in 0..<clauses.len()
+            val h = clauses[k]
+            hold(&w, symbol.decl.name_span, held_explanation(None, k), s"`${h.clause.text}`, an invariant of `${h.class_name}`, holds of ${if h.path == "" then "the result" else s"`result${h.path}`"} of `${symbol.name}`", held_said(&w, h)?, from_body)
     // What the clauses and the contracts of the calls name of pure functions.
     var contracts = ""
     var types: Buf[WhyType] = buf()

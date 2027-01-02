@@ -23431,3 +23431,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   longer caught. ALTERNATIVES: a manifest setting (turns the warning off where it would help); a literal
   form for text with dollars (a language addition); leaving out literals with a shell's other uses of `$`
   (`$(…)`, `$1`), which covers far fewer. Review with the user.
+- **Proposed** (branch `prove-classes`; [verification](/spec/verification/#objects-of-classes)): **in a
+  proof a class's invariants are part of the contract of every function given one of its objects, shown at
+  each call, and are assumed of no other object.** WHY: an object part-way through a method may be reached
+  through another, and a write to an object that an invariant reads breaks it with no check, so an assumption
+  about all objects would be false. A public method called on `self` is therefore shown them too, which the
+  running program does not check. ALTERNATIVES: assume them on every entry (unsound in both cases); state them
+  of all objects at every call (a proof over every object for each call).
+- **Proposed** (branch `prove-classes`; [verification](/spec/verification/#objects-of-classes)): **a
+  constructor is proved at each call that makes an object, not by itself.** WHY: a class body takes no
+  `require`, so whether an invariant holds of `Graph(size, edges)` is known only where the two are.
+  ALTERNATIVES: a contract on constructors (a language change); reporting every constructor whose invariant
+  reads a parameter as not proved.
+- **Proposed** (branch `prove-classes`; [verification](/spec/verification/#objects-of-classes)): **a
+  `val` field is a function of logic, and an object has its number only when its last field is set.** WHY: no
+  call can then lose what a `val` holds, and none is read before it has its value. ALTERNATIVES: a map for it
+  too, kept by every contract (one more fact for each call and loop).

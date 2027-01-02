@@ -181,6 +181,8 @@ enum ProofState
     NotCovered(why: Untranslated)
     /** A binding: its contract is taken as written. */
     Trusted
+    /** A constructor, which is shown where each function makes an object with it. */
+    ShownAtCalls
     /** Why3 could not be run on it, or did not read it. */
     Unanswered(why: string)
     /** Its preconditions cannot all hold. */
@@ -309,6 +311,7 @@ private begun(program: TProgram, names: *WhyNames, f: usize, label: string, aske
     val at = FunctionProof(f, label, asked, None, Open, buf(), "", module_name)
     if program.functions[f].body is None && program.symbols[f].intrinsic is None then return at.in_state(Trusted)
     translate_function(program, names, f) match
+        Ok(_) if is_made_in_place(program, f) -> at.in_state(ShownAtCalls)
         Ok(w) -> FunctionProof(f, label, asked, Some(w), Open, buf(), "", module_name)
         Err(u) -> at.in_state(NotCovered(u))
 
@@ -375,8 +378,11 @@ module_text(program: TProgram, proofs: Buf[FunctionProof], module_name: string) 
     // A theory none of it uses only gives a prover more to look through.
     var theories = ""
     for t in vector_theories()
-        if (all + used).contains(t.sign) then theories = theories + t.text
+        if needs_theory(all + used, t) then theories = theories + t.text
     WhyPrelude + theories + "\n" + one_module(why_module(module_name), all) + own
+
+// Whether `text` uses the theory `t`. What holds no object names no clock, and may have a heap all the same.
+private needs_theory(text: string, t: WhyTheory) -> bool = text.contains(t.sign) || t.name == "AvinHeap" && text.contains("(Map.map int ")
 
 private types_said(types: Buf[WhyType]) -> string
     var out = ""
@@ -388,7 +394,7 @@ private types_said(types: Buf[WhyType]) -> string
 private one_module(name: string, all: string) -> string
     var uses = ""
     for t in vector_theories()
-        if all.contains(t.sign) then uses = uses + s"  use ${t.name}\n"
+        if needs_theory(all, t) then uses = uses + s"  use ${t.name}\n"
     s"module $name\n  use int.Int\n  use bool.Bool\n  use ref.Ref\n${if all.contains("(power ") then "  use int.Power\n" else ""}${if uses == "" then "" else "  use seq.Seq as Seq\n"}${if all.contains("Map.") then "  use map.Map as Map\n" else ""}  use int.ComputerDivision as C\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n  use Avin\n" + uses + all + "end\n"
 
 // --- running ------------------------------------------------------------------------------------
@@ -527,6 +533,7 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
             Trusted ->
                 trusted += 1
                 out = out + s"$name: trusted: a binding, whose contract is taken as written\n"
+            ShownAtCalls -> out = out + s"$name: a constructor, shown at each call that makes an object\n"
             Unanswered(why) ->
                 failed += total
                 code = ProveFailed
@@ -582,7 +589,7 @@ private assumptions(program: TProgram, proofs: Buf[FunctionProof], p: FunctionPr
         val how = if called then ", which" else ", which a function it calls rests on and which"
         q.state match
             Shown if !is_shown_to_stop(program, proofs, q) -> said.push(s"the contract of `${q.label}`$how is not shown to stop")
-            Shown | Trusted -> ()
+            Shown | Trusted | ShownAtCalls -> ()
             NotCovered(_) -> said.push(s"the contract of `${q.label}`$how is not supported")
             _ -> said.push(s"the contract of `${q.label}`$how is not proved")
     spoken_list(said)

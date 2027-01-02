@@ -968,6 +968,66 @@ Not covered, and named in the report: a `Buffer` or an `Array` inside another co
 `Option` or a data type; every other member that changes one; `==` between them; and a function value that
 changes one.
 
+#### Objects of classes
+
+An object of a class is known by its fields, and two names may be one object, as with a collection. A write
+through one name is seen through every other, `===` and `!==` tell objects apart, and `==` does the same where
+the class has no equality of its own.
+
+```avin run
+class Account(private var cents: int)
+  invariant cents >= 0
+
+  pure def balance -> int = cents
+
+  withdraw(amount: int)
+    require 0 <= amount <= cents
+    ensure cents == old(cents) - amount
+    cents -= amount
+
+  deposit(amount: int)
+    require amount >= 0 and cents <= int.MaxValue - amount
+    ensure cents == old(cents) + amount
+    cents += amount
+
+transfer(from: Account, to: Account, amount: int)
+  require from !== to
+  require 0 <= amount <= from.balance and to.balance <= int.MaxValue - amount
+  ensure from.balance == old(from.balance) - amount
+  from.withdraw(amount)
+  to.deposit(amount)
+
+main()
+  val (a, b) = (Account(5), Account(1))
+  transfer(a, b, 2)
+  println(s"${a.balance} ${b.balance}")
+```
+
+```text output
+3 3
+```
+
+**A class is covered** when it is final, with no type parameter, no superclass, no trait, no `derives`, no
+`lazy` field and no annotation. A field of a type that is not covered is refused only where it is read or set.
+
+**A `val` never changes**, so what is known of one outlives every call and every loop. What a `var` holds is
+kept over a call or a loop as a collection is: where the object is none that the call or the loop writes.
+
+**An invariant is part of a contract**, never taken to hold of every object there is. A function requires the
+invariants of each object it is given, and promises them again of each and of the object it answers, with those
+of the objects their fields hold. So they are shown at every call, a method's call of a public method of its own
+among them, where the running program checks nothing. A private method is given its own object as it is:
+what it needs of it stands in a `require`, and what it leaves in an `ensure`.
+
+**A constructor** can state nothing of what it is given, so its steps and its class's invariants are shown at
+each call that makes an object, and its own line says so:
+
+```text
+Account: a constructor, shown at each call that makes an object
+```
+
+**A pure method** that reads a `var` field stands in a clause for what its body says there.
+
 An index, a slice, the `head` or `last` of a vector, the `get` of an option and the step of a range are
 conditions, and so is every partial total of a `sum`, which traps where one leaves the type. What a
 quantifier or a function written in place does must be shown not to trap **for every element**, even for
@@ -1065,7 +1125,8 @@ filled, operators as the methods they call.
 | a distinct type | a new abstract type with its conversion to and from the base |
 | `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets; an integer inside one, or inside a data type, is an `int` known to lie within its type |
 | `Array`, `Buffer` | a reference, an `int`, into a heap: one map for each type from references to sequences, so two names may be one object and a write through one is seen through the other; a new object's reference is greater than all before it |
-| a class, another mutable collection | the same, with one map per field |
+| a class | a reference, with one map for each `var` field, and for each `val` a function of logic from references to values; an object is numbered when its last field is set |
+| another mutable collection | as a class |
 | a pure function | a `function` or `predicate` over mathematical integers with its definition, or with its contract where its body is not seen; a recursion is an axiom in which a call stands only where the variant is smaller |
 | another function | a `let` function with its contract; with its frame as `writes` on the heap maps it may change |
 | `require`, `ensure`, `variant`, loop clauses | `requires`, `ensures`, `variant`, `invariant` |

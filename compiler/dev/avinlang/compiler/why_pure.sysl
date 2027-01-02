@@ -58,7 +58,7 @@ logic_name(program: TProgram, names: *WhyNames, f: usize) -> string = why_name(p
 /** Whether function `f` has a value in logic. */
 is_logical(program: TProgram, f: usize) -> bool
     val s = program.symbols[f]
-    if !s.decl.pure || s.type_params.len() > 0 || is_of_object(program, f) || s.static_member || s.constructor || s.intrinsic is Some(_) || s.root is Some(_) || s.default_param is Some(_) || reads_what_changes(program, f) then return false
+    if !s.decl.pure || s.type_params.len() > 0 || is_of_object(program, f) && !is_covered_method(program, f) || s.static_member || s.constructor || s.intrinsic is Some(_) || s.root is Some(_) || s.default_param is Some(_) || reads_what_changes(program, f) then return false
     s.result match
         Some(r) -> scalar_of(program, r) match
             Some(Whole(_)) | Some(Truth) | Some(Held(_)) -> true
@@ -85,7 +85,9 @@ say_pure(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[string
     if s.default_param is Some(_) then return say_default(w, e, f, args)
     if !s.decl.pure then return unsupported(w, e.span, s"a call of `${s.name}` in a clause, which is not declared `pure`")
     if s.type_params.len() > 0 then return unsupported(w, e.span, s"a call of the generic function `${s.name}` in a clause")
-    if is_of_object(w.program, f) then return unsupported(w, e.span, s"a call of `${s.name}` in a clause, a method of a class, whose objects are not covered")
+    if is_of_object(w.program, f) && !is_covered_method(w.program, f) then return unsupported(w, e.span, s"a call of `${s.name}` in a clause, a method of a class, whose objects are not covered")
+    if is_said_in_place(w.program, f)
+        if say_default(w, e, f, args) is Ok(said) then return Ok(said)
     if reads_what_changes(w.program, f) then return unsupported(w, e.span, s"a call of `${s.name}` in a clause, whose answer depends on what can change, a collection or a value of the module")
     if !is_logical(w.program, f) then return unsupported(w, e.span, s"a call of `${s.name}` in a clause")
     val terms = say_terms(w, args)?
@@ -111,6 +113,8 @@ say_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[str
         None -> return unsupported(w, e.span, "a default with no body")
     val given = say_terms(w, args)?
     val (function, unit, params, locals, ranges, logical) = (w.function, w.unit, w.params, w.locals, w.ranges, w.logical)
+    val making = w.making
+    w.making = None
     w.function = f
     w.unit = w.program.symbols[f].unit
     w.params = given
@@ -124,6 +128,7 @@ say_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[str
     w.locals = locals
     w.ranges = ranges
     w.logical = logical
+    w.making = making
     out
 
 private say_part(w: *WhyWriter, part: &TExpr) -> Result[string, Untranslated] = part.kind match
@@ -160,7 +165,7 @@ private logic_parameters(w: *WhyWriter, f: usize) -> Result[Buf[string], Untrans
     w.logical = true
     for i in 0..<s.params.len()
         val kind = scalar_at(w, s.decl.name_span, s.params[i])?
-        val text = if kind is Nil then "unit" else logic_type(w.program, s.params[i], buf()) match
+        val text = if kind is Nil then "unit" elif kind is Object(_) then "int" else logic_type(w.program, s.params[i], buf()) match
             Some(l) if !(kind is Never) -> l.text
             _ -> return unsupported_type(w, s.decl.name_span, s.params[i])
         val name = local_name(w, s.param_names[i])
@@ -245,6 +250,14 @@ private promise(program: TProgram, names: *WhyNames, f: usize, below: Option[Buf
         premises = premises + goes_down(now, before) + " -> "
     for c in contract.requires
         premises = premises + s"(${say_clause(&w, c)?}) -> "
+    // Its proof rests on the invariants of the objects it is given.
+    for i in 0..<params.len()
+        if !needs_invariants(program, f, i) then continue
+        for h in invariants_of(&w, symbol.decl.name_span, symbol.params[i], w.params[i])?
+            val held = held_said(&w, h)?
+            // One that reads what changes is true at some times only, and this says what always is.
+            if held.contains("!") then return Ok(SaidOf("", buf(), buf()))
+            premises = premises + s"($held) -> "
     var said = known_of_value(program, symbol.result.unwrap(), applied, 0)
     if said != "" then said = s"($said)"
     var open = ""
@@ -349,8 +362,10 @@ private leads_to(known: Buf[LogicFunction], place: Map[usize, usize], i: usize, 
     false
 
 /** Whether `from` is `to`, or its body or its clauses lead to `to` by any calls or by naming it. */
-comes_back(program: TProgram, from: usize, to: usize) -> bool
-    if from == to then return true
+comes_back(program: TProgram, from: usize, to: usize) -> bool = from == to || reaches_function(program, from, to)
+
+/** Whether the body of `from` or its clauses lead to `to`, by any calls or by naming it. */
+reaches_function(program: TProgram, from: usize, to: usize) -> bool
     var seen: Map[usize, bool] = map()
     var todo: Buf[usize] = buf()
     todo.push(from)

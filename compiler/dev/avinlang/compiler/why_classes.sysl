@@ -1,0 +1,507 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Objects of the program's own classes, for `avin prove`.
+//
+// An object is a number, its reference, as a `Buffer` is (see why_heap.sysl), and one `clock` numbers them
+// all. What the objects of a class hold is one map for each field that is a `var`, from references to the
+// field's values, which every assignment stores into, so one through a name is seen through every other. A
+// `val` is set once, before anything else can see the object, and never again: it is a function of logic
+// from references to values, which no call and no loop can make a proof forget.
+//
+// An object is numbered when its last field is set, not when its constructor begins. Until then its fields
+// are values of the constructor's own, and the object itself is refused wherever it is used: no reference
+// there is can be to an object part-way made, a `val` is never asked for before it has its value, and
+// whatever an object is made with is older than the object.
+//
+// The **invariants** of a class are not taken to hold of every object there is, since a method may be
+// part-way through a change and a write to another object may break a clause that reads it. They are a part
+// of contracts: a function requires them of each object it is given, and promises them of each again, and of
+// the object it answers, with those of the objects their fields hold. A caller thus shows them of what it
+// gives, at every call, and a method that has broken its own shows that it has where it hands itself on. A
+// private method is given its own object as it may be, and nothing is assumed or promised of that.
+//
+// What is covered is a class that is all there is to its objects: final, with no type parameters, no trait,
+// no superclass and no lazy field. A field of a type not covered is refused where it is read or set.
+
+private const ClassWord: string = "class_"
+private const KeptId: string = "kept "
+/** What the word of a field that holds references ends with. */
+private const ReferenceEnd: string = "_ref"
+
+/** An object being made: the local that names it, and the name that holds each field set so far. */
+struct WhyMaking
+    local: usize
+    class_id: usize
+    fields: Buf[Option[string]]
+
+/** A clause of an invariant, and the object it is said of. */
+struct HeldClause
+    clause: TCondition
+    /** The function whose clause it is, whose one parameter is the object. */
+    function: usize
+    class_name: string
+    object: string
+    /** What is read of the object first named to come to this one, as in `.from`, or "". */
+    path: string
+
+// --- types --------------------------------------------------------------------------------------
+
+/** The word for the class of `t`, or `None` where it is no class covered. */
+class_word(program: TProgram, t: &Type) -> Option[string] = class_of(program, t).map(k -> s"$ClassWord$k")
+
+/** The class of `t`, where its objects are covered. */
+class_of(program: TProgram, t: &Type) -> Option[usize] = *solved(program, t) match
+    Class(k, _, args) -> if args.len() == 0 && is_covered_class(program, k) then Some(k) else None
+    _ -> None
+
+private is_covered_class(program: TProgram, k: usize) -> bool
+    val c = program.classes[k]
+    if c.module_name == "avin" || c.module_name.starts_with("avin.") || c.name.starts_with(ActorClassPrefix) then return false
+    if c.decl.object || c.decl.modifier != "" || c.decl.type_params.len() > 0 || c.decl.annotations.len() > 0 then return false
+    if c.superclass is Some(_) || c.traits.len() > 0 || c.functions.len() > 0 || c.state.len() > 0 || c.mixed.len() > 0 then return false
+    if c.initializer != c.constructor || c.proving is Some(_) || c.made_for is Some(_) then return false
+    for f in c.fields
+        if f.lazy || f.unset || f.ty is None then return false
+    true
+
+/** Whether `f` is a method or the constructor of a class covered. */
+is_covered_method(program: TProgram, f: usize) -> bool = program.symbols[f].owner_class match
+    Some(k) -> is_covered_class(program, k) && !program.symbols[f].static_member
+    None -> false
+
+private field_type(program: TProgram, k: usize, i: usize) -> &Type = program.classes[k].fields[i].ty.unwrap()
+
+/** The WhyML type a field's values are kept in, or `None` where they are not covered. */
+private field_text(program: TProgram, t: &Type) -> Option[string] = scalar_of(program, t)? match
+    Object(_) -> Some("int")
+    Never -> None
+    Nil -> Some("unit")
+    _ -> logic_type(program, t, buf()).map(l -> l.text)
+
+private field_word(program: TProgram, k: usize, i: usize) -> string
+    val end = if scalar_of(program, field_type(program, k, i)) is Some(Object(_)) then ReferenceEnd else ""
+    s"field_${k}_${why_word(program.classes[k].fields[i].name)}_$i$end"
+
+/** Adds to `out` what an object of type `t`, of a class, needs declared: its fields and their types. */
+class_texts(program: TProgram, t: &Type, out: *Buf[WhyType])
+    val k = class_of(program, t) match
+        Some(k) -> k
+        None -> return
+    for i in 0..<program.classes[k].fields.len()
+        val ty = field_type(program, k, i)
+        val text = field_text(program, ty) match
+            Some(x) -> x
+            None -> continue
+        if scalar_of(program, ty) is Some(Held(_)) then type_texts(program, ty, out)
+        val word = field_word(program, k, i)
+        val value = if program.classes[k].fields[i].mutable then "(Map.get h r)" else s"($word r)"
+        val known = if scalar_of(program, ty) is Some(Object(_)) || is_bare_object(program, ty) then "" else known_of_value(program, ty, value, 0)
+        val facts = if known == "" then "true" else known
+        var one: Buf[WhyType] = buf()
+        if program.classes[k].fields[i].mutable
+            val held = s"(Map.map int $text)"
+            one.push(WhyType(HeapId + word, s"  val ${objects(word)} : ref $held\n  predicate good_$word (h: $held) = forall r: int [Map.get h r]. $facts\n"))
+        else one.push(WhyType(KeptId + word, s"  function $word (r: int) : $text\n  axiom good_$word : forall r: int [$word r]. $facts\n"))
+        add_types(out, one)
+
+/** That every object there is holds only objects there are, for each field among `types` that holds
+ * references. */
+closed_fields(types: Buf[WhyType]) -> Buf[string]
+    var out: Buf[string] = buf()
+    for t in types
+        if !t.id.ends_with(ReferenceEnd) then continue
+        val at = if t.id.starts_with(KeptId) then s"(${t.id[KeptId.bytes.len..]} r)" elif t.id.starts_with(HeapId) then s"(Map.get !${objects(t.id[HeapId.bytes.len..])} r)" else continue
+        out.push(s"forall r: int [$at]. r < !clock -> $at < !clock")
+    out
+
+/** Whether a value of type `t` may lead to an object that changes and that no type here names. */
+private hides_objects(program: TProgram, t: &Type, depth: int) -> bool = *solved(program, t) match
+    Int(_) | Bool | Unit | Char | Real | Str | Byte | Nothing -> false
+    Opaque(_, _, _, repr) -> hides_objects(program, repr, depth)
+    Tuple(items) -> any_hides(program, items, depth)
+    Class(k, _, args) -> if is_vector_class(program, k) then any_hides(program, args, depth) else !holds_nothing(program, k)
+    Data(d, _, args) -> if logic_type(program, t, buf()) is Some(_) then false else !(program.data[d].module_name == "avin" && program.data[d].name == "Option") || any_hides(program, args, depth)
+    _ -> true
+
+private any_hides(program: TProgram, types: Buf[&Type], depth: int) -> bool
+    for t in types
+        if hides_objects(program, t, depth) then return true
+    false
+
+/** Adds to `out` the types of the objects that a part of an object of type `t` may be, each once; false
+ * where some are of types that cannot be named. */
+parts_reached(program: TProgram, t: &Type, out: *Buf[&Type]) -> bool
+    val k = class_of(program, t) match
+        Some(k) -> k
+        None -> return true
+    for i in 0..<program.classes[k].fields.len()
+        val ty = field_type(program, k, i)
+        val word = object_word(program, ty) match
+            Some(w) -> w
+            None ->
+                if hides_objects(program, ty, 0) then return false
+                continue
+        var seen = false
+        for o in *out
+            if object_word(program, o).unwrap_or("") == word then seen = true
+        if seen then continue
+        out.push(ty)
+        if !parts_reached(program, ty, out) then return false
+    true
+
+/** The heaps an object of type `t` itself is kept in: its own, or one for each of its fields that changes. */
+own_heaps(program: TProgram, t: &Type) -> Buf[string]
+    var out: Buf[string] = buf()
+    if heap_word(program, t) is Some(h) then out.push(h)
+    if class_of(program, t) is Some(k)
+        for i in 0..<program.classes[k].fields.len()
+            if program.classes[k].fields[i].mutable && field_text(program, field_type(program, k, i)) is Some(_) then out.push(field_word(program, k, i))
+    out
+
+/** The heap an assignment to field `i` of an object of type `t` stores into, or `None` where that is not
+ * covered. */
+stored_heap(program: TProgram, t: &Type, i: usize) -> Option[string]
+    val k = class_of(program, t)?
+    if field_text(program, field_type(program, k, i)) is Some(_) then Some(field_word(program, k, i)) else None
+
+// --- fields -------------------------------------------------------------------------------------
+
+/** What field `i` of the object `r` of class `k` holds, as a term of logic. */
+private field_term(w: *WhyWriter, k: usize, i: usize, r: string) -> string
+    val word = field_word(w.program, k, i)
+    if !w.program.classes[k].fields[i].mutable then return s"($word $r)"
+    val now = "!" + objects(word)
+    s"(Map.get ${if w.past then s"(old $now)" else now} $r)"
+
+/** The objects that a field of type `t`, of an object that is `r`, may be where the field is a `val`. */
+kept_field(program: TProgram, t: &Type, i: usize, r: string) -> Option[string]
+    val k = class_of(program, t)?
+    if program.classes[k].fields[i].mutable then None else Some(s"(${field_word(program, k, i)} $r)")
+
+// The field `i` of the object being made, where `value` is that object.
+private made_so_far(w: *WhyWriter, e: &TExpr, value: &TExpr, i: usize) -> Result[Option[string], Untranslated]
+    val m = w.making match
+        Some(m) -> m
+        None -> return Ok(None)
+    value.kind match
+        Local(x) if x == m.local ->
+            val name = w.program.classes[m.class_id].fields[i].name
+            m.fields[i] match
+                Some(held) -> Ok(Some(held))
+                None -> unsupported(w, e.span, s"the field `$name` before it is set")
+        _ -> Ok(None)
+
+/** A read of field `i` of `value`; `None` where that is no object of a class covered. */
+emit_field(w: *WhyWriter, e: &TExpr, value: &TExpr, i: usize) -> Result[Option[WhyYield], Untranslated]
+    val k = class_of(w.program, value.ty) match
+        Some(k) -> k
+        None -> return Ok(None)
+    val kind = scalar_at(w, e.span, e.ty)?
+    if made_so_far(w, e, value, i)? is Some(held) then return Ok(Some(Atom(named(w, held))))
+    val r = atom_of(emit(w, value)?) match
+        Some(r) -> r
+        None -> return Ok(Some(Gone))
+    val x = taken(w, kind, field_term(w, k, i, r))
+    val facts = facts_of(w.program, e.ty, x)
+    if facts != "" then w.lines.push(s"assume { $facts };")
+    Ok(Some(Atom(x)))
+
+/** `emit_field` in a clause. */
+say_field(w: *WhyWriter, e: &TExpr, value: &TExpr, i: usize) -> Result[Option[string], Untranslated]
+    val k = class_of(w.program, value.ty) match
+        Some(k) -> k
+        None -> return Ok(None)
+    val kind = scalar_at(w, e.span, e.ty)?
+    if made_so_far(w, e, value, i)? is Some(held) then return Ok(Some(name_said(kind, held, false)))
+    Ok(Some(name_said(kind, field_term(w, k, i, say(w, value)?), true)))
+
+/** An assignment to field `i` of `object`. */
+emit_store_field(w: *WhyWriter, e: &TExpr, object: &TExpr, i: usize, value: &TExpr) -> Result[WhyYield, Untranslated]
+    val k = class_of(w.program, object.ty) match
+        Some(k) -> k
+        None -> return unsupported_type(w, object.span, object.ty)
+    val kind = scalar_at(w, value.span, field_type(w.program, k, i))?
+    val given = scalar_at(w, value.span, value.ty)?
+    if why_type(kind) != why_type(given) then return unsupported_type(w, value.span, value.ty)
+    if made_so_far(w, e, object, i)? is Some(held)
+        val v = atom_of(emit(w, value)?) match
+            Some(v) -> v
+            None -> return Ok(Gone)
+        if !held.starts_with("!") then return unsupported(w, e.span, construct_name(w, e.kind, e.ty))
+        w.lines.push(s"${held[1..]} := $v;")
+        return Ok(Atom(v))
+    if !w.program.classes[k].fields[i].mutable then return unsupported(w, e.span, construct_name(w, e.kind, e.ty))
+    val r = atom_of(emit(w, object)?) match
+        Some(r) -> r
+        None -> return Ok(Gone)
+    val v = atom_of(emit(w, value)?) match
+        Some(v) -> v
+        None -> return Ok(Gone)
+    w.lines.push(s"field_put ${objects(field_word(w.program, k, i))} $r ${term_of(kind, v)};")
+    Ok(Atom(v))
+
+// --- making an object ---------------------------------------------------------------------------
+
+private is_local(e: &TExpr, i: usize) -> bool = e.kind match
+    Local(x) -> x == i
+    _ -> false
+
+/** The local that names the object made by `items`, a constructor's body; `None` where they make none. */
+object_made(items: Buf[&TExpr]) -> Option[usize]
+    if items.len() == 0 then return None
+    items[0].kind match
+        Let(x, made) if made.kind is New -> Some(x)
+        _ -> None
+
+/** The body `items` of a constructor, whose first step makes the object that local `self` names. */
+emit_making(w: *WhyWriter, e: &TExpr, own_self: usize, items: Buf[&TExpr]) -> Result[WhyYield, Untranslated]
+    val own = local_of(w, own_self).ty
+    val k = class_of(w.program, own) match
+        Some(k) -> k
+        None -> return unsupported_type(w, e.span, own)
+    _ = scalar_at(w, e.span, own)?
+    val c = w.program.classes[k]
+    var fields: Buf[Option[string]] = buf()
+    for _ in c.fields do fields.push(None)
+    var left = fields.len()
+    w.making = Some(WhyMaking(own_self, k, fields))
+    var at = 1usize
+    while left > 0
+        if at >= items.len() then return unsupported(w, e.span, s"a constructor of `${c.name}` that does not set every field")
+        val item = items[at]
+        at += 1
+        item.kind match
+            StoreField(object, i, value, _) if fields[i] is None && is_local(object, own_self) ->
+                val kind = scalar_at(w, value.span, field_type(w.program, k, i))?
+                if why_type(scalar_at(w, value.span, value.ty)?) != why_type(kind) then return unsupported_type(w, value.span, value.ty)
+                val v = atom_of(emit(w, value)?) match
+                    Some(v) -> v
+                    None -> return Ok(Gone)
+                val name = local_name(w, c.fields[i].name)
+                w.lines.push(if c.fields[i].mutable then s"let $name = ref $v in" else s"let $name = $v in")
+                fields[i] = Some(if c.fields[i].mutable then "!" + name else name)
+                left -= 1
+            _ ->
+                if emit(w, item)? is Gone then return Ok(Gone)
+    w.making = None
+    val made = local_name(w, "self")
+    w.lines.push(s"let $made = next_number () in")
+    for i in 0..<fields.len()
+        val kind = scalar_at(w, e.span, field_type(w.program, k, i))?
+        val x = term_of(kind, fields[i].unwrap())
+        w.lines.push(if c.fields[i].mutable then s"field_put ${objects(field_word(w.program, k, i))} $made $x;" else s"assume { ${field_term(w, k, i, made)} = $x };")
+    w.locals.put(own_self, WhyLocal(made, false))
+    var rest: Buf[&TExpr] = buf()
+    for j in at..<items.len() do rest.push(items[j])
+    emit(w, TExpr(e.span, e.ty, Block(rest)))
+
+/** Whether `f` is the constructor of a class covered. It can state nothing of what it is given, and whether its
+ * class's invariants hold of what it makes is for who calls it to say, so it is no contract to its callers:
+ * what it does is shown where each of them calls it. */
+is_made_in_place(program: TProgram, f: usize) -> bool = program.symbols[f].constructor && is_covered_method(program, f)
+
+/** A call of such a constructor, whose parameters are `given`. */
+emit_constructed(w: *WhyWriter, e: &TExpr, f: usize, given: Buf[string]) -> Result[WhyYield, Untranslated]
+    val name = w.program.symbols[f].name
+    if reaches_function(w.program, f, f) then return unsupported(w, e.span, s"a call of `$name`, whose constructor comes back to itself")
+    // What fails of its invariants is reported at the call the program wrote, the outermost.
+    val outer = w.made_at
+    w.made_at = Some((w.unit, e.span, written(w, e.span)))
+    val out = emit_body(w, e, f, given)
+    w.made_at = outer
+    out
+
+// --- invariants ---------------------------------------------------------------------------------
+
+/** Whether calling `f` needs the invariants of the object it is given for parameter `i`, which it then
+ * keeps: every one but the object of a private method, which may be part-way through a change. */
+needs_invariants(program: TProgram, f: usize, i: usize) -> bool
+    val s = program.symbols[f]
+    if class_of(program, s.params[i]) is None then return false
+    !(i == 0 && s.owner_class is Some(_) && !s.constructor && !s.public && s.param_names[0] == "self")
+
+/** Adds to `out` every clause of the invariants of the object `r` of type `t`, and of the objects its
+ * fields hold. A class met again inside itself is not followed. */
+private clauses_held(w: *WhyWriter, span: Span, t: &Type, r: string, path: string, within: Buf[usize], deep: bool, out: *Buf[HeldClause]) -> Result[unit, Untranslated]
+    val k = class_of(w.program, t) match
+        Some(k) -> k
+        None -> return Ok(())
+    _ = scalar_at(w, span, t)?
+    val c = w.program.classes[k]
+    if c.ghost_invariant is Some(_) then return unsupported(w, span, s"an object of `${c.name}`, whose invariants have a ghost clause")
+    for g in c.guards
+        for clause in w.program.functions[g].contract.requires do out.push(HeldClause(clause, g, c.name, r, path))
+    if !deep then return Ok(())
+    var inside: Buf[usize] = buf()
+    for x in within do inside.push(x)
+    inside.push(k)
+    for i in 0..<c.fields.len()
+        val ty = field_type(w.program, k, i)
+        val inner = class_of(w.program, ty) match
+            Some(x) -> x
+            None -> continue
+        var met = false
+        for x in inside
+            if x == inner then met = true
+        if !met then clauses_held(w, span, ty, field_term(w, k, i, r), path + "." + c.fields[i].name, inside, true, out)?
+    Ok(())
+
+/** The clauses held of the object `r` of type `t` where it is given to a function or comes back. */
+invariants_of(w: *WhyWriter, span: Span, t: &Type, r: string) -> Result[Buf[HeldClause], Untranslated]
+    var out: Buf[HeldClause] = buf()
+    clauses_held(w, span, t, r, "", buf(), true, &out)?
+    Ok(out)
+
+/** What a clause of an invariant says of its object now. */
+held_said(w: *WhyWriter, h: HeldClause) -> Result[string, Untranslated]
+    val outer = enter_clause(w, h)
+    val out = say(w, h.clause.condition)
+    leave_clause(w, outer)
+    out
+
+// Where a clause is read from, kept while another function's is.
+private struct ReadPlace
+    function: usize
+    unit: usize
+    params: Buf[string]
+    locals: Map[usize, WhyLocal]
+    ranges: Map[usize, &TExpr]
+    ranges_kept: Map[usize, WhyDomain]
+    walks: Map[usize, WhyWalk]
+    making: Option[WhyMaking]
+
+private enter_clause(w: *WhyWriter, h: HeldClause) -> ReadPlace
+    val outer = ReadPlace(w.function, w.unit, w.params, w.locals, w.ranges, w.ranges_kept, w.walks, w.making)
+    w.function = h.function
+    w.unit = h.clause.unit
+    w.params = buf()
+    w.params.push(h.object)
+    w.locals = map()
+    w.ranges = map()
+    w.ranges_kept = map()
+    w.walks = map()
+    w.making = None
+    outer
+
+private leave_clause(w: *WhyWriter, outer: ReadPlace)
+    w.function = outer.function
+    w.unit = outer.unit
+    w.params = outer.params
+    w.locals = outer.locals
+    w.ranges = outer.ranges
+    w.ranges_kept = outer.ranges_kept
+    w.walks = outer.walks
+    w.making = outer.making
+
+/** The check of an object's invariants, after a call or an assignment or where it is made: what each
+ * clause's own operations need, and what it says. */
+emit_check_invariant(w: *WhyWriter, e: &TExpr, receiver: &TExpr, left: string) -> Result[WhyYield, Untranslated]
+    _ = scalar_at(w, receiver.span, receiver.ty)?
+    val r = atom_of(emit(w, receiver)?) match
+        Some(r) -> r
+        None -> return Ok(Gone)
+    var clauses: Buf[HeldClause] = buf()
+    clauses_held(w, e.span, receiver.ty, r, "", buf(), false, &clauses)?
+    val known = known_within(w, e.span)
+    for k in 0..<clauses.len()
+        val h = clauses[k]
+        val outer = enter_clause(w, h)
+        val checking = w.checking
+        w.checking = Some(r)
+        val done = emit(w, h.clause.condition)
+        w.checking = checking
+        leave_clause(w, outer)
+        _ = done?
+        val said = held_said(w, h)?
+        val (place, when) = w.made_at match
+            Some(at) if left == "" -> ((at.0, at.1), s"of the object `${at.2}` makes")
+            _ -> ((w.unit, e.span), if left == "" then s"of the new `${h.class_name}`" else left.trim_end())
+        val unit = w.unit
+        w.unit = place.0
+        hold(w, place.1, s"class invariant ${k + 1}", s"`${h.clause.text}`, an invariant of `${h.class_name}`, holds $when", said, known)
+        w.unit = unit
+    Ok(Atom("()"))
+
+/** What a goal of the `k`th clause held of parameter `i`, or of the result where that is `None`, is
+ * explained by. */
+held_explanation(i: Option[usize], k: usize) -> string = i match
+    Some(p) -> s"invariant ${k + 1} of argument ${p + 1}"
+    None -> s"invariant ${k + 1} of the result"
+
+/** Each object written in the loop `e` keeps its invariants from one pass to the next, where it had them
+ * before the first: lines that say whether it had, and what every pass keeps. That is shown, as all that a
+ * pass keeps is. An object that a method is changing, its own, is left out where a pass assigns a field of
+ * it, since what the method means to keep is then its loop's to say. */
+kept_invariants(w: *WhyWriter, e: &TExpr) -> (Buf[string], Buf[string])
+    var before: Buf[string] = buf()
+    var kept: Buf[string] = buf()
+    var objects_met: Buf[(&Type, string)] = buf()
+    note_given(w, e, e, &objects_met)
+    for o in objects_met
+        if w.params.len() > 0 && o.1 == w.params[0] && assigns_self(w, e) then continue
+        val clauses = invariants_of(w, e.span, o.0, o.1) match
+            Ok(c) -> c
+            Err(_) -> continue
+        var all = ""
+        for h in clauses
+            held_said(w, h) match
+                Ok(said) -> all = all + (if all == "" then "" else " /\\ ") + s"($said)"
+                Err(_) -> ()
+        if !all.contains("!") then continue
+        val outer = w.lines
+        w.lines = buf()
+        val had = decided(w, all)
+        for line in w.lines do before.push(line)
+        w.lines = outer
+        kept.push(s"$had = True -> ($all)")
+    (before, kept)
+
+// Adds to `out` the objects older than the loop `e` that `x`, a part of it, gives to a call or assigns a
+// field of.
+private note_given(w: *WhyWriter, e: &TExpr, x: &TExpr, out: *Buf[(&Type, string)])
+    for y in texpr_children(x) do note_given(w, e, y, out)
+    x.kind match
+        StoreField(object, _, _, _) -> note_roots(w, e, object, out)
+        Call(_, args, _) ->
+            for a in args do note_roots(w, e, a, out)
+        Dispatch(_, _, args, _) ->
+            for a in args do note_roots(w, e, a, out)
+        _ -> ()
+
+private note_roots(w: *WhyWriter, e: &TExpr, x: &TExpr, out: *Buf[(&Type, string)])
+    if class_of(w.program, x.ty) is None then return
+    val roots = objects_of(w, e, x, 0) match
+        Some(r) -> r
+        None -> return
+    for r in roots
+        var seen = false
+        for o in *out
+            if o.1 == r then seen = true
+        if !seen then out.push((x.ty, r))
+
+// Whether `e` assigns a field of the object whose method is being proved.
+private assigns_self(w: *WhyWriter, e: &TExpr) -> bool
+    if w.program.symbols[w.function].owner_class is None then return false
+    if e.kind is StoreField(object, _, _, _) && object.kind is Param(0) then return true
+    for x in texpr_children(e)
+        if assigns_self(w, x) then return true
+    false
+
+// --- pure members -------------------------------------------------------------------------------
+
+/** Whether a call of `f` in a clause is what its body says of the objects as they are there: a pure function
+ * that reads what changes, so that it has no one value, and that never comes back to itself. */
+is_said_in_place(program: TProgram, f: usize) -> bool
+    val s = program.symbols[f]
+    if !s.decl.pure || s.type_params.len() > 0 || s.constructor || s.static_member || s.intrinsic is Some(_) || s.root is Some(_) || s.default_param is Some(_) then return false
+    if is_of_object(program, f) && !is_covered_method(program, f) then return false
+    program.functions[f].body is Some(_) && reads_what_changes(program, f) && !reaches_function(program, f, f)
+
+/** Whether a call of `f` on `first` is made of an invariant being shown of `first`, which its contract
+ * would ask for: what its body does is then shown in its place. */
+shows_in_place(w: *WhyWriter, f: usize, first: string) -> bool =
+    w.checking.unwrap_or("") == first && is_covered_method(w.program, f) && w.program.symbols[f].decl.pure && w.program.functions[f].contract.requires.len() == 0 && w.program.functions[f].body is Some(_) && !reaches_function(w.program, f, f)

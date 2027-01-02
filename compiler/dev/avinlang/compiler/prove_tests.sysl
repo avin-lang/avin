@@ -438,7 +438,7 @@ proofs_of_collections_that_change()
             val good = report_by_two(why3, file, "20")
             if good.status != 0 then panic(good.said)
         // What these do is right, and only the functions that call them are not.
-        val helpers: []const string = ["justPush", "spoil", "spoilDeep", "make", "pick", "first", "shorter", "countedBelow", "countedTwoBelow"]
+        val helpers: []const string = ["justPush", "spoil", "spoilDeep", "make", "pick", "first", "firstSaid", "shorter", "countedBelow", "countedTwoBelow"]
         val bad = report_by_two(why3, "heap_wrong.avin", "2")
         assert_eq(bad.status, 1)
         for line in bad.said.split("\n")
@@ -455,7 +455,51 @@ pure_functions_of_state()
     assert(whyml("val g = 7\npure get() -> int = g\npure top() -> int = get()\n" + twice).contains("top_value"))
     assert(!whyml("val g = Buffer(7)\npure top() -> int = g(0)\n" + twice).contains("top_value"))
     assert_eq(refusal("var g = 0\npure get() -> int = g\nf()\n  ensure get() == 0\n  ()\n", "f"), "a call of `get` in a clause, whose answer depends on what can change, a collection or a value of the module at 4:10")
-    assert_eq(refusal("pure first(b: Buffer[int]) -> int = b(0)\nf(b: Buffer[int])\n  ensure first(b) == 0\n  ()\n", "f"), "a call of `first` in a clause, whose answer depends on what can change, a collection or a value of the module at 3:10")
+    // One that reads only what it is given is what its body says at each place, and has no value of its own.
+    val first = "pure first(b: Buffer[int]) -> int = b(0)\nf(b: Buffer[int])\n  ensure first(b) == 0\n  ()\n"
+    assert_eq(refusal(first, "f"), "supported")
+    assert(!whyml(first).contains("first_value"))
+
+@test("a class that is not all there is to its objects is refused, and so is a field of a type not covered where it is used")
+refusals_of_classes()
+    for c in ["open class C(val n: int)", "abstract class C(val n: int)", "class C[T](val n: T)", "class C(val n: int) derives Eq, Hash", "class C(val n: int)\n  lazy val m = n"]
+        val t = if c.contains("[T]") then "C[int]" else "C"
+        assert(refusal(s"$c\nf(c: $t) -> int = 1\n", "f").starts_with(s"a value of type `$t` at "), c)
+    val named = "class C(val name: string, val n: int)\n"
+    assert_eq(refusal(named + "f(c: C) -> int = c.n\n", "f"), "supported")
+    assert_eq(refusal(named + "f(c: C) -> int = c.name.length\n", "f"), "a value of type `string` at 2:18")
+    assert(refusal("class C(val n: int)\nf(c: Option[C]) -> int = 1\n", "f").starts_with("a value of type `Option[C]`"))
+    // A call inside a constructor may not come back to it.
+    assert(refusal("make(n: int) -> C = C(n)\nclass C(val n: int)\n  val other = if n > 0 then make(n - 1).n else 0\nf()\n  val c = C(1)\n", "f").starts_with("a call of `C`, whose constructor comes back to itself"))
+
+@test("a field that is a `val` is a function of logic, and one that is a `var` a map that a call may write")
+fields_in_logic()
+    val text = whyml("class C(val kept: int, var held: int)\nset(c: C)\n  c.held = 1\nf(c: C)\n  set(c)\n  assert(c.kept == c.kept)\n")
+    assert(text.contains("function field_"))
+    assert(text.contains("_held_1 : ref (Map.map int int)"))
+    assert(!text.contains("_kept_0 : ref"))
+
+@test("whole proofs: objects of classes, seen through every name and field they have")
+proofs_of_classes()
+    with_why3(why3 ->
+        val good = report_by_two(why3, "classes_right.avin", "20")
+        if good.status != 0 then panic(good.said)
+        assert(good.said.contains("transfer: proved, 25 conditions"), good.said)
+        assert(good.said.contains("Account: a constructor, shown at each call that makes an object"), good.said)
+        val bad = report_by_two(why3, "classes_wrong.avin", "2")
+        assert_eq(bad.status, 1)
+        // What these do is right, and only the functions that call them are not.
+        val helpers: []const string = ["spoil", "spoilDeep", "kept", "Account.balance", "Account.check", "Viewer.look", "Top.first", "Passed.bump"]
+        for line in bad.said.split("\n")
+            if !line.contains(": proved") then continue
+            var helps = false
+            for h in helpers
+                if line.starts_with(h + ": ") then helps = true
+            if !helps then panic(s"a wrong program was proved: $line\n${bad.said}")
+        assert(bad.said.contains("kept: proved, 3 conditions, assuming the contract of `anything`, which is not supported"), bad.said)
+        // Each of these is read whole, so that what fails is what is wrong with it.
+        for name in ["perhapsOne", "perhapsSame", "twice", "emptied", "emptiedUnseen", "badTop", "overfill", "throughCallee", "throughField", "madeInLoop", "madeAndHeld", "writtenInLoop", "equalFields", "earlySeen", "earlyTotal", "passedStart", "lost", "Account.spend", "Account.spendOwn", "Account.leaveBroken", "Counter.up"]
+            assert(bad.said.contains("\n" + name + ": not proved, ") || bad.said.starts_with(name + ": not proved, "), name + "\n" + bad.said))
 
 @test("a collection that changes is refused inside another value, and so is each member of it not covered")
 refusals_of_collections()
@@ -540,8 +584,8 @@ ghost_clause_of_a_pure_function()
 calls_not_pure()
     val head = "pure same[T](x: T) -> T = x\nclass Cell(private var n: int)\n  pure def value -> int = n\n"
     assert(refusal(head + "f(n: int) -> int\n  ensure same(n) == n\n  n\n", "f").starts_with("a call of the generic function `same`"))
-    assert(refusal(head + "f(c: Cell) -> int\n  ensure c.value == 1\n  1\n", "f").starts_with("a value of type `Cell`"))
-    // An object that holds something is no different.
+    // A method of a class covered is what its body says; the members of an `object` that holds something are not covered.
+    assert_eq(refusal(head + "f(c: Cell) -> int\n  ensure c.value == 1\n  1\n", "f"), "supported")
     assert(refusal("object Kept\n  var n = 1\n  pure value() -> int = n\nf() -> int\n  ensure result == Kept.value()\n  1\n", "f") != "supported")
 
 @test("whole proofs: pure functions in clauses, by what they are defined to be and what they promise")
