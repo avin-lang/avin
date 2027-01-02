@@ -37,20 +37,21 @@ sysl_link_flags(tc: Toolchain, needs: string, linking: ProgramLinking, before: B
         elif text.starts_with("pkg ")
             modules.push(text["pkg ".bytes.len..])
     var answered: Buf[string] = buf()
+    var search = linker_search(tc)
     for m in modules
         val library = sysl_library(linking, m)
         val question = if library.linked_statically then "--static --libs" else "--libs"
         val words = words_of(ask_pkg_config(tc, library, m, question)?)
         for w in words
             answered.push(w)
-        add_link_flags(&flags, linked_flags(library, words, s"`pkg-config $question $m`", used)?)
+        add_link_flags(&flags, linked_flags(&search, library, words, s"`pkg-config $question $m`", used)?)
     for name in names
         // Every program is linked with the C runtime and `-lm` already.
         if name == "c" || name == "m" || contains_text(answered, "-l" + name) then continue
         var word: Buf[string] = buf()
         word.push("-l" + name)
-        add_link_flags(&flags, linked_flags(sysl_library(linking, name), word, "`@link`", used)?)
-    val both = linked_both_ways(tc, modules, linking, before, flags)
+        add_link_flags(&flags, linked_flags(&search, sysl_library(linking, name), word, "`@link`", used)?)
+    val both = linked_both_ways(tc, &search, modules, linking, before, flags)?
     if both != "" then return Err(both)
     var out: Buf[string] = buf()
     for flag in flags
@@ -76,13 +77,21 @@ private given_directories(flags: Buf[string]) -> Buf[string]
         if f.starts_with("-L") && f.bytes.len > 2usize then dirs.push(f[2..])
     dirs
 
+private with_directories(dirs: Buf[string], more: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+    for d in dirs
+        out.push(d)
+    for d in more
+        out.push(d)
+    out
+
 /** What is wrong with a program that links a library of its Sysl packages from its archive and
  * dynamically at once, or "". `before` are the flags of its packages' C libraries and `flags` those of
  * its Sysl packages' `modules`. The program would run two copies of the library, each with its own
  * state: an error one copy records, the other does not see, and an object one makes is handed to the
  * other. A module linked dynamically counts with the libraries it is itself linked with, which are
  * loaded beside it. The system's own libraries are no part of this. */
-private linked_both_ways(tc: Toolchain, modules: Buf[string], linking: ProgramLinking, before: Buf[string], flags: Buf[string]) -> string
+private linked_both_ways(tc: Toolchain, search: *LinkerSearch, modules: Buf[string], linking: ProgramLinking, before: Buf[string], flags: Buf[string]) -> Result[string, string]
     var archives: Buf[string] = buf()
     for f in before
         archives.push(f)
@@ -91,7 +100,8 @@ private linked_both_ways(tc: Toolchain, modules: Buf[string], linking: ProgramLi
     var any = false
     for f in archives
         if f.ends_with(".a") then any = true
-    if !any then return ""
+    if !any then return Ok("")
+    val standard = library_directories(search)?
     for m in modules
         val library = sysl_library(linking, m)
         if library.linked_statically then continue
@@ -100,17 +110,17 @@ private linked_both_ways(tc: Toolchain, modules: Buf[string], linking: ProgramLi
             // What it is itself linked with is not known here; it is linked all the same.
             Err(_) -> ask_pkg_config(tc, library, m, "--libs").unwrap_or("")
         val words = words_of(answer)
-        val dirs = given_directories(words)
+        val dirs = with_directories(given_directories(words), standard)
         for w in words
             if !w.starts_with("-l") || w.bytes.len <= 2usize || shared_library_in(dirs, w[2..]) is None then continue
             if archive_named(archives, w[2..]) is Some(a)
-                return both_ways(w[2..], a, s"with `$m`, which the program's Sysl packages need", s"name `$m` in `c-linking`'s `static` too, or link the library whose archive that is dynamically")
-    val dirs = given_directories(before)
+                return Ok(both_ways(w[2..], a, s"with `$m`, which the program's Sysl packages need", s"name `$m` in `c-linking`'s `static` too, or link the library whose archive that is dynamically"))
+    val dirs = with_directories(given_directories(before), standard)
     for f in before
         if !f.starts_with("-l") || f.bytes.len <= 2usize || shared_library_in(dirs, f[2..]) is None then continue
         if archive_named(flags, f[2..]) is Some(a)
-            return both_ways(f[2..], a, "with a C library of its packages", "name that C library in `c-linking`'s `static` too, or link the Sysl packages' dynamically")
-    ""
+            return Ok(both_ways(f[2..], a, "with a C library of its packages", "name that C library in `c-linking`'s `static` too, or link the Sysl packages' dynamically"))
+    Ok("")
 
 private both_ways(name: string, archive: string, whose: string, instead: string) -> string = s"error: the program links `lib$name` twice, from its archive `$archive` and dynamically $whose, and would run two copies of it that share nothing: $instead\n"
 
