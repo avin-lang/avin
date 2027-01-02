@@ -855,6 +855,30 @@ A `while true` loop that no `break` leaves never finishes, so its type is `Nothi
 takes an `else` by the same rules: it runs when the source is used up without a `break`
 ([for](/spec/collections/#for-comprehensions)).
 
+### An `else` that always runs is warned of
+
+An `else` on a `for`, a `while` or a `do … while` says what to do when no `break` was met, so on a loop
+that no `break` leaves it **is warned of**: it always runs when the loop ends, and reads as if it might
+not. A `break` of a loop inside is that loop's own and does not count, and a `return` or a `?` leaves
+the function rather than the loop. What the `else` does goes after the loop.
+
+Most often the `else` was meant for an `if`. An `else` belongs to the nearest `if` or loop before it
+that can take it, so after a loop that is the one-line branch of an `if` it is the loop's:
+
+```avin
+if verbose then for x in xs do println(x)
+else println("quiet")    // the `for`'s: runs after the last x, and never where `verbose` is false
+
+if verbose
+  for x in xs do println(x)
+else println("quiet")    // the `if`'s
+```
+
+The warning says so there, and how to write it: the loop on an indented line of its own. On a
+`while true` that no `break` leaves, the warning is that the `else` never runs. There is no warning
+where the loop's test binds names when it fails, as `while rest is not head :: _` does, since they
+are in scope [in the `else`](#names-that-bind).
+
 ## loop
 
 ```avin

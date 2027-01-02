@@ -1,0 +1,113 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+private loop_else_report(text: string) -> string
+    val report = check_for(repository_toolchain(), single_file(source_of("test.avin", text)), true, buf(), "")
+    if !report.clean() then panic(report.render())
+    unwrapped(report.warnings)
+
+// The message of each warning the program `text` gives; it must check.
+private loop_else_warnings(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for line in loop_else_report(text).split("\n")
+        if line.starts_with("warning: ") then out.push(line["warning: ".len..])
+    out
+
+// The warnings of `body`, the statements of `main` with a `bool`, an `int` and a vector in scope.
+private looping(body: string) -> Buf[string] = loop_else_warnings("main()\n  val c = true\n  var n = 3\n  val xs = [1, 2]\n" + body)
+
+private const AlwaysRuns: string = "no `break` leaves this loop, so its `else` always runs when the loop ends"
+private const AfterLoop: string = AlwaysRuns + "; write what it does after the loop, or leave the loop with `break` where it should not run"
+private const OwnLine: string = AlwaysRuns + "; the `else` is the loop's, not the `if`'s: to give it to the `if`, write the loop on an indented line of its own"
+private const NeverRuns: string = "the test of this loop is always `true`, so its `else` never runs"
+
+private assert_warned(body: string, message: string)
+    val w = looping(body)
+    assert_eq(w.len(), 1usize, body)
+    assert_eq(w[0], message, body)
+
+private assert_silent(body: string) = assert_eq(looping(body).len(), 0usize, body)
+
+@test("the `else` after a loop that is the one-line branch of an `if` is the loop's, and the warning says how to give it to the `if`")
+loop_else_of_a_branch()
+    assert_warned("  if c then for x in xs do println(x)\n  else println(0)\n", OwnLine)
+    assert_warned("  if c then while n > 0 do n -= 1\n  else println(0)\n", OwnLine)
+    assert_warned("  if c then do n -= 1 while n > 0\n  else println(0)\n", OwnLine)
+    assert_warned("  if c then for x in xs do println(x) else println(0)\n", OwnLine)
+    // The body of the loop on lines of its own.
+    assert_warned("  if c then for x in xs\n    println(x)\n  else println(0)\n", OwnLine)
+    // A loop the branch ends with: in a loop, and in another `if`.
+    assert_warned("  if c then for x in xs do for y in xs do println(x + y)\n  else println(0)\n", OwnLine)
+    assert_warned("  if c then if n > 1 then for x in xs do println(x)\n  else println(0)\n", OwnLine)
+    // The last branch of an `if` with an `elif`.
+    assert_warned("  if c then println(1)\n  elif n > 1 then for x in xs do println(x)\n  else println(0)\n", OwnLine)
+    // The `if` has the second `else`.
+    assert_warned("  if c then for x in xs do println(x)\n  else println(0)\n  else println(1)\n", AfterLoop)
+
+@test("the same lines with the loop on an indented line give the `else` to the `if`, and are silent")
+loop_else_given_to_the_if()
+    assert_silent("  if c\n    for x in xs do println(x)\n  else println(0)\n")
+    assert_silent("  if c\n    while n > 0 do n -= 1\n  else println(0)\n")
+    // An `else` at the loop's own column there is the loop's, and nothing suggests the `if`.
+    assert_warned("  if c\n    for x in xs do println(x)\n    else println(0)\n", AfterLoop)
+
+@test("the `else` of a loop no `break` leaves is warned of, over every kind of source, as a statement and as a value")
+loop_else_always_runs()
+    for head in ["for x in xs", "for x in 0..<n", "for x in 0..n", "for x in [1, 2].toArray()", "for x in Set(1, 2)", "for x in xs if x > 1, y = x", "while n > 0"]
+        assert_warned(s"  $head\n    n -= 1\n  else println(0)\n", AfterLoop)
+        assert_warned(s"  val v = $head\n    n -= 1\n  else 7\n  println(v)\n", AfterLoop)
+    assert_warned("  do\n    n -= 1\n  while n > 0\n  else println(0)\n", AfterLoop)
+    // `continue` stays in the loop, and `return` leaves the function.
+    assert_warned("  for x in xs\n    if x == 1 then continue\n    println(x)\n  else println(0)\n", AfterLoop)
+    assert_warned("  for x in xs\n    if x == 1 then return\n  else println(0)\n", AfterLoop)
+
+@test("a `break` of a loop inside, or of one in a lambda or a local function, does not leave the loop")
+loop_else_breaks_elsewhere()
+    assert_warned("  for x in xs\n    for y in xs do if y > x then break\n  else println(0)\n", AfterLoop)
+    assert_warned("  for x in xs\n    loop\n      n -= 1\n      if n < 0 then break\n  else println(0)\n", AfterLoop)
+    assert_warned("  for x in xs\n    val f = () ->\n      for y in xs do if y > 1 then break\n    f()\n  else println(0)\n", AfterLoop)
+    assert_warned("  for x in xs\n    f()\n      for y in xs do if y > 1 then break\n    f()\n  else println(0)\n", AfterLoop)
+    // The inner loop has the `break` and the outer one has not: one warning, for the outer.
+    assert_warned("  for x in xs\n    for y in xs\n      if y > x then break\n    else println(1)\n  else println(0)\n", AfterLoop)
+
+@test("a loop that a `break` leaves is silent: plain, with a value, deep in the body, in an inner loop's `else` or test, never met")
+loop_else_with_a_break()
+    assert_silent("  for x in xs\n    if x > 1 then break\n  else println(0)\n")
+    assert_silent("  val v = for x in xs\n    if x > 1 then break x\n  else 0\n  println(v)\n")
+    assert_silent("  while n > 0\n    n -= 1\n    n match\n      1 -> break\n      _ -> println(n)\n  else println(0)\n")
+    assert_silent("  do\n    n -= 1\n    if n == 1 then break\n  while n > 0\n  else println(0)\n")
+    assert_silent("  for x in xs\n    for y in xs\n      if y > x then break\n    else break\n  else println(0)\n")
+    assert_silent("  for x in xs do if false then break\n  else println(0)\n")
+    assert_silent("  if c then for x in xs do if x > 1 then break\n  else println(0)\n")
+    assert_silent("  for x in xs do println(x)\n")
+
+@test("a loop whose test binds names where it fails is silent, since its `else` is where they are seen")
+loop_else_sees_names()
+    assert_silent("  var rest = [1, 2].toList\n  while rest is not n2 :: _ or n2 == 2 do rest = rest match\n    _ :: more -> more\n    [] -> []\n  else println(n2)\n")
+    assert_warned("  var rest = [1, 2].toList\n  while rest is _ :: more do rest = more\n  else println(0)\n", AfterLoop)
+
+@test("the `else` of a `while true` never runs: warned of with no `break`, silent where a `break`'s value needs it")
+loop_else_never_runs()
+    assert_eq(loop_else_warnings("f(n: int) -> int\n  var k = n\n  while true\n    k += 1\n    if k > 9 then return k\n  else println(0)\n\nmain() = println(f(1))\n")[0], NeverRuns)
+    assert_silent("  val v = while true do break 1 else 0\n  println(v)\n")
+
+@test("one warning for each loop: in a generic function of several types, a lambda argument of an overloaded function, a method; none for a program with errors")
+loop_else_once()
+    assert_eq(loop_else_warnings("each[T](xs: Vector[T])\n  for x in xs do println(s\"${xs.length}\")\n  else println(0)\n\nmain()\n  each([1])\n  each([\"a\"])\n  each([1.5])\n").len(), 1usize)
+    assert_eq(loop_else_warnings("run(f: int -> int) = println(f(1))\nrun(f: string -> int) = println(f(\"a\"))\n\nmain()\n  run((n: int) ->\n    for x in [1, 2] do println(x)\n    else println(0)\n    n)\n  [1].foreach(n ->\n    for x in [1, 2] do println(x + n)\n    else println(0))\n").len(), 2usize)
+    assert_eq(loop_else_warnings("trait T\n  go()\n    for x in [1, 2] do println(x)\n    else println(0)\n\nclass A(): T\nclass B(): T\n\nmain()\n  A().go()\n  B().go()\n").len(), 1usize)
+    val broken = check_for(repository_toolchain(), single_file(source_of("test.avin", "main()\n  for x in [1, 2] do println(y)\n  else println(0)\n")), true, buf(), "")
+    assert(!broken.clean())
+    assert(!broken.render().contains("always runs"), broken.render())
+
+@test("the warning is at the word `else`, or at what it runs where a comment stands between them")
+loop_else_place()
+    val one = loop_else_report("main()\n  if 2 > 1 then for x in [1, 2] do println(x)\n  else println(0)\n")
+    assert(one.contains(" --> test.avin:3:3\n  |\n3 |   else println(0)\n  |   ^^^^\n"), one)
+    val block = loop_else_report("main()\n  for x in [1, 2] do println(x)\n  else\n    println(0)\n")
+    assert(block.contains(" --> test.avin:3:3\n"), block)
+    val noted = loop_else_report("main()\n  for x in [1, 2] do println(x)\n  else // nothing else\n    println(0)\n")
+    assert(noted.contains(" --> test.avin:4:5\n"), noted)
