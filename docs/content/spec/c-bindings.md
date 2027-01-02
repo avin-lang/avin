@@ -357,7 +357,7 @@ c-linking {
 
   On Linux OpenSSL's archives bring zlib's too, so a program that also uses `avin.compress`, or
   `avin.net.http`, which decodes `gzip`, names `zlib` beside them. On macOS that name changes nothing,
-  so one manifest serves both.
+  so one manifest serves both; so does `default = "static"`, which names nothing.
 
   ```text
   error: the program links `libssl` twice, from its archive `/opt/homebrew/opt/openssl@4/lib/libssl.a` and dynamically with `libssl`, which the program's Sysl packages need, and would run two copies of it that share nothing: name `libssl` in `c-linking`'s `static` too, or link the library whose archive that is dynamically
