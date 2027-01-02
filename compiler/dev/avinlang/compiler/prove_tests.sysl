@@ -143,8 +143,8 @@ member_refusals()
     assert(refusal("f(xs: Vector[int]) -> Vector[int] = xs.sorted\n", "f").contains("sorted"))
     assert(refusal("f(xs: Vector[int]) -> Vector[int] = xs.reverse\n", "f").contains("reverse"))
     assert(refusal("f(o: Option[int]) -> int = o.fold(0, x -> x)\n", "f").contains("fold"))
-    assert_eq(refusal("f(xs: Vector[int]) -> bool = xs.forall(g)\ng(n: int) -> bool = n > 0\n", "f"), "a function value that is not written in place at 1:40")
-    assert_eq(refusal("f(xs: Vector[int]) -> int\n  ensure xs.forall(x -> g(x))\n  1\ng(n: int) -> bool = n > 0\n", "f"), "a call of `g` in a clause at 2:25")
+    assert_eq(refusal("f(xs: Vector[int]) -> bool = xs.forall(g)\ng(n: int) -> bool = n > 0\n", "f"), "a function value that is neither written in place nor the name of a pure function at 1:40")
+    assert_eq(refusal("f(xs: Vector[int]) -> int\n  ensure xs.forall(x -> g(x))\n  1\ng(n: int) -> bool = n > 0\n", "f"), "a call of `g` in a clause, which is not declared `pure` at 2:25")
     // A function written in place may change a variable: its value is then no formula.
     assert(refusal("f(xs: Vector[int]) -> bool\n  var n = 0\n  xs.forall(x -> n++ < x)\n", "f").starts_with("an assignment inside a clause, a quantifier or a function written in place at 3:"))
     // A range kept in a name is made of what its bounds were then.
@@ -400,7 +400,10 @@ private line_of(report: string, f: string) -> string
     panic(s"no line for $f in\n$report")
 
 /** Every function of `right` must be proved, and none of `wrong`. */
-private pairs(why3: string, right: string, wrong: string)
+private pairs(why3: string, right: string, wrong: string) = pairs_but(why3, right, wrong, [])
+
+/** `pairs`, where the functions `helpers` of `wrong` are right and only called by what is not. */
+private pairs_but(why3: string, right: string, wrong: string, helpers: []const string)
     val good = report_on(why3, right, "20")
     for line in good.said.split("\n")
         if line.contains("not proved:") || line.contains(": not ") then panic(good.said)
@@ -408,7 +411,11 @@ private pairs(why3: string, right: string, wrong: string)
     val bad = report_on(why3, wrong, "2")
     assert_eq(bad.status, 1)
     for line in bad.said.split("\n")
-        if line.contains(": proved") then panic(s"a wrong program was proved: $line\n${bad.said}")
+        if !line.contains(": proved") then continue
+        var helps = false
+        for h in helpers
+            if line.starts_with(h + ": ") then helps = true
+        if !helps then panic(s"a wrong program was proved: $line\n${bad.said}")
 
 @test("whole proofs: every construct is proved where it is right and refused where it is nearly right")
 proofs_of_each_construct()
@@ -442,6 +449,64 @@ proofs_of_variants()
         assert(!run.said.contains("termination"), run.said)
         for name in ["loops", "for"]
             assert(!report_on(why3, read_text(s"tests/prove/${name}_right.avin").unwrap(), "20").said.contains("termination"), name))
+
+private pieces(text: string, by: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    for p in text.split(by)
+        out.push(p)
+    out
+
+@test("a pure function is a definition of logic, and around a recursion is told only from values at a smaller variant")
+text_of_pure_functions()
+    val one = whyml("pure twice(n: int) -> int = n * 2\nf(n: int) -> int\n  require twice(n) > 0\n  n\n")
+    assert(one.contains("function twice_value (n_1: int) : int = (n_1 * 2)"), one)
+    assert(one.contains("ensures { (Int32.to_int result) = (twice_value (Int32.to_int n_1)) }"), one)
+    val down = whyml("pure down(n: int) -> int\n  require n >= 0\n  variant n\n  if n == 0 then 0 else down(n - 1)\nf()\n  ensure down(3) == 0\n  ()\n")
+    assert(down.contains("  function down_value (n_1: int) : int\n  axiom down_value_definition : "), down)
+    assert(down.contains("then (down_value t3) else unknown)") || down.contains("then (down_value call_argument_3) else unknown)"), down)
+    // A body that is no term leaves the value to the contract.
+    val loops = whyml("pure f(n: int) -> int\n  ensure result > 3\n  var k = 4\n  k\ng()\n  ensure f(1) > 0\n  ()\n")
+    assert(loops.contains("  function f_value (n_1: int) : int\n  axiom f_value_contract : "), loops)
+    // What a proof is told of pure functions no other proof sees.
+    val two = whyml("pure f(n: int) -> int\n  ensure result == n\n  n\ng()\n  ensure f(1) == 1\n  ()\nh(n: int) -> int = n\n")
+    val shared = pieces(two, "\nmodule Module_program_")[0]
+    assert(shared.contains("let h_proof") && !shared.contains("f_value"), two)
+
+@test("the proof of a function uses the contracts of those that come back to it only at a smaller variant")
+promises_below()
+    val own = whyml("pure f(n: int) -> bool\n  require n >= 0\n  ensure n > 0 implies f(n - 1)\n  variant n\n  true\nuse()\n  ensure f(2)\n  ()\n")
+    val proof = pieces(own, "let f_proof")[1]
+    assert(proof.contains("assume { forall "), own)
+    val before = pieces(own, "let f_proof")[0]
+    assert(!before.contains("axiom f_value_contract"), own)
+    // One that does not come back is given them whole.
+    assert(proof.contains("axiom f_value_contract"), own)
+
+@test("a call in a clause that logic has no value of is named with why")
+calls_not_pure()
+    val head = "pure same[T](x: T) -> T = x\nclass Cell(private var n: int)\n  pure def value -> int = n\n"
+    assert(refusal(head + "f(n: int) -> int\n  ensure same(n) == n\n  n\n", "f").starts_with("a call of the generic function `same` in a clause"))
+    assert(refusal(head + "f(c: Cell) -> int\n  ensure c.value == 1\n  1\n", "f").starts_with("a value of type `Cell`"))
+    // An object that holds something is no different.
+    assert(refusal("object Kept\n  var n = 1\n  pure value() -> int = n\nf() -> int\n  ensure result == Kept.value()\n  1\n", "f") != "supported")
+
+@test("whole proofs: pure functions in clauses, by what they are defined to be and what they promise")
+proofs_of_pure_functions()
+    with_why3(why3 -> pairs_but(why3, read_text("tests/prove/pure_right.avin").unwrap(), read_text("tests/prove/pure_wrong.avin").unwrap(), ["needsPositive", "larger", "Path.head", "Sums", "Sums.twice"]))
+
+@test("whole proofs: pure functions over vectors, in the invariants of loops and as arguments")
+proofs_of_pure_functions_over_vectors()
+    with_why3(why3 -> pairs_but(why3, read_text("tests/prove/pure_vectors_right.avin").unwrap(), read_text("tests/prove/pure_vectors_wrong.avin").unwrap(), ["needsPositive", "tally", "small"]))
+
+@test("whole proofs: what rests on a pure function not proved says so, and one that contradicts itself proves nothing")
+proofs_resting_on_pure_functions()
+    with_why3(why3 ->
+        val run = report_on(why3, "pure lies(n: int) -> int\n  ensure result == n + 1\n  n\nuseLies()\n  ensure false\n  assert(lies(1) == 2)\npure forever(n: int) -> int\n  require n >= 0\n  variant n\n  forever(n) +% 1\nuseForever()\n  ensure false\n  assert(forever(3) == forever(3))\npure big(n: int) -> int = n + 1\nuseBig()\n  ensure big(2147483647) == 1\n  ()\npure two(n: int) -> int\n  ensure result == 3\n  var k = 2\n  k\nuseTwo()\n  ensure two(1) == 3\n  ()\nbeside(n: int) -> int\n  ensure result == 1\n  n\n", "2")
+        for f in ["useLies", "useForever", "useBig", "beside"]
+            assert(line_of(run.said, f).starts_with(f + ": not proved"), run.said)
+        assert(line_of(run.said, "useLies").ends_with("cannot all hold, so nothing was shown of it, assuming the contract of `lies`, which is not proved"), run.said)
+        assert(line_of(run.said, "useTwo").ends_with(", assuming the contract of `two`, which is not proved"), run.said)
+        assert_eq(run.status, 1))
 
 @test("whole proofs: a loop with no variant is proved for what it answers, and the report says where termination is not shown")
 proofs_without_variants()

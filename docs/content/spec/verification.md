@@ -756,6 +756,51 @@ main()
 half: proved, 7 conditions
 ```
 
+**A pure function** of the program may be called in a clause, and there is its value: the one a call
+in running code answers. A proof uses its definition, where its body can be said as a value (operators,
+`if`, `match`, clauses, `val`s, the members below, quantifiers and calls of pure functions, itself
+included), and its contract always. One whose body loops, assigns a variable or returns early is known by its
+contract alone.
+
+```avin run
+// The sum of the integers from 1 to `n`.
+pure sumTo(n: int) -> long
+  require 0 <= n <= 1000
+  ensure 0 <= result <= 1000 * long(n)
+  variant n
+  if n == 0 then 0 else sumTo(n - 1) + long(n)
+
+total(n: int) -> long
+  require 0 <= n <= 1000
+  ensure result == sumTo(n)
+  var sum: long = 0
+  for i in 1..n
+    invariant sum == sumTo(i - 1)
+    sum += long(i)
+  sum
+
+main()
+  println(total(100))
+```
+
+```text output
+5050
+```
+
+- **A call in a clause is checked as one in running code is**: its `require` clauses must be shown to hold
+  there, and that the function does not trap is a condition of its own proof.
+- **The value is the mathematical one**, with no width, so it is the machine's wherever no operation
+  overflows, which the function's own proof shows.
+- **A recursion is known only as far as its variant goes down.** The value at some arguments is told from
+  the values at a smaller variant, and from no others, so a function that never ends has a value of which
+  nothing is known, rather than one that contradicts itself.
+- **A function's own contract** may be used in its proof at a smaller variant only, and so may that of each
+  function that comes back to it, by its body or by its clauses.
+
+A method of a data type, and of an `object` that holds no values and extends nothing, is called in a clause
+as a function is. A clause may not call a function not declared `pure`, a generic one, or a method of any
+other class, whose fields a proof does not know.
+
 **A loop** is known by its invariants. At the head of a pass nothing is known of the variables the loop
 writes but that each holds a value of its type, and what the invariants say of them; of every other
 name all that was known before the loop still is. So an invariant must say what the passes keep true of
@@ -818,8 +863,8 @@ may hold itself directly, as a chain does, but not inside a `Vector` or another 
 | a range written in place | `forall`, `exists`, `by` |
 
 The function given to `forall`, `exists`, `map` or `filter` is written in place, and its body is a
-contract expression. A call of another function of the program in a clause is not covered, nor is a range
-or a function kept in a name.
+contract expression, or it is a pure function named, as in `xs.forall(isSmall)`. A range or a function kept
+in a name is not covered.
 
 ```avin run
 // The first of `xs` above `limit`, and how many there are.
@@ -852,7 +897,13 @@ total: not supported: a value of type `Buffer[int]`, at sum.avin:3:9
 The contract of a function that is not supported or not proved may still be used by its callers, as
 an assumption that their lines show: `assuming the contract of `total`, which is not supported`. A line
 also names the contracts that the functions it calls rest on in their turn: `assuming the contract of
-`total`, which a function it calls rests on and which is not supported`.
+`total`, which a function it calls rests on and which is not supported`. A pure function that a clause calls
+is named in the same way. Where the contracts of pure functions not proved contradict what they are defined to
+be, nothing is shown of the function that uses them:
+
+```text
+use: not proved: its `require` clauses and the contracts of the pure functions its clauses call cannot all hold, so nothing was shown of it, assuming the contract of `lies`, which is not proved
+```
 
 ### Finding Why3
 
@@ -911,9 +962,10 @@ current, shows it cannot fail.
 
 ## The translation to WhyML
 
-`avin prove` gives Why3 one WhyML module per Avin module, built from the checked program, so what a
-prover sees is what the compiler compiles: overloads resolved, defaults filled, operators as the
-methods they call.
+`avin prove` gives Why3 one WhyML module per Avin module, and one more for each function whose clauses or calls
+name a pure function, so that what is assumed of it is known to no other proof. They are built from the
+checked program, so what a prover sees is what the compiler compiles: overloads resolved, defaults
+filled, operators as the methods they call.
 
 | Avin | WhyML |
 |---|---|
@@ -927,7 +979,7 @@ methods they call.
 | a distinct type | a new abstract type with its conversion to and from the base |
 | `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets; an integer inside one, or inside a data type, is an `int` known to lie within its type |
 | a class, `Array`, `Buffer`, a mutable collection | a reference into a heap: one map per field from references to values, so two names may be one object and a write through one is seen through the other |
-| a pure function | a `function` or `predicate` with its definition, or with its contract where its body is not seen |
+| a pure function | a `function` or `predicate` over mathematical integers with its definition, or with its contract where its body is not seen; a recursion is an axiom in which a call stands only where the variant is smaller |
 | another function | a `let` function with its contract; with its frame as `writes` on the heap maps it may change |
 | `require`, `ensure`, `variant`, loop clauses | `requires`, `ensures`, `variant`, `invariant` |
 | `old(e)` | `old e` |
@@ -954,6 +1006,9 @@ A proof rests on what it is not asked to prove, and Avin keeps that list short a
   this specification is. Most members are defined over sequences. `distinct`, `filter` and `sum` are
   given by their properties, each of which is proved of a function defined as the library defines it, so the
   theory cannot contradict itself. A module that uses no vector is not given it.
+- **A pure function's definition** rests on nothing: Why3 checks one that does not come back to itself, and one
+  that does is told only from values at a smaller variant, which no program can make contradictory. **Its
+  contract** rests on its own proof, and every function using it says so where there is none.
 - **A vector has at most 2147483647 elements**, since its `length` is an `int`. An operation that would
   make a longer one does not answer, as one does not where memory is used up, and a proof shows neither.
 

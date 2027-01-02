@@ -23284,6 +23284,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   "termination not proved" follows the calls.** A function that calls one whose loop or recursion has no
   variant has the note too, naming it. WHY: it returns only if that one does. ALTERNATIVES: the note on
   the one function, which lets a caller's line read as a whole proof.
+- Proposed 2027-01-01 (branch `prove-pure`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **in a proof the value of a pure function is a total function of mathematical integers, which is the
+  machine's answer wherever the call returns.** That it overflows nowhere and meets its preconditions is
+  shown in its own proof and at each call, not asked of the definition. WHY: a definition with no
+  condition on it contradicts nothing and is what provers unfold best. ALTERNATIVES: a definition that
+  holds only within the preconditions, to be shown again at every step of a recursion.
+- Proposed 2027-01-01 (branch `prove-pure`; same section): **a recursive definition tells a value only
+  from values at a smaller variant, a condition written in the definition itself.** WHY: it cannot
+  contradict itself whether or not the variant is proved, so no order of proofs is needed. ALTERNATIVES:
+  the plain equation, withheld until the function is proved, which makes the runs wait for one another; a
+  recursive function of Why3's own, which cannot hold a quantifier in its body.
+- Proposed 2027-01-01 (branch `prove-pure`; same section): **the contract of a pure function is a fact
+  about every value of it, except in the proof of a function it comes back to, where it is known only at a
+  smaller variant.** WHY: it is an induction over the variant, and the calls of the clauses count as
+  coming back as much as those of the body. ALTERNATIVES: none known around a cycle, which leaves a
+  property that needs the induction unproved.
+- Proposed 2027-01-01 (branch `prove-pure`; same section): **a function that rests on pure functions is
+  proved in a WhyML module of its own.** WHY: a contract that is false then harms only the proofs that say
+  they assume it. ALTERNATIVES: one module for all, where it could prove a function that never named it.
 - Proposed 2027-01-01 (branch `pure`; [verification](/spec/verification/#pure-functions)): **what a
   function writes is worked out from its body, and a pure function may write only objects it made
   itself.** An object whose maker is in doubt is not the function's own, and what is read out of a

@@ -217,10 +217,27 @@ scalar_of(program: TProgram, t: &Type) -> Option[Scalar] = *solved(program, t) m
     Nothing -> Some(Never)
     // A value of a ranged type is kept as its root's, and its interval is a fact of it.
     Opaque(id, _, _, repr) -> if ranged_only(program, id) then scalar_of(program, repr) else None
+    Class(k, _, _) if holds_nothing(program, k) -> Some(Nil)
     Tuple(_) | Data(_, _, _) | Class(_, _, _) -> logic_type(program, t, buf()) match
         Some(l) -> Some(Held(l.text))
         None -> None
     _ -> None
+
+/** Whether class `k` is an `object` with no state and nothing above it, of which there is nothing to know:
+ * its one value is kept as the value of `unit` is. */
+holds_nothing(program: TProgram, k: usize) -> bool
+    val c = program.classes[k]
+    c.decl.object && c.fields.len() == 0 && c.state.len() == 0 && c.superclass is None && c.traits.len() == 0 && c.functions.len() == 0 && c.decl.invariants.len() == 0
+
+/** Whether `t` is the type of such an object. */
+is_bare_object(program: TProgram, t: &Type) -> bool = *solved(program, t) match
+    Class(k, _, _) -> holds_nothing(program, k)
+    _ -> false
+
+/** Whether `f` is a method of a class whose objects hold something. */
+is_of_object(program: TProgram, f: usize) -> bool = program.symbols[f].owner_class match
+    Some(k) -> !holds_nothing(program, k)
+    None -> false
 
 /** Whether the alias `id` is a ranged type, whose own rule is an interval and nothing else. */
 ranged_only(program: TProgram, id: usize) -> bool =
@@ -252,6 +269,7 @@ facts_of(program: TProgram, t: &Type, term: string) -> string = *solved(program,
             val i = program.narrow_rules[id].interval.unwrap()
             s"${integer(i.low.to_string())} <= ${math(bits, term)} <= ${integer(i.high.to_string())}"
         _ -> ""
+    Class(k, _, _) if holds_nothing(program, k) -> ""
     Tuple(_) | Data(_, _, _) | Class(_, _, _) -> known_of_value(program, t, term, 0)
     _ -> ""
 
@@ -336,6 +354,7 @@ known_of(w: *WhyWriter, c: ContractCall) -> string
 /** Translates `e`, writing its steps. Where `e` yields unit, whatever its last step yielded is dropped. */
 emit(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
     val kind = scalar_of(w.program, e.ty)
+    if is_bare_object(w.program, e.ty) then return Ok(Atom("()"))
     val out = emit_kind(w, e)?
     kind match
         // Every construct covered refuses a part it cannot hold; this is the last word on the whole.
@@ -1039,7 +1058,7 @@ private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_ar
         return Ok(Atom(named(w, s"if Int$bits.(<) $v ${constant("0", bits)} then ($at Int$bits.(-_) $v) else $v")))
     if symbol.default_param is Some(_) then return emit_default(w, e, f, args)
     if symbol.root is Some(_) then return unsupported(w, e.span, if symbol.lambda then "a call of a function value" else s"a call of the local function `${symbol.name}`")
-    if type_args.len() > 0 || symbol.static_member || symbol.constructor || symbol.owner_class is Some(_) || symbol.intrinsic is Some(_)
+    if type_args.len() > 0 || symbol.static_member || symbol.constructor || is_of_object(w.program, f) || symbol.intrinsic is Some(_)
         return unsupported(w, e.span, s"a call of `${symbol.name}`")
     var given = ""
     for a in args
@@ -1124,6 +1143,7 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
         Return(_) | Store(_, _, _) | Step(_, _, _, _) | MultiStore(_, _) -> return unsupported(w, e.span, construct_name(w, e.kind, e.ty))
         _ -> ()
     val kind = scalar_at(w, e.span, e.ty)?
+    if is_bare_object(w.program, e.ty) then return Ok("()")
     e.kind match
         IntConst(digits) -> Ok(integer(digits))
         IntLimit(greatest) ->
