@@ -1223,8 +1223,8 @@ nothing on this page changes when a program starts being proved:
 - a `require` is what each call must establish, and what the function's body may assume;
 - an `ensure` is what the body must establish on every way out, and what a caller may assume after
   the call;
-- an invariant is what each constructor and each boundary call must re-establish, and what every
-  method may assume on entry;
+- an invariant is what each constructor and each boundary call must re-establish, and what each call must
+  establish of the objects it gives, which the function may then assume of them;
 - a `within` or `where` is what each entry into the type must establish (a binding, an argument, a
   return, a field, a conversion, a binding's result) and what every reader of the type may assume,
   so a proof sees that `p * 2` of a `Percent` below 50 can be stored back in a `Percent`;
