@@ -303,7 +303,7 @@ dependencies {
   with zstd, whose archive is a package of its own:
 
   ```text
-  error: the C library `libssl` of the program's Sysl packages is linked statically (`c-linking`'s `static`), but `-lzstd`, which `pkg-config --static --libs libssl` names, has no static archive: no `libzstd.a` is in the directories the linker searches (`/usr/lib/gcc/aarch64-linux-gnu/14`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`); install the package that holds it, on Debian and Ubuntu with `sudo apt install libzstd-dev`
+  error: the C library `libssl` of the program's Sysl packages is linked statically (`c-linking`'s `static = ["libssl"]`), but `-lzstd`, which `pkg-config --static --libs libssl` names, has no static archive: no `libzstd.a` in the directories the linker searches (`/usr/lib/gcc/aarch64-linux-gnu/14`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/lib`, `/usr/lib`, `/usr/local/lib`); install the package that holds it, on Debian and Ubuntu with `sudo apt install libzstd-dev`
   ```
 - **A file named by its path is linked as named**, an archive always statically. A shared library
   (`.dylib`, `.tbd`, `.so`, or versioned as in `.so.3`) of a library linked statically is replaced by

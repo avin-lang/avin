@@ -23029,9 +23029,12 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (4) **Nothing found on Linux is an error naming Debian's package**, by the rule `lib<name>-dev` and a short list of
   the names it does not fit. WHY: the archive most often missing is one the program never named, zstd's beside
   OpenSSL's. ALTERNATIVE: leave it to the linker, which names neither what asked nor what to install.
+  All that one library lacks are in one error.
   (5) **A library both from its archive and dynamically is looked for in those directories too**, so on Linux a program
   linking OpenSSL statically and `avin.compress` names `zlib` in `static` as well. WHY: it would otherwise still load
   the shared one. ALTERNATIVE: drop the shared one silently, which overrules what the program said of it.
+  (6) **The standard library's zlib is named `zlib`, its `pkg-config` module**, which its Sysl package requires, as
+  its SQLite's does. WHY: `static` takes modules, and zlib had none to name.
 - **Proposed** (branch `data-inline`; [compiler](/compiler/)): **the fence that ends an object names the object and goes when the
   object is kept as its fields, unless a field holds an array the function got from the runtime.** WHY: no thread can
   read a reference to an object that is never in the heap, so its fence orders nothing, and each one kept is a barrier
