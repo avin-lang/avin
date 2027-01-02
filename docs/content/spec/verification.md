@@ -751,6 +751,8 @@ A function is proved when its parameters, its result and everything in its body 
 - `int`, `long`, `bool` and `unit`, and ranged types over `int` and `long`;
 - tuples, `Option`, and the program's own `data` types (see below);
 - `Vector` of any type covered;
+- `Buffer` and `Array` of any type covered that is not itself one of them (see
+  [collections that change](#collections-that-change));
 - `val` and `var` locals, assignment, `if`, `match` and `is` on those types, clausal definitions, early
   `return`, `assert` and `fail`;
 - the integer, comparison and logical operators, the wrapping, saturating and bitwise ones included,
@@ -760,7 +762,7 @@ A function is proved when its parameters, its result and everything in its body 
   `Vector` or an `Option`, in clauses and in running code;
 - the members of `Vector`, `Option` and ranges listed below;
 - `while`, `loop` and `do … while`, with `break`, `continue`, `else` and a `return` from inside, and `for`
-  over a range, a stepped one written in place included, and over a `Vector`;
+  over a range, a stepped one written in place included, and over a `Vector`, a `Buffer` or an `Array`;
 - calls of functions, by their contracts. A function that calls itself is proved by its own contract,
   which shows what holds if the call returns. Its `variant` shows that it does; without one the report
   adds that termination is not proved.
@@ -829,7 +831,9 @@ main()
 
 A method of a data type, and of an `object` that holds no values and extends nothing, is called in a clause
 as a function is. A clause may not call a function not declared `pure`, a generic one, or a method of any
-other class, whose fields a proof does not know.
+other class, whose fields a proof does not know. Nor may it call one whose answer depends on what can
+change, a `Buffer` or an `Array` it is given or a `var` of the module that it or a function it calls reads:
+the same call may answer differently after a write. Running code may call one, and knows its contract alone.
 
 **A loop** is known by its invariants. At the head of a pass nothing is known of the variables the loop
 writes but that each holds a value of its type, and what the invariants say of them; of every other
@@ -912,6 +916,58 @@ main()
 (Some(8), 2)
 ```
 
+#### Collections that change
+
+Two names may be one `Buffer` or one `Array`, and a proof takes them so unless it knows better: a write
+through one is a write to both. What tells them apart is `!==` in a `require`, or that one was made after the
+other was there.
+
+```avin run
+// Moves the last of `from` to the end of `to`.
+move(from: Buffer[int], to: Buffer[int])
+  require from !== to and from.nonEmpty
+  ensure from.length == old(from.length) - 1
+  ensure to.toVector == old(to.toVector) :+ old(from.last)
+  to += from.remove(from.length - 1)
+
+main()
+  val a = Buffer(1, 2)
+  val b = Buffer(3)
+  move(a, b)
+  println(s"$a $b")
+```
+
+```text output
+[1] [3, 2]
+```
+
+Without `from !== to`, neither clause is proved.
+
+| On | Members |
+|---|---|
+| `Buffer` and `Array`, in clauses and in running code | `length`, `isEmpty`, `nonEmpty`, indexing, `head`, `last`, `contains`, `forall`, `exists`, `toVector`, `indices`, `===`, `!==` |
+| the same, in running code alone | `b(i) = x`; literals, `Buffer()`, `Buffer(…)`, `Array(…)`, `empty`, `from` a vector or another of them, and `Array.fill` |
+| `Buffer`, in running code alone | `+=`, `append`, `addOne`, `remove` of one index, `clear` |
+
+`old` keeps a value, so a clause compares `old(b.toVector)` or `old(b.length)`, never `old(b)`.
+
+**A call** is known to write the parameters that the function's body writes, by itself or through what it
+calls, and nothing else there was before it. Of what it writes its `ensure` clauses say all that is known. A
+function that may write a module's value, or whose body is not seen, may have written every collection, and so
+may one that the compiler cannot follow to the end: one that makes a `Buffer(…)` or an `Array(…)` of elements
+given in place is so taken, where one that fills a `Buffer[int]()` is not. What a call answers is known to be new where the body shows it. An array keeps its length whatever is called.
+
+**A loop** keeps what it does not write: at the head of a pass every collection is as it was before the loop,
+but for those the pass writes and those made in it. Of these the invariants must say what stays true.
+
+**A `for`** over a `Buffer` or an `Array` reads it as it goes, so a body that changes an element not yet
+reached changes what the loop gives. Where the body may add elements to the buffer or take some out, the
+function's line says that the loop is not shown to stop.
+
+Not covered, and named in the report: a `Buffer` or an `Array` inside another collection, a tuple, an
+`Option` or a data type; every other member that changes one; `==` between them; and a function value that
+changes one.
+
 An index, a slice, the `head` or `last` of a vector, the `get` of an option and the step of a range are
 conditions, and so is every partial total of a `sum`, which traps where one leaves the type. What a
 quantifier or a function written in place does must be shown not to trap **for every element**, even for
@@ -921,7 +977,7 @@ Any other construct makes the function **not supported**. The report names the f
 place, the function counts as not proved, and the others are proved as usual:
 
 ```text
-total: not supported: a value of type `Buffer[int]`, at sum.avin:3:9
+total: not supported: a value of type `Buffer[string]`, at sum.avin:3:9
 ```
 
 The contract of a function that is not supported or not proved may still be used by its callers, as
@@ -1008,7 +1064,8 @@ filled, operators as the methods they call.
 | a ranged or predicate type | its base, with the rule as a condition at every entry and a fact at every read |
 | a distinct type | a new abstract type with its conversion to and from the base |
 | `Vector`, `List`, an immutable collection | `seq` and the theories of finite sequences, maps and sets; an integer inside one, or inside a data type, is an `int` known to lie within its type |
-| a class, `Array`, `Buffer`, a mutable collection | a reference into a heap: one map per field from references to values, so two names may be one object and a write through one is seen through the other |
+| `Array`, `Buffer` | a reference, an `int`, into a heap: one map for each type from references to sequences, so two names may be one object and a write through one is seen through the other; a new object's reference is greater than all before it |
+| a class, another mutable collection | the same, with one map per field |
 | a pure function | a `function` or `predicate` over mathematical integers with its definition, or with its contract where its body is not seen; a recursion is an axiom in which a call stands only where the variant is smaller |
 | another function | a `let` function with its contract; with its frame as `writes` on the heap maps it may change |
 | `require`, `ensure`, `variant`, loop clauses | `requires`, `ensures`, `variant`, `invariant` |
@@ -1039,7 +1096,10 @@ A proof rests on what it is not asked to prove, and Avin keeps that list short a
 - **A pure function's definition** rests on nothing: Why3 checks one that does not come back to itself, and one
   that does is told only from values at a smaller variant, which no program can make contradictory. **Its
   contract** rests on its own proof, and every function using it says so where there is none.
-- **A vector has at most 2147483647 elements**, since its `length` is an `int`. An operation that would
+- **What a call writes** where no `writes` says it is what the compiler works out of the body, which errs
+  by naming too much. What a loop writes is not trusted: Why3 reads it from the loop, and what the loop is
+  said to keep is shown.
+- **A vector, a buffer or an array has at most 2147483647 elements**, since its `length` is an `int`. An operation that would
   make a longer one does not answer, as one does not where memory is used up, and a proof shows neither.
 
 ## Threads

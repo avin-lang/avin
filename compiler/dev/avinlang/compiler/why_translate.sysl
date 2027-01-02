@@ -111,6 +111,8 @@ enum Scalar
     /** A value made of others, kept in running code and in clauses alike as a term of the WhyML type
      * `text` (see why_types.sysl). */
     Held(text: string)
+    /** A reference to an object that changes, of the heap `heap` (see why_heap.sysl). */
+    Object(heap: string)
 
 /** What a piece of running code yields: an atom, or nothing, since control never leaves it. */
 enum WhyYield
@@ -168,6 +170,8 @@ struct WhyWriter
     smaller: Buf[usize] = buf()
     /** The names given to the elements a function named as an argument is applied to. */
     extra: Map[usize, TLocal] = map()
+    /** Whether `say` is saying what was so before the call, for an `old` of a contract. */
+    past: bool = false
 
 /** The name each function has in WhyML, given when it is first asked for. */
 struct WhyNames
@@ -220,7 +224,7 @@ scalar_of(program: TProgram, t: &Type) -> Option[Scalar] = *solved(program, t) m
     Class(k, _, _) if holds_nothing(program, k) -> Some(Nil)
     Tuple(_) | Data(_, _, _) | Class(_, _, _) -> logic_type(program, t, buf()) match
         Some(l) -> Some(Held(l.text))
-        None -> None
+        None -> heap_word(program, t).map(h -> Object(h))
     _ -> None
 
 /** Whether class `k` is an `object` with no state and nothing above it, of which there is nothing to know:
@@ -247,6 +251,7 @@ why_type(s: Scalar) -> string = s match
     Whole(bits) -> s"Int$bits.int$bits"
     Truth -> "bool"
     Held(text) -> text
+    Object(_) -> "int"
     _ -> "unit"
 
 /** The machine integer `digits` of a width. */
@@ -270,6 +275,8 @@ facts_of(program: TProgram, t: &Type, term: string) -> string = *solved(program,
             s"${integer(i.low.to_string())} <= ${math(bits, term)} <= ${integer(i.high.to_string())}"
         _ -> ""
     Class(k, _, _) if holds_nothing(program, k) -> ""
+    // An object there is was made before the next one.
+    Class(_, _, _) if is_changing(program, t) -> s"$term < !clock"
     Tuple(_) | Data(_, _, _) | Class(_, _, _) -> known_of_value(program, t, term, 0)
     _ -> ""
 
@@ -281,6 +288,7 @@ unsupported_type[T](w: *WhyWriter, span: Span, t: &Type) -> Result[T, Untranslat
 scalar_at(w: *WhyWriter, span: Span, t: &Type) -> Result[Scalar, Untranslated] = scalar_of(w.program, t) match
     Some(s) ->
         if s is Held(_) then type_texts(w.program, t, &w.types)
+        if s is Object(_) then heap_texts(w.program, t, &w.types)
         Ok(s)
     None -> unsupported_type(w, span, t)
 
@@ -362,6 +370,9 @@ emit(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
         Some(Nil) -> if out is Gone then Ok(Gone) else Ok(Atom("()"))
         Some(Held(_)) ->
             type_texts(w.program, e.ty, &w.types)
+            Ok(out)
+        Some(Object(_)) ->
+            heap_texts(w.program, e.ty, &w.types)
             Ok(out)
         _ -> Ok(out)
 
@@ -542,7 +553,9 @@ private emit_kind(w: *WhyWriter, e: &TExpr) -> Result[WhyYield, Untranslated]
                 Some(v) -> v
                 None -> return Ok(Gone)
             Ok(Atom(taken(w, kind, part_of(w.program, value.ty, 0, index, v))))
-        Collection(elements, _) -> emit_vector(w, e, elements)
+        Collection(elements, _) -> emit_changing_literal(w, e)? match
+            Some(out) -> Ok(out)
+            None -> emit_vector(w, e, elements)
         LetPattern(pattern, value) ->
             val v = atom_of(emit(w, value)?) match
                 Some(v) -> v
@@ -785,6 +798,7 @@ private link_text(s: Scalar, op: CompareOp, a: string, b: string, said: bool) ->
         Equal -> Some("true")
         NotEqual -> Some("false")
         _ -> None
+    Object(_) -> same_object(op, a, b)
     Never | Held(_) -> None
 
 /** The kind the two operands of a link have, or why the link is not covered. */
@@ -800,6 +814,9 @@ link_kind(w: *WhyWriter, e: &TExpr, a: &TExpr, b: &TExpr, method: Option[LinkMet
         Never -> false
         Held(text) -> y match
             Held(other) -> text == other
+            _ -> false
+        Object(heap) -> y match
+            Object(other) -> heap == other
             _ -> false
     if method is Some(_) || !alike then return unsupported(w, e.span, s"a comparison of values of type `${type_name(solved(w.program, a.ty))}` by a method")
     Ok(x)
@@ -818,7 +835,7 @@ private emit_links(w: *WhyWriter, e: &TExpr, operands: Buf[&TExpr], ops: Buf[Com
         Some(v) -> v
         None -> return Ok(Gone)
     var a_holds = ""
-    val whole = if kind is Held(_) then held_link(w, operands[i].ty, ops[i], a, b) else None
+    val whole = if kind is Held(_) then held_link(w, operands[i].ty, ops[i], a, b) elif kind is Object(_) then same_object(ops[i], a, b) else None
     if whole is Some(formula) then a_holds = formula
     val link = if a_holds != "" then decided(w, a_holds) else link_text(kind, ops[i], a, b, false) match
         Some(t) -> t
@@ -916,7 +933,7 @@ pattern_test(w: *WhyWriter, p: &TPattern, value: string, said: bool) -> Result[s
                 val held = if said then truth(value) else value
                 Ok(if yes then held else s"(not $held)")
             Nil -> Ok("true")
-            Never | Held(_) -> unsupported(w, p.span, "this pattern")
+            Never | Held(_) | Object(_) -> unsupported(w, p.span, "this pattern")
         PBounds(_, lower, upper) ->
             _ = whole_at(w, p.span, p.ty)?
             var tests: Buf[string] = buf()
@@ -1375,9 +1392,12 @@ contract_said(program: TProgram, names: *WhyNames, f: usize) -> Result[SaidOf, U
         Some(r) -> facts_of(program, r, "result")
         None -> ""
     if facts != "" then out = out + s"    ensures { $facts }\n"
+    out = out + heap_contract(&w, f)
     var open = ""
+    w.past = true
     for o in contract.olds
         open = open + bind_said(&w, o.local, o.value.ty, say(&w, o.value)?)
+    w.past = false
     if contract.result_local is Some(x) then w.locals.put(x, WhyLocal("result", false))
     for c in contract.ensures
         out = out + s"    ensures { $open${say_clause(&w, c)?} }\n"
@@ -1491,14 +1511,20 @@ translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyF
     for d in w.declared
         w.lines.push(d)
     for i in 0..<written.len()
+        // The first line is the assertion that the proof was read.
+        if i == 1
+            for said in good_heaps(types)
+                w.lines.push(s"assume { $said };")
         if i == entered
             for said in logic.below
                 w.lines.push(s"assume { $said };")
         w.lines.push(written[i])
     val steps = closed(&w, Atom(out))
     val text = s"  let ${name}_proof${listed(params)} : $kind${if w.looped then " diverges" else ""} =${steps[1..<steps.bytes.len - 1]}\n"
-    val contradiction = if !narrowed && logic.rests.len() == 0 then "" else s"  goal ${name}_contradiction : ${if symbol.params.len() == 0 then "" else s"forall ${bound_by_forall(params)}. "}${premises}false\n"
-    Ok(WhyFunction(f, name + "_proof", text, w.conditions, w.shown, w.calls, contradiction, types, w.endless, if logic.rests.len() == 0 then "" else logic.text + contracts, logic.rests))
+    val (heaps, supposed) = of_any_heaps(types, premises)
+    for h in heaps do params.push(h)
+    val contradiction = if !narrowed && logic.rests.len() == 0 then "" else s"  goal ${name}_contradiction : ${if params.len() == 0 then "" else s"forall ${bound_by_forall(params)}. "}${supposed}false\n"
+    Ok(WhyFunction(f, name + "_proof", text, w.conditions, w.shown, w.calls, contradiction, types, w.endless, if logic.rests.len() == 0 then "" else any_heaps_in(types, logic.text + contracts), logic.rests))
 
 // The list as a `forall` has it.
 private bound_by_forall(params: Buf[string]) -> string
