@@ -55,8 +55,8 @@ checked when the program runs, as every contract is. `avin prove` proves
 [functions over integers, `bool`, tuples, data types and `Vector`](#what-avin-prove-covers), with their
 loops and variants. [Ghost clauses](#ghost-clauses) are read and checked and never run, and
 `avin prove` reports a declaration that has or relies on one as not supported.
-[Pure functions](#pure-functions) are declared and checked, and the core library declares none of its
-own yet. The other forms on this page are the design of what the compiler will accept, and do not run until it does.
+[Pure functions](#pure-functions) are declared and checked, the core library's own queries among them,
+and a proof uses what they mean. The other forms on this page are the design of what the compiler will accept, and do not run until it does.
 
 ## One meaning, checked or proved
 
