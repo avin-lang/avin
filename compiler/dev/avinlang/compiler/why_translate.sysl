@@ -78,6 +78,11 @@ struct WhyFunction
     types: Buf[WhyType]
     /** The loops that no variant shows to stop, each by its unit and its place. */
     endless: Buf[(usize, Span)]
+    /** Where its clauses or those of its calls name pure functions, what it is given of them and of its
+     * calls, which stands in a module of its own; "" otherwise. */
+    given: string = ""
+    /** The pure functions it is told of. */
+    rests: Buf[usize] = buf()
 
 /** The theory every module uses: the integer operators with the meaning Avin gives them, each a total
  * function of mathematical integers, and as an operation on the machine's where Why3 has none. `half` is 2 to the width less one. */
@@ -152,6 +157,17 @@ struct WhyWriter
     measured: Option[usize]
     /** Whether a loop was translated. */
     looped: bool
+    /** Whether the parameters are terms of logic, in which an integer is the mathematical one. */
+    logical: bool = false
+    /** Whether `say` is saying what a pure function's value is. */
+    defining: bool = false
+    /** In a definition, the condition the next call of a function stands under. */
+    guard: Option[(usize, string)] = None
+    /** The pure functions that clauses name, and in a definition those named at a smaller measure. */
+    named: Buf[usize] = buf()
+    smaller: Buf[usize] = buf()
+    /** The names given to the elements a function named as an argument is applied to. */
+    extra: Map[usize, TLocal] = map()
 
 /** The name each function has in WhyML, given when it is first asked for. */
 struct WhyNames
@@ -187,7 +203,7 @@ why_word(text: string) -> string
     val first = char(out.bytes[0])
     if first >= 'a' && first <= 'z' then out else "x" + out
 
-private why_writer(program: TProgram, names: *WhyNames, f: usize) -> WhyWriter =
+why_writer(program: TProgram, names: *WhyNames, f: usize) -> WhyWriter =
     WhyWriter(program, names, f, program.symbols[f].unit, buf(), map(), buf(), 0, false, buf(), buf(), buf(), buf(), buf(), false, map(), map(), map(), buf(), buf(), None, false)
 
 /** The type `t` as the checker solved it. */
@@ -575,11 +591,16 @@ local_at(w: *WhyWriter, span: Span, i: usize) -> Result[WhyLocal, Untranslated] 
     Some(x) -> Ok(x)
     None -> unsupported(w, span, s"the name `${local_text(w, i)}` of an enclosing function")
 
-local_text(w: *WhyWriter, i: usize) -> string = w.program.functions[w.function].locals[i].name
+local_text(w: *WhyWriter, i: usize) -> string = local_of(w, i).name
+
+/** Local `i` of the function being read. */
+local_of(w: *WhyWriter, i: usize) -> TLocal = w.extra.get(i) match
+    Some(x) -> x
+    None -> w.program.functions[w.function].locals[i]
 
 /** Declares local `i` with the value `v`. */
 bind(w: *WhyWriter, i: usize, v: string)
-    val local = w.program.functions[w.function].locals[i]
+    val local = local_of(w, i)
     // One the compiler made to hold a value it reads again is no name of the program's.
     if !local.mutable && local.name.contains(" ")
         w.locals.put(i, WhyLocal(v, false))
@@ -950,7 +971,7 @@ bind_names(w: *WhyWriter, names: Buf[WhyBound])
 
 private bound_value(w: *WhyWriter, n: WhyBound) -> string
     // `pattern_test` has answered for the kinds of the parts and of the constant.
-    val kind = scalar_of(w.program, w.program.functions[w.function].locals[n.local].ty).unwrap_or(Nil)
+    val kind = scalar_of(w.program, local_of(w, n.local).ty).unwrap_or(Nil)
     n.less match
         None -> if n.said then taken(w, kind, n.value) else n.value
         // The value is at least the constant, which is positive, so the difference is in its type.
@@ -967,7 +988,7 @@ private bind_where(w: *WhyWriter, p: &TPattern, test: string, value: string) -> 
     val outer = w.lines
     w.lines = buf()
     for n in names
-        val kind = scalar_at(w, p.span, w.program.functions[w.function].locals[n.local].ty)?
+        val kind = scalar_at(w, p.span, local_of(w, n.local).ty)?
         // A test translated twice, as a loop's is, gives its names in one place.
         var name = ""
         if w.locals.get(n.local) is Some(x) && x.mutable then name = x.name
@@ -1000,7 +1021,7 @@ private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_ar
         val at = condition(w, e.span, WhyUnreachable, said, if entering then known_within(w, e.span) else buf())
         w.lines.push(s"($at absurd)")
         return Ok(Gone)
-    if core && symbol.name == "assert" && symbol.owner_class is None && symbol.receiver is None && args.len() >= 1
+    if is_assertion(w.program, f) && args.len() >= 1
         val c = atom_of(emit(w, args[0])?) match
             Some(c) -> c
             None -> return Ok(Gone)
@@ -1052,6 +1073,11 @@ private emit_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr], type_ar
     val x = fresh(w)
     w.lines.push(s"let $x ${traced(w, written(w, e.span))} = $call in")
     Ok(Atom(x))
+
+/** Whether `f` is the core library's `assert`. */
+is_assertion(program: TProgram, f: usize) -> bool
+    val s = program.symbols[f]
+    s.module_name == "avin" && s.name == "assert" && s.owner_class is None && s.receiver is None
 
 private kind_article(kind: string) -> string = if kind.len > 0 && "AEIOUaeiou".contains(kind[..<1]) then "an" else "a"
 
@@ -1105,7 +1131,7 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
             Ok(integer(limit_of(bits, greatest)))
         BoolConst(value) -> Ok(if value then "true" else "false")
         UnitConst -> Ok("()")
-        Param(i) -> Ok(name_said(kind, w.params[i], false))
+        Param(i) -> Ok(name_said(kind, w.params[i], w.logical))
         Local(i) ->
             val x = local_at(w, e.span, i)?
             if x.mutable
@@ -1122,6 +1148,9 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
                 if k + 1 == items.len() then return Ok(if open == "" then say(w, items[k])? else s"($open${say(w, items[k])?})")
                 items[k].kind match
                     Let(_, _) if holds_range(w, items[k]) -> ()
+                    CheckVariant(f, m) -> open = open + say_check_variant(w, items[k], f, m)?
+                    // What keeps the program from going on says nothing of the value.
+                    Call(f, _, _) if w.defining && is_assertion(w.program, f) -> ()
                     Let(i, value) -> open = open + bind_said(w, i, value.ty, say(w, value)?)
                     LetPattern(pattern, value) ->
                         _ = held_at(w, value.span, value.ty)?
@@ -1155,7 +1184,7 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
                     None -> return unsupported(w, e.span, s"an ordering of values of type `${type_name(solved(w.program, operands[i].ty))}`")
                 out = if out == "" then link else s"$out /\\ $link"
             Ok(s"($out)")
-        If(condition, yes, Some(no)) -> Ok(s"(if ${say(w, condition)?} then ${say(w, yes)?} else ${say(w, no)?})")
+        If(condition, yes, Some(no)) -> Ok(s"(if ${say(w, condition)?} then ${say_branch(w, kind, yes)?} else ${say_branch(w, kind, no)?})")
         Match(subject, arms) ->
             var cases: Buf[WhyCase] = buf()
             for arm in arms
@@ -1163,6 +1192,18 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
             val x = fresh(w)
             val subject_kind = scalar_at(w, subject.span, subject.ty)?
             Ok(s"(let $x = ${term_said(subject_kind, say(w, subject)?)} in ${cases_said(w, kind, one_text(x), cases, 0)?})")
+        Clauses(subjects, clauses) ->
+            var values: Buf[string] = buf()
+            var open = ""
+            for s in subjects
+                val x = fresh(w)
+                open = open + s"let $x = ${term_said(scalar_at(w, s.span, s.ty)?, say(w, s)?)} in "
+                values.push(x)
+            var cases: Buf[WhyCase] = buf()
+            for clause in clauses
+                for body in clause.bodies
+                    cases.push(WhyCase(clause.patterns, body.guard, body.body))
+            Ok(s"($open${cases_said(w, kind, values, cases, 0)?})")
         Is(value, pattern, negated) ->
             if pattern_binds(pattern)
                 // What the test lets through names parts of the value, wherever it stands in the clause.
@@ -1201,7 +1242,7 @@ say(w: *WhyWriter, e: &TExpr) -> Result[string, Untranslated]
             val symbol = w.program.symbols[f]
             if symbol.module_name == "avin" && symbol.name == "Integer.abs" && args.len() == 1 && kind is Whole(_)
                 return Ok(s"(${abs_of(say(w, args[0])?)})")
-            unsupported(w, e.span, s"a call of `${symbol.name}` in a clause")
+            say_pure(w, e, f, args)
         Reveal(value) -> say(w, value)
         other -> unsupported(w, e.span, construct_name(w, other, e.ty))
 
@@ -1225,14 +1266,14 @@ bind_said(w: *WhyWriter, i: usize, ty: &Type, text: string) -> string
 
 private cases_said(w: *WhyWriter, kind: Scalar, values: Buf[string], cases: Buf[WhyCase], i: usize) -> Result[string, Untranslated]
     // No case taking the value is a trap, shown unreachable where the clause is emitted.
-    if i == cases.len() then return Ok(if kind is Truth then "false" elif kind is Nil then "()" elif kind is Held(_) then "unknown" else "0")
+    if i == cases.len() then return Ok(stand_in(kind))
     val case = cases[i]
     val test = case_test(w, case, values, true)?
     var names: Buf[WhyBound] = buf()
     for k in 0..<case.patterns.len()
         pattern_names(w, case.patterns[k], values[k], true, &names)
     val open = names_said(w, names)?
-    val body = s"($open${say(w, case.body)?})"
+    val body = s"($open${say_branch(w, kind, case.body)?})"
     val matched = case.guard match
         None -> test
         Some(g) -> s"($test /\\ ($open${say(w, g)?}))"
@@ -1298,7 +1339,10 @@ private refuse_ghost_clauses(contract: TContract) -> Result[unit, Untranslated]
     Err(Untranslated(first.unit, first.span, "a ghost clause"))
 
 /** The `val` callers see of function `f`. */
-contract_text(program: TProgram, names: *WhyNames, f: usize) -> Result[string, Untranslated]
+contract_text(program: TProgram, names: *WhyNames, f: usize) -> Result[string, Untranslated] = contract_said(program, names, f).map(c -> c.text)
+
+/** `contract_text`, with the pure functions it names. */
+contract_said(program: TProgram, names: *WhyNames, f: usize) -> Result[SaidOf, Untranslated]
     var w = why_writer(program, names, f)
     val params = parameter_list(&w, f, false)?
     val result = result_scalar(&w, f)?
@@ -1317,11 +1361,18 @@ contract_text(program: TProgram, names: *WhyNames, f: usize) -> Result[string, U
     if contract.result_local is Some(x) then w.locals.put(x, WhyLocal("result", false))
     for c in contract.ensures
         out = out + s"    ensures { $open${say_clause(&w, c)?} }\n"
+    // A call that returned answered the value of the function at its arguments.
+    if is_logical(program, f)
+        var value = logic_name(program, names, f)
+        for i in 0..<params.len()
+            value = value + " " + term_of(scalar_of(program, program.symbols[f].params[i]).unwrap(), w.params[i])
+        out = out + s"    ensures { ${if result is Truth then s"${truth("result")} <-> " else s"${term_of(result, "result")} = "}($value) }\n"
+        w.named.push(f)
     add_types(&names.types, w.types)
-    Ok(out)
+    Ok(SaidOf(out, w.named, w.types))
 
 /** A clause as a formula, its places read in the unit it was written in. */
-private say_clause(w: *WhyWriter, c: TCondition) -> Result[string, Untranslated]
+say_clause(w: *WhyWriter, c: TCondition) -> Result[string, Untranslated]
     val unit = w.unit
     w.unit = c.unit
     val out = say(w, c.condition)
@@ -1365,7 +1416,15 @@ translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyF
         w.lines.push(s"assume { $formula };")
         premises = premises + s"($formula) -> "
         narrowed = true
-    if contract.variant is Some(v) then enter_variant(&w, v)?
+    var entry: Option[Buf[string]] = None
+    if contract.variant is Some(v)
+        enter_variant(&w, v)?
+        var parts: Buf[string] = buf()
+        for x in v.measure.last
+            parts.push(math(64, local_at(&w, v.measure.span, x)?.name))
+        entry = Some(parts)
+    // What is known at smaller values of the variant stands here once the rest is read.
+    val entered = w.lines.len()
     for o in contract.olds
         val v = atom_of(emit(&w, o.value)?) match
             Some(v) -> v
@@ -1393,16 +1452,33 @@ translate_function(program: TProgram, names: *WhyNames, f: usize) -> Result[WhyF
         // Any call of the body may be why its value is not known well enough.
         hold(&w, c.span, "ensure", s"`${c.text}` holds of the result, the ensure of `${symbol.name}`", formula, known_within(&w, body.span))
         w.unit = unit
+    // What the clauses and the contracts of the calls name of pure functions.
+    var contracts = ""
+    var types: Buf[WhyType] = buf()
+    add_types(&types, w.types)
+    var told: Map[usize, bool] = map()
+    for c in w.calls
+        if told.get(c.callee) is Some(_) then continue
+        told.put(c.callee, true)
+        val said = contract_said(program, names, c.callee)?
+        contracts = contracts + "\n" + said.text
+        add_types(&types, said.types)
+        for g in said.names do w.named.push(g)
+    val logic = logic_given(program, names, f, w.named, entry)?
+    add_types(&types, logic.types)
     val written = w.lines
     w.lines = buf()
     for d in w.declared
         w.lines.push(d)
-    for line in written
-        w.lines.push(line)
+    for i in 0..<written.len()
+        if i == entered
+            for said in logic.below
+                w.lines.push(s"assume { $said };")
+        w.lines.push(written[i])
     val steps = closed(&w, Atom(out))
     val text = s"  let ${name}_proof${listed(params)} : $kind${if w.looped then " diverges" else ""} =${steps[1..<steps.bytes.len - 1]}\n"
-    val contradiction = if !narrowed then "" else s"  goal ${name}_contradiction : ${if symbol.params.len() == 0 then "" else s"forall ${bound_by_forall(params)}. "}${premises}false\n"
-    Ok(WhyFunction(f, name + "_proof", text, w.conditions, w.shown, w.calls, contradiction, w.types, w.endless))
+    val contradiction = if !narrowed && logic.rests.len() == 0 then "" else s"  goal ${name}_contradiction : ${if symbol.params.len() == 0 then "" else s"forall ${bound_by_forall(params)}. "}${premises}false\n"
+    Ok(WhyFunction(f, name + "_proof", text, w.conditions, w.shown, w.calls, contradiction, types, w.endless, if logic.rests.len() == 0 then "" else logic.text + contracts, logic.rests))
 
 // The list as a `forall` has it.
 private bound_by_forall(params: Buf[string]) -> string

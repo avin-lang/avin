@@ -52,6 +52,9 @@ private const NotEmpty: string = "not empty"
 private const ValuePresent: string = "value present"
 private const StepNotZero: string = "step not zero"
 
+/** The first number given to a local that the program does not declare. */
+private const MadeLocals: usize = 1000000000
+
 /** Beyond this many elements, a literal's elements are known only through how it is made. */
 private const ListedElements: usize = 32
 
@@ -282,7 +285,7 @@ private enter(w: *WhyWriter, d: WhyDomain, b: WhyBinder) -> Result[unit, Untrans
 
 // A local is bound to an element only where both are kept alike.
 private fits_local(w: *WhyWriter, span: Span, i: usize, t: &Type) -> Result[unit, Untranslated]
-    val own = w.program.functions[w.function].locals[i].ty
+    val own = local_of(w, i).ty
     if why_type(scalar_at(w, span, own)?) != why_type(scalar_at(w, span, t)?) then return unsupported_type(w, span, t)
     Ok(())
 
@@ -384,7 +387,7 @@ decided(w: *WhyWriter, formula: string) -> string
     x
 
 /** The logical term the atom `v` of running code stands for. */
-private term_of(kind: Scalar, v: string) -> string = kind match
+term_of(kind: Scalar, v: string) -> string = kind match
     Whole(bits) -> math(bits, v)
     _ -> v
 
@@ -449,15 +452,25 @@ private is_core_member(w: *WhyWriter, f: usize, args: Buf[&TExpr]) -> bool
     val s = w.program.symbols[f]
     s.module_name == "avin" && args.len() > 0 && !s.static_member && !s.constructor && s.default_param is None && s.root is None && (s.owner_class is Some(_) || s.receiver is Some(_))
 
-/** The names a function written in place gives its parameters, and its body. */
+/** The names a function written in place gives its parameters, and its body. A pure function that is named
+ * instead is a call of it. */
 private written_function(w: *WhyWriter, a: &TExpr, params: usize) -> Result[(Buf[usize], &TExpr), Untranslated]
     a.kind match
         FunctionValue(f, _) ->
             val s = w.program.symbols[f]
             if s.lambda && s.param_locals.len() == params
                 if w.program.functions[f].body is Some(body) then return Ok((s.param_locals, body))
+            if !s.lambda && is_logical(w.program, f) && s.params.len() == params
+                var given: Buf[usize] = buf()
+                var args: Buf[&TExpr] = buf()
+                for i in 0..<params
+                    val x = MadeLocals + w.extra.len()
+                    w.extra.put(x, TLocal(s.param_names[i], s.params[i], false, f))
+                    given.push(x)
+                    args.push(TExpr(a.span, s.params[i], Local(x)))
+                return Ok((given, TExpr(a.span, s.result.unwrap(), Call(f, args, buf()))))
         _ -> ()
-    unsupported(w, a.span, "a function value that is not written in place")
+    unsupported(w, a.span, "a function value that is neither written in place nor the name of a pure function")
 
 /** A member that runs a function written in place for each element of its receiver, or `None` where `f`
  * is no such member. */

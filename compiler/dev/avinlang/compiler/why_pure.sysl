@@ -1,0 +1,374 @@
+module dev.avinlang.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Pure functions as `avin prove` gives them to Why3.
+//
+// A pure function `f` is two things to a proof: the contract a call in running code meets, as any
+// function's (`why_translate.sysl`), and `f_value`, a total function of logic over mathematical integers,
+// which a call in a clause is. Three statements tell of `f_value`, and each is true of one function: the
+// one that answers what the program's does wherever that returns, and anything elsewhere.
+//
+// - **Its definition**, where the body can be said as a term. Where no function of it comes back to
+//   itself Why3 is given it as a definition, which it checks. Where one does, it is an axiom in which each
+//   call around the cycle stands only under the condition that its variant is never negative and smaller
+//   than the caller's, and is `unknown` otherwise. The value at any arguments is thus told only from values
+//   at smaller ones, so such an axiom contradicts nothing, whatever the program says: a variant that does
+//   not go down leaves a value unknown. It rests on no proof.
+// - **The value of a call**: a call in running code that returned answered `f_value` of its arguments.
+// - **Its contract**: where its `require` clauses hold of arguments of its parameters' types, its value
+//   is of its type and its `ensure` clauses hold of it. This rests on the proof of `f`, as the contract of
+//   any call does, and the report says so where there is none.
+//
+// The proof of a function may use the contract of `f_value` freely only where `f` does not come back to
+// that function. Where it does, by its body or by its clauses, itself included, the contract is known at
+// smaller values of the variant alone, which is an induction over it, and not at all without a variant.
+
+/** The number after which a formula said inside a proof numbers its names. */
+private const FarNames: int = 1000000000
+
+/** A pure function, or why it is none of logic's. */
+struct LogicFunction
+    symbol: usize
+    name: string
+    /** Its name, its parameters and its type, after `function` or `predicate`. */
+    header: string
+    truth: bool
+    /** Its parameters as a `forall` has them, and itself applied to them. */
+    bound: string
+    applied: string
+    /** What its value is, or "" where its body is not said. */
+    value: string
+    /** The functions its value is told from: those at a measure shown smaller, and the others. */
+    smaller: Buf[usize]
+    others: Buf[usize]
+    types: Buf[WhyType]
+
+/** What a formula of logic says, the pure functions it names, and the types it needs. */
+struct SaidOf
+    text: string
+    names: Buf[usize]
+    types: Buf[WhyType]
+
+/** The name of pure function `f` in logic. */
+logic_name(program: TProgram, names: *WhyNames, f: usize) -> string = why_name(program, names, f) + "_value"
+
+/** Whether function `f` has a value in logic. */
+is_logical(program: TProgram, f: usize) -> bool
+    val s = program.symbols[f]
+    if !s.decl.pure || s.type_params.len() > 0 || s.owner_class is Some(_) || s.static_member || s.constructor || s.intrinsic is Some(_) || s.root is Some(_) || s.default_param is Some(_) then return false
+    s.result match
+        Some(r) -> scalar_of(program, r) match
+            Some(Whole(_)) | Some(Truth) | Some(Held(_)) -> true
+            _ -> false
+        None -> false
+
+/** What is said where control never comes: some value of the kind. */
+stand_in(kind: Scalar) -> string = if kind is Truth then "false" elif kind is Nil then "()" elif kind is Whole(_) then "0" else "unknown"
+
+/** `say` of one branch of a choice of kind `kind`, which may be a call that never yields. */
+say_branch(w: *WhyWriter, kind: Scalar, e: &TExpr) -> Result[string, Untranslated] =
+    if *solved(w.program, e.ty) is Nothing && !(e.kind is Return(_)) then Ok(stand_in(kind)) else say(w, e)
+
+/** The pure function `f` applied to the terms `args`. */
+private application(name: string, args: Buf[string]) -> string
+    var out = name
+    for a in args
+        out = out + " " + a
+    s"($out)"
+
+/** A call of a pure function in a clause. */
+say_pure(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[string, Untranslated]
+    val s = w.program.symbols[f]
+    if s.default_param is Some(_) then return say_default(w, e, f, args)
+    if !s.decl.pure then return unsupported(w, e.span, s"a call of `${s.name}` in a clause, which is not declared `pure`")
+    if s.type_params.len() > 0 then return unsupported(w, e.span, s"a call of the generic function `${s.name}` in a clause")
+    if s.owner_class is Some(_) then return unsupported(w, e.span, s"a call of `${s.name}` in a clause, a method of a class, whose objects are not covered")
+    if !is_logical(w.program, f) then return unsupported(w, e.span, s"a call of `${s.name}` in a clause")
+    val terms = say_terms(w, args)?
+    val under = w.guard match
+        Some(g) if g.0 == f -> Some(g.1)
+        _ -> None
+    w.guard = None
+    note(if under is Some(_) then w.smaller else w.named, f)
+    val said = name_said(scalar_at(w, e.span, e.ty)?, application(logic_name(w.program, w.names, f), terms), true)
+    under match
+        Some(g) -> Ok(s"(if $g then $said else ${if scalar_of(w.program, e.ty) is Some(Truth) then "(unknown = True)" else "unknown"})")
+        None -> Ok(said)
+
+private note(out: Buf[usize], f: usize)
+    for x in out
+        if x == f then return
+    out.push(f)
+
+/** A parameter's default, or one part of a `variant`, said of the terms of `args`. */
+say_default(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[string, Untranslated]
+    val body = w.program.functions[f].body match
+        Some(b) -> b
+        None -> return unsupported(w, e.span, "a default with no body")
+    val given = say_terms(w, args)?
+    val (function, unit, params, locals, ranges, logical) = (w.function, w.unit, w.params, w.locals, w.ranges, w.logical)
+    w.function = f
+    w.unit = w.program.symbols[f].unit
+    w.params = given
+    w.locals = map()
+    w.ranges = map()
+    w.logical = true
+    val out = say(w, body)
+    w.function = function
+    w.unit = unit
+    w.params = params
+    w.locals = locals
+    w.ranges = ranges
+    w.logical = logical
+    out
+
+private say_part(w: *WhyWriter, part: &TExpr) -> Result[string, Untranslated] = part.kind match
+    Call(h, args, _) -> say_default(w, part, h, args)
+    _ -> unsupported(w, part.span, "this `variant`")
+
+/** That the parts of a measure are never negative and smaller than `before`. */
+private goes_down(now: Buf[string], before: Buf[string]) -> string
+    var out = ""
+    for n in now
+        out = out + s"0 <= $n /\\ "
+    s"($out${is_smaller(now, before)})"
+
+/** Before a call around a recursion, in a definition: the condition the call stands under. Anywhere else
+ * that the variant goes down is shown where the clause is evaluated, and nothing is said of it here. */
+say_check_variant(w: *WhyWriter, e: &TExpr, f: usize, m: TMeasure) -> Result[string, Untranslated]
+    if !w.defining then return Ok("")
+    var open = ""
+    var now: Buf[string] = buf()
+    var before: Buf[string] = buf()
+    for k in 0..<m.parts.len()
+        val said = say_part(w, m.parts[k])?
+        val x = fresh(w)
+        open = open + s"let $x = $said in "
+        now.push(x)
+        before.push(local_at(w, e.span, m.last[k])?.name)
+    w.guard = Some((f, goes_down(now, before)))
+    Ok(open)
+
+/** Names for the parameters of `f`, which are terms, as a `forall` has them. */
+private logic_parameters(w: *WhyWriter, f: usize) -> Result[Buf[string], Untranslated]
+    val s = w.program.symbols[f]
+    var out: Buf[string] = buf()
+    w.logical = true
+    for i in 0..<s.params.len()
+        val kind = scalar_at(w, s.decl.name_span, s.params[i])?
+        val text = logic_type(w.program, s.params[i], buf()) match
+            Some(l) if !(kind is Never) -> l.text
+            _ -> return unsupported_type(w, s.decl.name_span, s.params[i])
+        val name = local_name(w, s.param_names[i])
+        w.params.push(name)
+        out.push(s"$name: $text")
+    Ok(out)
+
+private forall_of(params: Buf[string], trigger: string) -> string
+    var out = ""
+    for p in params
+        out = out + (if out == "" then "" else ", ") + p
+    if out == "" then "" else s"forall $out${if trigger == "" then "" else s" [$trigger]"}. "
+
+/** Pure function `f` in logic. */
+logic_function(program: TProgram, names: *WhyNames, f: usize) -> Result[LogicFunction, Untranslated]
+    var w = why_writer(program, names, f)
+    val params = logic_parameters(&w, f)?
+    val symbol = program.symbols[f]
+    val result = scalar_at(&w, symbol.decl.name_span, symbol.result.unwrap())?
+    val name = logic_name(program, names, f)
+    var listed = ""
+    for p in params
+        listed = listed + s" ($p)"
+    val kind = logic_type(program, symbol.result.unwrap(), buf()) match
+        Some(l) -> l.text
+        None -> return unsupported(&w, symbol.decl.name_span, s"the result of `${symbol.name}`")
+    val truth = result is Truth
+    val header = name + listed + (if truth then "" else s" : $kind")
+    val applied = application(name, w.params)
+    val types = copied(w.types)
+    w.defining = true
+    val value = definition(&w, f).unwrap_or("")
+    val defined = value != ""
+    Ok(LogicFunction(f, name, header, truth, forall_of(params, applied), applied, value, if defined then w.smaller else buf(), if defined then w.named else buf(), if defined then w.types else types))
+
+private copied(types: Buf[WhyType]) -> Buf[WhyType]
+    var out: Buf[WhyType] = buf()
+    for t in types
+        out.push(t)
+    out
+
+private definition(w: *WhyWriter, f: usize) -> Result[string, Untranslated]
+    val whole = w.program.functions[f]
+    val body = whole.body match
+        Some(b) -> b
+        None -> return unsupported(w, w.program.symbols[f].decl.name_span, "a declaration with no body")
+    var open = ""
+    if whole.contract.variant is Some(v)
+        for k in 0..<v.entry.len()
+            val said = say_part(w, v.entry[k])?
+            val x = fresh(w)
+            open = open + s"let $x = $said in "
+            w.locals.put(v.measure.last[k], WhyLocal(x, false, true))
+    val kind = scalar_at(w, body.span, w.program.symbols[f].result.unwrap())?
+    val said = say_branch(w, kind, body)?
+    Ok(if open == "" then said else s"($open$said)")
+
+/** The contract of pure function `f`, said of `f_value` at every value of its parameters; where `below` is
+ * the measure of a function it comes back to, only at smaller values of its variant. Empty where it says
+ * nothing, or where that function or this one has no such variant. */
+private promise(program: TProgram, names: *WhyNames, f: usize, below: Option[Buf[string]]) -> Result[SaidOf, Untranslated]
+    var w = why_writer(program, names, f)
+    // `below` names values of the proof this is said in, which no name bound here may hide.
+    w.next = FarNames
+    val params = logic_parameters(&w, f)?
+    val symbol = program.symbols[f]
+    val contract = program.functions[f].contract
+    val applied = application(logic_name(program, names, f), w.params)
+    var premises = ""
+    for i in 0..<params.len()
+        val known = known_of_value(program, symbol.params[i], w.params[i], 0)
+        if known != "" then premises = premises + s"($known) -> "
+    if below is Some(before)
+        val v = contract.variant match
+            Some(v) if v.entry.len() == before.len() -> v
+            _ -> return Ok(SaidOf("", buf(), buf()))
+        var now: Buf[string] = buf()
+        for part in v.entry
+            now.push("(" + say_part(&w, part)? + ")")
+        premises = premises + goes_down(now, before) + " -> "
+    for c in contract.requires
+        premises = premises + s"(${say_clause(&w, c)?}) -> "
+    var said = known_of_value(program, symbol.result.unwrap(), applied, 0)
+    if said != "" then said = s"($said)"
+    var open = ""
+    for o in contract.olds
+        open = open + bind_said(&w, o.local, o.value.ty, say(&w, o.value)?)
+    if contract.result_local is Some(x) then w.locals.put(x, WhyLocal(applied, false, true))
+    for c in contract.ensures
+        said = said + (if said == "" then "" else " /\\ ") + s"($open${say_clause(&w, c)?})"
+    if said == "" then return Ok(SaidOf("", buf(), buf()))
+    Ok(SaidOf(forall_of(params, applied) + premises + said, w.named, w.types))
+
+/** What the proof of one function is given of pure functions. */
+struct LogicGiven
+    /** The functions and their definitions, and the contracts a module may state as true. */
+    text: string
+    /** The contracts known only at smaller values of the variant of the function being proved. */
+    below: Buf[string]
+    /** Every pure function told of. */
+    rests: Buf[usize]
+    types: Buf[WhyType]
+
+/** What the proof of `f`, whose text names the pure functions `start`, is given: these and all that their
+ * definitions and contracts name. `entry` are the measures `f` was entered with. */
+logic_given(program: TProgram, names: *WhyNames, f: usize, start: Buf[usize], entry: Option[Buf[string]]) -> Result[LogicGiven, Untranslated]
+    var all: Buf[usize] = buf()
+    for g in start do note(all, g)
+    var known: Buf[LogicFunction] = buf()
+    var axioms = ""
+    var below: Buf[string] = buf()
+    var types: Buf[WhyType] = buf()
+    var i = 0usize
+    while i < all.len()
+        val g = all[i]
+        val of = logic_function(program, names, g)?
+        known.push(of)
+        add_types(&types, of.types)
+        for x in of.smaller do note(all, x)
+        for x in of.others do note(all, x)
+        // What a contract cannot say is not known of the value, and a call of it is refused elsewhere.
+        val returns = comes_back(program, g, f)
+        val told = if !returns then promise(program, names, g, None) elif entry is Some(_) then promise(program, names, g, entry) else Ok(SaidOf("", buf(), buf()))
+        if told is Ok(p) && p.text != ""
+            add_types(&types, p.types)
+            for x in p.names do note(all, x)
+            if returns then below.push(p.text) else axioms = axioms + s"  axiom ${of.name}_contract : ${p.text}\n"
+        i += 1
+    Ok(LogicGiven(defined(known) + axioms, below, all, types))
+
+/** The functions `known`, each after those its definition names. */
+private defined(known: Buf[LogicFunction]) -> string
+    var place: Map[usize, usize] = map()
+    for i in 0..<known.len()
+        place.put(known[i].symbol, i)
+    var out = ""
+    var done: Map[usize, bool] = map()
+    for i in 0..<known.len()
+        out = out + defined_after(known, place, i, &done)
+    out
+
+private defined_after(known: Buf[LogicFunction], place: Map[usize, usize], i: usize, done: *Map[usize, bool]) -> string
+    if done.get(i) is Some(_) then return ""
+    var cycle: Buf[usize] = buf()
+    for j in 0..<known.len()
+        if j == i || leads_to(known, place, i, j) && leads_to(known, place, j, i) then cycle.push(j)
+    for j in cycle do done.put(j, true)
+    var out = ""
+    for j in cycle
+        for list in [known[j].smaller, known[j].others]
+            for g in list
+                out = out + defined_after(known, place, place.get(g).unwrap(), done)
+    if cycle.len() == 1 && !leads_to(known, place, i, i)
+        val k = known[i]
+        val word = if k.truth then "predicate" elif k.bound == "" then "constant" else "function"
+        return out + s"  $word ${k.header}${if k.value == "" then "" else s" = ${k.value}"}\n"
+    // One call around the cycle that nothing measures could make the axioms contradict each other.
+    var measured = true
+    for j in cycle
+        for g in known[j].others
+            for c in cycle
+                if known[c].symbol == g then measured = false
+    for j in cycle
+        out = out + s"  ${if known[j].truth then "predicate" elif known[j].bound == "" then "constant" else "function"} ${known[j].header}\n"
+    if measured
+        for j in cycle
+            val k = known[j]
+            out = out + s"  axiom ${k.name}_definition : ${k.bound}${k.applied} ${if k.truth then "<->" else "="} ${k.value}\n"
+    out
+
+// Whether the definition of `known[i]` leads, by one call or more, to that of `known[j]`.
+private leads_to(known: Buf[LogicFunction], place: Map[usize, usize], i: usize, j: usize) -> bool
+    var seen: Map[usize, bool] = map()
+    var todo: Buf[usize] = buf()
+    todo.push(i)
+    while todo.pop() is Some(k)
+        for list in [known[k].smaller, known[k].others]
+            for g in list
+                val at = place.get(g).unwrap()
+                if at == j then return true
+                if seen.get(at) is Some(_) then continue
+                seen.put(at, true)
+                todo.push(at)
+    false
+
+/** Whether `from` is `to`, or its body or its clauses lead to `to` by any calls or by naming it. */
+comes_back(program: TProgram, from: usize, to: usize) -> bool
+    if from == to then return true
+    var seen: Map[usize, bool] = map()
+    var todo: Buf[usize] = buf()
+    todo.push(from)
+    while todo.pop() is Some(f)
+        if seen.get(f) is Some(_) then continue
+        seen.put(f, true)
+        // The core library calls nothing of the program's but what it is handed, which is named there.
+        if program.symbols[f].module_name == "avin" then continue
+        var parts: Buf[&TExpr] = buf()
+        val whole = program.functions[f]
+        if whole.body is Some(b) then parts.push(b)
+        for c in whole.contract.requires do parts.push(c.condition)
+        for c in whole.contract.ensures do parts.push(c.condition)
+        for o in whole.contract.olds do parts.push(o.value)
+        if whole.contract.variant is Some(v)
+            for p in v.entry do parts.push(p)
+        while parts.pop() is Some(e)
+            e.kind match
+                Call(g, _, _) | Dispatch(g, _, _, _) | BoundCall(g, _, _, _) | FunctionValue(g, _) ->
+                    if g == to then return true
+                    todo.push(g)
+                _ -> ()
+            for x in recursive_children(e) do parts.push(x)
+    false

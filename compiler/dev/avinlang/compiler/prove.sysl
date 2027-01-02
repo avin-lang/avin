@@ -287,11 +287,20 @@ translated_functions(program: TProgram, asked: Buf[(usize, string)]) -> Buf[Func
     var i = 0usize
     while i < out.len()
         if out[i].why is Some(w)
-            for c in w.calls
-                if held.get(c.callee) is Some(_) then continue
-                held.put(c.callee, true)
-                out.push(begun(program, &names, c.callee, function_label(program, c.callee), false))
+            for f in rested_on(w)
+                if held.get(f) is Some(_) then continue
+                held.put(f, true)
+                out.push(begun(program, &names, f, function_label(program, f), false))
         i += 1
+    out
+
+/** The functions whose contracts the text of `w` uses: those it calls, and the pure ones it is told of. */
+private rested_on(w: WhyFunction) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    for c in w.calls
+        out.push(c.callee)
+    for f in w.rests
+        out.push(f)
     out
 
 private begun(program: TProgram, names: *WhyNames, f: usize, label: string, asked: bool) -> FunctionProof
@@ -324,6 +333,14 @@ private module_file(module_name: string) -> string = (if module_name == "" || mo
 /** The name of the WhyML module for `module_name`. */
 private why_module(module_name: string) -> string = "Module_" + why_word(if module_name == "" || module_name.starts_with("<") then "program" else module_name)
 
+/** The WhyML module the proof of `p` stands in: that of its Avin module, or, where it is told of pure
+ * functions, one of its own, so that what it is told is known to no other proof. */
+private module_of_proof(p: FunctionProof) -> string
+    val shared = why_module(p.module_name)
+    p.why match
+        Some(w) if w.given != "" -> shared + "_" + w.name
+        _ -> shared
+
 /** The WhyML for the functions of one module: the contracts they call, then a proof for each. */
 module_text(program: TProgram, proofs: Buf[FunctionProof], module_name: string) -> string
     var names = why_names()
@@ -334,30 +351,44 @@ module_text(program: TProgram, proofs: Buf[FunctionProof], module_name: string) 
                 names.of.put(c.callee, c.name)
     var contracts = ""
     var texts = ""
+    var own = ""
+    var used = ""
     var held: Map[usize, bool] = map()
     for p in proofs
         if p.module_name != module_name then continue
         if p.why is Some(w)
-            texts = texts + "\n" + w.text
+            val proof = "\n" + w.text + (if w.contradiction == "" then "" else "\n  (* proved only where the clauses above cannot all hold *)\n" + w.contradiction)
+            if w.given != ""
+                val all = types_said(w.types) + "\n" + w.given + proof
+                used = used + all
+                own = own + "\n" + one_module(module_of_proof(p), all)
+                continue
+            texts = texts + proof
             add_types(&names.types, w.types)
-            if w.contradiction != "" then texts = texts + "\n  (* proved only where the clauses above cannot all hold *)\n" + w.contradiction
             for c in w.calls
                 if held.get(c.callee) is Some(_) then continue
                 held.put(c.callee, true)
                 // A call is translated only where its contract is.
                 if contract_text(program, &names, c.callee) is Ok(t) then contracts = contracts + "\n" + t
-    var types = ""
-    for d in names.types
-        types = types + "\n" + d.text
-    val all = types + contracts + texts
+    val all = types_said(names.types) + contracts + texts
     // A theory none of it uses only gives a prover more to look through.
     var theories = ""
+    for t in vector_theories()
+        if (all + used).contains(t.sign) then theories = theories + t.text
+    WhyPrelude + theories + "\n" + one_module(why_module(module_name), all) + own
+
+private types_said(types: Buf[WhyType]) -> string
+    var out = ""
+    for d in types
+        out = out + "\n" + d.text
+    out
+
+/** The WhyML module `name` of the declarations `all`, given the theories they use. */
+private one_module(name: string, all: string) -> string
     var uses = ""
     for t in vector_theories()
-        if all.contains(t.sign)
-            theories = theories + t.text
-            uses = uses + s"  use ${t.name}\n"
-    WhyPrelude + theories + s"\nmodule ${why_module(module_name)}\n  use int.Int\n  use bool.Bool\n  use ref.Ref\n${if all.contains("(power ") then "  use int.Power\n" else ""}${if uses == "" then "" else "  use seq.Seq as Seq\n"}  use int.ComputerDivision as C\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n  use Avin\n" + uses + all + "end\n"
+        if all.contains(t.sign) then uses = uses + s"  use ${t.name}\n"
+    s"module $name\n  use int.Int\n  use bool.Bool\n  use ref.Ref\n${if all.contains("(power ") then "  use int.Power\n" else ""}${if uses == "" then "" else "  use seq.Seq as Seq\n"}  use int.ComputerDivision as C\n  use mach.int.Int32 as Int32\n  use mach.int.Int64 as Int64\n  use Avin\n" + uses + all + "end\n"
 
 // --- running ------------------------------------------------------------------------------------
 
@@ -388,7 +419,7 @@ private run_provers(why3: Why3, proofs: *Buf[FunctionProof], timeout: int, jobs:
             if proofs[i].state is Shown && proofs[i].why is Some(w)
                 if w.contradiction == "" then continue
                 which.push(i)
-                commands.push(why3_arguments(proofs[i].file, why_module(proofs[i].module_name), one_text_of(w.name[..<w.name.bytes.len - "_proof".bytes.len] + "_contradiction"), prover, false, ContradictionSeconds))
+                commands.push(why3_arguments(proofs[i].file, module_of_proof(proofs[i]), one_text_of(w.name[..<w.name.bytes.len - "_proof".bytes.len] + "_contradiction"), prover, false, ContradictionSeconds))
         val ran = run_at_once(why3.program, commands, jobs, false)
         for k in 0..<which.len()
             val answers = answers_of(ran[k]) match
@@ -405,7 +436,7 @@ private one_text_of(t: string) -> Buf[string]
 private run_on(why3: Why3, proofs: Buf[FunctionProof], which: Buf[usize], prover: WhyProver, examples: bool, timeout: int, jobs: int) -> Buf[Result[Buf[GoalAnswer], string]]
     var commands: Buf[Buf[string]] = buf()
     for i in which
-        commands.push(why3_arguments(proofs[i].file, why_module(proofs[i].module_name), one_text_of(proofs[i].why.unwrap().name + "'vc"), prover, examples, timeout))
+        commands.push(why3_arguments(proofs[i].file, module_of_proof(proofs[i]), one_text_of(proofs[i].why.unwrap().name + "'vc"), prover, examples, timeout))
     var out: Buf[Result[Buf[GoalAnswer], string]] = buf()
     for ran in run_at_once(why3.program, commands, jobs, false)
         out.push(answers_of(ran))
@@ -466,7 +497,7 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
     var (proved, failed, late, uncovered, trusted, looping, endless) = (0, 0, 0, 0, 0, 0, 0)
     var code = ProveDone
     for p in proofs
-        val assumed = assumptions(proofs, p)
+        val assumed = assumptions(program, proofs, p)
         if assumed != "" then code = ProveFailed
         val loops = calls_itself(proofs, p)
         if loops then looping += 1
@@ -502,7 +533,7 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
             Contradictory ->
                 failed += total
                 code = ProveFailed
-                out = out + s"$name: not proved: its `require` clauses cannot all hold, so nothing was shown of it\n"
+                out = out + s"$name: not proved: ${contradicted(p)} cannot all hold, so nothing was shown of it\n"
             Open ->
                 code = ProveFailed
                 val w = p.why.unwrap()
@@ -525,11 +556,16 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
     if endless > 0 then out = out + s"; ${counted(endless, "loop")} without a variant"
     (out, code)
 
+// What was found to contradict itself before the proof of `p`.
+private contradicted(p: FunctionProof) -> string = p.why match
+    Some(w) if w.given != "" -> "its `require` clauses and the contracts of the pure functions its clauses call"
+    _ -> "its `require` clauses"
+
 private counted(n: int, what: string) -> string = if n == 1 then s"1 $what" else s"$n ${what}s"
 
 /** The contracts that the proof of `p` rests on and this run did not prove, in words: those of the
  * functions it calls, and those their proofs rest on in turn. */
-private assumptions(proofs: Buf[FunctionProof], p: FunctionProof) -> string
+private assumptions(program: TProgram, proofs: Buf[FunctionProof], p: FunctionProof) -> string
     var said: Buf[string] = buf()
     val w = p.why match
         Some(w) -> w
@@ -544,10 +580,15 @@ private assumptions(proofs: Buf[FunctionProof], p: FunctionProof) -> string
             if c.callee == q.symbol then called = true
         val how = if called then ", which" else ", which a function it calls rests on and which"
         q.state match
+            Shown if !is_shown_to_stop(program, proofs, q) -> said.push(s"the contract of `${q.label}`$how is not shown to stop")
             Shown | Trusted -> ()
             NotCovered(_) -> said.push(s"the contract of `${q.label}`$how is not supported")
             _ -> said.push(s"the contract of `${q.label}`$how is not proved")
     spoken_list(said)
+
+/** Whether `q` is no function that logic knows a value of, or its proof shows that it has one. */
+private is_shown_to_stop(program: TProgram, proofs: Buf[FunctionProof], q: FunctionProof) -> bool =
+    !is_logical(program, q.symbol) || !calls_itself(proofs, q) && calls_endless(proofs, q) == "" && q.why.unwrap().endless.len() == 0
 
 /** The loops of a function that no variant shows to stop, by their places. */
 private endless_loops(program: TProgram, w: WhyFunction, root: string) -> string
@@ -597,11 +638,11 @@ private reached(proofs: Buf[FunctionProof], p: FunctionProof) -> Buf[usize]
             Some(i) -> i
             None -> continue
         if proofs[i].why is Some(w)
-            for c in w.calls
-                if seen.get(c.callee) is Some(_) then continue
-                seen.put(c.callee, true)
-                out.push(c.callee)
-                todo.push(c.callee)
+            for g in rested_on(w)
+                if seen.get(g) is Some(_) then continue
+                seen.put(g, true)
+                out.push(g)
+                todo.push(g)
     out
 
 /** A condition not proved: which, or `None` for a goal that is no condition's; whether every prover ran
