@@ -20,7 +20,7 @@ import sysl.text.parse_int
 // was answered `Valid`, and its preconditions do not contradict each other; the exit status is 0 only
 // where every function in the report is proved and rests on no contract that is not.
 
-const ProveUsage: string = "usage: avin prove [<program>] [<file> | <name> | <pattern>]... [--prover <names>] [--timeout <seconds>] [--jobs <n>] [--why3 <path>] [--emit <dir>] [<features>]"
+const ProveUsage: string = "usage: avin prove [<program>] [<file> | <name> | <pattern>]... [--prover <names>] [--timeout <seconds>] [--memory <MiB>] [--jobs <n>] [--why3 <path>] [--emit <dir>] [<features>]"
 
 private const ProveDone: int = 0
 private const ProveFailed: int = 1
@@ -33,14 +33,14 @@ private struct ProveOptions
     /** Every argument that is not a flag, in order. */
     given: Buf[string]
     provers: Buf[string]
-    timeout: int
+    limits: ProverLimits
     jobs: int
     why3: Option[string]
     emit: Option[string]
     flags: FeatureFlags
 
 private prove_options(args: []const string) -> Option[ProveOptions]
-    var o = ProveOptions(buf(), buf(), 5, int(cpu_count()), None, None, FeatureFlags(false, false, false, buf()))
+    var o = ProveOptions(buf(), buf(), ProverLimits(5, 1000), (int(cpu_count()) + 1) / 2, None, None, FeatureFlags(false, false, false, buf()))
     var i = 2usize
     while i < args.len
         val a = args[i]
@@ -58,10 +58,10 @@ private prove_options(args: []const string) -> Option[ProveOptions]
             for p in value.split(",")
                 if p.trim() != "" then o.provers.push(p.trim())
             if o.provers.len() == 0 then return None
-        elif a == "--timeout" || a == "--jobs"
+        elif a == "--timeout" || a == "--memory" || a == "--jobs"
             val n = parse_int(value).unwrap_or(0)
             if n < 1 then return None
-            if a == "--timeout" then o.timeout = n else o.jobs = n
+            if a == "--timeout" then o.limits.seconds = n elif a == "--memory" then o.limits.memory = n else o.jobs = n
         elif a == "--why3" && o.why3 is None && value != "" then o.why3 = Some(value)
         elif a == "--emit" && o.emit is None && value != "" then o.emit = Some(value)
         else return None
@@ -107,7 +107,7 @@ prove_command(here: string, args: []const string, tc: Option[Toolchain], say: st
         Err(message) ->
             note(message)
             return ProveNotStarted
-    val why3 = find_why3(options.why3, options.provers) match
+    val found = find_why3(options.why3, options.provers) match
         Ok(w) -> w
         Err(message) ->
             note(message)
@@ -127,26 +127,27 @@ prove_command(here: string, args: []const string, tc: Option[Toolchain], say: st
         note("avin: there is no function here to prove")
         return ProveNotStarted
     var proofs = translated_functions(checked.program, asked)
-    val dir = options.emit match
-        Some(d) -> d
-        None -> make_temp_dir("avin-prove") match
-            Ok(d) -> d
-            Err(e) ->
-                note(s"avin: ${e.to_string()}")
-                return ProveNotStarted
-    defer drop_scratch(options.emit is None, dir)
+    val scratch = make_temp_dir("avin-prove") match
+        Ok(d) -> d
+        Err(e) ->
+            note(s"avin: ${e.to_string()}")
+            return ProveNotStarted
+    defer _ = remove_dir_all(scratch)
+    val why3 = with_memory_limit(found, options.limits.memory, scratch) match
+        Ok(w) -> w
+        Err(message) ->
+            note(message)
+            return ProveNotStarted
+    val dir = options.emit.unwrap_or(scratch)
     write_modules(checked.program, &proofs, dir) match
         Ok(_) -> ()
         Err(message) ->
             note(message)
             return ProveNotStarted
-    run_provers(why3, &proofs, options.timeout, options.jobs)
-    val (report, code) = proof_report(checked.program, proofs, options.timeout, program.root)
+    run_provers(why3, &proofs, options.limits.seconds, options.jobs)
+    val (report, code) = proof_report(checked.program, proofs, options.limits, program.root)
     say(report)
     code
-
-private drop_scratch(made: bool, dir: string)
-    if made then _ = remove_dir_all(dir)
 
 /** The name of the program's own file that unit `unit` was read from, or `None` for the library's and
  * a dependency's. */
@@ -426,7 +427,7 @@ private run_provers(why3: Why3, proofs: *Buf[FunctionProof], timeout: int, jobs:
             if proofs[i].state is Shown && proofs[i].why is Some(w)
                 if w.contradiction == "" then continue
                 which.push(i)
-                commands.push(why3_arguments(proofs[i].file, module_of_proof(proofs[i]), one_text_of(w.name[..<w.name.bytes.len - "_proof".bytes.len] + "_contradiction"), prover, false, ContradictionSeconds))
+                commands.push(why3_arguments(why3.config, proofs[i].file, module_of_proof(proofs[i]), one_text_of(w.name[..<w.name.bytes.len - "_proof".bytes.len] + "_contradiction"), prover, false, ContradictionSeconds))
         val ran = run_at_once(why3.program, commands, jobs, false)
         for k in 0..<which.len()
             val answers = answers_of(ran[k]) match
@@ -443,7 +444,7 @@ private one_text_of(t: string) -> Buf[string]
 private run_on(why3: Why3, proofs: Buf[FunctionProof], which: Buf[usize], prover: WhyProver, examples: bool, timeout: int, jobs: int) -> Buf[Result[Buf[GoalAnswer], string]]
     var commands: Buf[Buf[string]] = buf()
     for i in which
-        commands.push(why3_arguments(proofs[i].file, module_of_proof(proofs[i]), one_text_of(proofs[i].why.unwrap().name + "'vc"), prover, examples, timeout))
+        commands.push(why3_arguments(why3.config, proofs[i].file, module_of_proof(proofs[i]), one_text_of(proofs[i].why.unwrap().name + "'vc"), prover, examples, timeout))
     var out: Buf[Result[Buf[GoalAnswer], string]] = buf()
     for ran in run_at_once(why3.program, commands, jobs, false)
         out.push(answers_of(ran))
@@ -499,7 +500,7 @@ private with_examples(p: FunctionProof, prover: string, answers: Result[Buf[Goal
 // --- the report ---------------------------------------------------------------------------------
 
 /** The report of a run, and its exit status. */
-proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: string) -> (string, int)
+proof_report(program: TProgram, proofs: Buf[FunctionProof], limits: ProverLimits, root: string) -> (string, int)
     var out = ""
     var (proved, failed, late, uncovered, trusted, looping, endless) = (0, 0, 0, 0, 0, 0, 0)
     var code = ProveDone
@@ -550,7 +551,7 @@ proof_report(program: TProgram, proofs: Buf[FunctionProof], timeout: int, root: 
                 var timed = 0
                 for o in open
                     if o.late then timed += 1
-                    details = details + condition_report(program, p, w, o, timeout, root)
+                    details = details + condition_report(program, p, w, o, limits, root)
                 failed += int(open.len()) - timed
                 late += timed
                 // A goal that is no condition's is counted apart, so the two never make a negative.
@@ -681,7 +682,7 @@ private open_conditions(p: FunctionProof, w: WhyFunction) -> Buf[OpenCondition]
         out.push(OpenCondition(of, late, g))
     out
 
-private condition_report(program: TProgram, p: FunctionProof, w: WhyFunction, o: OpenCondition, timeout: int, root: string) -> string
+private condition_report(program: TProgram, p: FunctionProof, w: WhyFunction, o: OpenCondition, limits: ProverLimits, root: string) -> string
     var out = o.condition match
         Some(c) ->
             val src = program.sources[c.unit]
@@ -692,13 +693,13 @@ private condition_report(program: TProgram, p: FunctionProof, w: WhyFunction, o:
         None -> s"${p.label}: cannot prove a goal of Why3's own, ${o.goal.key}\n"
     val example = example_text(w, o.goal.example)
     if example != "" then out = out + s"  for example: $example\n"
-    out + s"  (${tried(o.goal, timeout)}${if example == "" then "" else s"; ${o.goal.example_from} gave the example"})\n"
+    out + s"  (${tried(o.goal, limits)}${if example == "" then "" else s"; ${o.goal.example_from} gave the example"})\n"
 
 /** What the provers said of a goal: `Z3: unknown, Alt-Ergo: timed out after 5 s`. */
-private tried(g: ProofGoal, timeout: int) -> string
+private tried(g: ProofGoal, limits: ProverLimits) -> string
     var out = ""
     for s in g.said
-        out = out + (if out == "" then "" else ", ") + s.0 + (if s.1 is OutOfTime then s": timed out after $timeout s" else ": unknown")
+        out = out + (if out == "" then "" else ", ") + s.0 + (if s.1 is OutOfTime then s": timed out after ${limits.seconds} s" elif s.1 is OutOfMemory then s": stopped at ${limits.memory} MiB of memory" else ": unknown")
     out
 
 /** An example's values in the order the function names them; of a name with several, the last. */
