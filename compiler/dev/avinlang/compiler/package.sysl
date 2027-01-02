@@ -5,7 +5,7 @@ import sh.sysl.parsing.{Diagnostic, Source, Span, error, source_of}
 import sysl.buf.{Buf, buf}
 import sysl.crypto.sha256
 import sysl.encoding.hex_string
-import sysl.fs.{cache_dir, canonicalize, copy_file, current_dir, entries, exists, is_dir, make_dir_all, pending_name, publish_dir, read_bytes, read_text, remove_dir_all, remove_file, walk, write_text, write_text_atomic}
+import sysl.fs.{cache_dir, canonicalize, copy_file, current_dir, entries, exists, is_dir, make_dir_all, metadata, pending_name, publish_dir, read_bytes, read_text, remove_dir_all, remove_file, walk, write_text, write_text_atomic}
 import sysl.path.{file_name, is_absolute, normalize, parent}
 import sysl.process.capture
 import sysl.slices.sort
@@ -1079,9 +1079,11 @@ const BrowserFile: string = ".DS_Store"
 
 // The files `tree_hash` reads in the package tree at `root`, one line each: its size, when its
 // contents last changed and when the file itself did, in microseconds, and its path from the root,
-// sorted. No file is opened, and a file edited, added or removed changes the listing.
-private tree_listing(root: string) -> Result[string, string]
+// sorted; and when the last of them changed. No file is opened, and a file edited, added or removed
+// changes the listing.
+private tree_listing(root: string) -> Result[(string, long), string]
     var lines: Buf[string] = buf()
+    var newest: long = 0
     var walker = walk(root)
     loop
         val entry = walker.next() match
@@ -1094,22 +1096,34 @@ private tree_listing(root: string) -> Result[string, string]
             if rel == ".avin" || rel == ".git" || rel.ends_with("/.git") then walker.skip_dir()
             continue
         if entry.is_link() then continue
+        if entry.meta.changed.us > newest then newest = entry.meta.changed.us
         lines.push(s"${entry.meta.size} ${entry.meta.modified.us} ${entry.meta.changed.us} $rel\n")
     sort(lines.view_mut())
     var out = str_builder()
     for l in lines
         out.push(l)
-    Ok(out.finish())
+    Ok((out.finish(), newest))
+
+// The longest a file's times stand still, in microseconds: a system may stamp files from a clock that
+// moves only so often, so one edited twice within it has the same times after both.
+private const FileClockStep: long = 10000
+
+// Whether the files last changed at `newest` were all still when `record` was written. One edited as
+// late as that may have been edited again since, with nothing in its listing to show it.
+private settled_before(record: string, newest: long) -> bool = metadata(record) match
+    Ok(m) -> m.modified.us > newest + FileClockStep
+    Err(_) -> false
 
 // Holds the files of the clone at `dir`, read as `shown`, to `hash`, the one recorded beside it. They
 // are hashed only where their listing is not the one they had when they last hashed to it, which the
-// clone's record keeps. A record that cannot be written costs the next build the hashing, no more.
+// clone's record keeps, or where the record was written as they still changed. A record that cannot be written costs the next build the hashing, no more.
 private hold_files(r: *Resolver, dir: string, hash: string, shown: string) -> Result[unit, string]
     if contains(r.held, dir) then return Ok(())
     val record = record_file(*r, dir)
     // Listed before they are hashed, so an edit made meanwhile is seen by the next build.
-    val listed = hash + "\n" + tree_listing(dir)?
-    if read_text(record).unwrap_or("") != listed
+    val (listing, newest) = tree_listing(dir)?
+    val listed = hash + "\n" + listing
+    if read_text(record).unwrap_or("") != listed || !settled_before(record, newest)
         val actual = tree_hash(dir)?
         if actual != hash && tree_hash_without(dir, BrowserFile)? != hash
             if r.vendored
