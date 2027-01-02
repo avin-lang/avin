@@ -23012,6 +23012,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   (4) **A name of `static-system` is not looked at**, as the system's libraries are not. ALTERNATIVES: the
   rule for a Sysl package's libraries, decided from `pkg-config` before the link, which `avin check` could
   report and which refuses programs that are right; a warning, which a release ships past.
+- **Proposed** (branch `linux-static`; [C bindings](/spec/c-bindings/#how-a-program-links-its-c-libraries)):
+  **a library linked statically that no `-L` directory holds is taken from its archive in the directories the
+  linker itself searches, and is an error where it has none.** WHY: a distribution's `pkg-config` names no
+  directory for what is installed in its own, so every library of its packages read as the system's and a
+  program asked to be static loaded them without a word. The choices:
+  (1) **The linker is asked**, through clang, for its directories: the `-L` of the command clang runs and the ones
+  GNU ld's script or macOS's linker prints. WHY: the answer holds `LIBRARY_PATH`, a sysroot and a clang of any origin,
+  and no directory is written down here. ALTERNATIVES: `clang -print-search-dirs`, which leaves out `LIBRARY_PATH` and
+  the linker's own `/usr/local/lib`, and on macOS every directory of libraries; a list of directories by machine.
+  (2) **On Linux glibc's libraries alone, by name, and `-lgcc_s` stay shared.** WHY: a program with two glibcs, or an
+  archive of one and the loader of another, fails as it runs; no other library is part of every Linux.
+  ALTERNATIVE: whatever a minimal system has, which differs by distribution and would leave zlib shared.
+  (3) **On macOS the SDK's are the system's**, and a name found before or outside it, in `LIBRARY_PATH` or
+  `/usr/local/lib`, is the archive there or an error. WHY: it was the same silence.
+  (4) **Nothing found on Linux is an error naming Debian's package**, by the rule `lib<name>-dev` and a short list of
+  the names it does not fit. WHY: the archive most often missing is one the program never named, zstd's beside
+  OpenSSL's. ALTERNATIVE: leave it to the linker, which names neither what asked nor what to install.
+  (5) **A library both from its archive and dynamically is looked for in those directories too**, so on Linux a program
+  linking OpenSSL statically and `avin.compress` names `zlib` in `static` as well. WHY: it would otherwise still load
+  the shared one. ALTERNATIVE: drop the shared one silently, which overrules what the program said of it.
 - **Proposed** (branch `data-inline`; [compiler](/compiler/)): **the fence that ends an object names the object and goes when the
   object is kept as its fields, unless a field holds an array the function got from the runtime.** WHY: no thread can
   read a reference to an object that is never in the heap, so its fence orders nothing, and each one kept is a barrier

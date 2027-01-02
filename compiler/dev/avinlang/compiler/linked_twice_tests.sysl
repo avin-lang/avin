@@ -191,10 +191,15 @@ archives_taken_from()
     assert(took_from("/a (b)/libx.a(x.o)", "/a (b)/libx.a"))
     assert(!took_from("/a/libx.a\n/a/libx.so\n/a/libyx.a(x.o)\n/b/libx.a(x.o)\n", "/a/libx.a"))
     assert(!took_from("", "/a/libx.a"))
+    // As GNU ld writes it.
+    assert(took_from("/a/m.o\n(/a/libx.a)x.o\n", "/a/libx.a"))
+    assert(took_from("(/a (b)/libx.a)x.o", "/a (b)/libx.a"))
+    assert(!took_from("/a/libx.a\n(/a/libyx.a)x.o\n(/b/libx.a)x.o\n(\n()\n", "/a/libx.a"))
     val dir = make_temp_dir("avin-twice").unwrap()
     defer _ = remove_dir_all(dir)
     put_in(dir + "/lib", "libx.a", "")
     assert(took_from(s"$dir/lib/../lib/libx.a(x.o)", s"$dir/lib/libx.a"))
+    assert(took_from(s"($dir/lib/../lib/libx.a)x.o", s"$dir/lib/libx.a"))
 
 private library_of(package: string, label: string, statically: bool) -> CLibrary = c_library(package, label, None, buf(), buf(), "", statically)
 
@@ -334,6 +339,11 @@ two_copies_are_refused()
     defer _ = remove_dir_all(made)
     val dir = canonicalize(made).unwrap()
     val tc = counters(dir)
+    // On Linux the program answers the shared library's calls from the archive, so there is a second copy
+    // only where the archive lacks a function the shared library has.
+    if os() != MacOS
+        remove_file(dir + "/lib/libx.a").unwrap()
+        _ = tool("ar", ["rcs", dir + "/lib/libx.a", dir + "/x.o"])
     val twice = s"avin: the program links `libx` twice, from its archive `$dir/lib/libx.a` for the C library `a` of package `pa` and dynamically for the C library `b` of package `pb`, whose `libb${shared_ending()}` loads `$dir/lib/libx${shared_ending()}`, and would run two copies of it that share nothing: name `pb/b` in `c-linking`'s `static`, or `pa/a` in its `dynamic`"
     for (names, linking) in [("a b", "c-linking { static = [\"a\"] }"), ("b a", "c-linking { static = [\"a\"] }"), ("a b", "c-linking { default = \"static\", dynamic = [\"b\"] }"), ("a x b", "c-linking { static = [\"a\"] }")]
         val said = counted(tc, dir, words_of(names).view(), linking)
@@ -344,6 +354,7 @@ two_copies_are_refused()
     var noted = ""
     assert_eq(run_cli(["avin", "run", dir + "/app"], Some(tc), s -> (), s -> noted = noted + s + "\n"), 1)
     assert(unwrapped(noted).contains(twice), noted)
+    _ = tool("ar", ["rcs", dir + "/lib/libx.a", dir + "/y.o"])
     // What the error says to write is what builds the program, whose one copy counts every call.
     assert_eq(counted(tc, dir, ["a", "b"], "c-linking { static = [\"pa/a\", \"pb/b\"] }"), "1\n2\n")
     assert_eq(counted(tc, dir, ["a", "b"], "c-linking { dynamic = [\"pa/a\"] }"), "1\n2\n")
@@ -354,6 +365,12 @@ calls_answered_by_the_program()
     val dir = make_temp_dir("avin-twice").unwrap()
     defer _ = remove_dir_all(dir)
     val tc = counters(dir)
+    // The linker takes both functions `libb` calls from the archive, though the program calls one.
+    for (names, linking) in [("a b", "c-linking { static = [\"a\"] }"), ("b a", "c-linking { static = [\"a\"] }"), ("a x b", "c-linking { static = [\"a\"] }")]
+        assert_eq(counted(tc, dir, words_of(names).view(), linking), if names == "a x b" then "1\n2\n3\n" else "1\n2\n", names)
+    // It needs no function the program has no use for.
+    remove_file(dir + "/lib/libx.a").unwrap()
+    _ = tool("ar", ["rcs", dir + "/lib/libx.a", dir + "/x.o"])
     put_in(dir, "b.c", "int x_next(void);\nint b_next(void) { return x_next(); }\n")
     _ = tool(tc.clang, ["-c", "-fPIC", dir + "/b.c", "-o", dir + "/b.o"])
     make_shared(tc, dir + "/lib/libb.so", [dir + "/b.o", s"-L$dir/lib", "-lx"])
