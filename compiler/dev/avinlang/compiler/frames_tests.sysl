@@ -1,0 +1,84 @@
+module dev.avinlang.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+
+// What `frame_of` answers of the functions of a checked program: the frame a `writes` clause declares,
+// and the one worked out where there is none.
+
+private const Accounts: string = "class Account(var cents: long, var notes: int)\n  private val log = Buffer[int]()\n  note(n: int) = log.append(n)\n\nclass Branch(val main: Account, var spare: Account)\n\n"
+
+/** The frame of function `f` of `Accounts` and `text`, in words: each place as a path from a parameter's
+ * number, a dot after it where the object there may change with its parts; what it may run; and whether it
+ * is declared. */
+private framed(text: string, f: string) -> string
+    val files = single_file(source_of("probe.avin", Accounts + text + "\nmain() = ()\n"))
+    val checked = check_typed(repository_toolchain(), files, true) match
+        Ok(c) -> c
+        Err(d) -> panic(d)
+    for id in 0..<checked.program.symbols.len()
+        val s = checked.program.symbols[id]
+        if s.unit < checked.library || s.name != f then continue
+        return frame_of(&checked.program, id) match
+            Some(x) -> shown_frame(checked.program, x)
+            None -> "none"
+    panic("no function " + f)
+
+private shown_frame(program: TProgram, x: TFrame) -> string
+    var out = if x.declared then "declared" else "found"
+    if x.anything then out = out + " anything"
+    for p in x.writes
+        var at = p.param match
+            Some(i) -> s"$i"
+            None -> ""
+        for step in p.steps
+            val name = step match
+                FieldStep(_, n) -> n
+                ElementStep -> "element"
+                GlobalStep(g) -> program.globals[g].name
+                PartsStep -> "parts"
+                EverythingStep -> "everything"
+            at = if at == "" then name else s"$at/$name"
+        out = s"$out $at${if p.whole then "." else ""}"
+    for i in x.runs do out = s"$out runs $i"
+    out
+
+@test("frame_of: the frame of a body is the fields it assigns, by the path from each parameter")
+found_frames()
+    assert_eq(framed("set(a: Account) = a.cents = 1", "set"), "found 0/cents")
+    assert_eq(framed("set(a: Account, b: Branch)\n  b.spare.cents = 1\n  b.spare = a", "set"), "found 1/spare/cents 0/cents 1/spare")
+    assert_eq(framed("size(a: Account) -> long = a.cents", "size"), "found")
+    assert_eq(framed("var total = 0\nadd(n: int) = total += n", "add"), "found total")
+
+@test("frame_of: what a function calls is in its frame, and what it makes is not")
+found_through_calls()
+    assert_eq(framed("low(a: Account) = a.cents = 1\nhigh(n: int, a: Account) = low(a)", "high"), "found 1/cents")
+    assert_eq(framed("made() -> Account\n  val a = Account(1, 2)\n  a.cents = 3\n  a", "made"), "found")
+    assert_eq(framed("log(a: Account) = a.note(1)", "log"), "found 0/log.")
+    assert_eq(framed("fill(xs: Buffer[int]) = xs.append(1)", "fill"), "found 0.")
+
+@test("frame_of: a function value it is given is run, and one from elsewhere may change anything")
+found_runs()
+    assert_eq(framed("each(n: int, f: (int) -> unit) = f(n)", "each"), "found runs 1")
+    assert_eq(framed("held(fs: Vector[() -> unit]) = fs(0)()", "held"), "found anything")
+
+@test("frame_of: a clause is the frame whatever the body does, a field it names and the object there with it")
+declared_frames()
+    assert_eq(framed("set(a: Account)\n  writes a\n  a.cents = 1", "set"), "declared 0.")
+    assert_eq(framed("set(b: Branch)\n  writes b.spare\n  b.spare.cents = 1", "set"), "declared 0/spare 0/spare.")
+    assert_eq(framed("none(a: Account)\n  writes nothing\n  println(a.cents)", "none"), "declared")
+
+@test("frame_of: a member with no body has its clause, and an override the one above it")
+unseen_frames()
+    val meters = "trait Meter\n  tick(n: int)\n    writes self\n  free(n: int)\n\nclass Quiet(var k: int): Meter\n  override tick(n: int) = ()\n  override free(n: int) = k = n\n\nrun(m: Meter) = m.tick(1)\n\nlet(m: Meter) = m.free(1)\n"
+    assert_eq(framed(meters, "run"), "found 0.")
+    assert_eq(framed(meters, "let"), "found anything")
+    assert_eq(framed(meters, "tick"), "declared 0.")
+    assert_eq(framed(meters, "free"), "none")
+
+@test("frame_of: a program checked without asking for frames has none")
+no_frames()
+    val files = single_file(source_of("probe.avin", Accounts + "set(a: Account) = a.cents = 1\n\nmain() = ()\n"))
+    check_typed(repository_toolchain(), files) match
+        Ok(c) -> assert_eq(c.program.frames.len(), 0usize)
+        Err(d) -> panic(d)

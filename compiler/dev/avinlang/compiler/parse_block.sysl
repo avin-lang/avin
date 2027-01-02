@@ -33,7 +33,7 @@ parse_body(p: *Parser, discard: bool) -> &Expr
         val position = p.toks.position
         val reported = p.report.len()
         val keyword = contract_keyword_ahead(p)
-        val clauses_before = p.contract.len()
+        val clauses_before = p.contract.len() + p.frame.len()
         val loop_keyword = loop_keyword_ahead(p)
         if loop_keyword != "invariant" && !(loop_keyword == "variant" && owner == BlockOfLoop) then loop_heading = false
         if loop_keyword == "invariant" || loop_keyword == "variant" && owner == BlockOfLoop
@@ -55,6 +55,12 @@ parse_body(p: *Parser, discard: bool) -> &Expr
             elif clause.message is Some(m) then p.refuse_clause(m.span, "a variant takes no message; its failure says how it failed")
             elif p.contract.len() > 0 && states_variant(p.contract) then p.refuse_clause(clause.span, "a function has one `variant`; measures compared in order are a tuple, `variant (a, b)`")
             else p.contract.push(clause)
+        elif writes_clause_ahead(p)
+            val clause = parse_writes_clause(p)
+            if heading then p.frame.push(clause)
+            else
+                p.refuse_clause(clause.span, if owner == BlockOfLambda && items.len() == 0 then "a lambda takes no contract: declare a local function and pass it" else "a `writes` clause stands at the head of the body, before any statement")
+                refused = Some(clause.span)
         elif keyword != ""
             val clause = parse_contract_clause(p, keyword == "ensure")
             // A misplaced clause is reported and left out of the block, which is checked without it.
@@ -110,7 +116,7 @@ parse_body(p: *Parser, discard: bool) -> &Expr
             p.report.add(error(declaration.name_span, s"a local function declared without a parameter list is written with `def`, as in `def ${declaration.name} -> body`, and runs again at every read; for a value computed once, write `val ${declaration.name} = value`; or give it a parameter list, `${declaration.name}() -> body`"))
             items.push(Expr(declaration.span, Invalid))
         else items.push(line_statement(p))
-        if p.contract.len() == clauses_before then heading = false
+        if p.contract.len() + p.frame.len() == clauses_before then heading = false
         if p.at(",") && closes_bracket_ahead(p)
             // The line closes a bracket opened before the block, so the comma ends the line, the
             // block and the item it stands in; the block's Dedent comes before the closing bracket.
@@ -130,7 +136,7 @@ parse_body(p: *Parser, discard: bool) -> &Expr
     // A block of only misplaced clauses has had each reported, and is no empty block.
     if items.len() == 0 && refused is Some(at) then items.push(Expr(at, Invalid))
     // A block of only clauses is a bodiless declaration's contract, which its parser takes as such.
-    if items.len() == 0 && !(owner == BlockOfFunction && p.contract.len() > 0) then p.report.add(error(start, "expected a nonempty block"))
+    if items.len() == 0 && !(owner == BlockOfFunction && p.contract.len() + p.frame.len() > 0) then p.report.add(error(start, "expected a nonempty block"))
     val block = Expr(start.to(p.ended()), Block(items, discard))
     if loop_head.invariants.len() == 0 && loop_head.variant is None then block
     else Expr(block.span, LoopBody(loop_head, block))
@@ -176,6 +182,37 @@ private infix_call_ahead(p: *Parser) -> bool
     if !clause_begins(p, 1) then return false
     val argument = p.spelling(p.toks.items[at + 2])
     argument != "-" && argument != "+" && argument != "~" && !clause_begins(p, 2)
+
+/** Whether the line here is a `writes` clause: the word, then on the same line after a space a name. Any
+ * other line, a call `writes(x)`, an assignment `writes = 1` or an infix call `writes add x`, reads
+ * `writes` as the name it is. */
+writes_clause_ahead(p: *Parser) -> bool
+    if p.ahead(0) != "writes" || !clause_begins(p, 0) || infix_call_ahead(p) then return false
+    p.toks.items[p.toks.position + 1].value == Word
+
+/** Reads the clause `writes_clause_ahead` found. */
+private parse_writes_clause(p: *Parser) -> FrameClause
+    val start = p.toks.here()
+    p.toks.advance()
+    val outer = p.in_list
+    p.in_list = true
+    val base = p.open_lines
+    var targets: Buf[&Expr] = buf()
+    val first = p.toks.here()
+    loop
+        targets.push(expression(p, 0))
+        if !p.accept(",") then break
+    leave_lines(p, base)
+    p.in_list = outer
+    val at = first.to(targets[targets.len() - 1].span)
+    val text = condition_text(p, at)
+    // `nothing` is the empty list, and stands alone.
+    if targets.len() == 1 && targets[0].kind is Name("nothing") then targets = buf()
+    var named: Buf[&Expr] = buf()
+    for t in targets
+        if t.kind is Name("nothing") then p.refuse_clause(t.span, "`writes nothing` names no other target")
+        else named.push(t)
+    FrameClause(start.to(p.ended()), named, text)
 
 /** `require` or `ensure` when the parser is at the start of a contract clause: the word, `ghost` before
  * it where the clause is proved and not checked, then on the

@@ -1159,6 +1159,12 @@ struct Checker
     lambda_scopes: Map[usize, GenericScope] = map()
     /** Each function's checked contract, by symbol, for the functions that have one. */
     contracts: Map[usize, TContract] = map()
+    /** The targets of each function's own `writes` clauses, for the functions that have one. */
+    frames: Map[usize, Buf[&TExpr]] = map()
+    has_frames: bool = false
+    /** Whether the frame of every function is asked for, and where `check_frames` then records them. */
+    wants_frames: bool = false
+    found_frames: Map[usize, TFrame] = map()
     /** The name of the type each function made of `invariant` clauses is of, by its symbol, and of
      * those the ones that answer what a failure would say (`InvariantFunctions.broken`) and the ones
      * of the clauses that are only proved (`InvariantFunctions.ghost`). */
@@ -2045,8 +2051,9 @@ private export_problem(c: *Checker, own: string, e: Import) -> (string, Span)
  * `completing`, a name written in the program as a stand-in for the one being typed, the check also
  * records what could be written there, in `Checked.completions`. `shown` says how a message numbers
  * the lines it names. */
-check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files()) -> Checked
+check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexing: bool = false, completing: string = "", shown: ShownLines = whole_files(), framing: bool = false) -> Checked
     var c = Checker(units, buf(), buf(), map(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), map(), 0, fresh_body(0), buf(), buf(), None, false, false, buf(), buf(), buf(), buf(), buf(), buf(), map(), None, false, false, buf(), buf(), map(), map(), root_module, buf(), CoreTraits(map(), map()), buf(), buf(),buf(), buf(), buf(), buf(), buf(), buf(), buf(), if indexing || completing != "" || has_tests_file(units) then Some(definition_index(completing)) else None, buf(), buf(), buf(), buf(), map(), None, None, buf(), buf(), false, buf(), buf(), None, "", 0, map(), buf(), 0, 0, 0, buf(), buf(), false, map(), map(), buf(), false, buf(), map(), map(), buf(), buf(), buf(), map(), map(), buf(), map(), buf(), None, map(), buf(), buf(), PatternRow(0, "arm"), buf(), map(), buf(), buf(), buf(), buf(), buf(), map(), buf(), buf(), map(), map(), false, buf(), shown, no_union_layouts())
+    c.wants_frames = framing
     val outer_checker = union_checker
     union_checker = Some(&c)
     defer union_checker = outer_checker
@@ -2208,6 +2215,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     check_tests_impls(&c)
     check_tests_files(&c)
     check_pure(&c)
+    check_frames(&c)
     mark_invariants(&c)
     check_expansion(&c)
     check_tailrec(&c)
@@ -2303,7 +2311,7 @@ check_program(units: Buf[SourceUnit], root_module: string, testing: bool, indexi
     for s in c.sites
         sites.push(RefineSite(unlabeled(s.matched), s.data, s.variant))
     forget_part_names(&c)
-    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing)), references, overrides, completions, c.forms_checked, c.writes_undone, c.functions_searched)
+    Checked(c.units, Some(TProgram(sources, c.symbols, c.data, c.classes, c.globals, functions, c.vars, entry, all_unlabeled(entry_answer), init, c.builtins, c.conditional, c.instances, c.core, c.bounds, tests, testing, views, type_tests, map(), map(), c.meetings, opaques, sites, c.refined_functions, c.impl_trait, narrow_entries, narrow_tests, narrow_rules, c.literals, c.laid, c.narrowing, c.found_frames)), references, overrides, completions, c.forms_checked, c.writes_undone, c.functions_searched)
 
 /** Forgets the names of tuples' parts in every type the program's declarations have, once it is checked:
  * a tuple is compiled as the tuple of its parts, so two types that differ in names alone are one from
@@ -6606,7 +6614,7 @@ private declare_methods(c: *Checker, unit: usize)
                             var q = p
                             q.default = None
                             params.push(q)
-                        val member = Function(f.annotations, f.span, f.name_span, f.name, f.type_params, params, f.result, f.body, f.clauses, f.parameterless, f.contract, f.pure)
+                        val member = Function(f.annotations, f.span, f.name_span, f.name, f.type_params, params, f.result, f.body, f.clauses, f.parameterless, f.contract, f.pure, f.frame)
                         declared.push(MethodDecl(member, true, true, c.classes[t].unit, c.classes[t].module_name, d.type_params, false, false, false, 0, 0))
                         made_from.push(None)
             copies_to = declared.len()
@@ -6696,7 +6704,7 @@ private declare_methods(c: *Checker, unit: usize)
             if is_trait(c, id) then c.self_trait = Some(id)
             // A bound method's `@sysl` names a Sysl method, which the handle's declaration has
             // checked, rather than a function, so its signature is read without it.
-            val written: &Function = if bound_method || (c_method && is_handle_release(f)) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless, buf(), f.pure) else f
+            val written: &Function = if bound_method || (c_method && is_handle_release(f)) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless, buf(), f.pure, f.frame) else f
             // A `@sysl` trait's member a handle has from the trait is checked once, at the trait.
             val copied = copies_from <= entry_index && entry_index < copies_to
             if copied then c.muted += 1
@@ -7050,7 +7058,7 @@ private declare_impl_method(c: *Checker, i: usize, f: &Function, public: bool, o
         type_params.push(tp)
     // A bound method's `@sysl` names a Sysl method, which has been checked above, rather than a
     // function, so its signature is read without it; its parameters and result cross to Sysl.
-    val written: &Function = if bound || (mirror && has_annotation(f, "sysl")) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless, buf(), f.pure) else f
+    val written: &Function = if bound || (mirror && has_annotation(f, "sysl")) then Function(buf(), f.span, f.name_span, f.name, f.type_params, f.params, f.result, f.body, f.clauses, f.parameterless, buf(), f.pure, f.frame) else f
     var symbol = signature(c, unit, methods_module(c, block), written, owner, type_params, bound, Some(target))
     symbol.decl = f
     if bound then check_crossings_once_bounded(c, unit, f, symbol.params, 0, symbol.result, if type_params.len() > 0 then Some(GenericScope(owner, type_params)) else None)
@@ -11337,6 +11345,7 @@ private signature_read(c: *Checker, unit: usize, module_name: string, f: &Functi
     elif f.body is None && f.clauses.len() == 0 && !bodyless && !binding && !c_binding
         // A contract states what holds around a body: alone it computes nothing.
         if f.contract.len() > 0 then c.note(unit, f.name_span, s"`${f.name}` has a contract but no body: write the body under its ${contract_kinds(f.contract)}, or clauses on the lines after it")
+        elif f.frame.len() > 0 then c.note(unit, f.name_span, s"`${f.name}` has a `writes` clause but no body: write the body under it, or clauses on the lines after it")
         else c.note(unit, f.name_span, s"`${f.name}` needs a body, or clauses on the lines after it")
     c.generic = outer_generic
     FunctionSymbol(unit, module_name, f.name, f, params, names, result, intrinsic, None, buf(), buf(), buf(), false, false, false, buf(), None, owner, type_params, None, false, true, "", None, false)
@@ -21825,7 +21834,7 @@ private check_function(c: *Checker, id: usize)
     if c.states[id] != 0 then return
     c.states[id] = 1
     val symbol = c.symbols[id]
-    if symbol.decl.body is Some(_) || symbol.decl.clauses.len() > 0 || symbol.constructor || symbol.decl.contract.len() > 0
+    if symbol.decl.body is Some(_) || symbol.decl.clauses.len() > 0 || symbol.constructor || symbol.decl.contract.len() > 0 || symbol.decl.frame.len() > 0
         val aside = step_aside(c)
         val previous = c.current
         val outer = c.body
@@ -21861,6 +21870,7 @@ private check_function(c: *Checker, id: usize)
             c.muted -= 1
         else
             check_contract(c, id)
+            check_targets(c, id)
             // Nothing runs the clauses that are only proved.
             if c.invariant_ghosts.get(id) is Some(_) then c.bodies[id] = None
         keep_loop_olds(c, id)
@@ -21888,6 +21898,65 @@ const ContractRequire: u8 = 1
 const ContractEnsure: u8 = 2
 const ContractOldOperand: u8 = 3
 const ContractLoop: u8 = 4
+
+/** Checks that each target of the `writes` clauses of function `id` is a place a call can change, by the
+ * names its body reads. Nothing evaluates a target. */
+private check_targets(c: *Checker, id: usize)
+    val decl = c.symbols[id].decl
+    if decl.frame.len() == 0 then return
+    val unit = c.symbols[id].unit
+    val uses_before = c.body.uses.len()
+    val locals_before = c.body.locals.len()
+    val outer_ghost = c.ghost
+    val outer_mode = c.contract_mode
+    val outer_source = c.contract_source
+    val outer_mark = c.clause_mark
+    c.ghost = true
+    c.contract_mode = ContractRequire
+    c.contract_source = id
+    c.clause_mark = c.body.visible.len()
+    var targets: Buf[&TExpr] = buf()
+    for clause in decl.frame
+        for written in clause.targets
+            val target = check_expr(c, written, None)
+            if *zonk(c, target.ty) is ErrorType then continue
+            val text = collapsed_text(c.units[unit].src, written.span)
+            if !names_place(target) then c.note(unit, written.span, s"`$text` is no place a call can change: a target of `writes` is a `var`, a field, or an object whose fields or elements change")
+            elif !can_change(c, id, target) then c.note(unit, written.span, s"`$text` does not change: it is given its value once, and ${type_article_quoted(zonk(c, target.ty))} has nothing in it to change")
+            else targets.push(target)
+    c.ghost = outer_ghost
+    c.contract_mode = outer_mode
+    c.contract_source = outer_source
+    c.clause_mark = outer_mark
+    c.body.uses.truncate(uses_before)
+    for x in locals_before..<c.body.locals.len() do c.body.locals[x].ghost = true
+    c.frames.put(id, targets)
+    c.has_frames = true
+
+/** Whether `e` names a parameter, a variable, a module-level value or a field reached from one. */
+private names_place(e: &TExpr) -> bool = e.kind match
+    Param(_) -> true
+    Local(_) -> true
+    Global(_) -> true
+    LazyGlobal(_, _, _) -> true
+    Field(object, _) -> names_place(object)
+    _ -> false
+
+/** Whether the place `e` can be assigned, or holds an object some code can change. */
+private can_change(c: *Checker, id: usize, e: &TExpr) -> bool
+    val assigned = e.kind match
+        Local(x) -> x < c.body.locals.len() && c.body.locals[x].mutable && c.body.locals[x].owner != id
+        Global(g) -> c.globals[g].mutable
+        Field(object, index) -> *zonk(c, object.ty) match
+            Class(k, _, _) -> index < c.classes[k].fields.len() && c.classes[k].fields[index].mutable
+            _ -> false
+        _ -> false
+    assigned || (*zonk(c, e.ty) match
+        Class(_, _, _) -> true
+        TypeVar(_, _, _) -> true
+        Applied(_, _) -> true
+        AnyType -> true
+        _ -> false)
 
 // Checks the `require` and `ensure` clauses of function `id`, after its body, so `result` has the
 // body's type when the result is inferred. Each condition is a `bool` contract expression over what
@@ -23575,6 +23644,7 @@ private check_local_symbol(c: *Checker, id: usize)
     c.body.entry_locals = outer_entry_locals
     c.body.entry_functions = outer_entry_functions
     check_contract(c, id)
+    check_targets(c, id)
     keep_loop_olds(c, id)
     c.generic = outer_generic
     c.body.visible.truncate(mark)
@@ -49400,7 +49470,7 @@ private generic_value(c: *Checker, at: Span, scope: GenericScope, own: Buf[TypeP
     val ty = shape_type(c, unit, at, scope.owner, from, own, function)
     var symbol = c.symbols[f]
     val d = symbol.decl
-    symbol.decl = Function(d.annotations, d.span, d.name_span, d.name, own, d.params, d.result, d.body, d.clauses, d.parameterless, d.contract, d.pure)
+    symbol.decl = Function(d.annotations, d.span, d.name_span, d.name, own, d.params, d.result, d.body, d.clauses, d.parameterless, d.contract, d.pure, d.frame)
     symbol.type_owner = scope.owner
     symbol.type_params = scope.params
     symbol.made_class = Some(value_class(c, unit, at, f, scope, own, function, ty))
