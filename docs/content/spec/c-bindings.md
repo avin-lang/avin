@@ -339,7 +339,7 @@ c-linking {
   name. A name that is no C library of the program is an error at the name, listing the program's
   libraries, and so is one name in both lists.
 - **A library a Sysl package needs is named by its `pkg-config` module**, `libssl`, `libcrypto`,
-  `sqlite3`: no package's `c-libraries` names it, and the module is the name its Sysl package requires
+  `sqlite3`, `zlib`: no package's `c-libraries` names it, and the module is the name its Sysl package requires
   it by ([proposed](/spec/decisions/#proposed)). A name that is both a C library's and a module's names
   both. A module any Sysl package of the program or of the standard library requires may be named,
   whether the program reaches it at the moment or not, so removing the last use of TLS does not break
