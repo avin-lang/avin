@@ -597,8 +597,11 @@ The checker verifies each declared parameter's positions:
   never through the table, as a `data` type's are**, and so is every method of the trait it
   implements, its defaults included: `impl[A] Combine for Box[A]` with `combine(other: Box[A]) ->
   Box[A]` on an `abstract class Box[+A]` is allowed, and a `Box[Dog]` seen as a `Box[Animal]` and
-  given a `Box[Cat]` runs the `Box[Animal]` copy, which takes it. No subclass may override such a
-  method, since the override would never run. `Eq` is the exception: `==` on any value reaches
+  given a `Box[Cat]` runs the `Box[Animal]` copy, which takes it. **So is a method the impl adds with
+  a bound of its own on a covariant or contravariant parameter**: with `impl[T: Add] Shelf[T]` adding
+  `sum` to an `abstract class Shelf[+T]`, a `Shelf[Percent]` seen as a `Shelf[int]` is summed as
+  `int`s, and a `Shelf[Nothing]` seen as one has a `sum`, though `Nothing` does not add. No subclass
+  may override either, since the override would never run. `Eq` is the exception: `==` on any value reaches
   `equals` through the object's own table, so an `equals` taking the class's covariant parameter is
   an error. A method taking no element in stays in the table and may be overridden; one that
   should be overridable takes its element through a lower bound: `Vector[+T]` declares
