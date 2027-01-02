@@ -3,7 +3,8 @@ module dev.avinlang.compiler
 import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
 
-// Quantifiers, and the members of `Vector`, `Option` and a range that `avin prove` covers.
+// Quantifiers, and the members of `Vector`, `Option` and a range that `avin prove` covers, and those that
+// read a `Buffer` or an `Array`, which are a vector's over the sequence it holds (see why_heap.sysl).
 //
 // What each means is said once, as a formula or a term of logic over its operands (`member_term`), for a
 // clause and for running code alike. Running code first shows what keeps the member from trapping
@@ -40,6 +41,7 @@ vector_theories() -> Buf[WhyTheory]
     out.push(WhyTheory("AvinDistinct", "(distinct_of ", WhyDistinctTheory))
     out.push(WhyTheory("AvinFilter", "(filter_of ", WhyFilterTheory))
     out.push(WhyTheory("AvinTotal", "(total ", WhyTotalTheory))
+    out.push(WhyTheory("AvinHeap", "(Map.map int ", WhyHeapTheory))
     out
 
 /** The most elements a vector has. Its length is an `int`: the operation that would make a longer one
@@ -106,7 +108,7 @@ private type_argument(w: *WhyWriter, t: &Type) -> &Type = *solved(w.program, t) 
 
 /** The domain `e` is, or `None` for one the translation does not cover. */
 domain_source(w: *WhyWriter, e: &TExpr) -> Option[DomainSource]
-    if vector_element(w, e.ty) is Some(_) then return Some(FromVector(e))
+    if vector_element(w, e.ty) is Some(_) || is_changing(w.program, e.ty) then return Some(FromVector(e))
     if is_option(w, e.ty) && scalar_of(w.program, e.ty) is Some(_) then return Some(FromOption(e))
     if !is_range_class(w, e.ty) then return None
     e.kind match
@@ -157,7 +159,7 @@ private range_member(w: *WhyWriter, f: usize, args: Buf[&TExpr]) -> Option[Domai
     val symbol = w.program.symbols[f]
     if symbol.module_name != "avin" then return None
     val name = member_name(w.program, f)
-    if name == "indices" && args.len() == 1 && vector_element(w, args[0].ty) is Some(_) then return Some(FromIndices(args[0]))
+    if name == "indices" && args.len() == 1 && (vector_element(w, args[0].ty) is Some(_) || is_changing(w.program, args[0].ty)) then return Some(FromIndices(args[0]))
     if name != "by" || args.len() != 2 then return None
     domain_source(w, args[0]) match
         // A range that has a step already may have trapped on it.
@@ -212,12 +214,12 @@ emit_domain(w: *WhyWriter, span: Span, source: DomainSource) -> Result[Option[Wh
         Ok(Some(Counted(math(bits, a), math(bits, b), s, inclusive, bits)))
     FromIndices(vector) ->
         val v = atom_of(emit(w, vector)?) match
-            Some(v) -> v
+            Some(v) -> sequence_read(w, vector.ty, v)
             None -> return Ok(None)
         Ok(Some(Counted("0", s"(Seq.length $v)", "1", false, 32)))
     FromVector(vector) ->
         val v = atom_of(emit(w, vector)?) match
-            Some(v) -> v
+            Some(v) -> sequence_read(w, vector.ty, v)
             None -> return Ok(None)
         Ok(Some(Listed(v, type_argument(w, vector.ty))))
     FromOption(option) ->
@@ -233,8 +235,8 @@ private say_domain(w: *WhyWriter, source: DomainSource) -> Result[WhyDomain, Unt
             None -> "1"
             Some(k) -> say(w, k)?
         Ok(Counted(say(w, lower)?, say(w, upper)?, s, inclusive, bits))
-    FromIndices(vector) -> Ok(Counted("0", s"(Seq.length ${say(w, vector)?})", "1", false, 32))
-    FromVector(vector) -> Ok(Listed(say(w, vector)?, type_argument(w, vector.ty)))
+    FromIndices(vector) -> Ok(Counted("0", s"(Seq.length ${sequence_said(w, vector.ty, say(w, vector)?)})", "1", false, 32))
+    FromVector(vector) -> Ok(Listed(sequence_said(w, vector.ty, say(w, vector)?), type_argument(w, vector.ty)))
     FromOption(option) -> Ok(Present(say(w, option)?, option.ty, type_argument(w, option.ty)))
 
 /** That the integer `n` is before the end of a range. */
@@ -378,6 +380,10 @@ taken(w: *WhyWriter, kind: Scalar, term: string) -> string = kind match
         val x = named(w, s"(some_value () : $text)")
         w.lines.push(s"assume { $x = $term };")
         x
+    Object(_) ->
+        val x = named(w, "(some_value () : int)")
+        w.lines.push(s"assume { $x = $term };")
+        x
     _ -> "()"
 
 /** A new name for the `bool` that says whether `formula` holds. */
@@ -423,23 +429,31 @@ held_link(w: *WhyWriter, t: &Type, op: CompareOp, a: string, b: string) -> Optio
 vector_term(w: *WhyWriter, e: &TExpr, elements: Buf[string]) -> Result[string, Untranslated]
     val kind = held_at(w, e.span, e.ty)?
     if vector_element(w, e.ty) is None then return unsupported_type(w, e.span, e.ty)
-    var out = s"(Seq.empty: ${why_type(kind)})"
+    Ok(sequence_of(why_type(kind), elements))
+
+/** The sequence of `elements`, of the WhyML type `text`. */
+sequence_of(text: string, elements: Buf[string]) -> string
+    var out = s"(Seq.empty: $text)"
     for x in elements
         out = s"(Seq.snoc $out $x)"
-    Ok(out)
+    out
 
 emit_vector(w: *WhyWriter, e: &TExpr, elements: Buf[&TExpr]) -> Result[WhyYield, Untranslated]
     val kind = held_at(w, e.span, e.ty)?
     val terms = emit_terms(w, elements)? match
         Some(t) -> t
         None -> return Ok(Gone)
-    val x = taken(w, kind, vector_term(w, e, terms)?)
+    Ok(Atom(listed_sequence(w, kind, vector_term(w, e, terms)?, terms)))
+
+/** A name for `said`, the sequence of `terms`, each of which is known by its place. */
+listed_sequence(w: *WhyWriter, kind: Scalar, said: string, terms: Buf[string]) -> string
+    val x = taken(w, kind, said)
     var listed = s"Seq.length $x = ${terms.len()}"
     if terms.len() <= ListedElements
         for i in 0..<terms.len()
             listed = listed + s" /\\ Seq.get $x $i = ${terms[i]}"
     w.lines.push(s"assume { $listed };")
-    Ok(Atom(x))
+    x
 
 private is_some(w: *WhyWriter, t: &Type, v: string) -> string = made_by(w.program, t, variant_named(w.program, t, "Some"), v)
 
@@ -448,7 +462,7 @@ private value_in(w: *WhyWriter, t: &Type, v: string) -> string = part_of(w.progr
 // --- members ------------------------------------------------------------------------------------
 
 /** Whether `f` is a method of the core library called on `args[0]`, its receiver. */
-private is_core_member(w: *WhyWriter, f: usize, args: Buf[&TExpr]) -> bool
+is_core_member(w: *WhyWriter, f: usize, args: Buf[&TExpr]) -> bool
     val s = w.program.symbols[f]
     s.module_name == "avin" && args.len() > 0 && !s.static_member && !s.constructor && s.default_param is None && s.root is None && (s.owner_class is Some(_) || s.receiver is Some(_))
 
@@ -540,10 +554,13 @@ emit_member(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Opt
         val other = closed(w, emit(w, body)?)
         w.lines = outer
         return Ok(Some(Atom(named(w, s"if $t then $there else $other"))))
+    if emit_heap_call(w, e, f, args)? is Some(out) then return Ok(Some(out))
     if !is_core_member(w, f, args) || !is_covered(w, name, args) then return Ok(None)
-    val terms = emit_terms(w, args)? match
+    var terms = emit_terms(w, args)? match
         Some(t) -> t
         None -> return Ok(Some(Gone))
+    // A collection is read once its arguments are worked out, which may have changed it.
+    terms[0] = sequence_read(w, args[0].ty, terms[0])
     member_needs(w, e, name, args, terms)
     Ok(Some(Atom(answered(w, e, member_term(w, name, args, terms))?)))
 
@@ -566,13 +583,23 @@ say_member(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[Opti
         return Ok(Some(s"(if ${is_some(w, args[0].ty, o)} then ${name_said(kind, value_in(w, args[0].ty, o), true)} else ${say(w, body)?})"))
     if !is_core_member(w, f, args) || !is_covered(w, name, args) then return Ok(None)
     _ = scalar_at(w, e.span, e.ty)?
-    Ok(Some(member_term(w, name, args, say_terms(w, args)?)))
+    var terms = say_terms(w, args)?
+    terms[0] = sequence_said(w, args[0].ty, terms[0])
+    Ok(Some(member_term(w, name, args, terms)))
 
 /** Whether `member_term` says what the member `name` of `args[0]` answers, the other arguments being of
  * the types it takes here. */
 private is_covered(w: *WhyWriter, name: string, args: Buf[&TExpr]) -> bool
     val own = scalar_of(w.program, args[0].ty) match
         Some(Held(text)) -> text
+        Some(Object(_)) ->
+            // What a collection answers of what it holds now.
+            val kept = why_logic(w, type_argument(w, args[0].ty))
+            return name match
+                "length" | "isEmpty" | "nonEmpty" | "head" | "last" | "toVector" -> args.len() == 1
+                "apply" -> args.len() == 2 && why_logic(w, args[1].ty) == "int"
+                "contains" -> args.len() == 2 && why_logic(w, args[1].ty) == kept
+                _ -> false
         _ -> return false
     val element = why_logic(w, type_argument(w, args[0].ty))
     var given: Buf[string] = buf()
@@ -594,7 +621,8 @@ private is_covered(w: *WhyWriter, name: string, args: Buf[&TExpr]) -> bool
         "contains" -> given.len() == 1 && given[0] == element
         _ -> false
 
-private why_logic(w: *WhyWriter, t: &Type) -> string = logic_type(w.program, t, buf()) match
+/** The WhyML type the values of `t` are kept in, or "" where they are not covered. */
+why_logic(w: *WhyWriter, t: &Type) -> string = logic_type(w.program, t, buf()) match
     Some(l) -> l.text
     None -> ""
 
@@ -610,6 +638,7 @@ private member_term(w: *WhyWriter, name: string, args: Buf[&TExpr], v: Buf[strin
             _ -> s"(${is_some(w, own, v[0])} /\\ ${equal_terms(w.program, type_argument(w, own), value_in(w, own, v[0]), v[1])})"
     val element = type_argument(w, own)
     name match
+        "toVector" -> v[0]
         "length" | "size" -> s"(Seq.length ${v[0]})"
         "isEmpty" -> s"(Seq.length ${v[0]} = 0)"
         "nonEmpty" -> s"(Seq.length ${v[0]} <> 0)"

@@ -13489,6 +13489,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spellings of one read disagree); counting only code the body runs (the same result, reached by
   the module order rather than by the object rules, which then speak of the name twice).
 
+- Proposed (branch `pure-regressions`, 2027-01-02): **a lazy value's reach follows a lambda made by a
+  function its initializer calls, where the lambda runs only while that function does**: it is an
+  argument for a parameter that every function the call may run only calls, or gives to another such
+  parameter. A lambda that is stored, answered, captured by one that is, or given to a function with no
+  body to read is not followed, and neither is one written in the initializer's own code, which stays
+  checked as it runs. Why: whether `xs.sorted` was seen to run the elements' `compare` depended on how
+  the library wrote it, and the same shape in a program's own generic function was found only by the trap.
+  Alternatives weighed: following the initializer's own lambdas too (it would refuse `run(() -> if ready
+  then 1 else part)`, which may be right, while the same lambda called where it is written is accepted);
+  leaving all of them to the trap (sound, but a cycle every run makes is then found late).
+
+- Proposed (branch `pure-regressions`, 2027-01-02): **a `for` runs the iterator its source makes, and the
+  rules that follow a program's calls know which that is** where the source's `iterator` answers a new
+  object: the thread rule and the order of the module-level values then reach that iterator's methods
+  alone, not every `Iterator` of the program. Why: a list's `length` is a loop, and a program with an
+  iterator reading a module-level `var` was refused wherever the library counted a list on another
+  thread. An iterator handed in, or chosen by a condition, still stands for every one.
+
 - **A `lazy val` cycle its own code reaches is a compile error; a read through a handed-on function
   traps** (branch `init-design`). The reach is the module order's (calls, every implementation a
   dispatched call or an operator may reach, other lazy values' initializers), without the lambdas,
@@ -23411,6 +23429,19 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   where the program is compiled, and a call through a trait is judged by the clause, its results and what
   it stores by the implementations in the program.** WHY: an unseen member could put any object into its
   receiver, and assuming so makes two calls in a row an error. ALTERNATIVES: assume it.
+- Proposed 2027-01-02 (branch `prove-heap`; [verification](/spec/verification/#collections-that-change)): **every
+  `Buffer` and `Array` is a reference into a heap, also where it is made in the function and never leaves
+  it.** WHY: one model for all of them is one to get right, and the proofs of whole programs take seconds.
+  ALTERNATIVES: a plain variable for a collection no other name reaches, faster to prove and wrong where an
+  alias is overlooked.
+- Proposed 2027-01-02 (branch `prove-heap`; same section): **what a loop leaves alone is an invariant the proof
+  shows, and what a call leaves alone is the compiler's own account of the body.** WHY: a loop's is cheap to
+  show, and a call's is asked of functions whose own proof may be missing. ALTERNATIVES: show both, which
+  adds a condition to every function that writes.
+- Proposed 2027-01-02 (branch `prove-heap`; [pure functions](/spec/verification/#what-avin-prove-covers)): **a pure
+  function that reads what can change has no value in a clause.** WHY: two calls around a write were proved
+  equal. ALTERNATIVES: give its value the heap as a parameter, which is the better end and needs the value of
+  every function that calls it to take one too.
 - Settled on the user's delegation 2027-01-01 (branch `quoted-dollars`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal with a quotation mark in it is not warned of as a missing `s`.** WHY: a package that
   writes shell scripts had 125 warnings and no mistake among those read, since a script's variables often
