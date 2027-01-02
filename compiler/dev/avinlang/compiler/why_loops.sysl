@@ -27,12 +27,19 @@ struct WhyLoop
     kind: Scalar
     continued: bool
     broken: bool
+    /** What is known of the heaps at the head of a pass, once one is translated. */
+    heaps: KeptHeaps = KeptHeaps(buf(), buf(), buf())
 
-/** The steps of an iterator over a vector: the vector, and the variable holding how many elements it has
- * given. */
+/** The steps of an iterator over a vector or a collection that changes: the sequence, as it is where it is
+ * read, and the variable holding how many elements it has given. */
 struct WhyWalk
     vector: string
     at: string
+    /** The collection's type, where it is one that changes. */
+    of: Option[&Type] = None
+    /** Whether the loop may change how many elements there are, so that it may have given more than there
+     * are, or never come to the last. */
+    resized: bool = false
 
 /** What a `for` over a range keeps: the variables `value`, the element of the next pass, and `going`,
  * whether there is one, and for a range with a step `passes`, how many passes there were. */
@@ -54,8 +61,12 @@ private tag_of(name: string, prefix: string) -> Option[string] = if name.starts_
 emit_while(w: *WhyWriter, e: &TExpr, condition: &TExpr, body: &TExpr, otherwise: Option[&TExpr], label: usize, contract: TLoopContract) -> Result[WhyYield, Untranslated]
     val kind = scalar_at(w, e.span, e.ty)?
     val count = count_of(w, condition, body)
+    mark_resized(w, e, condition)
     val facts = always_true(w, e, condition, count)
-    if contract.variant is None && count is None && walk_of(w, condition) is None then ends_unshown(w, e.span)
+    val walked = walk_of(w, condition) match
+        Some(walk) -> !walk.resized
+        None -> false
+    if contract.variant is None && count is None && !walked then ends_unshown(w, e.span)
     for f in kept_true(w, condition, count) do w.lines.push(s"assert { [@expl:loop count] ($f) };")
     for i in contract.invariants do show_invariant(w, contract, i, HoldsBefore, buf())?
     w.next += 1
@@ -71,7 +82,7 @@ emit_while(w: *WhyWriter, e: &TExpr, condition: &TExpr, body: &TExpr, otherwise:
     val head = w.lines
     if test is Atom(c)
         w.lines = buf()
-        emit_pass(w, condition, body, contract, count)?
+        emit_pass(w, e, condition, body, contract, count)?
         val pass = closed(w, Atom("()"))
         w.lines = buf()
         val always = condition.kind is BoolConst(true)
@@ -84,9 +95,16 @@ emit_while(w: *WhyWriter, e: &TExpr, condition: &TExpr, body: &TExpr, otherwise:
         w.lines = head
         w.lines.push(if always then pass else s"(if $c then $pass else $exit)")
     else w.lines = head
+    val done = w.loops.pop().unwrap()
+    // The heaps a pass meets are known once it is read, and what is assumed of them stands at its head.
+    val steps = w.lines
+    w.lines = buf()
+    for f in done.heaps.good do w.lines.push(s"assume { $f };")
+    for f in done.heaps.kept do w.lines.push(s"assume { $f };")
+    for line in steps do w.lines.push(line)
     val whole = closed(w, Gone)
     w.lines = outer
-    val done = w.loops.pop().unwrap()
+    for line in done.heaps.before do w.lines.push(line)
     val text = s"while true do $whole done; absurd"
     if !done.broken
         w.lines.push(s"($text)")
@@ -104,7 +122,7 @@ private leave(w: *WhyWriter, k: usize, value: string)
     w.lines.push(if w.loops[k].kind is Nil then s"raise ${w.loops[k].left}" else s"raise (${w.loops[k].left} $value)")
 
 // The body of a pass whose test passed, and what must hold after it.
-private emit_pass(w: *WhyWriter, condition: &TExpr, body: &TExpr, contract: TLoopContract, count: Option[WhyCount]) -> Result[unit, Untranslated]
+private emit_pass(w: *WhyWriter, e: &TExpr, condition: &TExpr, body: &TExpr, contract: TLoopContract, count: Option[WhyCount]) -> Result[unit, Untranslated]
     var before: Buf[string] = buf()
     if contract.variant is Some(m)
         for k in 0..<m.parts.len()
@@ -115,6 +133,7 @@ private emit_pass(w: *WhyWriter, condition: &TExpr, body: &TExpr, contract: TLoo
             before.push(v)
     val k = w.loops.len() - 1
     val (text, gone) = branch_as(w, body, Unit)?
+    w.loops[k].heaps = kept_heaps(w, e)
     if w.loops[k].continued
         w.lines.push(s"exception ${w.loops[k].next} in")
         w.lines.push(s"(try $text with ${w.loops[k].next} -> () end);")
@@ -124,6 +143,7 @@ private emit_pass(w: *WhyWriter, condition: &TExpr, body: &TExpr, contract: TLoo
         if gone then return Ok(())
     if count is Some(n)
         if n.passes != "" then w.lines.push(s"${n.passes} := !${n.passes} + 1;")
+    for f in w.loops[k].heaps.kept do w.lines.push(s"assert { [@expl:loop objects] ($f) };")
     for f in kept_true(w, condition, count) do w.lines.push(s"assert { [@expl:loop count] ($f) };")
     val known = known_within(w, body.span)
     for i in contract.invariants do show_invariant(w, contract, i, HoldsAfter, known)?
@@ -263,7 +283,7 @@ private written_local(i: usize, out: *Map[usize, bool], order: *Buf[usize])
 /** What every pass of a `for` leaves true of what it keeps. */
 private kept_true(w: *WhyWriter, condition: &TExpr, count: Option[WhyCount]) -> Buf[string]
     var out: Buf[string] = buf()
-    if walk_of(w, condition) is Some(walk) then out.push(s"0 <= !${walk.at} <= Seq.length ${walk.vector}")
+    if walk_of(w, condition) is Some(walk) then out.push(if walk.resized then s"0 <= !${walk.at}" else s"0 <= !${walk.at} <= Seq.length ${walk.vector}")
     if count is Some(n)
         val (upper, step, inclusive, bits) = n.range match
             Counted(_, upper, step, inclusive, bits) -> (upper, step, inclusive, bits)
@@ -343,18 +363,37 @@ begin_for(w: *WhyWriter, i: usize, value: &TExpr) -> Result[Option[WhyYield], Un
             Call(f, args, _) -> (f, args)
             Dispatch(f, _, args, _) -> (f, args)
             _ -> return Ok(None)
-        if member_name(w.program, f) != "iterator" || args.len() != 1 || vector_element(w, args[0].ty) is None then return Ok(None)
+        if member_name(w.program, f) != "iterator" || args.len() != 1 || vector_element(w, args[0].ty) is None && !is_changing(w.program, args[0].ty) then return Ok(None)
         val v = atom_of(emit(w, args[0])?) match
             Some(v) -> v
             None -> return Ok(Some(Gone))
         val at = local_name(w, "given")
         w.lines.push(s"let $at = ref 0 in")
-        w.walks.put(i, WhyWalk(v, at))
+        // A collection is asked for its length and its element at each pass.
+        w.walks.put(i, if is_changing(w.program, args[0].ty) then WhyWalk(contents(w, args[0].ty, v), at, Some(args[0].ty)) else WhyWalk(v, at))
         return Ok(Some(Atom("()")))
     Ok(None)
 
 /** Whether local `i` is what a `for` keeps the value it goes over in. */
 for_source(w: *WhyWriter, i: usize) -> bool = w.program.functions[w.function].locals[i].name.starts_with("for source ")
+
+// Notes whether the loop `e` may add to or take from the collection its iterator goes over.
+private mark_resized(w: *WhyWriter, e: &TExpr, test: &TExpr)
+    val (i, walk) = walked_local(w, test) match
+        Some(x) -> x
+        None -> return
+    if walk.of is Some(t)
+        if may_resize(w, e, t) then w.walks.put(i, WhyWalk(walk.vector, walk.at, walk.of, true))
+
+private walked_local(w: *WhyWriter, test: &TExpr) -> Option[(usize, WhyWalk)]
+    val walk = walk_of(w, test)?
+    val args = test.kind match
+        Call(_, args, _) -> args
+        Dispatch(_, _, args, _) -> args
+        _ -> return None
+    args[0].kind match
+        Local(i) -> Some((i, walk))
+        _ -> None
 
 private walk_of(w: *WhyWriter, test: &TExpr) -> Option[WhyWalk] = test.kind match
     Call(f, args, _) -> walk_step(w, f, args, "hasNext")

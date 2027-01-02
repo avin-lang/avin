@@ -133,9 +133,9 @@ named_refusals()
 compound_refusals()
     val own = "data Loose(n: int)\nimpl Eq for Loose\n  equals(other: Loose) -> bool = true\nimpl Hash for Loose\n  hash -> long = 1\ndata Kept(n: int)\n  invariant n > 0\ndata Told(n: int)\n  ghost invariant n > 0\ndata Tree\n  Leaf\n  Node(kids: Vector[Tree])\ndata A\n  AB(b: B)\n  AE\ndata B\n  BA(a: A)\n  BE\ndata Forever(f: Forever)\ndata Chain\n  Last\n  Link(n: int, rest: Chain)\ndata Pair[A, B](a: A, b: B)\n"
     // A type with an equality or an invariant of its own, or that no finite tree is, is more than its parts.
-    for t in ["Loose", "Vector[Loose]", "Option[Loose]", "(int, Loose)", "Kept", "Told", "Tree", "A", "Forever", "Pair[int, Loose]", "Option[real]", "Vector[string]", "(int, char)", "List[int]", "Array[int]", "Buffer[int]", "Range", "Map[int, int]", "Vector[int] | int"]
+    for t in ["Loose", "Vector[Loose]", "Option[Loose]", "(int, Loose)", "Kept", "Told", "Tree", "A", "Forever", "Pair[int, Loose]", "Option[real]", "Vector[string]", "(int, char)", "List[int]", "Array[Loose]", "Buffer[Tree]", "Range", "Map[int, int]", "Vector[int] | int"]
         assert(refusal(own + s"f(x: $t) -> int = 1\n", "f").starts_with("a value of type `"), t)
-    for t in ["Chain", "Pair[int, bool]", "Pair[Chain, Option[Pair[int, int]]]", "Option[Option[int]]", "Vector[Vector[(int, Chain)]]", "(int, (bool, long))", "Option[unit]"]
+    for t in ["Chain", "Pair[int, bool]", "Pair[Chain, Option[Pair[int, int]]]", "Option[Option[int]]", "Vector[Vector[(int, Chain)]]", "(int, (bool, long))", "Option[unit]", "Array[int]", "Buffer[(int, Chain)]"]
         assert_eq(refusal(own + s"f(x: $t) -> int = 1\n", "f"), "supported")
 
 @test("a member, a quantifier or a function value the theory does not cover is named with its place")
@@ -424,6 +424,54 @@ proofs_of_each_construct()
 /** `pairs`, of the programs `tests/prove/<name>_right.avin` and `tests/prove/<name>_wrong.avin`. */
 private pairs_written(name: string)
     with_why3(why3 -> pairs(why3, read_text(s"tests/prove/${name}_right.avin").unwrap(), read_text(s"tests/prove/${name}_wrong.avin").unwrap()))
+
+/** A report with two functions proved at once, which is what the memory of a machine at work allows. */
+private report_by_two(why3: string, file: string, seconds: string) -> Proving
+    val out = prove([s"tests/prove/$file", "--why3", why3, "--timeout", seconds, "--jobs", "2"])
+    if out.noted != "" then panic(out.noted)
+    out
+
+@test("whole proofs: collections that change, seen through every name they have")
+proofs_of_collections_that_change()
+    with_why3(why3 ->
+        for file in ["heap_right.avin", "heap_cycles_right.avin"]
+            val good = report_by_two(why3, file, "20")
+            if good.status != 0 then panic(good.said)
+        // What these do is right, and only the functions that call them are not.
+        val helpers: []const string = ["justPush", "spoil", "spoilDeep", "make", "pick", "first", "shorter", "countedBelow", "countedTwoBelow"]
+        val bad = report_by_two(why3, "heap_wrong.avin", "2")
+        assert_eq(bad.status, 1)
+        for line in bad.said.split("\n")
+            if !line.contains(": proved") then continue
+            var helps = false
+            for h in helpers
+                if line.starts_with(h + ": ") then helps = true
+            if !helps then panic(s"a wrong program was proved: $line\n${bad.said}"))
+
+@test("a pure function that reads a value of the module that can change has no value in logic, and one that reads a fixed one has")
+pure_functions_of_state()
+    val twice = "f() -> bool\n  val a = top()\n  a == top()\n"
+    assert(!whyml("var g = 0\npure get() -> int = g\npure top() -> int = get()\n" + twice).contains("top_value"))
+    assert(whyml("val g = 7\npure get() -> int = g\npure top() -> int = get()\n" + twice).contains("top_value"))
+    assert(!whyml("val g = Buffer(7)\npure top() -> int = g(0)\n" + twice).contains("top_value"))
+    assert_eq(refusal("var g = 0\npure get() -> int = g\nf()\n  ensure get() == 0\n  ()\n", "f"), "a call of `get` in a clause, whose answer depends on what can change, a collection or a value of the module at 4:10")
+    assert_eq(refusal("pure first(b: Buffer[int]) -> int = b(0)\nf(b: Buffer[int])\n  ensure first(b) == 0\n  ()\n", "f"), "a call of `first` in a clause, whose answer depends on what can change, a collection or a value of the module at 3:10")
+
+@test("a collection that changes is refused inside another value, and so is each member of it not covered")
+refusals_of_collections()
+    for t in ["Buffer[Buffer[int]]", "Vector[Buffer[int]]", "Option[Array[int]]", "(int, Buffer[int])", "Array[Array[int]]", "Buffer[string]", "Held"]
+        assert(refusal(s"data Held(b: Buffer[int])\nf(x: $t) -> int = 1\n", "f").starts_with("a value of type `"), t)
+    for call in ["b.insert(0, 1)", "b ++= [1]", "b.remove(0, 1)", "b.reverseInPlace()", "b.sortInPlace()"]
+        assert(refusal(s"f(b: Buffer[int])\n  $call\n", "f") != "supported", call)
+    assert(refusal("f(a: Buffer[int], b: Buffer[int]) -> bool = a == b\n", "f") != "supported")
+    assert(refusal("f(b: Buffer[int])\n  val add = () -> b += 1\n  add()\n", "f") != "supported")
+
+@test("the contract of a function says which collections it may write, and that every older one is as it was")
+frames_of_calls()
+    val out = whyml("f(a: Buffer[int], b: Buffer[int])\n  val c = b\n  c += 1\ng(a: Buffer[int], b: Buffer[int])\n  f(a, b)\n")
+    assert(out.contains("r < old !clock /\\ r <> b_2 -> Map.get !objects_buffer_int32 r = Map.get (old !objects_buffer_int32) r"), out)
+    val any = whyml("val log = Buffer[int]()\nf()\n  log += 1\ng(a: Buffer[int])\n  f()\n")
+    assert(any.contains("writes { clock, objects_buffer_int32 }") && !any.contains("r < old !clock"), any)
 
 @test("whole proofs: quantifiers over ranges and vectors, in clauses and in running code")
 proofs_of_quantifiers()
