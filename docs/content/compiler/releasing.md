@@ -63,3 +63,41 @@ reaches no binding is built with clang alone. The runtime archives and shims the
 to the user's cache, `~/Library/Caches/avin/<version>`, never into the installed prefix.
 
 The repository has no license file yet, so the tarball carries none.
+
+## Linux on the Mac
+
+A command is run on Linux, over a copy of the worktree, by
+
+```sh
+scripts/linux/run.zsh <command> [<argument>...]
+```
+
+in a container of the image `scripts/linux/Dockerfile` describes: Debian 13 with its clang, lld,
+LLVM tools, `pkg-config` and OpenSSL, and the Sysl release for the machine, checked against its
+release's sums. The container is run by a virtual machine of Avin's own, a colima profile named
+`avin` of 4 processors, 6 GB of memory and 30 GB of disk, which the script makes if there is none,
+starts for the command and stops after it, so that it holds memory only while a command runs.
+Docker's current context is left alone: the script names its own on every command, `colima-avin`, or
+the one `AVIN_LINUX_CONTEXT` names, whose engine it neither starts nor stops. The virtual machine sees
+none of the Mac's files:
+the script copies in what git tracks or would add, and Sysl's `parsing` checkout beside it, as the
+container starts, and the copy dies with the container. What outlives a command goes under `/cache`,
+a docker volume (`avin-linux-cache`) where the caches of Sysl and Avin are, so the two systems share
+no cache and nothing is left in the worktree:
+
+```sh
+scripts/linux/run.zsh env LD_PRELOAD=libjemalloc.so.2 sysl build compiler -O2 -o /cache/compiler
+scripts/linux/run.zsh zsh -c 'AVIN_ROOT=$PWD /cache/compiler run examples/collatz.avin'
+```
+
+Sysl's largest builds, the compiler and its tests, take about 8 GB over glibc's allocator and 3 GB
+over jemalloc, which the image carries for them to be run with; over glibc's they swap.
+
+The work runs in the virtual machine, out of marshal's sight, so each command is a job whose memory,
+all of the machine's, and deadline are said:
+
+```sh
+marshal run --owner avin --kind linux-run --external --mem 6G --deadline 2h -- scripts/linux/run.zsh <command>
+```
+
+`colima delete --profile avin --data` gives back the disk, the image and the caches with it.

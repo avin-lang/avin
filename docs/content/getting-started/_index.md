@@ -33,7 +33,9 @@ the user's cache directory whatever `AVIN_CACHE` says: it names the directory of
 What an installed `avin` runs:
 
 - **clang**, which links every program: Xcode's command-line tools (`xcode-select --install`)
-  provide it.
+  provide it on macOS, and the distribution's packages on Linux
+  (`sudo apt install clang llvm pkg-config`). It is the `clang` on `PATH`, or the one `AVIN_CC` names (`AVIN_CC=clang-18`, or a
+  path), which Sysl is told of too.
 - **sysl**, which builds the shims of the Sysl bindings a program reaches, and the runtime archive
   when the shipped one does not match the runtime's sources. A program that reaches no binding needs
   no Sysl at all, since the runtime ships prebuilt; the standard library's string case mapping,

@@ -1,9 +1,10 @@
 module dev.avinlang.compiler
 @tests
 
-import sysl.buf.buf
+import sysl.buf.{Buf, buf}
 import sysl.fs.{canonicalize, current_dir, exists, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, set_modified, set_permissions, symlink, write_text}
 import sysl.time.micros
+import sysl.{MacOS, os}
 
 // A directory holding the library's prelude and the runtime's package, which is what makes a
 // toolchain's root.
@@ -13,6 +14,11 @@ private fake_toolchain(root: string)
     make_dir_all(root + "/runtime/avin").unwrap()
     write_text(root + "/runtime/sysl.hocon", "package { name = \"avin-runtime\" }\n").unwrap()
     write_text(root + "/runtime/avin/rt.sysl", "module avin.rt\n").unwrap()
+
+/** What a report of a missing `tool`, `clang` or `sysl`, says installs it on this system. */
+installing(tool: string) -> string
+    if os() == MacOS then return if tool == "clang" then "xcode-select --install" else "brew install sysl-lang/tap/sysl"
+    if tool == "clang" then "sudo apt install clang llvm pkg-config" else "https://github.com/sysl-lang/sysl/releases"
 
 // An installed prefix: the executable at `bin/avin`, the toolchain at `share/avin`.
 private fake_prefix(prefix: string)
@@ -101,7 +107,7 @@ prebuilt_runtime()
     assert(refused is Err(_))
     if refused is Err(message)
         assert(message.contains("no-such-sysl"), message)
-        assert(message.contains("brew install sysl-lang/tap/sysl"), message)
+        assert(message.contains(installing("sysl")), message)
 
 @test("the runtime's key is the same wherever the same sources are installed")
 runtime_key_by_content()
@@ -157,7 +163,7 @@ runtime_archive_by_sysl()
     assert(refused is Err(_))
     if refused is Err(message)
         assert(message.starts_with("cannot run `" + one.sysl + "` ("), message)
-        assert(message.contains("brew install sysl-lang/tap/sysl"), message)
+        assert(message.contains(installing("sysl")), message)
 
 @test("a cached runtime archive is built again for another clang, which compiles it for Sysl")
 runtime_archive_by_clang()
@@ -176,7 +182,7 @@ runtime_archive_by_clang()
     // no Sysl either, Sysl is.
     val refused = ensure_runtime(with_tools(base, dir + "/no-such-clang", sysl)).unwrap_err()
     assert(refused.starts_with("cannot run `" + dir + "/no-such-clang` ("), refused)
-    assert(refused.contains("xcode-select --install"), refused)
+    assert(refused.contains(installing("clang")), refused)
     assert_eq(read_text(dir + "/one/asked").unwrap(), "build-c\nbuild-c\n")
     val neither = ensure_runtime(with_tools(base, dir + "/no-such-clang", dir + "/no-such-sysl")).unwrap_err()
     assert(neither.starts_with("cannot run `" + dir + "/no-such-sysl` ("), neither)
@@ -304,7 +310,7 @@ missing_clang()
     assert(linked is Err(_))
     if linked is Err(message)
         assert(message.contains("cannot run `" + dir + "/no-such-clang`"), message)
-        assert(message.contains("xcode-select --install"), message)
+        assert(message.contains(installing("clang")), message)
 
 @test("the compiler's version and its manifest's agree")
 version_in_step()
@@ -370,3 +376,46 @@ library_version_in_step()
     val manifest = if exists(here + "/library/library.hocon") then here + "/library/library.hocon" else here + "/../library/library.hocon"
     val text = read_text(manifest).unwrap()
     assert(text.contains("version = \"" + Version + "\" }"), "library/library.hocon names version " + Version)
+
+@test("a missing tool is named with the error and with what installs it, in each system's own words")
+missing_tool_words()
+    assert_eq(missing_tool_on("sysl", "not found", true), "cannot run `sysl` (not found): it builds the runtime and the Sysl bindings a program reaches; install it with `brew install sysl-lang/tap/sysl`")
+    assert_eq(missing_tool_on("clang", "not found", true), "cannot run `clang` (not found): it links every Avin program; install Xcode's command-line tools with `xcode-select --install`")
+    assert_eq(missing_tool_on("sysl", "not found", false), "cannot run `sysl` (not found): it builds the runtime and the Sysl bindings a program reaches; install it from https://github.com/sysl-lang/sysl/releases")
+    assert_eq(missing_tool_on("clang-18", "not found", false), "cannot run `clang-18` (not found): it links every Avin program; install it from the distribution's packages, on Debian and Ubuntu with `sudo apt install clang llvm pkg-config`, or name an installed one in AVIN_CC, such as `clang-18`")
+    for tool in ["/opt/bin/sysl", "clang"]
+        assert_eq(missing_tool(tool, "e"), missing_tool_on(tool, "e", os() == MacOS))
+
+@test("AVIN_CC names the clang, and unset or empty it is `clang`")
+clang_by_name()
+    assert_eq(clang_named(None), "clang")
+    assert_eq(clang_named(Some("")), "clang")
+    assert_eq(clang_named(Some("clang-18")), "clang-18")
+    assert_eq(clang_named(Some("/usr/lib/llvm-18/bin/clang")), "/usr/lib/llvm-18/bin/clang")
+
+@test("Sysl is told of a clang that is not the one it finds by itself, and of no other")
+sysl_told_of_clang()
+    val dir = canonicalize(make_temp_dir("avin-prefix").unwrap()).unwrap()
+    defer _ = remove_dir_all(dir)
+    fake_toolchain(dir)
+    val base = toolchain_in(dir, dir + "/cache").unwrap()
+    assert_eq(words(archive_command(with_tools(base, "clang", "sysl"), "/p", "/a.a")), "build-c /p -o /a.a")
+    assert_eq(words(archive_command(with_tools(base, "clang-18", "sysl"), "/p", "/a.a")), "build-c /p -o /a.a --cc clang-18")
+
+@test("the libraries are linked as one group where a linker reads an archive once, with threads, and as they are on macOS")
+library_group()
+    var flags: Buf[string] = buf()
+    flags.push("/b/libone.a")
+    flags.push("-ltwo")
+    assert_eq(words(library_arguments("/rt.a", flags, false, true)), "/rt.a /b/libone.a -ltwo -lm")
+    assert_eq(words(library_arguments("/rt.a", flags, true, true)), "/rt.a /b/libone.a -ltwo -lm -Wl,-t")
+    assert_eq(words(library_arguments("/rt.a", flags, false, false)), "-Wl,--start-group /rt.a /b/libone.a -ltwo -lm -Wl,--end-group -pthread")
+    assert_eq(words(library_arguments("/rt.a", flags, true, false)), "-Wl,--start-group /rt.a /b/libone.a -ltwo -lm -Wl,--end-group -pthread -Wl,-t,-t")
+    assert_eq(words(library_arguments("/rt.a", buf(), false, false)), "-Wl,--start-group /rt.a -lm -Wl,--end-group -pthread")
+
+// `words` with a space between each two.
+private words(words: Buf[string]) -> string
+    var out = ""
+    for w in words
+        out = out + (if out == "" then "" else " ") + w
+    out

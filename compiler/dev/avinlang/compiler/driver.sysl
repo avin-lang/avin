@@ -75,8 +75,29 @@ toolchain_at(root: string) -> Option[Toolchain]
 /** A toolchain rooted at `root` that builds into `cache`, programs' builds in its `build`, if `root`
  * holds the library and the runtime. */
 toolchain_in(root: string, cache: string) -> Option[Toolchain]
-    val tc = Toolchain(root, cache, "clang", "sysl", "pkg-config", cache + "/build", host_target())
+    val tc = Toolchain(root, cache, clang_named(get("AVIN_CC")), "sysl", "pkg-config", cache + "/build", host_target())
     if exists(tc.prelude_path()) && is_dir(tc.runtime_dir()) then Some(tc) else None
+
+/** The clang a toolchain runs: `named` (`AVIN_CC`), a command or a path, when it is set, as where a
+ * distribution installs one as `clang-18`, and otherwise `clang`. */
+clang_named(named: Option[string]) -> string
+    if named is Some(clang)
+        if clang != "" then return clang
+    DefaultClang
+
+/** The clang a toolchain runs where nothing names another. */
+const DefaultClang: string = "clang"
+
+/** What the Sysl of `tc` is run with to build the package in `dir` into the archive `archive`. It is
+ * told of a clang that is not the one it looks for by itself. */
+archive_command(tc: Toolchain, dir: string, archive: string) -> Buf[string]
+    var args: Buf[string] = buf()
+    for a in ["build-c", dir, "-o", archive]
+        args.push(a)
+    if tc.clang != DefaultClang
+        args.push("--cc")
+        args.push(tc.clang)
+    args
 
 /** Why the standard library of `tc` is not the one this compiler was built with, or `None` when it
  * is. The library's `library.hocon` carries the version of the compiler it ships with, stamped with
@@ -139,10 +160,13 @@ locate_toolchain(avin_root: Option[string], exe: Option[string], cache: string) 
     if toolchain_in(above + "/share/avin", cache) is Some(tc) then return Some(tc)
     toolchain_in(above, cache)
 
-/** Why a tool could not be started, what it is for and how to install it. */
-missing_tool(tool: string, error: string) -> string
-    val sysl = "it builds the runtime and the Sysl bindings a program reaches; install it with `brew install sysl-lang/tap/sysl`"
-    val clang = "it links every Avin program; install Xcode's command-line tools with `xcode-select --install`"
+/** Why a tool could not be started, what it is for and how to install it on this system. */
+missing_tool(tool: string, error: string) -> string = missing_tool_on(tool, error, os() == MacOS)
+
+/** `missing_tool` on macOS, or, where `mac` is false, on Linux. */
+missing_tool_on(tool: string, error: string, mac: bool) -> string
+    val sysl = "it builds the runtime and the Sysl bindings a program reaches; install it " + (if mac then "with `brew install sysl-lang/tap/sysl`" else "from https://github.com/sysl-lang/sysl/releases")
+    val clang = "it links every Avin program; install " + (if mac then "Xcode's command-line tools with `xcode-select --install`" else "it from the distribution's packages, on Debian and Ubuntu with `sudo apt install clang llvm pkg-config`, or name an installed one in AVIN_CC, such as `clang-18`")
     s"cannot run `$tool` ($error): ${if tool.ends_with("sysl") then sysl else clang}"
 
 struct Compilation
@@ -1072,7 +1096,7 @@ ensure_runtime(tc: Toolchain) -> Result[string, string]
     val pending = pending_name(archive)
     defer _ = remove_file(pending)
     defer _ = remove_file(pending + ".h")
-    val result = capture(tc.sysl, ["build-c", tc.runtime_dir(), "-o", pending], stderr = true).map_err(e -> missing_tool(tc.sysl, e.to_string()))?
+    val result = capture(tc.sysl, archive_command(tc, tc.runtime_dir(), pending).view(), stderr = true).map_err(e -> missing_tool(tc.sysl, e.to_string()))?
     if !result.status.ok()
         return Err("runtime build failed: " + result.status.to_string() + "\n" + result.err.unwrap_or("") + result.text)
     publish_file(pending, archive).map_err(e -> e.to_string())?
@@ -1140,12 +1164,10 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
             write_text(ir, llvm).map_err(e -> e.to_string())?
             for a in ["-x", "ir", optimization, "-Wno-override-module", ir, "-x", "none"]
                 args.push(a)
-    args.push(archive)
-    for flag in c_link
-        args.push(flag)
-    for a in ["-lm", "-o", pending]
+    for a in library_arguments(archive, c_link, copies.len() > 0, os() == MacOS)
         args.push(a)
-    if copies.len() > 0 then args.push("-Wl,-t")
+    args.push("-o")
+    args.push(pending)
     began = phase_start()
     val result = capture(tc.clang, args.view(), stderr = true).map_err(e -> missing_tool(tc.clang, e.to_string()))?
     if !result.status.ok()
@@ -1165,6 +1187,25 @@ link(tc: Toolchain, llvm: string, shims: Option[string], output: string, optimiz
             return Err("dsymutil failed: " + gathered.status.to_string() + "\n" + gathered.err.unwrap_or("") + gathered.text)
         _ = phase_done("dsym", began)
     Ok(())
+
+/** What `link` gives clang after the program's objects: the runtime's `archive`, `c_link` and the
+ * system's libraries, and with `traced` the flag that has the linker tell which archives it took code
+ * from, member by member. macOS's linker (`mac`) finds a name in any archive, whatever their order; on
+ * Linux a linker may read each archive once, in order, so they are one group, which it reads until
+ * nothing more is found, and threads are named, which an older C library keeps in a library of their
+ * own. */
+library_arguments(archive: string, c_link: Buf[string], traced: bool, mac: bool) -> Buf[string]
+    var args: Buf[string] = buf()
+    if !mac then args.push("-Wl,--start-group")
+    args.push(archive)
+    for flag in c_link
+        args.push(flag)
+    args.push("-lm")
+    if !mac
+        args.push("-Wl,--end-group")
+        args.push("-pthread")
+    if traced then args.push(if mac then "-Wl,-t" else "-Wl,-t,-t")
+    args
 
 /** How `link` begins its answer when an entry of the toolchain's cache it was to link is gone. */
 const VanishedEntry: string = "an entry of the build cache is gone: "
