@@ -1630,8 +1630,9 @@ body once per element, binding each by the pattern: a name, `_`, a tuple or a va
 every element matches. Each element is a new binding, so a closure made in the body keeps the
 element it saw. `break` and `continue` work as in `while`, and so does an `else` after the body: it
 runs when the source is used up without a `break`, every `break` value and the `else` must agree in
-type, and the loop is then an expression of that type. Without an `else`, a `break` may carry no
-value. A range written in place (`0..<n`, of any
+type, and the loop is then an expression of that type. An `else` on a loop that no `break` leaves
+[is warned of](/spec/operators-and-control-flow/#an-else-that-always-runs-is-warned-of). Without an
+`else`, a `break` may carry no value. A range written in place (`0..<n`, of any
 integer type) is counted without making a `Range`, and an array is indexed; anything else must
 conform to `Iterable` and is traversed through its `iterator()`, which is what `foreach` does for
 the library's collections, and lets `break`, `continue` and `return` leave the body directly.

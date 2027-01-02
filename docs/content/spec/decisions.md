@@ -12922,7 +12922,7 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
     streamed request body's.
   - **Members and trailing bytes**: a gzip stream of several members decompresses joined, as the
     `gzip` tool and RFC 1952 read it; anything else after a stream's end (junk, zero padding, a
-    second zlib stream) is `Corrupt`. *Alternatives*: ignoring trailing bytes (hides a truncated or
+    second zlib stream) is refused, as `Trailing`. *Alternatives*: ignoring trailing bytes (hides a truncated or
     spliced body).
   - **`BodyWriter.through(writer)` is how a middleware wraps a streamed body**: a writer of the same
     body, keeping its server's stopping, whose writes go to `writer`. *Why*: `StreamedBody.write`
@@ -23477,3 +23477,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   answers. A small shell program started in the prover's place watches it, since Why3's own limit is the
   system's on addresses: macOS refuses to set it, and elsewhere it counts what a prover reserves and never
   touches. ALTERNATIVES: Why3's limit (does nothing on macOS); each prover's own option (Alt-Ergo has none).
+- Proposed 2027-01-02 (branch `loop-else-warning`; [loops](/spec/operators-and-control-flow/#an-else-that-always-runs-is-warned-of)):
+  **an `else` on a loop that no `break` leaves is warned of, and so is one on a `while true` that never ends.**
+  WHY: in `if c then for x in xs do f(x)` with `else g()` on the next line, the `else` is the `for`'s, runs
+  every time and never where `c` is false; the reader meant the `if`. A loop left only by `return` is warned
+  of too, since its `else` is what the line after the loop would be. Not warned of: a `while` whose test binds
+  names where it fails, which only the `else` sees; and a `while true` left by a `break` with a value, whose
+  `else` the value needs. ALTERNATIVES: give the `else` to the `if` (the nearest construct takes it
+  everywhere else); an error (the program has a meaning); warn only under a one-line `if`.
+- Proposed 2027-01-02 (branch `loop-else-warning`; [`avin.compress`](/spec/system-library/#avincompress)):
+  **bytes after a stream are `CompressError.Trailing(consumed)`, and `decompressPrefix` answers the stream
+  they follow with the bytes it took.** WHY: a container such as a PDF file says where a stream begins and
+  not exactly where it ends, and a program could tell this from corruption only by the message's text. The
+  default stays strict, and the message is the same. It holds for gzip as well, where what follows a member
+  and does not begin with a member's two bytes was `incorrect header check`. ALTERNATIVES: the case alone
+  (a caller decompresses twice); the function alone (a `Decoder`'s failure stays untyped); the data inside
+  the error (an error that holds megabytes); a flag on `decompress` (it has nowhere to say what was taken).
+- Proposed 2027-01-02 (branch `loop-else-warning`; same section): **a wrong or missing checksum has no case of
+  its own: data wanted all the same is read by `decompressPrefix` as raw deflate from after the two-byte
+  header.** WHY: the one function covers a checksum that is wrong, cut short or missing, and ignoring a
+  check stays something a program spells out. ALTERNATIVES: a case `BadChecksum`, which covers one of the
+  three; a format `ZlibUnchecked`.
