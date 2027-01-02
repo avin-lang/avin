@@ -3939,6 +3939,7 @@ Ok(3)
 | `compress(bytes, format = Gzip, level = 6) -> Array[byte]` | `bytes` compressed into `format`, a `Format`: `Gzip`, `Zlib` or `RawDeflate`. |
 | `decompress(bytes, format = Gzip, maxBytes = 100 MiB) -> Result[Array[byte], CompressError]` | `bytes` decompressed from `format`, within `maxBytes` of output. |
 | `gzip(bytes, level = 6)`, `gunzip(bytes, maxBytes = 100 MiB)` | The same for gzip. |
+| `decompressPrefix(bytes, format = Gzip, maxBytes = 100 MiB) -> Result[Decompressed, CompressError]` | The stream that `bytes` begins with, decompressed, whatever follows it: a `Decompressed(bytes, consumed)`, `consumed` being how many bytes the stream took. |
 | `Encoder(out, format = Gzip, level = 6)` | A `ByteWriter` and `Close` compressing what is written to it into the `ByteWriter` `out`. |
 | `Decoder(input, format = Gzip, maxBytes = 100 MiB)` | A `Reader` decompressing what it reads from the `Reader` `input`. |
 | `defaultLevel`, `defaultMaxBytes` | 6, zlib's own default, and 104,857,600. |
@@ -3965,12 +3966,45 @@ as it failed. Every read after a failure fails the same way.
 past the limit is ever answered or held: the codec writes into a buffer no larger than what is left
 of the limit, so a few hundred bytes of hostile input that stand for gigabytes cost no more than the
 limit, and memory no more than one piece. Input that ends before its stream does is `Truncated`; input
-that is not a stream of its format, whose checksum or length does not match, or that has bytes
-after its end, is `Corrupt(text)`, `text` being zlib's account (`incorrect header check`, `incorrect
-data check`). A gzip stream of several members, as `cat a.gz b.gz` makes, decompresses to their
-outputs joined, as the `gzip` tool does; anything after a member that does not begin another, zero
-padding included, is `Corrupt`. A limit below zero traps. `CompressError` is an `Error` whose
-`message` says which of the three it is.
+that is not a stream of its format, or whose checksum or length does not match, is `Corrupt(text)`,
+`text` being zlib's account (`incorrect header check`, `incorrect data check`). A whole stream with
+more bytes after it is `Trailing(consumed)`, `consumed` being how many bytes the stream took. A gzip
+stream of several members, as `cat a.gz b.gz` makes, decompresses to their outputs joined, as the
+`gzip` tool does; anything after a member that does not begin another, zero padding included, is
+`Trailing`. A limit below zero traps. `CompressError` is an `Error` whose `message` says what is
+wrong.
+
+**A stream inside other bytes** is read by `decompressPrefix`, for a file format that says where a
+stream begins and not exactly where it ends. What follows the stream is left to the caller; the stream
+itself is held to everything above. A `Decoder` answers all of a stream's data before the read that
+fails as `Trailing`. Data that is whole with a checksum that is wrong, cut short or missing is
+`Corrupt` or `Truncated` to both; a caller that wants it all the same reads a zlib stream as
+`RawDeflate` from after its two-byte header, where the checksum is only what follows:
+
+```avin run
+import avin.compress.{RawDeflate, Trailing, Zlib, compress, decompress, decompressPrefix}
+
+main()
+  val packed = compress("a page".utf8, Zlib)
+  val inFile = (packed ++ "\r\nendstream".utf8).toArray()
+  decompress(inFile, Zlib) match
+    Err(Trailing(consumed)) -> println(s"the stream ends at $consumed of ${inFile.length}")
+    Err(e) -> println(e.message)
+    Ok(_) -> println("nothing follows the stream")
+  println(decompressPrefix(inFile, Zlib).map(d -> string.fromUtf8Lossy(d.bytes)))
+
+  val damaged = packed.slice(0, packed.length - 1)
+  println(decompressPrefix(damaged, Zlib).map(_.consumed).mapErr(_.message))
+  val got = decompressPrefix(damaged.slice(2, damaged.length), RawDeflate)
+  println(got.map(d -> string.fromUtf8Lossy(d.bytes)))
+```
+
+```text output
+the stream ends at 14 of 25
+Ok(a page)
+Err(the compressed data ends before its stream does)
+Ok(a page)
+```
 
 ## `avin.log`
 

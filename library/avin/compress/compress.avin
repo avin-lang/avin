@@ -10,7 +10,8 @@
 // ends before its stream does is `Truncated`, and input that is not a stream of its format, or
 // whose checksum or length is wrong, is `Corrupt`. A gzip stream of several members, as `cat a.gz
 // b.gz` makes, decompresses to their outputs joined. Anything after the end of a zlib or raw
-// stream, or after a gzip member that does not begin another, is `Corrupt`.
+// stream, or after a gzip member that does not begin another, is `Trailing`, which says where the
+// stream ended; `decompressPrefix` takes the stream and leaves what follows it.
 //
 // ```
 // import avin.compress.{gunzip, gzip}
@@ -45,6 +46,8 @@ data CompressError
   // The bytes are not a stream of the format, or its checksum or length does not match what it
   // decompressed to. `text` is the codec's account.
   Corrupt(text: string)
+  // The first `consumed` bytes are a whole stream with nothing wrong in it, and more bytes follow.
+  Trailing(consumed: long)
   // The bytes end before the stream does.
   Truncated
   // The output would pass `limit` bytes.
@@ -54,8 +57,16 @@ impl Error for CompressError
   // A sentence saying what is wrong, for a message to a person.
   message -> string = self match
     Corrupt(text) -> s"the compressed data is corrupt: $text"
+    Trailing(_) -> "the compressed data is corrupt: bytes follow the end of the stream"
     Truncated -> "the compressed data ends before its stream does"
     TooLarge(limit) -> s"the decompressed data is longer than its limit of $limit bytes"
+
+// What the stream at the start of some bytes decompresses to, and where the stream ends.
+//
+// - `bytes`: The decompressed data.
+// - `consumed`: How many bytes the stream took, its header and checksum among them; what follows it
+//   begins there.
+data Decompressed(bytes: Array[byte], consumed: int)
 
 // The level a compression runs at unless it is given one: zlib's own default, close to the
 // smallest output for a fraction of the time the smallest takes.
@@ -76,22 +87,50 @@ compress(bytes: Array[byte], format: Format = Gzip, level: int = defaultLevel) -
   out.bytes()
 
 // The bytes that `bytes`, a whole stream in `format`, decompresses to, or why it cannot be: it is
-// corrupt, it ends early, or its output is longer than `maxBytes`. No bytes at all are `Truncated`.
-// A limit below zero traps.
+// corrupt, it ends early, more bytes follow it, or its output is longer than `maxBytes`. No bytes at
+// all are `Truncated`. A limit below zero traps.
 decompress(
     bytes: Array[byte],
     format: Format = Gzip,
     maxBytes: long = defaultMaxBytes,
-) -> Result[Array[byte], CompressError]
+) -> Result[Array[byte], CompressError] =
+  decompressPrefix(bytes, format, maxBytes) match
+    Ok(got) ->
+      if got.consumed < bytes.length then Err(Trailing(long(got.consumed))) else Ok(got.bytes)
+    Err(e) -> Err(e)
+
+// What the stream in `format` that `bytes` begins with decompresses to, whatever follows its end, and
+// how many bytes it took; for gzip, the members that follow one another are one stream. It is refused
+// as `decompress` refuses it, but for the bytes after it. A file format that says where a stream
+// begins and not exactly where it ends is read so.
+//
+// Data whose checksum is wrong or missing is `Corrupt` or `Truncated` here too. Where it is wanted all
+// the same, read a zlib stream as raw deflate from after its two-byte header, which leaves the
+// checksum unread among what follows:
+//
+// ```
+// val packed = compress("hello".utf8, Zlib)
+// val damaged = packed.slice(0, packed.length - 1)
+// println(decompressPrefix(damaged, Zlib).isErr) // prints true
+// val got = decompressPrefix(damaged.slice(2, damaged.length), RawDeflate)
+// println(got.map(d -> string.fromUtf8Lossy(d.bytes))) // prints Ok(hello)
+// ```
+decompressPrefix(
+    bytes: Array[byte],
+    format: Format = Gzip,
+    maxBytes: long = defaultMaxBytes,
+) -> Result[Decompressed, CompressError]
   val decoder = Decoder(ArraySource(bytes), format, maxBytes)
   val out = Buffer[byte]()
   loop
     decoder.read(65536) match
       Ok(piece) ->
-        if piece.length == 0 then return Ok(out.toArray())
+        if piece.length == 0 then return Ok(Decompressed(out.toArray(), bytes.length))
         out.addAll(piece)
-      Err(e) -> return Err(decoder.failure.getOrElse(Corrupt(e.message)))
-  Ok(out.toArray())
+      Err(e) -> return decoder.failure match
+        Some(Trailing(consumed)) -> Ok(Decompressed(out.toArray(), int(consumed)))
+        Some(why) -> Err(why)
+        None -> Err(Corrupt(e.message))
 
 // `bytes` compressed as gzip at `level`, 0 to 9, as `compress` does.
 gzip(bytes: Array[byte], level: int = defaultLevel) -> Array[byte] = compress(bytes, Gzip, level)
@@ -218,7 +257,8 @@ class Encoder(
 // A reader that decompresses what it reads from `input`, a stream in `format`, within `maxBytes` of
 // output in all. `read(max)` answers up to `max` bytes of the decompressed data, reading as much of
 // `input` as that takes, and an empty array once the stream has ended with `input`. A stream that
-// is corrupt, that `input` ends before it does, or whose output passes `maxBytes` fails the read,
+// is corrupt, that `input` ends before it does or goes on after (`Trailing`, once all of the stream's
+// output has been answered), or whose output passes `maxBytes` fails the read,
 // `failure` saying why, and every read after it fails the same way; so does a read of `input` that
 // fails. A limit below zero traps. A decoder belongs to the thread that reads it.
 //
@@ -247,6 +287,8 @@ class Decoder(
   private var ended = false
   private var done = false
   private var total: long = 0
+  // How many bytes of `input` the codec has taken.
+  private var consumed: long = 0
   private var fault: Option[IoError] = None
 
   // Why the stream could not be decompressed, where a read failed for that; `None` where no read
@@ -271,12 +313,12 @@ class Decoder(
           z.close()
           codec = None
           return Ok(Array.empty[byte]())
-        if format is Gzip
+        if format is Gzip and anotherMember()?
           z.reset() match
             Ok(_) -> ended = false
             Err(e) -> fail(zFailure(e))
         else
-          return broken(Corrupt("bytes follow the end of the stream"))
+          return broken(Trailing(consumed))
       else
         val piece = if at == 0 then pending else pending.slice(at, pending.length)
         val dst = Array.fill(want, byte(0))
@@ -285,6 +327,7 @@ class Decoder(
           Err(Corrupt(text)) -> return broken(CompressError.Corrupt(text))
           Err(e) -> fail(zFailure(e))
         at += int(step.consumed)
+        consumed += step.consumed
         if step.ended then ended = true
         if step.produced > 0
           total += step.produced
@@ -304,6 +347,18 @@ class Decoder(
         Err(e) -> fail(zFailure(e))
       codec = Some(z)
       z
+
+  // Whether what is pending, at least one byte, begins another gzip member: the two bytes every member
+  // begins with, or the first of them where `input` ends after it.
+  private anotherMember() -> Result[bool, IoError]
+    if pending(at) != byte(0x1f) then return Ok(false)
+    if at + 1 == pending.length and not drained
+      refill()?
+      pending = Array.tabulate(
+        pending.length + 1,
+        i -> if i == 0 then byte(0x1f) else pending(i - 1),
+      )
+    Ok(at + 1 == pending.length or pending(at + 1) == byte(0x8b))
 
   // Reads the next piece of `input` into `pending`.
   private refill() -> Result[unit, IoError]
