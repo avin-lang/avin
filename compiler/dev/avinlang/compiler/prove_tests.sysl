@@ -497,6 +497,17 @@ proofs_of_collections_that_change()
                 if line.starts_with(h + ": ") then helps = true
             if !helps then panic(s"a wrong program was proved: $line\n${bad.said}"))
 
+@test("whole proofs: objects held in collections, tuples and options, and `sorted`")
+proofs_of_objects_held()
+    with_why3(why3 ->
+        val good = report_by_two(why3, "nested_right.avin", "20")
+        if good.status != 0 then panic(good.said)
+        val bad = report_by_two(why3, "nested_wrong.avin", "2")
+        assert_eq(bad.status, 1)
+        for line in bad.said.split("\n")
+            // What a helper does is right, and only the function that calls it is not. No other is read in part.
+            if line.contains(": proved") || line.contains(": not supported") then assert((line.starts_with("help") || line.starts_with("Purse.")) && !line.contains("not supported"), s"$line\n${bad.said}"))
+
 @test("a pure function that reads a value of the module that can change has no value in logic, and one that reads a fixed one has")
 pure_functions_of_state()
     val twice = "f() -> bool\n  val a = top()\n  a == top()\n"
@@ -517,7 +528,7 @@ refusals_of_classes()
     val named = "class C(val name: string, val n: int)\n"
     assert_eq(refusal(named + "f(c: C) -> int = c.n\n", "f"), "supported")
     assert_eq(refusal(named + "f(c: C) -> int = c.name.byteLength\n", "f"), "a value of type `string` at 2:18")
-    assert(refusal("class C(val n: int)\nf(c: Option[C]) -> int = 1\n", "f").starts_with("a value of type `Option[C]`"))
+    assert_eq(refusal("class C(val n: int)\nf(c: Option[C]) -> int = 1\n", "f"), "supported")
     // A call inside a constructor may not come back to it.
     assert(refusal("make(n: int) -> C = C(n)\nclass C(val n: int)\n  val other = if n > 0 then make(n - 1).n else 0\nf()\n  val c = C(1)\n", "f").starts_with("a call of `C`, whose constructor comes back to itself"))
 
@@ -567,8 +578,20 @@ proofs_of_a_graph()
 
 @test("a collection that changes is refused inside another value, and so is each member of it not covered")
 refusals_of_collections()
-    for t in ["Buffer[Buffer[int]]", "Vector[Buffer[int]]", "Option[Array[int]]", "(int, Buffer[int])", "Array[Array[int]]", "Buffer[string]", "Held"]
-        assert(refusal(s"data Held(b: Buffer[int])\nf(x: $t) -> int = 1\n", "f").starts_with("a value of type `"), t)
+    for t in ["Buffer[string]", "Vector[Buffer[string]]", "Knot", "Buffer[Knot]", "Option[Box[int]]"]
+        assert(refusal(s"data Knot(b: Buffer[Knot])\nclass Box[T](val x: T)\nf(x: $t) -> int = 1\n", "f").starts_with("a value of type `"), t)
+    for t in ["Buffer[Buffer[int]]", "Vector[Buffer[int]]", "Option[Array[int]]", "(int, Buffer[int])", "Array[Array[int]]", "Held", "Vector[Node]"]
+        assert_eq(refusal(s"data Held(b: Buffer[int])\nclass Node(var next: Option[Node])\nf(x: $t) -> int = 1\n", "f"), "supported")
+    // Values that hold objects are equal by what the objects hold, which their references do not say.
+    for said in ["xs == ys", "xs != ys", "xs.contains(ys(0))", "xs.distinct.length == 1", "Some(xs(0)) == Some(ys(0))", "(1, xs(0)) == (1, ys(0))", "xs.toVector.contains(ys(0))"]
+        for of in ["Vector[Buffer[int]]", "Vector[Node]"]
+            assert(refusal(s"class Node(var n: int)\nf(xs: $of, ys: $of) -> bool = $said\n", "f") != "supported", said + " " + of)
+            assert(refusal(s"class Node(var n: int)\nf(xs: $of, ys: $of)\n  require $said\n  ()\n", "f") != "supported", said + " in a clause " + of)
+    assert(refusal("f(xs: Buffer[Buffer[int]], b: Buffer[int]) -> bool = xs.contains(b)\n", "f") != "supported")
+    // What a pure function answers of objects held is no value of logic, since what they hold changes.
+    assert(!whyml("pure first(xs: Vector[Buffer[int]]) -> int = xs(0)(0)\nf(xs: Vector[Buffer[int]])\n  ensure first(xs) == 0\n  ()\n").contains("first_value"))
+    for call in ["xs.sortBy(x -> x)", "xs.sortWith((a, b) -> a < b)", "xs.sortedDescending"]
+        assert(refusal(s"f(xs: Vector[int]) -> Vector[int] = $call\n", "f") != "supported", call)
     for call in ["b.insert(0, 1)", "b ++= [1]", "b.remove(0, 1)", "b.reverseInPlace()", "b.sortInPlace()"]
         assert(refusal(s"f(b: Buffer[int])\n  $call\n", "f") != "supported", call)
     assert(refusal("f(a: Buffer[int], b: Buffer[int]) -> bool = a == b\n", "f") != "supported")
@@ -703,7 +726,7 @@ proofs_of_vectors()
 /** Functions defined as the library defines `distinct`, `filter` and `sum`. The theories are taken here with
  * them in place of the functions they speak of, and every axiom becomes a goal: once each is proved, the
  * theories say nothing that functions do not have, so they cannot contradict themselves. */
-private const TheoryModel: string = "\nmodule AvinModel\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  let rec ghost function distinct_model (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { all_different result }\n    ensures { forall x. has result x <-> has s x }\n    ensures { length result <= length s }\n    ensures { all_different s -> result = s }\n    ensures { length result = length s -> all_different s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = distinct_model front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      if pure { has front x } then (assert { not (all_different s) }; r)\n      else (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; snoc r x)\n\n  lemma front_of_added: forall s: seq 'a, x. (snoc s x)[0..length s] = s\n\n  let rec ghost function filter_model (p: 'a -> bool) (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { forall x. has result x <-> has s x /\\ p x }\n    ensures { forall i. 0 <= i < length result -> p result[i] }\n    ensures { length result <= length s }\n    ensures { (forall i. 0 <= i < length s -> p s[i]) -> result = s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = filter_model p front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      assert { forall i. 0 <= i < n -> front[i] = s[i] };\n      if p x then (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; assert { (forall i. 0 <= i < length s -> p s[i]) -> r = front }; snoc r x) else (assert { not (p s[n]) }; r)\nend\n\nmodule AvinDistinctHolds\n  use AvinModel\n  clone AvinDistinct with function distinct_of = distinct_model, goal .\nend\n\nmodule AvinFilterHolds\n  use AvinModel\n  clone AvinFilter with function filter_of = filter_model, goal .\nend\n\nmodule AvinTotalModel\n  use int.Int\n  use int.Sum as Sum\n  use seq.Seq\n\n  function total_model (s: seq int) (k: int) : int = Sum.sum (fun i -> s[i]) 0 k\n\n  lemma model_next: forall s: seq int, k. 0 <= k < length s -> total_model s (k + 1) = total_model s k + s[k]\n\n  let rec lemma model_same (s t: seq int) (k: int)\n    requires { 0 <= k <= length s /\\ k <= length t }\n    requires { forall i. 0 <= i < k -> s[i] = t[i] }\n    ensures { total_model s k = total_model t k }\n    variant { k }\n  = if k > 0 then model_same s t (k - 1)\n\n  let rec lemma model_of_ints (s: seq int) (k: int)\n    requires { 0 <= k <= length s }\n    requires { forall i. 0 <= i < k -> -2147483648 <= s[i] <= 2147483647 }\n    ensures { -2147483648 * k <= total_model s k <= 2147483647 * k }\n    variant { k }\n  = if k > 0 then model_of_ints s (k - 1)\nend\n\nmodule AvinTotalHolds\n  use AvinTotalModel\n  clone AvinTotal with function total_to = total_model, goal .\nend\n\nmodule AvinAbsurd\n  use AvinVector\n  use AvinDistinct\n  use AvinFilter\n  use AvinTotal\n  goal nothing: false\nend\n"
+private const TheoryModel: string = "\nmodule AvinModel\n  use int.Int\n  use seq.Seq\n  use AvinVector\n\n  let rec ghost function distinct_model (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { all_different result }\n    ensures { forall x. has result x <-> has s x }\n    ensures { length result <= length s }\n    ensures { all_different s -> result = s }\n    ensures { length result = length s -> all_different s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = distinct_model front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      if pure { has front x } then (assert { not (all_different s) }; r)\n      else (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; snoc r x)\n\n  lemma front_of_added: forall s: seq 'a, x. (snoc s x)[0..length s] = s\n\n  let rec ghost function filter_model (p: 'a -> bool) (s: seq 'a) : seq 'a\n    variant { length s }\n    ensures { forall x. has result x <-> has s x /\\ p x }\n    ensures { forall i. 0 <= i < length result -> p result[i] }\n    ensures { length result <= length s }\n    ensures { (forall i. 0 <= i < length s -> p s[i]) -> result = s }\n  = if length s = 0 then empty\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let r = filter_model p front in\n      let x = s[n] in\n      assert { s == snoc front x };\n      assert { forall y. has s y <-> has front y \\/ y = x };\n      assert { forall i. 0 <= i < n -> front[i] = s[i] };\n      if p x then (assert { forall y. has (snoc r x) y <-> has r y \\/ y = x }; assert { (forall i. 0 <= i < length s -> p s[i]) -> r = front }; snoc r x) else (assert { not (p s[n]) }; r)\nend\n\nmodule AvinDistinctHolds\n  use AvinModel\n  clone AvinDistinct with function distinct_of = distinct_model, goal .\nend\n\nmodule AvinFilterHolds\n  use AvinModel\n  clone AvinFilter with function filter_of = filter_model, goal .\nend\n\nmodule AvinTotalModel\n  use int.Int\n  use int.Sum as Sum\n  use seq.Seq\n\n  function total_model (s: seq int) (k: int) : int = Sum.sum (fun i -> s[i]) 0 k\n\n  lemma model_next: forall s: seq int, k. 0 <= k < length s -> total_model s (k + 1) = total_model s k + s[k]\n\n  let rec lemma model_same (s t: seq int) (k: int)\n    requires { 0 <= k <= length s /\\ k <= length t }\n    requires { forall i. 0 <= i < k -> s[i] = t[i] }\n    ensures { total_model s k = total_model t k }\n    variant { k }\n  = if k > 0 then model_same s t (k - 1)\n\n  let rec lemma model_of_ints (s: seq int) (k: int)\n    requires { 0 <= k <= length s }\n    requires { forall i. 0 <= i < k -> -2147483648 <= s[i] <= 2147483647 }\n    ensures { -2147483648 * k <= total_model s k <= 2147483647 * k }\n    variant { k }\n  = if k > 0 then model_of_ints s (k - 1)\nend\n\nmodule AvinTotalHolds\n  use AvinTotalModel\n  clone AvinTotal with function total_to = total_model, goal .\nend\n\nmodule AvinAbsurd\n  use AvinVector\n  use AvinDistinct\n  use AvinSorted\n  use AvinFilter\n  use AvinTotal\n  goal nothing: false\nend\n"
 
 /** The goals of module `name` of `file`, and how many of them no prover proves. */
 private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> (usize, usize)
@@ -722,17 +745,22 @@ private unproved_goals(why3: Why3, file: string, name: string, seconds: int) -> 
         if !s then open += 1
     (shown.len(), open)
 
-@test("the theories state nothing of `distinct`, `filter` and `sum` that functions defined as the library's do not have")
+/** What `AvinSorted` and `order_texts` say of `sorted`, shown of a function that sorts by any order, and that
+ * the order of a tuple is one. */
+private const SortedModel: string = "\nmodule AvinSortedModel\n  use int.Int\n  use seq.Seq\n  use seq.Occ\n  use AvinVector\n\n  (* any order in which each two values stand one way or the other, and both ways only where equal *)\n  type t\n  val predicate le (x y: t)\n  axiom le_total: forall x y. le x y \\/ le y x\n  axiom le_through: forall x y z. le x y -> le y z -> le x z\n  axiom le_equal: forall x y. le x y -> le y x -> x = y\n\n  predicate in_order (s: seq t) = forall i j. 0 <= i < j < length s -> le s[i] s[j]\n\n  lemma added_different: forall s: seq t, x. all_different (snoc s x) <-> all_different s /\\ not (has s x)\n\n  let rec ghost function put_in (s: seq t) (x: t) : seq t\n    variant { length s }\n    ensures { length result = length s + 1 }\n    ensures { in_order s -> in_order result }\n    ensures { forall y. has result y <-> has s y \\/ y = x }\n    ensures { forall y. occ_all y result = occ_all y (snoc s x) }\n    ensures { all_different result <-> all_different s /\\ not (has s x) }\n  = if length s = 0 then snoc s x\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let last = s[n] in\n      assert { s == snoc front last };\n      if le last x then snoc s x\n      else begin\n        let r = put_in front x in\n        assert { in_order s -> forall y. has r y -> le y last };\n        assert { forall i. 0 <= i < length r -> has r r[i] };\n        assert { forall y. has s y <-> has front y \\/ y = last };\n        assert { all_different s <-> all_different front /\\ not (has front last) };\n        assert { all_different (snoc r last) <-> all_different r /\\ not (has r last) };\n        snoc r last\n      end\n\n  let rec ghost function sorted_model (s: seq t) : seq t\n    variant { length s }\n    ensures { length result = length s }\n    ensures { in_order result }\n    ensures { forall y. has result y <-> has s y }\n    ensures { forall y. occ_all y result = occ_all y s }\n    ensures { all_different result <-> all_different s }\n  = if length s = 0 then s\n    else\n      let n = length s - 1 in\n      let front = s[0..n] in\n      let last = s[n] in\n      assert { s == snoc front last };\n      assert { forall y. has s y <-> has front y \\/ y = last };\n      assert { all_different s <-> all_different front /\\ not (has front last) };\n      put_in (sorted_model front) last\n\n  lemma strictly: forall s i j. 0 <= i < j < length s -> all_different s -> not (le (sorted_model s)[j] (sorted_model s)[i])\nend\n\nmodule AvinSortedHolds\n  use int.Int\n  use seq.Seq\n  use seq.Occ\n  use AvinVector\n  use AvinSortedModel\n\n  goal sorted_length: forall s: seq t. length (sorted_model s) = length s\n  goal sorted_has: forall s: seq t, x. has (sorted_model s) x <-> has s x\n  goal sorted_each: forall s: seq t, i. 0 <= i < length s -> has s (sorted_model s)[i]\n  goal sorted_times: forall s: seq t, x. occ_all x (sorted_model s) = occ_all x s\n  goal sorted_different: forall s: seq t. all_different (sorted_model s) <-> all_different s\nend\n\n(* the order of pairs of an integer and a `bool` is such an order *)\nmodule AvinPairOrder\n  use int.Int\n  use bool.Bool\n\n  type pair = Pair int bool\n  function first (p: pair) : int = match p with Pair a _ -> a end\n  function second (p: pair) : bool = match p with Pair _ b -> b end\n  predicate before (x y: pair) = first x < first y \\/ (first x = first y /\\ (second x = False \\/ second y = True))\n  goal total: forall x y. before x y \\/ before y x\n  goal through: forall x y z. before x y -> before y z -> before x z\n  goal equal: forall x y. before x y -> before y x -> x = y\nend\n"
+
+@test("the theories state nothing of `distinct`, `sorted`, `filter` and `sum` that functions defined as the library's do not have")
 theories_hold()
     with_why3(program ->
         val found = find_why3(Some(program), buf()).unwrap()
-        in_directory("model.mlw", WhyPrelude + WhyRemainderTheory + WhyVectorTheory + WhyDistinctTheory + WhyFilterTheory + WhyTotalTheory + TheoryModel, dir ->
+        in_directory("model.mlw", WhyPrelude + WhyRemainderTheory + WhyVectorTheory + WhyDistinctTheory + WhySortedTheory + WhyFilterTheory + WhyTotalTheory + TheoryModel + SortedModel, dir ->
             val why3 = with_memory_limit(found, 1000, dir).unwrap()
             val file = dir + "/model.mlw"
-            for name in ["AvinVector", "AvinTotalModel", "AvinTotalHolds", "AvinModel", "AvinDistinctHolds", "AvinFilterHolds"]
+            for name in ["AvinVector", "AvinTotalModel", "AvinTotalHolds", "AvinModel", "AvinDistinctHolds", "AvinFilterHolds", "AvinSortedModel", "AvinSortedHolds"]
                 val (all, open) = unproved_goals(why3, file, name, 20)
                 assert(all >= 4 && open == 0, s"$name: $open of $all not proved")
             assert_eq(unproved_goals(why3, file, "AvinRemainder", 20), (2, 0))
+            assert_eq(unproved_goals(why3, file, "AvinPairOrder", 20), (3, 0))
             // And no prover finds a contradiction in them.
             val (all, open) = unproved_goals(why3, file, "AvinAbsurd", 10)
             assert(all == 1 && open == 1, "the theories prove false")))

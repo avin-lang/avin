@@ -23477,6 +23477,22 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   answers. A small shell program started in the prover's place watches it, since Why3's own limit is the
   system's on addresses: macOS refuses to set it, and elsewhere it counts what a prover reserves and never
   touches. ALTERNATIVES: Why3's limit (does nothing on macOS); each prover's own option (Alt-Ergo has none).
+- **Proposed** (branch `prove-nested`; [verification](/spec/verification/#collections-that-change)): **in a
+  proof an object held in a collection, a tuple, an `Option` or a data type is its reference, and a write
+  through one that a call or a loop makes may be to any object of its type there was before.** WHY: two
+  elements may be one object, and which a call reached is not in its contract. What the program knows of them
+  it says, with `!==` or an invariant. ALTERNATIVES: following which elements a call writes (a clause of its
+  own, for `writes`); taking the elements to differ (false).
+- **Proposed** (branch `prove-nested`; [verification](/spec/verification/#objects-of-classes)): **the
+  invariants of an object held in a collection are neither required nor promised by a function given the
+  collection.** WHY: they would stand over every element at every call, where most functions need those of
+  one or none; a `require` says it where it is needed. ALTERNATIVES: requiring them of every element, as is
+  done of a field's object. A class whose invariant reads only private fields cannot be spoken of so, which
+  is the reason to review this with the user.
+- **Proposed** (branch `prove-nested`; [verification](/spec/verification/#what-avin-prove-covers)): **`sorted`
+  is covered for integers, `bool`s and tuples of them, and `sortBy` and `sortWith` are not.** WHY: the order of
+  the one is the type's, and of the others a function's, of which a proof would first show that it is an
+  order. ALTERNATIVES: proving that for each function given (a condition most programs never meet).
 - Proposed 2027-01-02 (branch `loop-else-warning`; [loops](/spec/operators-and-control-flow/#an-else-that-always-runs-is-warned-of)):
   **an `else` on a loop that no `break` leaves is warned of, and so is one on a `while true` that never ends.**
   WHY: in `if c then for x in xs do f(x)` with `else g()` on the next line, the `else` is the `for`'s, runs

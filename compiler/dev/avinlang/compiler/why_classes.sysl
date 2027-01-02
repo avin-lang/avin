@@ -29,8 +29,6 @@ import sysl.container.{Map, map}
 
 private const ClassWord: string = "class_"
 private const KeptId: string = "kept "
-/** What the word of a field that holds references ends with. */
-private const ReferenceEnd: string = "_ref"
 
 /** An object being made: the local that names it, and the name that holds each field set so far. */
 struct WhyMaking
@@ -83,8 +81,7 @@ private field_text(program: TProgram, t: &Type) -> Option[string] = scalar_of(pr
     _ -> logic_type(program, t, buf()).map(l -> l.text)
 
 private field_word(program: TProgram, k: usize, i: usize) -> string
-    val end = if scalar_of(program, field_type(program, k, i)) is Some(Object(_)) then ReferenceEnd else ""
-    s"field_${k}_${why_word(program.classes[k].fields[i].name)}_$i$end"
+    s"field_${k}_${why_word(program.classes[k].fields[i].name)}_$i"
 
 /** Adds to `out` what an object of type `t`, of a class, needs declared: its fields and their types. */
 class_texts(program: TProgram, t: &Type, out: *Buf[WhyType])
@@ -101,56 +98,53 @@ class_texts(program: TProgram, t: &Type, out: *Buf[WhyType])
         val value = if program.classes[k].fields[i].mutable then "(Map.get h r)" else s"($word r)"
         val known = if scalar_of(program, ty) is Some(Object(_)) || is_bare_object(program, ty) then "" else known_of_value(program, ty, value, 0)
         val facts = if known == "" then "true" else known
+        val closed = closed_of(program, ty, if program.classes[k].fields[i].mutable then s"(Map.get !${objects(word)} r)" else s"($word r)", false)
         var one: Buf[WhyType] = buf()
         if program.classes[k].fields[i].mutable
             val held = s"(Map.map int $text)"
-            one.push(WhyType(HeapId + word, s"  val ${objects(word)} : ref $held\n  predicate good_$word (h: $held) = forall r: int [Map.get h r]. $facts\n"))
-        else one.push(WhyType(KeptId + word, s"  function $word (r: int) : $text\n  axiom good_$word : forall r: int [$word r]. $facts\n"))
+            one.push(WhyType(HeapId + word, s"  val ${objects(word)} : ref $held\n  predicate good_$word (h: $held) = forall r: int [Map.get h r]. $facts\n", closed))
+        else one.push(WhyType(KeptId + word, s"  function $word (r: int) : $text\n  axiom good_$word : forall r: int [$word r]. $facts\n", closed))
         add_types(out, one)
 
-/** That every object there is holds only objects there are, for each field among `types` that holds
- * references. */
+/** That every object there is holds only objects there are, for each field and each collection among `types`
+ * that holds references. */
 closed_fields(types: Buf[WhyType]) -> Buf[string]
     var out: Buf[string] = buf()
     for t in types
-        if !t.id.ends_with(ReferenceEnd) then continue
-        val at = if t.id.starts_with(KeptId) then s"(${t.id[KeptId.bytes.len..]} r)" elif t.id.starts_with(HeapId) then s"(Map.get !${objects(t.id[HeapId.bytes.len..])} r)" else continue
-        out.push(s"forall r: int [$at]. r < !clock -> $at < !clock")
+        if t.closed != "" then out.push(t.closed)
     out
 
-/** Whether a value of type `t` may lead to an object that changes and that no type here names. */
-private hides_objects(program: TProgram, t: &Type, depth: int) -> bool = *solved(program, t) match
+/** Whether a value of type `t`, which is no object, may lead to one that changes and that no type here
+ * names. What `logic_type` covers leads only to objects it names. */
+private hides_objects(program: TProgram, t: &Type, depth: int) -> bool = logic_type(program, t, buf()) is None && (*solved(program, t) match
     Int(_) | Bool | Unit | Char | Real | Str | Byte | Nothing -> false
     Opaque(_, _, _, repr) -> hides_objects(program, repr, depth)
     Tuple(items) -> any_hides(program, items, depth)
     Class(k, _, args) -> if is_vector_class(program, k) then any_hides(program, args, depth) else !holds_nothing(program, k)
-    Data(d, _, args) -> if logic_type(program, t, buf()) is Some(_) then false else !(program.data[d].module_name == "avin" && program.data[d].name == "Option") || any_hides(program, args, depth)
-    _ -> true
+    Data(d, _, args) -> !(program.data[d].module_name == "avin" && program.data[d].name == "Option") || any_hides(program, args, depth)
+    _ -> true)
 
 private any_hides(program: TProgram, types: Buf[&Type], depth: int) -> bool
     for t in types
-        if hides_objects(program, t, depth) then return true
+        if object_word(program, t) is Some(_) || hides_objects(program, t, depth) then return true
     false
 
-/** Adds to `out` the types of the objects that a part of an object of type `t` may be, each once; false
- * where some are of types that cannot be named. */
+/** Adds to `out` the types of the objects that a part of an object or a value of type `t` may be, each once:
+ * those it holds, and so on from those; false where some are of types that cannot be named. */
 parts_reached(program: TProgram, t: &Type, out: *Buf[&Type]) -> bool
-    val k = class_of(program, t) match
-        Some(k) -> k
-        None -> return true
-    for i in 0..<program.classes[k].fields.len()
-        val ty = field_type(program, k, i)
-        val word = object_word(program, ty) match
-            Some(w) -> w
-            None ->
-                if hides_objects(program, ty, 0) then return false
-                continue
-        var seen = false
-        for o in *out
-            if object_word(program, o).unwrap_or("") == word then seen = true
-        if seen then continue
-        out.push(ty)
-        if !parts_reached(program, ty, out) then return false
+    var held: Buf[&Type] = buf()
+    if class_of(program, t) is Some(k)
+        for i in 0..<program.classes[k].fields.len()
+            held.push(field_type(program, k, i))
+    elif heap_word(program, t) is Some(_) then held.push(element_of(program, t))
+    else held.push(t)
+    for ty in held
+        if object_word(program, ty) is None && hides_objects(program, ty, 0) then return false
+        val before = out.len()
+        objects_in(program, ty, out)
+        // Each object met for the first time leads on.
+        for i in before..<out.len()
+            if !parts_reached(program, out[i], out) then return false
     true
 
 /** The heaps an object of type `t` itself is kept in: its own, or one for each of its fields that changes. */

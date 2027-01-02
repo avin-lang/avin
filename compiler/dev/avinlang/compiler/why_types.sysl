@@ -14,6 +14,11 @@ import sysl.buf.{Buf, buf}
 // A data type is covered where it is **plain**: it has no `invariant`, no `equals` or `hash` of its own,
 // no refined variant, and only parts of covered types; it may hold itself, directly, in some of its
 // variants. So two values are equal where their terms are.
+//
+// An object held in such a value, a `Buffer` in a `Vector` or in a tuple, is its reference (see
+// why_heap.sysl): a number, which says which object it is and nothing of what it holds. Two elements may be
+// one object. Whether two such values are equal is asked of what their objects hold, so nothing here that
+// compares values is used of them (`leads_to_objects`).
 
 /** A type of values in logic: its WhyML, and the word names made from it are given. */
 struct LogicType
@@ -24,6 +29,8 @@ struct LogicType
 struct WhyType
     id: string
     text: string
+    /** That every object the values of a heap or a field hold is one there is, where they hold any. */
+    closed: string = ""
 
 /** How many data types deep a type's parts are read. */
 private const DeepestType: usize = 8
@@ -38,11 +45,11 @@ logic_type(program: TProgram, t: &Type, within: Buf[string]) -> Option[LogicType
     Tuple(items) ->
         var id = s"tuple${items.len()}"
         for x in items
-            id = id + "_" + logic_type(program, x, within)?.id
+            id = id + "_" + kept_type(program, x, within)?.id
         Some(LogicType(id, id))
     Class(k, _, args) ->
         if !is_vector_class(program, k) then return None
-        val element = logic_type(program, args[0], within)?
+        val element = kept_type(program, args[0], within)?
         Some(LogicType("seq_" + element.id, s"(Seq.seq ${element.text})"))
     Data(d, _, args) ->
         // The core library's types mean what its theory says of them, and only `Option` has one here.
@@ -61,16 +68,45 @@ logic_type(program: TProgram, t: &Type, within: Buf[string]) -> Option[LogicType
             var holds_itself = false
             for f in fields
                 if is_itself(program, f, d, id, within) then holds_itself = true
-                elif logic_type(program, f, inside) is None then return None
+                elif kept_type(program, f, inside) is None then return None
             if !holds_itself then ends = true
         if ends then Some(LogicType(id, id)) else None
     _ -> None
+
+/** The type of logic a value of type `t` is kept in inside another: that of `logic_type`, and for an object
+ * its reference, named by the type of the object. */
+kept_type(program: TProgram, t: &Type, within: Buf[string]) -> Option[LogicType] = logic_type(program, t, within) match
+    Some(l) -> Some(l)
+    None -> object_word_within(program, t, within).map(h -> LogicType("ref_" + h, "int"))
+
+/** Adds to `out` the types of the objects that a value of type `t` may be or hold as its own parts, each
+ * once; not those that the objects hold. */
+objects_in(program: TProgram, t: &Type, out: *Buf[&Type])
+    if object_word(program, t) is Some(word)
+        for o in *out
+            if object_word(program, o).unwrap_or("") == word then return
+        out.push(t)
+        return
+    if logic_type(program, t, buf()) is None then return
+    if *solved(program, t) is Class(_, _, args)
+        objects_in(program, args[0], out)
+        return
+    val id = word_of(program, t)
+    for fields in shapes(program, t)
+        for f in fields
+            if word_of(program, f) != id then objects_in(program, f, out)
+
+/** Whether a value of type `t` is an object or holds one. */
+leads_to_objects(program: TProgram, t: &Type) -> bool
+    var found: Buf[&Type] = buf()
+    objects_in(program, t, &found)
+    found.len() > 0
 
 // The word for data type `d` at `args`: its number says how many words of arguments follow.
 private data_word(program: TProgram, d: usize, args: Buf[&Type], within: Buf[string]) -> Option[string]
     var id = s"d${d}_${why_word(program.data[d].name)}"
     for a in args
-        id = id + "_" + logic_type(program, a, within)?.id
+        id = id + "_" + kept_type(program, a, within)?.id
     Some(id)
 
 private is_itself(program: TProgram, t: &Type, d: usize, id: string, within: Buf[string]) -> bool = *solved(program, t) match
@@ -126,11 +162,11 @@ shapes(program: TProgram, t: &Type) -> Buf[Buf[&Type]]
     out
 
 // The word names made of the covered type `t` are given.
-private word_of(program: TProgram, t: &Type) -> string = logic_type(program, t, buf()) match
+private word_of(program: TProgram, t: &Type) -> string = kept_type(program, t, buf()) match
     Some(l) -> l.id
     None -> ""
 
-private text_of(program: TProgram, t: &Type) -> string = logic_type(program, t, buf()) match
+private text_of(program: TProgram, t: &Type) -> string = kept_type(program, t, buf()) match
     Some(l) -> l.text
     None -> "unit"
 
@@ -157,7 +193,7 @@ variant_named(program: TProgram, t: &Type, name: string) -> usize
 
 /** Adds to `out` the declarations `t` needs, each after those it names. */
 type_texts(program: TProgram, t: &Type, out: *Buf[WhyType])
-    if class_word(program, t) is Some(_) then return
+    if object_word(program, t) is Some(_) then return
     if *solved(program, t) is Class(_, _, args)
         type_texts(program, args[0], out)
         return
@@ -199,22 +235,34 @@ add_types(out: *Buf[WhyType], types: Buf[WhyType])
 /** What is known of every value of type `t`, said of the logical term `term`; "" where nothing is: an
  * integer lies within its type, and a vector's length within `int`. Of a data type that holds itself it
  * says nothing of the values inside. */
-known_of_value(program: TProgram, t: &Type, term: string, depth: int) -> string = *solved(program, t) match
-    Class(_, _, _) if class_word(program, t) is Some(_) -> ""
+known_of_value(program: TProgram, t: &Type, term: string, depth: int) -> string = said_of_value(program, t, term, depth, false)
+
+/** That every object the value `term`, of type `t`, is or holds is one there is by now; "" where it holds
+ * none. Of a data type that holds itself it says nothing of the values inside. */
+objects_there(program: TProgram, t: &Type, term: string) -> string = said_of_value(program, t, term, 0, true)
+
+private said_of_value(program: TProgram, t: &Type, term: string, depth: int, there: bool) -> string = *solved(program, t) match
+    Class(_, _, _) if object_word(program, t) is Some(_) -> if there then s"$term < !clock" else ""
+    Int(_) | Opaque(_, _, _, _) if there -> ""
     Int(bits) -> s"${integer(min_digits(bits))} <= $term <= ${integer(max_digits(bits))}"
     Opaque(id, _, _, _) ->
         val i = program.narrow_rules[id].interval.unwrap()
         s"${integer(i.low.to_string())} <= $term <= ${integer(i.high.to_string())}"
-    Class(_, _, args) ->
-        val k = s"k$depth"
-        val each = known_of_value(program, args[0], s"(Seq.get $term $k)", depth + 1)
-        val elements = if each == "" then "" else s" /\\ (forall $k: int. 0 <= $k < Seq.length $term -> ($each))"
-        s"Seq.length $term <= $MostElements$elements"
-    Tuple(_) -> known_of_parts(program, t, term, depth)
-    Data(_, _, _) -> known_of_parts(program, t, term, depth)
+    Class(_, _, args) -> said_of_sequence(program, args[0], term, depth, there)
+    Tuple(_) | Data(_, _, _) -> said_of_parts(program, t, term, depth, there)
     _ -> ""
 
-private known_of_parts(program: TProgram, t: &Type, term: string, depth: int) -> string
+/** What is known of every sequence of values of type `element`, said of the logical term `term`. */
+known_of_sequence(program: TProgram, element: &Type, term: string) -> string = said_of_sequence(program, element, term, 0, false)
+
+private said_of_sequence(program: TProgram, element: &Type, term: string, depth: int, there: bool) -> string
+    val k = s"k$depth"
+    val each = said_of_value(program, element, s"(Seq.get $term $k)", depth + 1, there)
+    if there then return if each == "" then "" else s"(forall $k: int. 0 <= $k < Seq.length $term -> ($each))"
+    val elements = if each == "" then "" else s" /\\ (forall $k: int. 0 <= $k < Seq.length $term -> ($each))"
+    s"Seq.length $term <= $MostElements$elements"
+
+private said_of_parts(program: TProgram, t: &Type, term: string, depth: int, there: bool) -> string
     val id = word_of(program, t)
     var out = ""
     val variants = shapes(program, t)
@@ -222,7 +270,7 @@ private known_of_parts(program: TProgram, t: &Type, term: string, depth: int) ->
         var parts = ""
         for i in 0..<variants[v].len()
             if word_of(program, variants[v][i]) == id then continue
-            val said = known_of_value(program, variants[v][i], part_of(program, t, v, i, term), depth)
+            val said = said_of_value(program, variants[v][i], part_of(program, t, v, i, term), depth, there)
             if said != "" then parts = parts + (if parts == "" then "" else " /\\ ") + s"($said)"
         if parts == "" then continue
         val whole = if variants.len() == 1 then parts else s"(${made_by(program, t, v, term)} -> ($parts))"

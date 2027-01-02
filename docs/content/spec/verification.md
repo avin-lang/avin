@@ -961,7 +961,7 @@ may hold itself directly, as a chain does, but not inside a `Vector` or another 
 
 | On | Members |
 |---|---|
-| `Vector` | `length`, `size`, indexing, `==`, literals, `isEmpty`, `nonEmpty`, `head`, `last`, `contains`, `forall`, `exists`, `map`, `filter`, `distinct`, `take`, `drop`, `slice`, `updated`, `:+`, `++`; `indices` as the domain of a quantifier; `sum` of `int` or `long` |
+| `Vector` | `length`, `size`, indexing, `==`, literals, `isEmpty`, `nonEmpty`, `head`, `last`, `contains`, `forall`, `exists`, `map`, `filter`, `distinct`, `take`, `drop`, `slice`, `updated`, `:+`, `++`; `indices` as the domain of a quantifier; `sum` of `int` or `long`; `sorted` of integers, `bool`s and tuples of them |
 | `Option` | `isDefined`, `isEmpty`, `nonEmpty`, `get`, `getOrElse`, `contains`, `forall`, `exists`, `==` |
 | a range written in place | `forall`, `exists`, `by` |
 
@@ -1015,7 +1015,7 @@ Without `from !== to`, neither clause is proved.
 | On | Members |
 |---|---|
 | `Buffer` and `Array`, in clauses and in running code | `length`, `isEmpty`, `nonEmpty`, indexing, `head`, `last`, `contains`, `forall`, `exists`, `toVector`, `indices`, `===`, `!==` |
-| the same, in running code alone | `b(i) = x`; literals, `Buffer()`, `Buffer(…)`, `Array(…)`, `empty`, `from` a vector or another of them, and `Array.fill` |
+| the same, in running code alone | `b(i) = x`; literals, `Buffer()`, `Buffer(…)`, `Array(…)`, `empty`, `from` a vector or another of them, `Array.fill` and `Array.tabulate` |
 | `Buffer`, in running code alone | `+=`, `append`, `addOne`, `remove` of one index, `clear` |
 
 `old` keeps a value, so a clause compares `old(b.toVector)` or `old(b.length)`, never `old(b)`.
@@ -1033,9 +1033,42 @@ but for those the pass writes and those made in it. Of these the invariants must
 reached changes what the loop gives. Where the body may add elements to the buffer or take some out, the
 function's line says that the loop is not shown to stop.
 
-Not covered, and named in the report: a `Buffer` or an `Array` inside another collection, a tuple, an
-`Option` or a data type; every other member that changes one; `==` between them; and a function value that
-changes one.
+**An object may be held** in a `Vector`, a `Buffer`, an `Array`, a tuple, an `Option` or a data type, be it a
+collection or an object of a class. What is held is the object and not what it holds, so two elements may be
+one object, and one element may be what a name holds. A write through an element is taken to be a write to any
+object of its type that was there before, unless the proof shows which are not it, and so is any write a call
+or a loop makes through one. A new object is none of those already held.
+
+```avin run
+// Adds `x` to the row at `i` and leaves the other.
+addTo(rows: Vector[Buffer[int]], i: int, x: int)
+  require rows.length == 2 and rows(0) !== rows(1)
+  require 0 <= i < 2
+  ensure rows(i).toVector == old(rows(i).toVector) :+ x
+  ensure rows(1 - i).toVector == old(rows(1 - i).toVector)
+  rows(i) += x
+
+main()
+  val rows = [Buffer(1), Buffer(2)]
+  addTo(rows, 1, 3)
+  println(rows)
+```
+
+```text output
+[[1], [2, 3]]
+```
+
+Without `rows(0) !== rows(1)` the second clause is not proved.
+
+`Array.tabulate(n, i -> …)` makes an element for each index. Where the function's body is a new collection, as
+in `Array.tabulate(n, _ -> Buffer[int]())`, the elements are all new and all different. Otherwise the body is
+a contract expression. `Array.fill(n, x)` evaluates `x` once, so its elements are all one object.
+
+Values that hold objects are not compared: `==`, `contains` and `distinct` of them are not covered, since two
+objects may be equal and not be one.
+
+Not covered, and named in the report: every other member that changes one; `==` between collections that
+change; a function value that changes one; and an element that `tabulate` makes by a class's constructor.
 
 #### Objects of classes
 
@@ -1084,7 +1117,8 @@ kept over a call or a loop as a collection is: where the object is none that the
 
 **An invariant is part of a contract**, never taken to hold of every object there is. A function requires the
 invariants of each object it is given, and promises them again of each and of the object it answers, with those
-of the objects their fields hold. So they are shown at every call, a method's call of a public method of its own
+of the objects their fields hold, and not those of objects held in a collection or another value: what a function
+needs of these stands in a `require`, as in `accounts.forall(a -> a.cents >= 0)`. So they are shown at every call, a method's call of a public method of its own
 among them, where the running program checks nothing. A clause that reads only `val`s cannot stop holding,
 so of an object the function was given it is not shown again after a call or at the end. A private method is given its own object as it is:
 what it needs of it stands in a `require`, and what it leaves in an `ensure`.
@@ -1222,8 +1256,8 @@ A proof rests on what it is not asked to prove, and Avin keeps that list short a
   given at every call and lists the declaration as trusted in its report. Its own checks stay.
 - **The core library's pure members** are given to Why3 by a hand-written theory that says what
   `length`, indexing and the rest mean; its correctness is the library's, tested as every claim of
-  this specification is. Most members are defined over sequences. `distinct`, `filter` and `sum` are
-  given by their properties, each of which is proved of a function defined as the library defines it, so the
+  this specification is. Most members are defined over sequences. `distinct`, `sorted`, `filter` and
+  `sum` are given by their properties, each of which is proved of a function defined as the library defines it, so the
   theory cannot contradict itself. A module that uses no vector is not given it.
 - **A pure function's definition** rests on nothing: Why3 checks one that does not come back to itself, and one
   that does is told only from values at a smaller variant, which no program can make contradictory. **Its

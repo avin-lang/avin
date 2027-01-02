@@ -14,8 +14,10 @@ import sysl.container.{Map, map}
 // the reference of the next object made, so an object is older than another where its number is smaller,
 // and a new one differs from all there were.
 //
-// A reference is held only in a name, a parameter or a result. A collection inside another one, inside a
-// data type, a tuple or a `Vector` is refused with its type, since `logic_type` has no term for one.
+// A reference is held in a name, a parameter or a result, and in a value or a collection as an element or a
+// part (see why_types.sysl). Nothing tells two elements from one another: a write through one may be to any
+// object of its type, and is taken so by a loop and by a call. What is known is that each is an object there
+// is, so one made later is none of them, and that those one `Array.tabulate` makes are all different.
 //
 // What is forgotten of a heap is Why3's reckoning and not ours: it reads from the lines of a pass whether
 // they store into it, and from a contract's `writes` what a call may. What is known of it again is:
@@ -27,7 +29,7 @@ import sysl.container.{Map, map}
 //   write (`heap_contract`). Which those are is `heap_frame_of`'s answer, and only its.
 
 /** The heap's own operations. What they store is a value already named. */
-const WhyHeapTheory: string = "\nmodule AvinHeap\n  use int.Int\n  use ref.Ref\n  use map.Map as Map\n  use seq.Seq\n\n  (* the number of the next object made *)\n  val clock : ref int\n\n  val heap_put (h: ref (Map.map int (seq 'a))) (r: int) (s: seq 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r s }\n\n  val heap_make (h: ref (Map.map int (seq 'a))) (s: seq 'a) : int\n    writes { h, clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 /\\ !h = Map.set (old !h) result s }\n\n  val next_number () : int\n    writes { clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 }\n\n  val field_put (h: ref (Map.map int 'a)) (r: int) (x: 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r x }\nend\n"
+const WhyHeapTheory: string = "\nmodule AvinHeap\n  use int.Int\n  use ref.Ref\n  use map.Map as Map\n  use seq.Seq\n\n  (* the number of the next object made *)\n  val clock : ref int\n\n  val heap_put (h: ref (Map.map int (seq 'a))) (r: int) (s: seq 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r s }\n\n  val heap_make (h: ref (Map.map int (seq 'a))) (s: seq 'a) : int\n    writes { h, clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 /\\ !h = Map.set (old !h) result s }\n\n  (* a new object for each of `s`, in order *)\n  val heap_make_each (h: ref (Map.map int (seq 'a))) (s: seq (seq 'a)) : seq int\n    writes { h, clock }\n    ensures { length result = length s /\\ !clock = old !clock + length s }\n    ensures { forall i: int. 0 <= i < length s -> result[i] = old !clock + i }\n    ensures { forall i: int. 0 <= i < length s -> Map.get !h (old !clock + i) = s[i] }\n    ensures { forall r: int [Map.get !h r]. r < old !clock \\/ old !clock + length s <= r -> Map.get !h r = Map.get (old !h) r }\n\n  val next_number () : int\n    writes { clock }\n    ensures { result = old !clock /\\ !clock = old !clock + 1 }\n\n  val field_put (h: ref (Map.map int 'a)) (r: int) (x: 'a) : unit\n    writes { h }\n    ensures { !h = Map.set (old !h) r x }\nend\n"
 
 /** What stands in the contract of a function that may write anything, until the heaps of its module are
  * known. */
@@ -58,11 +60,14 @@ private struct WrittenHeap
 // --- types --------------------------------------------------------------------------------------
 
 /** The word for the heap of collections of type `t`, or `None` where it is no collection covered. */
-heap_word(program: TProgram, t: &Type) -> Option[string] = *solved(program, t) match
+heap_word(program: TProgram, t: &Type) -> Option[string] = heap_word_within(program, t, buf())
+
+// `within` are the types whose parts are being read (see `logic_type`).
+private heap_word_within(program: TProgram, t: &Type, within: Buf[string]) -> Option[string] = *solved(program, t) match
     Class(k, _, args) ->
         val c = program.classes[k]
         if c.module_name != "avin" || c.decl.object || args.len() != 1 || c.name != "Buffer" && c.name != "Array" then return None
-        _ = logic_type(program, args[0], buf())?
+        _ = kept_type(program, args[0], within)?
         Some((if c.name == "Buffer" then "buffer_" else ArrayWord) + exact_word(program, args[0]))
     _ -> None
 
@@ -86,11 +91,11 @@ private exact_words(program: TProgram, types: Buf[&Type]) -> string
 /** Whether `t` is a collection whose elements change and are covered. */
 is_changing(program: TProgram, t: &Type) -> bool = heap_word(program, t) is Some(_)
 
-private element_of(program: TProgram, t: &Type) -> &Type = *solved(program, t) match
+element_of(program: TProgram, t: &Type) -> &Type = *solved(program, t) match
     Class(_, _, args) -> args[0]
     _ -> t
 
-private sequence_text(program: TProgram, t: &Type) -> string = logic_type(program, element_of(program, t), buf()) match
+private sequence_text(program: TProgram, t: &Type) -> string = kept_type(program, element_of(program, t), buf()) match
     Some(l) -> s"(Seq.seq ${l.text})"
     None -> "unit"
 
@@ -105,10 +110,17 @@ heap_texts(program: TProgram, t: &Type, out: *Buf[WhyType])
         None -> return
     type_texts(program, element_of(program, t), out)
     val held = s"(Map.map int ${sequence_text(program, t)})"
-    val facts = known_of_value(program, t, "(Map.get h r)", 0)
+    val facts = known_of_sequence(program, element_of(program, t), "(Map.get h r)")
     var heap: Buf[WhyType] = buf()
-    heap.push(WhyType(HeapId + word, s"  val ${objects(word)} : ref $held\n  predicate good_$word (h: $held) = forall r: int [Map.get h r]. $facts\n"))
+    heap.push(WhyType(HeapId + word, s"  val ${objects(word)} : ref $held\n  predicate good_$word (h: $held) = forall r: int [Map.get h r]. $facts\n", closed_of(program, element_of(program, t), s"(Map.get !${objects(word)} r)", true)))
     add_types(out, heap)
+
+/** That each object older than the next holds only objects there are, where `at`, of type `t`, is what the
+ * object `r` holds, or with `sequence` each element of it; "" where it holds none. */
+closed_of(program: TProgram, t: &Type, at: string, sequence: bool) -> string
+    if !leads_to_objects(program, t) then return ""
+    val there = objects_there(program, t, if sequence then s"(Seq.get $at i)" else at)
+    if sequence then s"forall r: int [$at]. r < !clock -> (forall i: int. 0 <= i < Seq.length $at -> ($there))" else s"forall r: int [$at]. r < !clock -> ($there)"
 
 /** The words of the heaps declared among `types`. */
 private heaps_among(types: Buf[WhyType]) -> Buf[string]
@@ -119,7 +131,9 @@ private heaps_among(types: Buf[WhyType]) -> Buf[string]
 
 /** The word for the heap or the class of an object of type `t`, which no other type has; `None` where it is
  * no object covered. */
-object_word(program: TProgram, t: &Type) -> Option[string] = heap_word(program, t) match
+object_word(program: TProgram, t: &Type) -> Option[string] = object_word_within(program, t, buf())
+
+object_word_within(program: TProgram, t: &Type, within: Buf[string]) -> Option[string] = heap_word_within(program, t, within) match
     Some(h) -> Some(h)
     None -> class_word(program, t)
 
@@ -197,13 +211,10 @@ emit_heap_call(w: *WhyWriter, e: &TExpr, f: usize, args: Buf[&TExpr]) -> Result[
     val own = args[0].ty
     val name = member_name(w.program, f)
     // What is put in is of the element's type, or of one whose values are kept as its are.
-    val element = logic_type(w.program, element_of(w.program, own), buf()).unwrap().text
+    val element = why_logic(w, element_of(w.program, own))
     val value = if name == "addOne" || name == "append" || name == "+=" then Some(args[1]) elif name == "update" then Some(args[2]) else None
     if value is Some(x)
-        val kept = logic_type(w.program, x.ty, buf()) match
-            Some(l) -> l.text
-            None -> ""
-        if kept != element then return unsupported_type(w, x.span, x.ty)
+        if why_logic(w, x.ty) != element then return unsupported_type(w, x.span, x.ty)
     val v = emit_terms(w, args)? match
         Some(v) -> v
         None -> return Ok(Some(Gone))
@@ -241,6 +252,8 @@ private enum MadeFrom
     FromSequence(source: &TExpr)
     /** `length` elements that are each `value`. */
     FromOne(length: &TExpr, value: &TExpr)
+    /** `length` elements, each what `function` answers for its index. */
+    FromEach(length: &TExpr, function: &TExpr)
 
 /** What `e` makes a new collection of, or `None` where it is no such expression. */
 private made_from(w: *WhyWriter, e: &TExpr) -> Option[MadeFrom]
@@ -259,6 +272,7 @@ private made_from(w: *WhyWriter, e: &TExpr) -> Option[MadeFrom]
             if !(s.static_member || is_library_object(w, if all.len() > 0 then all[0].ty else e.ty)) then return None
             if name == "empty" && args.len() == 0 then return Some(FromNothing)
             if name == "fill" && args.len() == 2 then return Some(FromOne(args[0], args[1]))
+            if name == "tabulate" && args.len() == 2 && word.starts_with(ArrayWord) then return Some(FromEach(args[0], args[1]))
             if (name == "apply" || name == "from") && args.len() == 1
                 if listed_arguments(w, args[0]) is Some(elements) then return Some(FromElements(elements))
                 if vector_element(w, args[0].ty) is Some(_) || is_changing(w.program, args[0].ty) then return Some(FromSequence(args[0]))
@@ -306,7 +320,7 @@ private is_library_object(w: *WhyWriter, t: &Type) -> bool = *solved(w.program, 
 private emit_made(w: *WhyWriter, e: &TExpr, source: MadeFrom) -> Result[WhyYield, Untranslated]
     _ = scalar_at(w, e.span, e.ty)?
     val held = Held(sequence_text(w.program, e.ty))
-    val element = logic_type(w.program, element_of(w.program, e.ty), buf()).unwrap().text
+    val element = why_logic(w, element_of(w.program, e.ty))
     source match
         FromNothing -> Ok(Atom(new_object(w, e.ty, taken(w, held, empty_sequence(w, e.ty)))))
         FromElements(elements) ->
@@ -335,6 +349,71 @@ private emit_made(w: *WhyWriter, e: &TExpr, source: MadeFrom) -> Result[WhyYield
             // A length below 0 makes none.
             w.lines.push(s"assume { Seq.length $x = (if ${v[0]} > 0 then ${v[0]} else 0) /\\ (forall $k: int. 0 <= $k < Seq.length $x -> Seq.get $x $k = ${v[1]}) };")
             Ok(Atom(new_object(w, e.ty, x)))
+        FromEach(length, function) -> emit_each(w, e, length, function)
+
+/** A new array of `length` elements, each what `function` answers for its index. Where that is a new
+ * collection the elements are all different objects, made in the order of the indices. Otherwise it is a
+ * value a clause could say, so that no element's making changes what another is. */
+private emit_each(w: *WhyWriter, e: &TExpr, length: &TExpr, function: &TExpr) -> Result[WhyYield, Untranslated]
+    val element = element_of(w.program, e.ty)
+    val (params, whole) = written_function(w, function, 1)?
+    val body = made_last(w, whole)
+    if why_logic(w, body.ty) != why_logic(w, element) then return unsupported_type(w, body.span, body.ty)
+    if !(scalar_at(w, length.span, length.ty)? is Whole(32)) then return unsupported_type(w, length.span, length.ty)
+    val n = atom_of(emit(w, length)?) match
+        Some(n) -> math(32, n)
+        None -> return Ok(Gone)
+    if !emit_index_pass(w, function.span, n, params[0], body)? then return Ok(Gone)
+    // A length below 0 makes none.
+    val count = s"(if $n > 0 then $n else 0)"
+    val k = fresh(w)
+    w.locals.put(params[0], WhyLocal(k, false, true))
+    val before = w.reading
+    w.reading = true
+    val made = held_by_each(w, body)
+    val said = made match
+        Err(u) -> Err(u)
+        Ok(Some(x)) -> Ok(x)
+        Ok(None) -> say(w, body).map(x -> term_said(scalar_of(w.program, body.ty).unwrap_or(Nil), x))
+    w.reading = before
+    val each = s"(Seq.create $count (fun ($k: int) -> ${said?}))"
+    val elements = if made? is Some(_)
+        val contents = taken(w, Held(s"(Seq.seq ${sequence_text(w.program, body.ty)})"), each)
+        named(w, s"heap_make_each ${objects(heap_word(w.program, body.ty).unwrap())} $contents")
+    else taken(w, Held(sequence_text(w.program, e.ty)), each)
+    Ok(Atom(new_object(w, e.ty, elements)))
+
+// The value of `e`, past steps that only name an object of the core library, as `Array(1)` does of `Array`.
+private made_last(w: *WhyWriter, e: &TExpr) -> &TExpr
+    val items = e.kind match
+        Block(items) if items.len() > 0 -> items
+        _ -> return e
+    for k in 0..<items.len() - 1
+        val names = items[k].kind match
+            Let(_, value) -> is_library_object(w, value.ty)
+            _ -> false
+        if !names then return e
+    made_last(w, items[items.len() - 1])
+
+// What the collection that `e` makes holds, as a term of logic; `None` where it makes none.
+private held_by_each(w: *WhyWriter, e: &TExpr) -> Result[Option[string], Untranslated]
+    val element = why_logic(w, element_of(w.program, e.ty))
+    made_from(w, e) match
+        None -> Ok(None)
+        Some(FromNothing) -> Ok(Some(empty_sequence(w, e.ty)))
+        Some(FromElements(elements)) ->
+            for x in elements
+                if why_logic(w, x.ty) != element then return unsupported_type(w, x.span, x.ty)
+            Ok(Some(sequence_of(sequence_text(w.program, e.ty), say_terms(w, elements)?)))
+        Some(FromSequence(from)) ->
+            if why_logic(w, element_of(w.program, from.ty)) != element then return unsupported_type(w, from.span, from.ty)
+            Ok(Some(sequence_said(w, from.ty, say(w, from)?)))
+        Some(FromOne(length, value)) ->
+            if why_logic(w, value.ty) != element then return unsupported_type(w, value.span, value.ty)
+            val n = say(w, length)?
+            val each = term_said(scalar_at(w, value.span, value.ty)?, say(w, value)?)
+            Ok(Some(s"(Seq.create (if $n > 0 then $n else 0) (fun (_: int) -> $each))"))
+        Some(FromEach(_, _)) -> unsupported(w, e.span, s"`${written(w, e.span)}` as an element made for each index")
 
 /** A literal that is a collection, or `None` where it is a vector. */
 emit_changing_literal(w: *WhyWriter, e: &TExpr) -> Result[Option[WhyYield], Untranslated] = made_from(w, e) match
@@ -366,13 +445,19 @@ heap_frame_of(program: TProgram, f: usize) -> WhyFrame
     for i in 0..<s.params.len()
         if heap_word(program, s.params[i]) is Some(_)
             // The parts of a collection are its own, and are what it is written by.
-            if may_be(known.writes, i) then params.push(i)
-            if may_be(known.result, i) then result.push(i)
+            val holds = leads_to_objects(program, element_of(program, s.params[i]))
+            if !holds && may_be(known.writes, i) || may_be(Places(known.writes.params, known.writes.parts), i) then params.push(i)
+            if holds && may_be(Places(0u64, 0u64, known.writes.held), i) then parts.push(i)
+            if !holds && may_be(known.result, i) || may_be(Places(known.result.params, known.result.parts), i) then result.push(i)
+            if holds && may_be(Places(0u64, 0u64, known.result.held), i) then followed = false
         elif class_word(program, s.params[i]) is Some(_)
             if may_be(Places(known.writes.params), i) then params.push(i)
             if may_be(Places(0u64, known.writes.parts, known.writes.held), i) then parts.push(i)
             if may_be(Places(known.result.params), i) then result.push(i)
             if may_be(Places(0u64, known.result.parts, known.result.held), i) then followed = false
+        else
+            if leads_to_objects(program, s.params[i]) && may_be(known.writes, i) then parts.push(i)
+            if may_be(known.result, i) then followed = false
     val none: Buf[usize] = buf()
     WhyFrame(!s.decl.pure && known.writes.elsewhere, if s.decl.pure then none else params, if s.decl.pure then none else parts, if followed then Some(result) else None)
 
@@ -424,7 +509,7 @@ private note_call(out: *Buf[WrittenByCall], heap: string, t: &Type, anything: bo
 /** Whether a call of `f` leaves every object as it was and makes none that is seen. */
 changes_nothing(program: TProgram, f: usize) -> bool
     val answers = program.symbols[f].result match
-        Some(r) -> is_object(program, r)
+        Some(r) -> leads_to_objects(program, r)
         None -> true
     if answers then return false
     val frame = heap_frame_of(program, f)
@@ -552,8 +637,9 @@ private written_by(w: *WhyWriter, e: &TExpr) -> Buf[WrittenHeap]
 private find_writes(w: *WhyWriter, e: &TExpr, x: &TExpr, out: *Buf[WrittenHeap])
     for y in texpr_children(x)
         find_writes(w, e, y, out)
-    if made_from(w, x) is Some(_)
+    if made_from(w, x) is Some(source)
         note_write(out, heap_word(w.program, x.ty).unwrap(), Some(buf()))
+        if source is FromEach(_, _) && heap_word(w.program, element_of(w.program, x.ty)) is Some(h) then note_write(out, h, Some(buf()))
         return
     val (f, args) = x.kind match
         Call(f, args, _) -> (f, args)
@@ -664,9 +750,9 @@ private reads_state(program: TProgram, f: usize, seen: *Map[usize, bool]) -> boo
     seen.put(f, true)
     val s = program.symbols[f]
     for p in s.params
-        if is_changing(program, p) then return true
+        if is_changing(program, p) || object_word(program, p) is None && leads_to_objects(program, p) then return true
     if s.result is Some(r)
-        if is_object(program, r) then return true
+        if leads_to_objects(program, r) then return true
     program.functions[f].body match
         Some(b) -> tree_reads_state(program, b, seen)
         None -> false
@@ -680,7 +766,7 @@ private tree_reads_state(program: TProgram, e: &TExpr, seen: *Map[usize, bool]) 
         // A field that is a `val` is what it is, and one that holds a collection leads to what changes.
         Field(value, i) ->
             if *solved(program, value.ty) is Class(k, _, _) && program.classes[k].module_name != "avin"
-                if i >= program.classes[k].fields.len() || program.classes[k].fields[i].mutable || is_changing(program, e.ty) then return true
+                if i >= program.classes[k].fields.len() || program.classes[k].fields[i].mutable || is_changing(program, e.ty) || object_word(program, e.ty) is None && leads_to_objects(program, e.ty) then return true
         // Which method runs, or what an object holds, is not followed.
         BoundCall(_, _, _, _) | CallValue(_, _) | LazyField(_, _, _, _) | LazyLocal(_, _, _, _) | TypeLazy(_, _) | TypeReceiver | CConst(_) -> return true
         Dispatch(f, _, args, _) ->
@@ -730,4 +816,4 @@ private is_settled(program: TProgram, t: &Type) -> bool = *solved(program, t) ma
     Char | Real | Str | Byte -> true
     _ -> scalar_of(program, t) match
         Some(Object(_)) | None -> false
-        _ -> true
+        _ -> !leads_to_objects(program, t)
