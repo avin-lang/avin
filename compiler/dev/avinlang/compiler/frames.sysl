@@ -90,6 +90,8 @@ private struct FrameTable
     /** What `effects.sysl` knows of overriding. */
     effects: EffectTable
     library: Map[usize, Option[Known]] = map()
+    /** Whether an operator of one of the program's types is known to change something. */
+    harmful: Option[bool] = None
 
 /** One function being followed. */
 private struct Trace
@@ -654,6 +656,7 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
             for n in vs[0] do put(t, m, n, AnyHeld, vs[1])
             return buf()
         if name == "result" then return vs[0]
+    if is_collection_query(c, t, m, f, args) then return collection_answer(c, t, m, e, f, args, vs, site)
     if c.symbols[f].owner_class is Some(k) && !c.symbols[f].static_member then meet_guards(c, t, m, e, k)
     if named
         val k = frame_at_call(c, t, f)
@@ -703,6 +706,65 @@ private call_frame(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, 
         _ = add_all(&out, apply_known(c, t, m, e, flows, vs, site, name))
     if any then out else one(Unknown)
 
+/** Whether `f` is a method that every collection of the core library has from a trait, called on one that is
+ * walked with no code of the program's run: it reads the collections it is given, runs the functions it is
+ * given and changes nothing else. Its body is written for the trait, whose iterators may run anything. */
+private is_collection_query(c: *Checker, t: *FrameTable, m: *Trace, f: usize, args: Buf[&TExpr]) -> bool
+    val s = c.symbols[f]
+    if args.len() == 0 || s.module_name != "avin" || s.static_member || s.params.len() != args.len() then return false
+    // The receiver of a method an `impl` adds to a trait is of any type that has the trait.
+    if !is_collection_trait(c, s.params[0]) && type_name(s.params[0]) != "Self" then return false
+    if !is_library_collection(c, &m.base, args[0].ty) then return false
+    for i in 1usize..<args.len()
+        if takes_function(c, f, i, args[i]) || !can_be_written(c, args[i].ty) then continue
+        if *zonk(c, s.params[i]) is TypeVar(_, _, _) then continue
+        if !is_collection_trait(c, s.params[i]) || !is_library_collection(c, &m.base, args[i].ty) then return false
+    !has_harmful_operator(c, t)
+
+private is_collection_trait(c: *Checker, ty: &Type) -> bool
+    for name in ["Foldable", "Iterable", "Seq", "Map", "Set", "SeqMap", "SeqSet"]
+        if is_core_type(c, ty, "avin", name) then return true
+    false
+
+/** Whether some type of the program compares, hashes or renders its values by changing something. */
+private has_harmful_operator(c: *Checker, t: *FrameTable) -> bool
+    if t.harmful is Some(known) then return known
+    var found = false
+    for g in 0..<c.symbols.len()
+        if c.bodies[g] is None || is_library(c.symbols[g].module_name) || operator_member(c, g, 0) is None then continue
+        if !changes_nothing(c, t, g)
+            found = true
+            break
+    // What is known only grows while functions are followed, so a yes is for good and a no is asked again.
+    if found then t.harmful = Some(true)
+    found
+
+/** What a call of such a method answers: a new object holding what it was given, or a part of that. */
+private collection_answer(c: *Checker, t: *FrameTable, m: *Trace, e: &TExpr, f: usize, args: Buf[&TExpr], vs: Buf[Buf[usize]], site: usize) -> Buf[usize]
+    for i in 0..<args.len()
+        if takes_function(c, f, i, args[i]) then run_value(c, t, m, e, args[i])
+    // Of a collection, what it holds; of any other value, all there is from it.
+    var given: Buf[usize] = buf()
+    var whole: Buf[usize] = buf()
+    for i in 0..<vs.len()
+        if is_library_collection(c, &m.base, args[i].ty)
+            _ = add_all(&given, read(t, m, vs[i], AnyHeld))
+            _ = add_all(&whole, vs[i])
+        else _ = add_all(&given, all_from(t, m, vs[i], true))
+    for i in 0..<args.len()
+        *zonk(c, args[i].ty) match
+            Function(_, answer, _) -> if can_be_written(c, answer) then given = one(Unknown)
+            _ -> ()
+    put(t, m, site, AnyHeld, given)
+    var out = one(site)
+    val is_new = settled_effects(c, &t.effects, f) match
+        Some(known) -> is_own(known.result)
+        None -> false
+    if !is_new
+        _ = add_all(&out, given)
+        _ = add_all(&out, whole)
+    out
+
 /** Whether `args[0]` is the local builder that a literal, or the arguments of a repeated parameter, are
  * collected with into a sequence of the core library's: it takes each element and runs no other code. */
 private builds_sequence(c: *Checker, m: *Trace, args: Buf[&TExpr]) -> bool
@@ -742,7 +804,7 @@ private candidates(c: *Checker, t: *FrameTable, f: usize, args: Buf[&TExpr]) -> 
     out
 
 /** Whether one object may be of class or trait `k` and have the members of `o`. */
-share_objects(c: *Checker, k: usize, o: usize) -> bool
+private share_objects(c: *Checker, k: usize, o: usize) -> bool
     if is_below(c, k, o) || is_below(c, o, k) then return true
     if !is_trait(c, k) && !is_trait(c, o) then return false
     for j in 0..<c.classes.len()
@@ -1004,8 +1066,7 @@ private answer(m: *Trace, v: Buf[usize])
     m.results.put(m.base.current, sum)
 
 private trace(c: *Checker, f: usize) -> Trace
-    var base = trail_of(c, f, no_effects(c.symbols[f].params.len()))
-    base.in_this_program = true
+    val base = trail_of(c, f, no_effects(c.symbols[f].params.len()))
     Trace(base, map(), map(), nothing_known(), map(), map(), map(), 0, false, false, buf(), None)
 
 private trace_pass(c: *Checker, t: *FrameTable, m: *Trace)
@@ -1105,9 +1166,7 @@ private frame_table(c: *Checker) -> FrameTable
     steps.push(PathStep("", false, None, None, None))
     steps.push(PathStep("", false, None, None, None))
     steps.push(PathStep("", true, None, None, None))
-    var effects = effect_table(c)
-    effects.in_this_program = true
-    FrameTable(nodes, map(), steps, map(), map(), buf(), map(), None, effects)
+    FrameTable(nodes, map(), steps, map(), map(), buf(), map(), None, effect_table(c))
 
 /** Holds each function with a `writes` clause, its own or one of a member it overrides or implements,
  * to it, and each such clause to the one above it. Where `c.wants_frames` is set, records the frame of

@@ -595,8 +595,13 @@ object is written, it is an error and never a pass. So these are errors under a 
 
 - a call of a function value that is no parameter, and a call of a method with no body seen and no clause;
 - a write through a lambda's own parameter, or through an element taken out of a collection;
-- a call of a library function that keeps or walks with a function it is given, or writes a file:
-  `xs.sortBy(…)` of a `Buffer`, `xs.zipWithIndex`. Printing is no write.
+- a step of an iterator, `xs.iterator().zipWithIndex`, which may run anything, and a call that writes a file;
+- an assignment or a read of a `var` that a trait declares, whose place is the class's to choose; such a
+  `var` is no target either.
+
+A query of a collection of the core library, `xs.sortBy(…)` or `xs.zipWithIndex`, writes what the
+functions it is given write, and no more, while no type of the program compares, hashes or renders its
+values by changing something. Printing is no write.
 
 A function parameter a body calls is no write of its own: what the function given does is counted where
 it is given. `pure` with a `writes` clause that names something is an error.

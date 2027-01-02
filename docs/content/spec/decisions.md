@@ -23429,6 +23429,11 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   where the program is compiled, and a call through a trait is judged by the clause, its results and what
   it stores by the implementations in the program.** WHY: an unseen member could put any object into its
   receiver, and assuming so makes two calls in a row an error. ALTERNATIVES: assume it.
+- Proposed 2027-01-02 (branch `frames`; same section): **a method every collection of the core library has
+  from a trait is trusted to change nothing but what the functions it is given change.** WHY: its body walks
+  an iterator, which may run anything for a collection not known, and every `sortBy` of a `Buffer` was an error.
+  ALTERNATIVES: follow each body for the type it is called at, which took over 15 seconds for one call; a
+  clause on each method, which an implementation in a program would be held to.
 - Proposed 2027-01-02 (branch `prove-heap`; [verification](/spec/verification/#collections-that-change)): **every
   `Buffer` and `Array` is a reference into a heap, also where it is made in the function and never leaves
   it.** WHY: one model for all of them is one to get right, and the proofs of whole programs take seconds.
