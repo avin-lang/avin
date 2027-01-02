@@ -5,6 +5,8 @@ import sysl.buf.{Buf, buf}
 import sysl.fs.{exists, make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, set_modified, write_text}
 import sysl.path.parent
 import sysl.process.{Stdio, capture}
+import sysl.text.replace_all
+import sysl.time.micros
 
 // What a package may import from the packages in its build, and that a fetched package's files are the
 // ones that were fetched.
@@ -277,6 +279,33 @@ unchanged_cache_entry()
     remove_file(clone_record(entry)).unwrap()
     write_text(file, "module deep\n\nsize() -> int = 9\n").unwrap()
     assert(load_package(dir + "/app", remotes(dir)).unwrap_err().contains("it was changed after it was fetched"))
+
+@test("a record written as a package's files still changed is not taken for them, and one written once they were still is")
+record_of_moving_files()
+    val dir = make_temp_dir("avin-pkg").unwrap()
+    defer _ = remove_dir_all(dir)
+    _ = fetched_app(dir)
+    val app = dir + "/app"
+    vendor(app, remotes(dir), s -> ()).unwrap()
+    val file = app + "/vendor/example.com/avin/deep/@v0.1.0/deep/deep.avin"
+    val record = app + "/.avin/vendor/example.com/avin/deep/.@v0.1.0.files"
+    val nowhere = Fetching(dir + "/no-cache", "", false)
+    load_package(app, nowhere).unwrap()
+    // The file edited and the record made to list it as it now is, as where both had one stamp.
+    val before = metadata(file).unwrap()
+    val text = read_text(file).unwrap()
+    put(file, text[0..<text.bytes.len - 1] + " ")
+    val after = metadata(file).unwrap()
+    assert_eq(after.size, before.size)
+    val listed = read_text(record).unwrap().replace_all(s"${before.size} ${before.modified.us} ${before.changed.us} deep/deep.avin", s"${after.size} ${after.modified.us} ${after.changed.us} deep/deep.avin")
+    assert(listed.contains(s"${after.changed.us} deep/deep.avin"), listed)
+    write_text(record, listed).unwrap()
+    set_modified(record, after.changed).unwrap()
+    val refused = load_package(app, nowhere).unwrap_err()
+    assert(refused.contains("hashes to sha256:"), refused)
+    // Written well after the last change, the listing is what is held to, with no file opened.
+    set_modified(record, after.changed + micros(1000000)).unwrap()
+    load_package(app, nowhere).unwrap()
 
 @test("an edited vendored package is refused, avin vendor copies it again, and nothing is written into vendor/ by a build")
 edited_vendored_package()

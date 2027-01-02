@@ -52,8 +52,8 @@ such array and no test that builds one.
 [Quantifiers](#quantifiers) and [`implies`](#implies) run today, in a contract and anywhere else. A
 loop's [`invariant` and `variant`](#loops) and a [recursive function's `variant`](#recursion) are
 checked when the program runs, as every contract is. `avin prove` proves
-[functions over integers, `bool`, tuples, data types and `Vector`](#what-avin-prove-covers), without
-loops or variants so far. [Ghost clauses](#ghost-clauses) are read and checked and never run, and
+[functions over integers, `bool`, tuples, data types and `Vector`](#what-avin-prove-covers), with their
+loops and variants. [Ghost clauses](#ghost-clauses) are read and checked and never run, and
 `avin prove` reports a declaration that has or relies on one as not supported.
 [Pure functions](#pure-functions) are declared and checked, and the core library declares none of its
 own yet. The other forms on this page are the design of what the compiler will accept, and do not run until it does.
@@ -759,8 +759,11 @@ A function is proved when its parameters, its result and everything in its body 
 - `implies`, and `for all` and `for some` over ranges, stepped ones included, and over the elements of a
   `Vector` or an `Option`, in clauses and in running code;
 - the members of `Vector`, `Option` and ranges listed below;
+- `while`, `loop` and `do … while`, with `break`, `continue`, `else` and a `return` from inside, and `for`
+  over a range, a stepped one written in place included, and over a `Vector`;
 - calls of functions, by their contracts. A function that calls itself is proved by its own contract,
-  which shows what holds if the call returns; the report then adds that termination is not proved.
+  which shows what holds if the call returns. Its `variant` shows that it does; without one the report
+  adds that termination is not proved.
 
 ```avin run
 half(n: int) -> int
@@ -781,6 +784,55 @@ main()
 
 ```text
 half: proved, 7 conditions
+```
+
+**A loop** is known by its invariants. At the head of a pass nothing is known of the variables the loop
+writes but that each holds a value of its type, and what the invariants say of them; of every other
+name all that was known before the loop still is. So an invariant must say what the passes keep true of
+each variable the code after the loop relies on. After the loop its invariants hold and its test has
+failed, and after a `break` what held where the `break` stands.
+
+```avin run
+// The position of `k` in `xs`, which ascends, or -1.
+binarySearch(xs: Vector[int], k: int) -> int
+  require for all i in 0..<xs.length, j in 0..<xs.length: i <= j implies xs(i) <= xs(j)
+  ensure result == -1 and not xs.contains(k) or (0 <= result < xs.length and xs(result) == k)
+  var lo = 0
+  var hi = xs.length
+  while lo < hi
+    invariant 0 <= lo <= hi <= xs.length
+    invariant for all i in 0..<lo: xs(i) < k
+    invariant for all i in hi..<xs.length: xs(i) > k
+    variant hi - lo
+    val mid = lo + (hi - lo) / 2
+    if xs(mid) == k then return mid
+    if xs(mid) < k then lo = mid + 1 else hi = mid
+  -1
+
+main()
+  println(binarySearch([2, 3, 5, 7, 11], 7))
+  println(binarySearch([2, 3, 5, 7, 11], 4))
+```
+
+```text output
+3
+-1
+```
+
+`avin prove binarySearch` shows all of it: every index is in range, no sum overflows, the answer is
+right, and the loop stops. With `hi = mid - 1` in the last line, which passes over an element, it says
+
+```text
+search.avin:8:5: cannot prove that `0 <= lo <= hi <= xs.length` holds after every pass, the loop's invariant
+search.avin:10:5: cannot prove that `for all i in hi..<xs.length: xs(i) > k` holds after every pass, the loop's invariant
+```
+
+What a `for` keeps of its own, that its variable is an element of its range, needs no invariant. Where a
+`while` or a `loop` has no `variant`, the function's line says so, and so does that of a function that
+calls it:
+
+```text
+down: proved, 2 conditions; termination not proved: the loop at down.avin:4:3 has no variant
 ```
 
 **A data type** is covered when it is no more than its parts: each of them is of a type covered, and the
@@ -824,7 +876,7 @@ Any other construct makes the function **not supported**. The report names the f
 place, the function counts as not proved, and the others are proved as usual:
 
 ```text
-total: not supported: a loop, at sum.avin:3:3
+total: not supported: a value of type `Buffer[int]`, at sum.avin:3:9
 ```
 
 The contract of a function that is not supported or not proved may still be used by its callers, as
@@ -929,8 +981,8 @@ A proof rests on what it is not asked to prove, and Avin keeps that list short a
   given at every call and lists the declaration as trusted in its report. Its own checks stay.
 - **The core library's pure members** are given to Why3 by a hand-written theory that says what
   `length`, indexing and the rest mean; its correctness is the library's, tested as every claim of
-  this specification is. Most members are defined over sequences. `distinct` and `filter` are given by
-  their properties, each of which is proved of a function defined as the library defines it, so the
+  this specification is. Most members are defined over sequences. `distinct`, `filter` and `sum` are
+  given by their properties, each of which is proved of a function defined as the library defines it, so the
   theory cannot contradict itself. A module that uses no vector is not given it.
 - **A vector has at most 2147483647 elements**, since its `length` is an `int`. An operation that would
   make a longer one does not answer, as one does not where memory is used up, and a proof shows neither.

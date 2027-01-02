@@ -16828,6 +16828,20 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 
 ## Proposed
 
+- Proposed 2027-01-01 (branch `linux-build`; [Linux](/compiler/linux/)): **how a program is linked on Linux, and with which tools.**
+  - **The runtime, the C unit and the libraries are one group** (`-Wl,--start-group`), followed by
+    `-pthread`. WHY: a linker there may read each archive once, in order, and every ELF linker knows
+    a group, so clang is the only tool a user installs. ALTERNATIVES: `-fuse-ld=lld`, which reads
+    archives as macOS's linker does but is a package of its own.
+  - **`AVIN_CC` names the clang, on every system**, a command or a path, and Sysl is told of it by
+    `--cc`; empty is unset. ALTERNATIVES: looking for `clang-<n>` by number, which picks a compiler
+    nobody named.
+  - **The Linux image is Debian 13.** WHY: the library's TLS needs OpenSSL 3.5, which it is the first
+    stable release to carry. ALTERNATIVES: Ubuntu 24.04, as the CI's runners are, whose OpenSSL is 3.0.
+  - **A vendored or fetched package's record is taken only if written well after its files last
+    changed.** WHY: a system may stamp files from a clock that moves every few milliseconds, so an
+    edit within one step of it shows in no listing. ALTERNATIVES: hashing the files at every build.
+
 - Settled on the user's delegation 2026-12-26 (branch `command-zero-byte`; [commands](/spec/system-library/#commands)): **a text holding
   a zero byte is refused where it would be handed to the system or to a C library, which reads it
   only up to that byte.** A `Command` and `process.exec` answer an `IoError` of kind `Other`,
@@ -23273,6 +23287,17 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   of an `old` names no variable of its own clause, a lambda's parameter as much as a quantifier's.** WHY:
   neither has a value on entry. ALTERNATIVES: refuse only a quantifier's, leaving a lambda's read before
   it is set.
+- Proposed 2027-01-01 (branch `prove-loops`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **what a `for` keeps of its own needs no invariant.** That its variable is an element of its range is
+  shown by the proof itself and then known in every pass. WHY: the program cannot break it, so asking for
+  it says nothing. ALTERNATIVES: an invariant the program writes, as a `while` needs.
+- Proposed 2027-01-01 (branch `prove-loops`; [verification](/spec/verification/#what-avin-prove-covers)):
+  **a variable keeps its type's interval through a loop with no invariant.** WHY: every value that enters
+  a ranged type is checked as it enters. ALTERNATIVES: none that says more.
+- Proposed 2027-01-01 (branch `prove-loops`; [verification](/spec/verification/#termination)): **the note
+  "termination not proved" follows the calls.** A function that calls one whose loop or recursion has no
+  variant has the note too, naming it. WHY: it returns only if that one does. ALTERNATIVES: the note on
+  the one function, which lets a caller's line read as a whole proof.
 - Proposed 2027-01-01 (branch `pure`; [verification](/spec/verification/#pure-functions)): **what a
   function writes is worked out from its body, and a pure function may write only objects it made
   itself.** An object whose maker is in doubt is not the function's own, and what is read out of a

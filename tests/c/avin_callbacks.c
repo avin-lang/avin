@@ -1,3 +1,6 @@
+/* glibc declares `qsort_r` only where it is asked to. */
+#define _GNU_SOURCE
+
 #include "avin_callbacks.h"
 
 #include <pthread.h>
