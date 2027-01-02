@@ -5,7 +5,7 @@ FROM debian:13
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates clang curl git libc6-dev libjemalloc2 libssl-dev lld llvm pkg-config procps tzdata \
+      ca-certificates clang curl git libc6-dev libjemalloc2 libsqlite3-dev libssl-dev lld llvm pkg-config procps tzdata \
       zlib1g-dev zsh \
  && rm -rf /var/lib/apt/lists/*
 
