@@ -13489,6 +13489,24 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
   spellings of one read disagree); counting only code the body runs (the same result, reached by
   the module order rather than by the object rules, which then speak of the name twice).
 
+- Proposed (branch `pure-regressions`, 2027-01-02): **a lazy value's reach follows a lambda made by a
+  function its initializer calls, where the lambda runs only while that function does**: it is an
+  argument for a parameter that every function the call may run only calls, or gives to another such
+  parameter. A lambda that is stored, answered, captured by one that is, or given to a function with no
+  body to read is not followed, and neither is one written in the initializer's own code, which stays
+  checked as it runs. Why: whether `xs.sorted` was seen to run the elements' `compare` depended on how
+  the library wrote it, and the same shape in a program's own generic function was found only by the trap.
+  Alternatives weighed: following the initializer's own lambdas too (it would refuse `run(() -> if ready
+  then 1 else part)`, which may be right, while the same lambda called where it is written is accepted);
+  leaving all of them to the trap (sound, but a cycle every run makes is then found late).
+
+- Proposed (branch `pure-regressions`, 2027-01-02): **a `for` runs the iterator its source makes, and the
+  rules that follow a program's calls know which that is** where the source's `iterator` answers a new
+  object: the thread rule and the order of the module-level values then reach that iterator's methods
+  alone, not every `Iterator` of the program. Why: a list's `length` is a loop, and a program with an
+  iterator reading a module-level `var` was refused wherever the library counted a list on another
+  thread. An iterator handed in, or chosen by a condition, still stands for every one.
+
 - **A `lazy val` cycle its own code reaches is a compile error; a read through a handed-on function
   traps** (branch `init-design`). The reach is the module order's (calls, every implementation a
   dispatched call or an operator may reach, other lazy values' initializers), without the lambdas,

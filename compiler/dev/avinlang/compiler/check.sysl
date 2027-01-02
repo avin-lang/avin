@@ -15307,6 +15307,10 @@ private reach_successors(c: *Checker, g: *ReachGraph, root: usize, u: Uses, env:
                     for t in values.types
                         dispatch_targets(c, g, &out, u.dispatched[i], u.dispatched_slots[i], Some(t))
                     continue
+        if loop_iterators(c, g, root, u, i, env) is Some(made)
+            for t in made
+                dispatch_targets(c, g, &out, u.dispatched[i], u.dispatched_slots[i], Some(t))
+            continue
         val receiver = u.dispatched_receivers[i] match
             Some(t) -> Some(in_env(c, t, env))
             None -> None
@@ -15333,6 +15337,69 @@ private reach_successors(c: *Checker, g: *ReachGraph, root: usize, u: Uses, env:
                 None -> c.classes[init.owner].fields[init.index].name == read.name
             if same then add_node(&out, reach_node(c, g, init.function, no_reach_env()))
     out
+
+/** The classes the receiver of dispatched call `i` may be of, where that is the iterator a `for` asks its
+ * source for and the source's `iterator` always makes a new object: the loop runs no other iterator's
+ * code. A local the program names stands for every type its own may be of, whatever it is bound to. */
+private loop_iterators(c: *Checker, g: *ReachGraph, root: usize, u: Uses, i: usize, env: ReachEnv) -> Option[Buf[&Type]]
+    val x = (u.dispatched_on[i]?).kind match
+        Local(x) -> x
+        _ -> return None
+    if x >= c.locals[root].len() || !c.locals[root][x].name.starts_with(LoopIteratorName) then return None
+    for b in u.bound
+        if b.local != x then continue
+        var made: Buf[&Type] = buf()
+        return if made_classes(c, g, b.value, env, 0, &made) then Some(made) else None
+    None
+
+/** What the hidden local holding a `for`'s iterator is named, before the loop's place. */
+private const LoopIteratorName: string = "for iterator "
+
+/** How many calls `made_classes` follows to the constructor that makes a value. */
+private const MadeClassDepth: usize = 4
+
+/** Adds to `out` the types `e` makes, running at `env`, where it is always a new object: a constructor's,
+ * or that of a function whose whole value is one, whichever implementation the call runs. `false` where it
+ * may be anything else. */
+private made_classes(c: *Checker, g: *ReachGraph, e: &TExpr, env: ReachEnv, depth: usize, out: *Buf[&Type]) -> bool
+    if depth >= MadeClassDepth then return false
+    val (f, slot, args) = e.kind match
+        Block(items) -> return items.len() > 0 && made_classes(c, g, items[items.len() - 1], env, depth, out)
+        Call(f, args, type_args) ->
+            if c.symbols[f].constructor
+                add_type(out, in_env(c, e.ty, env))
+                return true
+            return function_makes(c, g, f, site_env(c, CallSite(f, type_args, args, e.span), env), depth, out)
+        Dispatch(f, slot, args, _) -> (f, slot, args)
+        BoundCall(f, slot, args, _) ->
+            val s = slot match
+                Some(s) -> s
+                None -> return false
+            (f, s, args)
+        _ -> return false
+    if args.len() == 0 then return false
+    val t = plain(in_env(c, args[0].ty, env))
+    *t match
+        Data(_, _, _) -> ()
+        Class(k, _, _) -> if is_trait(c, k) then return false
+        _ -> return false
+    var nodes: Buf[usize] = buf()
+    dispatch_targets(c, g, &nodes, f, slot, Some(t))
+    for n in nodes
+        val node = g.nodes[n]
+        if !function_makes(c, g, node.function, node_env(node), depth, out) then return false
+    nodes.len() > 0
+
+private function_makes(c: *Checker, g: *ReachGraph, f: usize, env: ReachEnv, depth: usize, out: *Buf[&Type]) -> bool = c.bodies[f] match
+    Some(body) -> !leaves_early(body) && made_classes(c, g, body, env, depth + 1, out)
+    None -> false
+
+/** Whether the code of `e` holds a `return`. */
+private leaves_early(e: &TExpr) -> bool
+    if e.kind is Return(_) then return true
+    for x in texpr_children(e)
+        if leaves_early(x) then return true
+    false
 
 /** The parameter of `f` that is a `Vector[Any]`, as a repeated `Any*` is, or a vector of a trait's
  * values, as the `Display*` of an interpolator is. A local function has none that counts, since its
@@ -29246,8 +29313,14 @@ private check_lazy_cycles(c: *Checker, reach: *ReachGraph, told: *Map[usize, boo
     for _ in c.symbols
         stops.push(false)
         made.push(true)
+    var some = false
     for g in c.globals
-        if g.lazy then stops[g.init] = true
+        if g.lazy
+            stops[g.init] = true
+            some = true
+    if !some then return
+    for f in run_during_calls(c, reach, stops)
+        made[f] = false
     var graph = narrowed_graph(reach, made, false)
     var o = InitOrder(buf(), buf(), buf(), buf())
     var members: Buf[LazyMember] = buf()
@@ -29257,6 +29330,120 @@ private check_lazy_cycles(c: *Checker, reach: *ReachGraph, told: *Map[usize, boo
         members.push(LazyMember(g.unit, g.span, g.name, g.init, false))
     for g in 0..<c.globals.len()
         if o.state[g] == 0 && c.globals[g].lazy then follow_lazy(c, &o, members, g, told)
+
+/** The lambdas that run only while the call each is written in does, given to a parameter that what is
+ * called only calls, or gives to such a parameter in turn: the comparison `sorted` hands the sort. They
+ * are code their function runs, as the functions it calls are. A lambda in the code of a function marked
+ * in `except` is left out. */
+private run_during_calls(c: *Checker, g: *ReachGraph, except: Buf[bool]) -> Buf[usize]
+    var known = CalledParams(map(), buf())
+    var out: Buf[usize] = buf()
+    for f in 0..<c.bodies.len()
+        if except[c.symbols[f].root.unwrap_or(f)] then continue
+        if c.bodies[f] is Some(body) then collect_run_lambdas(c, g, body, &known, &out)
+    out
+
+private collect_run_lambdas(c: *Checker, g: *ReachGraph, e: &TExpr, known: *CalledParams, out: *Buf[usize])
+    if call_parts(e) is Some((f, slot, args))
+        for i in 0..<args.len()
+            if args[i].kind is FunctionValue(l, _)
+                if c.symbols[l].lambda && argument_only_called(c, g, f, slot, args, i, known) then out.push(l)
+    for x in texpr_children(e)
+        collect_run_lambdas(c, g, x, known, out)
+
+/** The function `e` calls, its place in the method table where it is called through one, and the
+ * arguments, the receiver first. */
+private call_parts(e: &TExpr) -> Option[(usize, Option[usize], Buf[&TExpr])] = e.kind match
+    Call(f, args, _) -> Some((f, None, args))
+    Dispatch(f, slot, args, _) -> Some((f, Some(slot), args))
+    BoundCall(f, slot, args, _) -> Some((f, slot, args))
+    _ -> None
+
+/** What has been found of parameters, by function and position: whether the function only calls it. An
+ * answer being worked out counts as `true`, so functions that hand a parameter round in a circle and only
+ * call it are found to; `order` is what was entered when, to take back what rested on one that failed. */
+private struct CalledParams
+    answers: Map[string, bool]
+    order: Buf[string]
+
+/** Whether every function a call of `f` with `args` may run only calls its parameter `i`. */
+private argument_only_called(c: *Checker, g: *ReachGraph, f: usize, slot: Option[usize], args: Buf[&TExpr], i: usize, known: *CalledParams) -> bool
+    val s = slot match
+        Some(s) -> s
+        None -> return only_called(c, g, f, i, known)
+    var nodes: Buf[usize] = buf()
+    dispatch_targets(c, g, &nodes, f, s, Some(zonk(c, args[0].ty)))
+    for n in nodes
+        if !only_called(c, g, g.nodes[n].function, i, known) then return false
+    nodes.len() > 0
+
+/** Whether function `f` does nothing with its parameter `i` but call it, or give it to a parameter that is
+ * only called, so that what is passed for it runs only while `f` does. */
+private only_called(c: *Checker, g: *ReachGraph, f: usize, i: usize, known: *CalledParams) -> bool
+    val s = c.symbols[f]
+    val body = c.bodies[f] match
+        Some(body) -> body
+        None -> return false
+    if s.lambda || s.root is Some(_) then return false
+    val key = s"$f:$i"
+    if known.answers.get(key) is Some(found) then return found
+    val first = known.order.len()
+    known.answers.put(key, true)
+    known.order.push(key)
+    if only_calls(c, g, body, i, known) then return true
+    for n in first..<known.order.len()
+        if known.answers.get(known.order[n]) is Some(true) then known.answers.remove(known.order[n])
+    known.order.truncate(first)
+    known.answers.put(key, false)
+    false
+
+private only_calls(c: *Checker, g: *ReachGraph, e: &TExpr, i: usize, known: *CalledParams) -> bool
+    e.kind match
+        Param(j) -> return j != i
+        FunctionValue(l, _) -> return !names_outer_param(c, l, i)
+        CallValue(callee, args) ->
+            if !(callee.kind is Param(_)) && !only_calls(c, g, callee, i, known) then return false
+            for x in args
+                if !only_calls(c, g, x, i, known) then return false
+            return true
+        _ -> ()
+    if call_parts(e) is Some((f, slot, args))
+        // A local function's code names the parameters of the functions around it.
+        if names_outer_param(c, f, i) then return false
+        for n in 0..<args.len()
+            args[n].kind match
+                Param(j) ->
+                    if j == i && !argument_only_called(c, g, f, slot, args, n, known) then return false
+                FunctionValue(l, _) ->
+                    if !names_outer_param(c, l, i) then continue
+                    val inside = c.bodies[l] match
+                        Some(inside) -> inside
+                        None -> return false
+                    if !argument_only_called(c, g, f, slot, args, n, known) || !only_calls(c, g, inside, i, known) then return false
+                _ -> if !only_calls(c, g, args[n], i, known) then return false
+        return true
+    for x in texpr_children(e)
+        if !only_calls(c, g, x, i, known) then return false
+    true
+
+/** Whether `f`, a lambda or a local function, may name parameter `i` of the function it is written in. */
+private names_outer_param(c: *Checker, f: usize, i: usize) -> bool
+    val s = c.symbols[f]
+    if s.root is None && !s.lambda then return false
+    c.bodies[f] match
+        Some(body) -> names_param_in(c, body, i)
+        None -> true
+
+private names_param_in(c: *Checker, e: &TExpr, i: usize) -> bool
+    e.kind match
+        Param(j) -> return j == i
+        FunctionValue(l, _) -> return names_outer_param(c, l, i)
+        LazyLocal(_, _, _, _) -> return true
+        Call(f, _, _) -> if c.symbols[f].root is Some(_) then return true
+        _ -> ()
+    for x in texpr_children(e)
+        if names_param_in(c, x, i) then return true
+    false
 
 /** A lazy value as a lazy cycle names it: where it is declared, its name, the function computing it,
  * and whether it is a `static lazy val`. */
@@ -34507,7 +34694,7 @@ private indexed_array(at: Span, tag: string, pattern: &Pattern, body: &Expr, oth
 
 // Any other `Iterable` hands out an iterator, asked for each element until it has none left.
 private iterated(c: *Checker, at: Span, tag: string, source: &Type, pattern: &Pattern, body: &Expr, otherwise: Option[&Expr], lets: *Buf[&TExpr], items: *Buf[&Expr])
-    val it = s"for iterator $tag"
+    val it = s"$LoopIteratorName$tag"
     val made = check_expr(c, core_call_at(c, at, "Iterable", source, name_at(at, s"for source $tag"), "iterator"), None)
     hold(c, at, it, made.ty, made, lets)
     val element = core_call_at(c, at, "Iterator", made.ty, name_at(at, it), "next")
@@ -39773,7 +39960,7 @@ private unmet_conformance(c: *Checker, receiver_type: &Type, m: usize) -> Option
         if x.owner != owner || x.params.len() == 0 || symbol.unit != x.unit then continue
         if symbol.type_params.len() < x.params.len() || symbol.type_params[0].site != x.params[0].site then continue
         if unmet_condition(f, x.owner, x.conditions, args) is Some((i, b))
-            return Some(s"`${symbol.decl.name}` needs `${x.params[i].name}: ${type_name(b)}`, which ${missing_argument(c, args[i])} does not meet${underived_reason(c, zonk(c, args[i]), type_name(b))}${union_reason(c, args[i], b)}")
+            return Some(s"`${symbol.decl.name}` needs `${x.params[i].name}: ${type_name(b)}`, which ${missing_argument(c, args[i])} does not meet${underived_reason(c, zonk(c, args[i]), type_name(b))}${union_reason(c, args[i], b)}${inherited_self_reason(c, zonk(c, args[i]), zonk(c, substitute(b, owner, args)))}")
     var missing: Option[usize] = None
     for x in c.conditional
         if x.owner != owner || x.params.len() == 0 || symbol.unit != x.unit then continue

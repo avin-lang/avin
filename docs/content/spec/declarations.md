@@ -3113,6 +3113,20 @@ passed by name, a method value), and it traps at that read rather than read what
   lazy val part: int = (() -> if ready then 1 else part)() // checked when it runs
   ```
 
+  The functions the initializer calls are followed the same way into the lambdas they make, where such a
+  lambda runs only while the function does: given to a parameter that what is called does nothing with but
+  call it, or give it to another such parameter. So a value whose initializer sorts reaches the elements'
+  own `compare`, which the sort is handed in a lambda:
+
+  ```avin
+  data Rank(n: int)
+
+  impl Ord for Rank
+    compare(other: Rank) -> int = ranks
+
+  lazy val ranks: int = [Rank(2), Rank(1)].sorted.length // error: the `lazy val` `ranks` needs its own value to initialize: `ranks` → `ranks`
+  ```
+
   Code the initializer makes and hands on without running it itself (a lambda, an argument passed by
   name, a method value) may read the value: that is how a value refers to itself, as a lazy list
   whose tail is itself, `lazy val ones = LazyList.cons(1, ones)`, or a button whose handler names the
