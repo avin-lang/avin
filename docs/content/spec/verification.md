@@ -56,7 +56,8 @@ checked when the program runs, as every contract is. `avin prove` proves
 loops and variants. [Ghost clauses](#ghost-clauses) are read and checked and never run, and
 `avin prove` reports a declaration that has or relies on one as not supported.
 [Pure functions](#pure-functions) are declared and checked, and the core library declares none of its
-own yet. The other forms on this page are the design of what the compiler will accept, and do not run until it does.
+own yet. [`writes` clauses](#what-a-call-may-change) are checked against the body; `reads` is not read yet.
+The other forms on this page are the design of what the compiler will accept, and do not run until it does.
 
 ## One meaning, checked or proved
 
@@ -508,7 +509,7 @@ build proofs on, so it is written where the function is declared.
 A proof of one call must know what the call leaves alone, or a fact the caller established before it
 would be lost after. A function says what it may change with a **`writes` clause**:
 
-```avin
+```avin run
 class Account(private var cents: long)
   invariant cents >= 0
 
@@ -534,6 +535,16 @@ transfer(from: Account, to: Account, amount: long)
   ensure to.balance == old(to.balance) + amount
   from.withdraw(amount)
   to.deposit(amount)
+
+main()
+  val a = Account(10)
+  val b = Account(1)
+  transfer(a, b, 4)
+  println(a.balance, b.balance)
+```
+
+```text output
+6, 5
 ```
 
 A caller holding a third account, distinct from both, knows its balance after `transfer` is what it
@@ -542,6 +553,17 @@ was before: nothing in the frame names it.
 - A **target** is a field of `self` (`cents`), a field of a parameter or of a value the function can
   name (`from.cents`), a module `var`, or a whole object or mutable collection (`from`, `xs`), which
   means every field of it, or every element.
+- A target covers what it names **with its parts**: the object there on entry and every object reached
+  from it through fields whose declared type is a type of their own, as a class's private `Buffer` is. What
+  an object holds for others, in a field whose type is a type parameter or as an element, is no part of
+  it: `writes xs` lets a function add to `xs`, and not change the accounts in it.
+- **`writes nothing`** is the empty frame. `nothing` stands alone in its clause, and always means this: a
+  field of that name is written `self.nothing`.
+- Several targets are one clause with commas, or several clauses, which add up.
+- A target is a name or a path of fields. A parameter whose value has nothing in it to change, `n: int`,
+  is not one. A local function may also name a variable of the function around it.
+- `writes` is a word only where a name follows it at the head of a body. A variable, a function or a
+  field of that name is as it was.
 - Outside the class, a target that names a private field reads as the object that holds it: to a
   caller, `withdraw` writes `account`.
 - Allocation is not a write: a function may make and change new objects and return them.
@@ -549,6 +571,34 @@ was before: nothing in the frame names it.
 **The compiler checks a `writes` clause against the body, when it compiles it**: an assignment to a
 place outside the frame, or a call of a function whose frame is wider, is an error at the
 assignment or the call. The check costs nothing when the program runs.
+
+```avin
+class Account(var cents: long)
+  deposit(n: long) = cents += n
+
+pay(from: Account, to: Account)
+  writes from
+  val a = if from.cents > 0 then from else to
+  a.cents -= 1
+  to.deposit(1)
+
+main() = pay(Account(1), Account(2))
+```
+
+`a` may be `to`, so the assignment is an error, `` `pay` writes only `from`, and this assigns `to.cents` ``, and
+so is the call: `` `pay` writes only `from`, and `deposit` may write `to.cents` ``.
+
+Every object a value may be is followed: through a local, a field it was put in, a pattern, a lambda, a
+local function, a `defer`, a default argument and a constructor. Where the compiler cannot tell which
+object is written, it is an error and never a pass. So these are errors under a clause:
+
+- a call of a function value that is no parameter, and a call of a method with no body seen and no clause;
+- a write through a lambda's own parameter, or through an element taken out of a collection;
+- a call of a library function that keeps or walks with a function it is given, or writes a file:
+  `xs.sortBy(…)` of a `Buffer`, `xs.zipWithIndex`. Printing is no write.
+
+A function parameter a body calls is no write of its own: what the function given does is counted where
+it is given. `pure` with a `writes` clause that names something is an error.
 
 Where a function declares no frame:
 
@@ -559,8 +609,12 @@ Where a function declares no frame:
   Writing `writes` on such a declaration is what makes calls of it provable; every override and
   implementation is then held to it, and may write less, never more.
 
+An override may state a narrower clause of its own, and is then held to that. A `writes` on a
+constructor, and one naming a [ghost field](#ghost-values), are still to come.
+
 A pure member with no body seen, an abstract `pure def`, says what its value depends on with
-**`reads targets`**, so a proof knows which writes may change it.
+**`reads targets`**, so a proof knows which writes may change it. `reads` is still to come: the compiler
+refuses the clause by name. `avin prove` does not read frames yet, and reports what it does not cover as before.
 
 ## Ghost values
 
@@ -1099,6 +1153,9 @@ is proved, the check is gone anyway.
 | `old` in a loop that is in no function | `` `old(…)` is a value on entry to a function, and this loop is in none; bind the value to a `val` before the loop `` |
 | A write outside the frame | `` `withdraw` writes only `cents`, and this assigns `limit` `` |
 | A call with a wider frame | `` `transfer` writes only `from` and `to`, and `audit` may write `log` `` |
+| A target that is no place | `` `n` does not change: it is given its value once, and an `int` has nothing in it to change `` |
+| A `writes` after a statement | `` a `writes` clause stands at the head of the body, before any statement `` |
+| A `reads` clause | `` a `reads` clause is not checked yet, so it cannot be written; leave it out `` |
 | An override writing more than its member | `` `Savings.withdraw` may write only what `Account.withdraw` declares, `cents`; it also writes `fees` `` |
 | `old` naming a quantifier's variable | `` `old(xs(k))` is evaluated on entry, before `k` has a value; write `old(xs.toVector)(k)` `` |
 | `implies` as a name | `` `implies` is an operator, `a implies b`, and cannot name a function `` |

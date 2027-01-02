@@ -23392,6 +23392,25 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2027-01-01 (branch `pure-library`; same section): **`Vector`'s constructor is private, so no program
   extends it.** WHY: what its members promise holds only of the library's own vectors, and one of a program's
   already trapped in `toArray`. ALTERNATIVES: leave it open and its members undeclared.
+- Proposed 2027-01-02 (branch `frames`; [verification](/spec/verification/#what-a-call-may-change)): **a target
+  of `writes` covers the object it names with its parts, what is reached through fields of a type of their
+  own, and not what the object holds for others.** WHY: a caller cannot name an object's private buffer,
+  and this is the line `pure` already draws. ALTERNATIVES: the object's own fields alone, which makes
+  every class with a private collection impossible to name; everything reached, which says nothing of a
+  collection's elements.
+- Proposed 2027-01-02 (branch `frames`; same section): **the empty frame is `writes nothing`, several `writes`
+  clauses add up, and a word after `writes` is always a target.** WHY: `writes ()` is a call to a reader,
+  and a bare `writes` is a variable read. ALTERNATIVES: those two; one clause at most.
+- Proposed 2027-01-02 (branch `frames`; same section): **what a function value does is counted where it is given,
+  not in the frame of the function that calls it.** WHY: the same frame then fits every caller, as `pure`
+  does for its function arguments. ALTERNATIVES: a call of a parameter is an error under a clause.
+- Proposed 2027-01-02 (branch `frames`; same section): **the core library's own module state is in no frame, so
+  printing is no write.** WHY: no program can name it or prove anything of it. ALTERNATIVES: a target for
+  the output.
+- Proposed 2027-01-02 (branch `frames`; same section): **an override is checked against the clause above it
+  where the program is compiled, and a call through a trait is judged by the clause, its results and what
+  it stores by the implementations in the program.** WHY: an unseen member could put any object into its
+  receiver, and assuming so makes two calls in a row an error. ALTERNATIVES: assume it.
 - Settled on the user's delegation 2027-01-01 (branch `quoted-dollars`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal with a quotation mark in it is not warned of as a missing `s`.** WHY: a package that
   writes shell scripts had 125 warnings and no mistake among those read, since a script's variables often
