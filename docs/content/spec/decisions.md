@@ -23353,6 +23353,26 @@ Settled on the user's delegation 2026-11-11 (built on branch `json-derive`): **J
 - Proposed 2027-01-01 (branch `pure`; same section): **a pure function's ghost clauses, and the invariants
   of the classes it uses, call only pure functions.** WHY: the first are read by a proof as its contract,
   and the second run when it makes or changes an object. ALTERNATIVES: check only what runs.
+- Proposed 2027-01-01 (branch `pure-library`; [verification](/spec/verification/#pure-functions)): **the core library declares members pure on its own
+  closed types, never on a trait a program may implement, so a pure function cannot ask a `Seq` or a `Map`
+  for its `length` or its `get`.** WHY: a member pure in a trait is pure in every program's implementation.
+  ALTERNATIVES: pure in the trait, which refuses programs that run today; pure through a trait in a program
+  that has no type of its own below it, which a package cannot rest on.
+- Proposed 2027-01-01 (branch `pure-library`; same section): **a function of the core library called by another
+  is judged by what it does, and the library's recursion through the methods of other values is trusted as
+  its loops are; the loops of a member declared pure need a variant as any do.** WHY: the word is for what
+  programs call, and the library's helpers are seen whole. ALTERNATIVES: `pure` on every helper.
+- Proposed 2027-01-01 (branch `pure-library`; same section): **the library's own pure members are checked where
+  the library is what is checked, `avin doc --std`, and taken as declared in a program.** WHY: every program
+  would pay for a check whose answer never changes. ALTERNATIVES: check them in each program.
+- Proposed 2027-01-01 (branch `pure-library`; [generics](/spec/generics/)): **a method an impl adds to an `open` or
+  `abstract` class with a bound of its own on a covariant or contravariant parameter is called at the
+  type the receiver is seen as, and no subclass overrides it.** *Why*: the bound is checked at that
+  type. The object's own argument may not meet it (a `Shelf[Nothing]` seen as a `Shelf[int]` has a
+  `sum`), or may add differently (a `Shelf[Percent]` summed as a `Shelf[int]` trapped past 100).
+- Proposed 2027-01-01 (branch `pure-library`; same section): **`Vector`'s constructor is private, so no program
+  extends it.** WHY: what its members promise holds only of the library's own vectors, and one of a program's
+  already trapped in `toArray`. ALTERNATIVES: leave it open and its members undeclared.
 - Settled on the user's delegation 2027-01-01 (branch `quoted-dollars`; [strings](/spec/strings-and-formatting/#a-hole-in-a-plain-literal-is-warned-of)).
   **A plain literal with a quotation mark in it is not warned of as a missing `s`.** WHY: a package that
   writes shell scripts had 125 warnings and no mistake among those read, since a script's variables often
